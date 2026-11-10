@@ -1,0 +1,17 @@
+{% extends 'base.html' %}{% block main %}
+<header class="pagehead"><div><h1>Your libraries</h1><p>Open a collection or catalog a folder of books.</p></div></header>
+{% if cards %}<div class="cards">{% for c in cards %}<article class="library-card"><div class="card-rule"></div><small>{{ c.kind if c.available else 'Folder unavailable' }}</small>
+<h2>{% if c.available %}<a href="/libraries/{{ c.id }}">{{ c.name }} <span>↗</span></a>{% else %}{{ c.name }}{% endif %}</h2>
+{% if c.available %}<p>{{ c.count }} edition{{ '' if c.count==1 else 's' }}</p>{% endif %}<code>{{ c.root }}</code>
+{% if not c.available %}<form method="post" action="/libraries/{{ c.id }}/forget"><input type="hidden" name="token" value="{{ token }}"><button class="subtle">Forget shortcut</button></form>{% endif %}</article>{% endfor %}</div>{% endif %}
+<div class="columns welcome"><section class="panel"><h2>Create a library</h2><p>Choose an existing folder. Its books will be cataloged in place.</p>
+<form method="post" action="/libraries"><input type="hidden" name="token" value="{{ token }}"><input type="hidden" name="action" value="create">
+<label>Library name<input name="name" placeholder="My comics" required></label>
+<label>Root folder<input name="root" placeholder="Full folder path on this computer" required></label>
+<label>Library type<select name="preset">{% for p in presets %}<option>{{ p }}</option>{% endfor %}</select></label>
+<label>Custom type name <small>for Custom libraries</small><input name="custom_kind" placeholder="e.g. Ebooks"></label>
+<button>Create library</button></form></section>
+<section class="panel open-panel"><h2>Open a library</h2><p>Choose the folder that contains its <code>library.sqlite3</code> catalog.</p>
+<form method="post" action="/libraries"><input type="hidden" name="token" value="{{ token }}"><input type="hidden" name="action" value="open">
+<label>Root folder<input name="root" placeholder="Full folder path on this computer" required></label><button class="secondary">Open library</button></form></section></div>
+{% endblock %}

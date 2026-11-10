@@ -1,6 +1,7 @@
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 
 from .catalog import DB_NAME, FORMATS, LibraryError, assign, component, info, safe_path, short_title, signature
@@ -59,10 +60,26 @@ def suggestions(db, root, name):
         tags[spec["type"]].append(value.strip())
         if spec.get("evidence"):
             evidence.append(f"{types[spec['type']]} · {spec['evidence']}")
+    volume = str(data.get("volume", ""))
     title = data.get("title", short_title(name))
+    if raw is None and "series" in types:
+        match = re.fullmatch(r"(.+?)[\s._-]+vol(?:ume)?[\s._-]*(\d+)", Path(name).stem, re.I)
+        if match:
+            normalize = lambda s: "".join(c for c in s.casefold() if c.isalnum())
+            candidates = [r for r in db.execute("SELECT * FROM tags WHERE type_id='series'")
+                          if normalize(r["name"]) == normalize(match[1])]
+            if len(candidates) == 1:
+                series = candidates[0]
+                title, volume = series["name"], match[2]
+                tags["series"] = [title]
+                publishers = db.execute("""SELECT DISTINCT t.name FROM edition_tags s
+                    JOIN edition_tags p ON s.edition_id=p.edition_id JOIN tags t ON t.id=p.tag_id
+                    WHERE s.tag_id=? AND t.type_id='publisher'""", (series["id"],)).fetchall()
+                if len(publishers) == 1:
+                    tags["publisher"] = [publishers[0][0]]
     if not isinstance(title, str) or not title.strip():
         raise LibraryError("Supply a title for this edition.")
-    return dict(name=name, title=title, volume=str(data.get("volume", "")), tags=tags,
+    return dict(name=name, title=title, volume=volume, tags=tags,
                 evidence=evidence, raw=raw, sha256=data.get("sha256"), signature=signature(source))
 
 
@@ -119,7 +136,7 @@ def preview(db, root, name, title, tags, volume="", attach=None, filename=""):
     validate_target(root, source, destination, settings["inbox"])
     if db.execute("SELECT 1 FROM files WHERE path=?", (destination,)).fetchone():
         raise LibraryError("The catalog already reserves that path. Choose a different filename.")
-    payload = dict(title=title, tags=clean, attach=attach, raw=entry["raw"], signature=entry["signature"],
+    payload = dict(title=title, volume=volume.strip(), tags=clean, attach=attach, raw=entry["raw"], signature=entry["signature"],
                    sha256=entry["sha256"], source=source.relative_to(root).as_posix(), destination=destination)
     return payload
 
@@ -185,7 +202,7 @@ def finish(db, root, job):
         transfer(root, move["source"], move["destination"], data["signature"])
         edition = data["attach"]
         if not edition:
-            edition = db.execute("INSERT INTO editions(title) VALUES(?)", (data["title"],)).lastrowid
+            edition = db.execute("INSERT INTO editions(title,volume) VALUES(?,?)", (data["title"], data.get("volume",""))).lastrowid
             for type_id, values in data["tags"].items():
                 for order, value in enumerate(values):
                     assign(db, edition, type_id, value, order)

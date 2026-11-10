@@ -1,0 +1,12 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{% block title %}Libraries{% endblock %} · Library Desk</title>
+<link rel="stylesheet" href="/static/desk.css"></head><body>
+<header class="top"><div class="bar"><a class="brand" href="/"><span class="books" aria-hidden="true"><i></i><i></i><i></i></span>Library Desk</a>
+{% if lib %}<span class="crumb">/</span><a class="current" href="{{ base }}">{{ lib.name }}</a>{% endif %}</div></header>
+<div class="shell{% if not lib %} home{% endif %}">
+{% if lib %}<aside><p class="aside-title">{{ lib.kind }}</p><nav aria-label="Library">
+{% for k,label,path in [('catalog','Catalog',''),('inbox','Inbox','/inbox'),('history','Move history','/history'),('settings','Settings','/settings')] %}
+<a href="{{ base }}{{ path }}" {% if active==k %}aria-current="page"{% endif %}>{{ label }}</a>{% endfor %}</nav><a class="switch" href="/">← All libraries</a></aside>{% endif %}
+<main>{% if notice %}<p class="notice" role="status">{{ notice }}</p>{% endif %}{% block main %}{% endblock %}</main></div>
+</body></html>

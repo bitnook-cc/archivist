@@ -1,0 +1,6 @@
+{% extends 'base.html' %}{% block title %}Filing preview{% endblock %}{% block main %}
+<header class="pagehead"><div><h1>Filing preview</h1><p>{{ 'Attach to existing edition' if proposal.attach else 'Create edition' }} · {{ proposal.title }}</p></div></header>
+<section class="panel"><dl><dt>From</dt><dd><code>{{ proposal.source }}</code></dd><dt>To</dt><dd><code>{{ proposal.destination }}</code></dd></dl>
+<form method="post" action="{{ base }}/file"><input type="hidden" name="token" value="{{ token }}"><input type="hidden" name="confirm" value="{{ confirm }}">
+{% for k,v in fields.items() %}<input type="hidden" name="{{ k }}" value="{{ v }}">{% endfor %}
+<div class="actions"><button>{{ 'Attach file' if proposal.attach else 'File document' }}</button><a href="{{ base }}/review?name={{ fields.name|urlencode }}">Back to review</a></div></form></section>{% endblock %}

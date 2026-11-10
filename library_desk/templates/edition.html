@@ -1,0 +1,6 @@
+{% extends 'base.html' %}{% block title %}{{ item.title }}{% endblock %}{% block main %}
+<a class="back" href="{{ base }}">← Catalog</a><header class="pagehead"><div><h1>{{ item.title }}{% if item.volume %} · Vol {{ item.volume }}{% endif %}</h1>{% for t in tags %}<span class="tag">{{ t.label }} · {{ t.name }}</span>{% endfor %}</div></header>
+<form method="post" class="panel"><input type="hidden" name="token" value="{{ token }}"><label>Reading status<select name="reading">{% for r in reading %}<option {% if r==item.reading %}selected{% endif %}>{{ r }}</option>{% endfor %}</select></label>
+<details><summary>Edit tags</summary>{% for t in types %}<label>{{ t.label }}<textarea rows="2" name="tag_{{ t.id }}">{{ tags|selectattr('id','equalto',t.id)|map(attribute='name')|join('\n') }}</textarea></label>{% endfor %}</details>
+<h2>Files</h2>{% for f in files %}<div class="file-row"><label class="radio"><input type="radio" name="preferred" value="{{ f.id }}" {% if f.preferred %}checked{% endif %}>Preferred</label><code>{{ f.path }}</code>
+{% if f.missing %}<span>Missing</span>{% else %}<a href="{{ base }}/files/{{ f.id }}">Open</a>{% endif %}</div>{% endfor %}<button>Save changes</button></form>{% endblock %}

@@ -53,7 +53,14 @@ def database(root):
     with closing(sqlite3.connect(path.as_uri() + "?mode=rw", uri=True, timeout=10)) as db:
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA foreign_keys=ON")
-        if db.execute("PRAGMA user_version").fetchone()[0] != 1:
+        version = db.execute("PRAGMA user_version").fetchone()[0]
+        if version == 1:
+            db.execute("BEGIN IMMEDIATE")
+            if db.execute("PRAGMA user_version").fetchone()[0] == 1:
+                db.execute("ALTER TABLE editions ADD COLUMN volume TEXT NOT NULL DEFAULT ''")
+                db.execute("PRAGMA user_version=2")
+            db.commit()
+        elif version != 2:
             raise LibraryError("This library uses an unsupported catalog version.")
         with db:
             yield db

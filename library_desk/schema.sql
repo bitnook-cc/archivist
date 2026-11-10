@@ -1,4 +1,4 @@
-PRAGMA user_version = 1;
+PRAGMA user_version = 2;
 CREATE TABLE library (
     id TEXT PRIMARY KEY, name TEXT NOT NULL, kind TEXT NOT NULL, settings TEXT NOT NULL
 );
@@ -8,7 +8,7 @@ CREATE TABLE tags (
     UNIQUE(type_id, name COLLATE NOCASE)
 );
 CREATE TABLE editions (
-    id INTEGER PRIMARY KEY, title TEXT NOT NULL, reading TEXT NOT NULL DEFAULT 'Unmarked'
+    id INTEGER PRIMARY KEY, title TEXT NOT NULL, volume TEXT NOT NULL DEFAULT '', reading TEXT NOT NULL DEFAULT 'Unmarked'
     CHECK(reading IN ('Unmarked','Unread','Reading','Read'))
 );
 CREATE TABLE edition_tags (
