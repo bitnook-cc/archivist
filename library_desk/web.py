@@ -59,6 +59,11 @@ def edition_list(db):
     return db.execute("SELECT id,title,volume,reading FROM editions ORDER BY title COLLATE NOCASE,volume").fetchall()
 
 
+@app.get("/health")
+def health():
+    return {"app": "library-desk"}
+
+
 @app.get("/", response_class=HTMLResponse)
 def desk(request: Request):
     cards = []

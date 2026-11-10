@@ -1,6 +1,10 @@
 import argparse
+import json
 import threading
+import time
 import webbrowser
+from urllib.error import URLError
+from urllib.request import urlopen
 
 import uvicorn
 
@@ -10,9 +14,26 @@ def main():
     parser.add_argument("--port", type=int, default=8741)
     parser.add_argument("--no-browser", action="store_true")
     args = parser.parse_args()
+    url = f"http://127.0.0.1:{args.port}"
+    try:
+        with urlopen(url + "/health", timeout=0.5) as response:
+            running = json.loads(response.read(256)).get("app") == "library-desk"
+    except (URLError, OSError, ValueError, AttributeError):
+        running = False
+    if running:
+        print(f"Library Desk is already available at {url}")
+        if not args.no_browser:
+            webbrowser.open(url)
+        return
+    server = uvicorn.Server(uvicorn.Config("library_desk.web:app", host="127.0.0.1", port=args.port))
     if not args.no_browser:
-        threading.Timer(1, webbrowser.open, args=(f"http://127.0.0.1:{args.port}",)).start()
-    uvicorn.run("library_desk.web:app", host="127.0.0.1", port=args.port)
+        def open_when_ready():
+            while not server.started and not server.should_exit:
+                time.sleep(0.1)
+            if server.started:
+                webbrowser.open(url)
+        threading.Thread(target=open_when_ready, daemon=True).start()
+    server.run()
 
 
 if __name__ == "__main__":
