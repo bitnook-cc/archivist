@@ -2,7 +2,9 @@ import hmac
 import json
 import os
 import secrets
+import shutil
 import sqlite3
+import tempfile
 from pathlib import Path
 from string import Formatter
 from urllib.parse import urlencode
@@ -14,8 +16,8 @@ from fastapi.templating import Jinja2Templates
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from . import inbox
-from .catalog import (FORMATS, PRESETS, READING, LibraryError, assign, create, database, info,
-                      register, registered_root, registry, safe_path, uid)
+from .catalog import (FORMATS, PRESETS, READING, LibraryError, assign, component, create, database, info,
+                      online_only, register, registered_root, registry, safe_path, signature, uid)
 from .quality import inspect_pdf
 from .scan import linked, rescan
 
@@ -132,7 +134,11 @@ def edition(request: Request, key: str, edition: int):
         item = db.execute("SELECT * FROM editions WHERE id=?", (edition,)).fetchone()
         if not item:
             raise LibraryError("Edition not found.")
-        files = db.execute("SELECT * FROM files WHERE edition_id=? ORDER BY preferred DESC,id", (edition,)).fetchall()
+        files = [dict(r) for r in db.execute("SELECT * FROM files WHERE edition_id=? ORDER BY preferred DESC,id", (edition,))]
+        for file in files:
+            path = safe_path(root, file["path"])
+            file["missing"] = not path.is_file()
+            file["online_only"] = not file["missing"] and online_only(path)
         tags = db.execute("""SELECT t.name,k.label,k.id FROM edition_tags a JOIN tags t ON t.id=a.tag_id
                               JOIN tag_types k ON k.id=t.type_id WHERE a.edition_id=? ORDER BY k.label,a.position""",
                           (edition,)).fetchall()
@@ -195,6 +201,50 @@ def queue(request: Request, key: str):
     return page(request, "inbox", lib=lib, docs=docs, folder=folder, active="inbox")
 
 
+@app.post("/libraries/{key}/inbox/add")
+async def add_to_inbox(request: Request, key: str):
+    form = await request.form()
+    root = registered_root(key)
+    with database(root) as db:
+        db.execute("BEGIN IMMEDIATE")
+        settings = info(db)["settings"]
+        document = form.get("document")
+        if not getattr(document, "filename", ""):
+            raise LibraryError("Select a document first.")
+        dest = inbox.inbox_file(root, settings, component(document.filename))
+        uploads = [(document, dest)]
+        sidecar = form.get("sidecar")
+        if getattr(sidecar, "filename", ""):
+            side = inbox.side_path(root, dest)
+            if sidecar.filename != side.name:
+                raise LibraryError("Name the sidecar after the document, including its extension, followed by .metadata.json.")
+            if side.exists():
+                raise LibraryError("The Inbox already contains that metadata sidecar.")
+            uploads.insert(0, (sidecar, side))
+        if dest.exists():
+            raise LibraryError("A document with this name is already in the Inbox.")
+        published = []
+        temporary = []
+        try:
+            for upload, path in uploads:
+                with tempfile.NamedTemporaryFile(prefix=".upload-", dir=dest.parent, delete=False) as stream:
+                    staging = Path(stream.name)
+                    temporary.append(staging)
+                    shutil.copyfileobj(upload.file, stream)
+                expected = signature(staging)
+                inbox.transfer(root, staging.relative_to(root).as_posix(), path.relative_to(root).as_posix(), expected)
+                published.append((path, expected))
+        except Exception:
+            for path, expected in published:
+                if path.exists() and signature(path) == expected:
+                    path.unlink()
+            raise
+        finally:
+            for path in temporary:
+                path.unlink(missing_ok=True)
+    return go(f"/libraries/{key}/review?" + urlencode({"name": dest.name}))
+
+
 @app.get("/libraries/{key}/review")
 def review(request: Request, key: str, name: str):
     root = registered_root(key)
@@ -228,7 +278,14 @@ async def file_document(request: Request, key: str):
                 raise LibraryError("The preview changed. Review the destination again.")
             inbox.begin(db, root, proposal)
             return go(f"/libraries/{key}/inbox", "Filed " + proposal["destination"])
-        return page(request, "preview", lib=info(db), proposal=proposal, confirm=digest, active="inbox",
+        proposed_tags = []
+        if not proposal["attach"]:
+            for key_id, names in proposal["tags"].items():
+                label = db.execute("SELECT label FROM tag_types WHERE id=?", (key_id,)).fetchone()[0]
+                for value in names:
+                    exists = db.execute("SELECT 1 FROM tags WHERE type_id=? AND name=? COLLATE NOCASE", (key_id, value)).fetchone()
+                    proposed_tags.append((label, value, not exists))
+        return page(request, "preview", lib=info(db), proposal=proposal, confirm=digest, active="inbox", proposed_tags=proposed_tags,
                     fields={k: v for k,v in form.items() if k not in ("token","confirm")})
 
 
@@ -262,6 +319,8 @@ def change_move(key: str, job: int, action: str):
             inbox.undo(db, root, job)
         elif action == "resume":
             inbox.finish(db, root, job)
+        elif action == "cancel":
+            inbox.cancel_pending(db, root, job)
         else:
             raise LibraryError("Unknown history action.")
     return go(f"/libraries/{key}/history", "History updated.")
@@ -274,6 +333,16 @@ def settings(request: Request, key: str):
         types = db.execute("SELECT * FROM tag_types ORDER BY rowid").fetchall()
         lib = info(db)
         return page(request, "settings", lib=lib, types=types, root=root, active="settings")
+
+
+@app.get("/libraries/{key}/vocabulary")
+def vocabulary(key: str):
+    with database(registered_root(key)) as db:
+        lib = info(db)
+        types = [dict(row) for row in db.execute("SELECT * FROM tag_types ORDER BY rowid")]
+        tags = [dict(row) for row in db.execute("SELECT * FROM tags ORDER BY type_id,name")]
+        return {"library_id": key, "library_type": lib["kind"], "sidecar_schema_version": 1,
+                "hierarchy": lib["settings"]["hierarchy"], "tag_types": types, "tags": tags}
 
 
 @app.post("/libraries/{key}/settings")

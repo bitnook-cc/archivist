@@ -2,6 +2,7 @@ import json
 import os
 import re
 import sqlite3
+import stat
 import uuid
 from contextlib import closing, contextmanager
 from pathlib import Path, PurePosixPath, PureWindowsPath
@@ -154,6 +155,14 @@ def signature(path):
     stat = path.stat()
     return {"size": stat.st_size, "mtime": stat.st_mtime_ns,
             "device": str(stat.st_dev), "inode": str(stat.st_ino)}
+
+
+def online_only(path):
+    """Use placeholder attributes without opening the document."""
+    metadata = path.stat()
+    windows = getattr(metadata, "st_file_attributes", 0)
+    dataless = getattr(stat, "SF_DATALESS", 0x40000000)
+    return bool(windows & (0x1000 | 0x40000 | 0x400000) or getattr(metadata, "st_flags", 0) & dataless)
 
 
 def short_title(path):

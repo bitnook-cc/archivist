@@ -101,3 +101,18 @@ class WebTests(unittest.TestCase):
 
     def test_posts_require_desk_form(self):
         self.assertEqual(self.client.post(self.base + "/rescan").status_code, 400)
+
+    def test_upload_sidecar_export_and_duplicate_filename(self):
+        metadata = json.dumps({"title": "An Atlas", "tags": [{"type": "publisher", "name": "New Press"}]})
+        files = {"document": ("atlas.pdf", b"test"), "sidecar": ("atlas.pdf.metadata.json", metadata)}
+        result = self.client.post(self.base + "/inbox/add", data={"token": self.token}, files=files)
+        self.assertEqual(result.status_code, 200)
+        self.assertIn("An Atlas", result.text)
+        collision = self.client.post(self.base + "/inbox/add", data={"token": self.token}, files=files)
+        self.assertEqual(collision.status_code, 400)
+        self.assertEqual((self.root / "Inbox" / "atlas.pdf").read_bytes(), b"test")
+        self.confirm(self.base, dict(name="atlas.pdf", title="An Atlas", tag_publisher="New Press"))
+        vocab = self.client.get(self.base + "/vocabulary").json()
+        value = next(t for t in vocab["tags"] if t["name"] == "New Press")
+        self.assertEqual(value["type_id"], "publisher")
+        self.assertTrue(value["id"])

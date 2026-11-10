@@ -247,3 +247,17 @@ def undo(db, root, job):
     db.execute("UPDATE moves SET state='undoing' WHERE id=?", (job,))
     db.commit()
     return finish(db, root, job)
+
+
+def cancel_pending(db, root, job):
+    db.execute("BEGIN IMMEDIATE")
+    move = db.execute("SELECT * FROM moves WHERE id=?", (job,)).fetchone()
+    if not move or move["state"] not in ("filing", "undoing"):
+        raise LibraryError("Choose a pending move.")
+    forward = move["state"] == "filing"
+    original = safe_path(root, move["source"] if forward else move["destination"])
+    target = safe_path(root, move["destination"] if forward else move["source"])
+    expected = json.loads(move["payload"])["signature"]
+    if not original.is_file() or (target.is_file() and signature(target) == expected):
+        raise LibraryError("The document has already moved. Resume this operation instead.")
+    db.execute("UPDATE moves SET state=? WHERE id=?", ("cancelled" if forward else "filed", job))
