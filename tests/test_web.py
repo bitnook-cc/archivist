@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 from pypdf import PdfWriter
+from starlette.datastructures import UploadFile
 
 from library_desk.catalog import database
 from library_desk.web import app
@@ -105,7 +106,16 @@ class WebTests(unittest.TestCase):
     def test_upload_sidecar_export_and_duplicate_filename(self):
         metadata = json.dumps({"title": "An Atlas", "tags": [{"type": "publisher", "name": "New Press"}]})
         files = {"document": ("atlas.pdf", b"test"), "sidecar": ("atlas.pdf.metadata.json", metadata)}
-        result = self.client.post(self.base + "/inbox/add", data={"token": self.token}, files=files)
+        closed = []
+        close_file = UploadFile.close
+
+        async def record_close(upload):
+            await close_file(upload)
+            closed.append(upload.filename)
+
+        with patch.object(UploadFile, "close", record_close):
+            result = self.client.post(self.base + "/inbox/add", data={"token": self.token}, files=files)
+        self.assertCountEqual(closed, ["atlas.pdf", "atlas.pdf.metadata.json"])
         self.assertEqual(result.status_code, 200)
         self.assertIn("An Atlas", result.text)
         collision = self.client.post(self.base + "/inbox/add", data={"token": self.token}, files=files)

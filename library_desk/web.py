@@ -27,10 +27,13 @@ secret = secrets.token_urlsafe(32)
 
 
 async def validate_form(request: Request):
-    if request.method == "POST":
-        data = await request.form()
+    if request.method != "POST":
+        yield
+        return
+    async with request.form() as data:
         if not hmac.compare_digest(str(data.get("token", "")), secret):
             raise LibraryError("This form expired. Reload the page and try again.")
+        yield
 
 
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, dependencies=[Depends(validate_form)])
