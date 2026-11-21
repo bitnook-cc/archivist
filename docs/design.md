@@ -65,8 +65,9 @@ This keeps the core testable without a window and leaves the door open for nativ
 `zip` (CBZ/EPUB), `unrar` (CBR: bindings to the official unRAR C++ source, built by `cc`
 with the platform's default compiler; its licence allows extraction only, see
 `crates/archivist-core/THIRD-PARTY.md`), `sevenz-rust2` (CB7, pure Rust, no AES),
-`quick-xml` (OPF, ComicInfo), `lopdf` (PDF info, first-page images;
-no renderer), `image` (decode, resize, JPEG encode), `flate2` (PDF image streams), `thiserror`, `tracing`, `uuid`, `rayon` (parallel hashing),
+`quick-xml` (OPF, ComicInfo), `lopdf` (PDF info, first-page images),
+`pdfium-render` (in the separate `archivist-render` helper only: PDF page covers with
+PDFium, §3), `image` (decode, resize, JPEG encode), `flate2` (PDF image streams), `thiserror`, `tracing`, `uuid`, `rayon` (parallel hashing),
 `notify` (inbox watcher), `ureq` (providers: blocking, rustls, no async runtime), `keyring` (provider secrets).
 
 ### Tauri boundary
@@ -231,17 +232,44 @@ not synced: the folder is disposable (`Thumbs::clear`, CLI `archivist thumbs --c
   order (`page2` before `page10`), skipping `__MACOSX/` and hidden entries. EPUB: the
   OPF item with `properties="cover-image"`, else the one `<meta name="cover">` names (an
   image, or a cover page to look into), else an image item whose id or file name says
-  cover, else the first `<img>`/SVG `<image>` of the first spine document. PDF: lopdf
+  cover, else the first `<img>`/SVG `<image>` of the first spine document. PDF: page 1
+  as drawn by PDFium (below, "Rendering") when a renderer is set; else, or when it
+  declines or fails, the embedded images: lopdf
   loads the file with every stream's data dropped (dictionaries only); the image
   XObjects of page 1 (and of Form XObjects on it, two levels deep) are tried largest
   first, their data read from the file at the xref offset: `DCTDecode` is decoded as
   JPEG, raw or `FlateDecode` 8-bit Gray/RGB/CMYK/ICC (with PNG predictors) as pixels.
-  No page renderer: a page of text and vector art, JPX/CCITT/JBIG2 images and encrypted
-  files have no cover (the UI draws a generated one). Plain JPEG/PNG/GIF/WebP files are
+  Without the renderer a page of text and vector art and JPX/CCITT/JBIG2 images have no
+  cover; encrypted files never do (the UI draws a generated one). Plain JPEG/PNG/GIF/WebP files are
   their own cover. CBR / CB7 (and plain RAR / 7z): the same page choice as CBZ, by the
   container sniffed from the file (a `.cbr` that is a ZIP is read as a ZIP), the chosen
-  entry extracted into memory (§6.5). `THUMB_VERSION` is 2, so earlier "no cover" CBRs
-  are retried.
+  entry extracted into memory (§6.5). `THUMB_VERSION` is 3 (2: CBR / CB7; 3: page
+  rendering), so earlier "no cover" files are retried; existing thumbnails are kept.
+- **Rendering** (`thumbs::render`, crate `archivist-render`). PDFs are untrusted and
+  PDFium (Chrome's PDF engine, C++) is not memory-safe, so it never runs in the app's
+  process: a `RenderConfig` (helper executable + PDFium library path, set with
+  `Thumbs::with_renderer` / `Library::set_renderer` by the app and the CLI) makes each
+  PDF cover a run of the `archivist-render` helper: `--pdfium <lib> --input <pdf>
+  --output <png> --size 512 --max-bytes <200 MB> --timeout 15`. The helper binds PDFium
+  with `pdfium-render` (`Pdfium::bind_to_library`, feature `pdfium_8125`), opens the file
+  through a reader, draws page 1 on white with its long edge at `--size` (aspect kept,
+  at most 2048 px a side) and writes a PNG; exit 0 = written, 3 no pages, 4 needs a
+  password, 5 PDFium cannot read it, 6 over `--max-bytes`, 7 its own watchdog fired
+  (it exits after `--timeout` even if nobody waits), 8 PDFium not loadable, 2 bad
+  arguments. Core checks the size cap and the nesting pre-scan (§6.5) before starting
+  it, runs at most 2 helpers at once (in an empty temp folder, no console window, in
+  the providers' process tree: a Job Object / process group), kills the tree 2 s after
+  the timeout, accepts at most 32 MB of PNG and decodes it within the usual limits; the
+  512 px page is written as `-512.jpg` and downscaled for `-256.jpg`. Declined (3–6)
+  or an unusable image: fall back to the embedded images. A crash (any other exit, a
+  signal) or a timeout writes `<hash>.norender` (holding `THUMB_VERSION`): that file is
+  not rendered again until the version changes, and falls back to embedded images.
+  A helper that cannot start or a library that does not load (2, 8) turn rendering off
+  for that file without marking it. A PDF without a cover that was looked at *without*
+  a renderer gets `<hash>.none` holding `3 unrendered`: a `Thumbs` with a renderer
+  treats it as not generated, so turning rendering on later retries it, while
+  thumbnails that exist are never redone. The whole run sits inside the `<hash>.attempt`
+  guard like any other reader.
 - **Bounds.** PDFs over the extraction cap (200 MB) are not opened and batches keep PDF
   loads within the 256 MB extraction budget; archive entries and PDF image streams over
   64 MB are not read; archives whose central directory lists more than 100 000 entries
@@ -261,7 +289,10 @@ not synced: the folder is disposable (`Thumbs::clear`, CLI `archivist thumbs --c
   `generate`, `get_or_generate`, `generate_all` and `clear`.
   `Catalog::cover_hashes(item_ids)` / `cover_hashes_all()` name the blob standing for
   each item (its preferred file, else a main one, else any present one). CLI:
-  `archivist thumbs [dir] [--clear]`.
+  `archivist thumbs [dir] [--clear] [--pdfium <lib> --render-helper <exe>]` (or
+  `ARCHIVIST_PDFIUM` / `ARCHIVIST_RENDER_HELPER`). The app finds the helper next to its
+  executable (the sidecar) and PDFium among its bundle files (§10); either missing
+  means embedded images only, never an error.
 
 ## 4. Data model
 
@@ -1167,6 +1198,30 @@ Platform polish: one instance per user (`tauri-plugin-single-instance`: launchin
   `.dmg` with one universal binary (macOS 11+), NSIS installer (per-user, no admin) and
   `.msi` (per-machine) for Windows. Signing is optional: macOS signing + notarization via
   secrets; Windows signing not set up yet.
+- **PDF page renderer** (§3 "Rendering"). PDFium is the prebuilt
+  `bblanchon/pdfium-binaries` release **chromium/8125** (PDFium 158.0.8125.0; it matches
+  `pdfium-render`'s `pdfium_8125` API), pinned by SHA-256 in `scripts/fetch-pdfium.sh`,
+  which downloads `pdfium-<target>.tgz`, checks the hash and puts the library, its
+  `LICENSE` and `licenses/` in `app/src-tauri/resources/pdfium/` (gitignored; never
+  committed). macOS universal uses upstream's `mac-univ` archive (arm64 + x86_64 in one
+  dylib, what `lipo` would make). `scripts/build-render-helper.sh [<triple> |
+  universal-apple-darwin]` builds `archivist-render` (release) into
+  `app/src-tauri/binaries/archivist-render-<triple>[.exe]` (universal: both Apple
+  targets joined with `lipo`), the name Tauri wants for `bundle.externalBin`. Both go
+  into the bundle only through `--config src-tauri/tauri.render.windows.json` /
+  `tauri.render.macos.json` on `tauri build`, so plain `cargo build` / `cargo test` and
+  `tauri dev` need neither file. Windows: the helper next to `Archivist.exe`, PDFium
+  and its licences as resources in `pdfium\`. macOS: the helper in `Contents/MacOS`,
+  `libpdfium.dylib` in `Contents/Frameworks` (`bundle.macOS.frameworks`, so it is
+  signed and notarized with the app), the licences in `Contents/Resources/pdfium/`. At
+  start-up the app takes `ARCHIVIST_RENDER_HELPER` + `ARCHIVIST_PDFIUM` if both exist,
+  else `archivist-render[.exe]` beside its executable and the library in
+  `resource_dir()/pdfium/`, `../Frameworks/` or (debug builds) the fetch script's
+  folder; `tauri dev` therefore uses `target/debug/archivist-render` once the workspace
+  is built and PDFium fetched. Missing pieces only turn rendering off. Updating
+  PDFium: a newer chromium/NNNN with a matching `pdfium_NNNN` feature, new hashes, and
+  a `THUMB_VERSION` bump. Size on Windows: NSIS installer 6.6 → 9.6 MiB, MSI 9.2 →
+  13.1 MiB (PDFium 7.6 MB and the helper 1 MB uncompressed).
 - **Version**: `app/package.json` is the app version (`tauri.conf.json` points at it);
   the workspace `Cargo.toml` version must match. The release workflow checks both against
   the tag.
@@ -1187,8 +1242,12 @@ Platform polish: one instance per user (`tauri-plugin-single-instance`: launchin
   only files the webview can load are cover thumbnails.
 - **CI**: GitHub Actions matrix `macos-latest` + `windows-latest` on every push and pull
   request: `npm ci`, `npm run build` (includes the typecheck), `npm test`, `npm run lint`,
+  `scripts/fetch-pdfium.sh` (sets `ARCHIVIST_PDFIUM`, so the real-PDFium tests in
+  `crates/archivist-render/tests/pdfium.rs` run), `scripts/build-render-helper.sh`,
   `cargo fmt --check`, `cargo clippy --workspace --all-targets -D warnings`,
-  `cargo test --workspace`.
+  `cargo test --workspace`. The release workflow fetches PDFium (`mac-univ` /
+  `win-x64`), builds the helper (universal on macOS), checks that it loads the library
+  (`--probe`) and passes the render config to `tauri build`.
 
 ## 11. Milestones
 
