@@ -14,6 +14,9 @@ What a release contains:
 | `Archivist_<version>_x64_en-US.msi` | Windows; per-machine install (needs admin), for managed PCs |
 | `latest.json`, `*.sig`, `Archivist.app.tar.gz` | Auto-update (only when update signing is set up) |
 
+Each installer includes the PDF page renderer (the `archivist-render` helper and the
+PDFium library; see [PDF page covers](#pdf-page-covers-pdfium)).
+
 ## Cutting a release
 
 1. **Bump the version** in the three places that must agree (the workflow refuses to build
@@ -91,13 +94,69 @@ PC" → *More info* → *Run anyway*) until the download has a reputation. To si
 `bundle.windows.signCommand` (e.g. Azure Trusted Signing) or `certificateThumbprint` to
 the release config in the workflow; see the Tauri docs on Windows code signing.
 
+## PDF page covers (PDFium)
+
+Installers carry two extra pieces for drawing PDF covers (design §3 "Rendering", §10):
+the `archivist-render` helper (a Tauri sidecar) and the PDFium library with its
+licences. The workflow prepares both before `tauri build`:
+
+1. `scripts/fetch-pdfium.sh <target>` downloads the pinned PDFium build
+   (`bblanchon/pdfium-binaries`, release `chromium/8125`), checks its SHA-256 and puts it
+   in `app/src-tauri/resources/pdfium/` — `mac-univ` on macOS (one universal dylib),
+   `win-x64` on Windows.
+2. `scripts/build-render-helper.sh <triple>` builds the helper into
+   `app/src-tauri/binaries/archivist-render-<triple>[.exe]` (`universal-apple-darwin`:
+   both Apple targets, joined with `lipo`).
+3. The helper is run once with `--probe` against the library (fails the job if they
+   don't fit together).
+4. `tauri build` gets `--config src-tauri/tauri.render.macos.json` (or
+   `tauri.render.windows.json`), which adds the sidecar and the library to the bundle.
+
+Neither file is committed (both folders are gitignored). Pinned archives:
+
+| Archive (`chromium/8125`) | SHA-256 |
+|---|---|
+| `pdfium-win-x64.tgz` | `9a964261760cff52570aabf038ab346d3a5034dd8b30d0d5fe8861235d356b8b` |
+| `pdfium-mac-univ.tgz` | `0cf06803b9a4acc489fc967a1b05990622ca1cf41fa027ff9cc89eeab9b19279` |
+| `pdfium-mac-arm64.tgz` | `4939bd935ac83ddc09a3a4f038bc43a19cea1660316a3667f26cb07a070e139d` |
+| `pdfium-mac-x64.tgz` | `8a5193535b80c7215d8932f6647ae5097465b6dba2811602c21e120c2af112b0` |
+| `pdfium-linux-x64.tgz` (dev only) | `e1c3ce6e270cb5e0c20816b379ad9f2c1309972697c505f508de92bf5e7d6659` |
+| `pdfium-linux-arm64.tgz` (dev only) | `8b8818f2ec57d1b213d952ca6d7f0ffeca9d0110487d0e20ad83ba918bc92efa` |
+
+**Updating PDFium.** Pick a newer `chromium/NNNN` release for which `pdfium-render` has
+a `pdfium_NNNN` feature; set it in `crates/archivist-render/Cargo.toml`, change
+`RELEASE` and every hash in `scripts/fetch-pdfium.sh` (`gh api
+repos/bblanchon/pdfium-binaries/releases/tags/chromium/NNNN --jq '.assets[] |
+"\(.name) \(.digest)"'`), update this table and `crates/archivist-core/THIRD-PARTY.md`,
+and bump `THUMB_VERSION` (`crates/archivist-core/src/thumbs/mod.rs`) so PDFs without a
+cover are tried again.
+
+An app built without these pieces still works: PDF covers then come from embedded
+images only.
+
 ## Checking a build locally
 
+From the repository root, in a POSIX shell (Git Bash on Windows):
+
 ```sh
+bash scripts/fetch-pdfium.sh                 # this machine's PDFium (mac-univ for a universal build)
+bash scripts/build-render-helper.sh          # or: universal-apple-darwin
 cd app
 npm ci
-npm run tauri build                                   # this platform
-npm run tauri build -- --target universal-apple-darwin  # macOS universal (both rust targets installed)
+npm run tauri build -- --config src-tauri/tauri.render.windows.json   # Windows
+npm run tauri build -- --config src-tauri/tauri.render.macos.json     # macOS, this arch
+npm run tauri build -- --target universal-apple-darwin --config src-tauri/tauri.render.macos.json
 ```
+
+`npm run tauri build` without `--config` builds an app without the PDF renderer.
+To try the renderer without bundling, on the command line:
+
+```sh
+archivist thumbs <library> --render-helper target/release/archivist-render \
+  --pdfium app/src-tauri/resources/pdfium/pdfium.dll    # libpdfium.dylib on macOS
+```
+
+or set `ARCHIVIST_RENDER_HELPER` / `ARCHIVIST_PDFIUM` (the app honours them too). With
+`ARCHIVIST_PDFIUM` set, `cargo test --workspace` also runs the real-PDFium tests.
 
 Local builds have no update key, so the updater stays off.

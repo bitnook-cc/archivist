@@ -45,6 +45,17 @@ jobs:
         working-directory: app
         run: npm run lint
 
+      # PDFium (pinned, SHA-256 checked) for the page renderer's integration tests
+      # (crates/archivist-render/tests/pdfium.rs run when ARCHIVIST_PDFIUM is set).
+      - name: Fetch PDFium
+        shell: bash
+        run: echo "ARCHIVIST_PDFIUM=$(bash scripts/fetch-pdfium.sh | tail -n 1)" >> "$GITHUB_ENV"
+
+      # The sidecar as the bundles get it (release build, Tauri's file name).
+      - name: Build the render helper
+        shell: bash
+        run: bash scripts/build-render-helper.sh
+
       - name: rustfmt
         run: cargo fmt --all --check
 

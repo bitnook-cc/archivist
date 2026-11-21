@@ -14,6 +14,13 @@ path = "tests/support/fake_provider.rs"
 test = false
 doc = false
 
+# A fake PDF render helper (stands in for `archivist-render`) for `tests/render.rs`.
+[[bin]]
+name = "archivist-fake-render"
+path = "tests/support/fake_render.rs"
+test = false
+doc = false
+
 [dependencies]
 blake3 = { version = "1.8.7", features = ["rayon"] }
 flate2 = "1.1.11"

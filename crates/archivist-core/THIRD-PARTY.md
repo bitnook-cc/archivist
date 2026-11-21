@@ -28,6 +28,27 @@ Pure Rust. `sevenz-rust2` and `lzma-rust2`: Apache-2.0; `ppmd-rust`: CC0-1.0 OR 
 `bzip2`: MIT OR Apache-2.0; `libbz2-rs-sys`: the bzip2 licence (BSD-style, `bzip2-1.0.6`).
 Archivist reads 7z archives only (no AES: encrypted archives are refused).
 
+## PDFium (PDF page covers; shipped with the app)
+
+The app bundles a prebuilt PDFium library — Chrome's PDF engine — from
+<https://github.com/bblanchon/pdfium-binaries>, release `chromium/8125`, pinned by
+SHA-256 in `scripts/fetch-pdfium.sh`. It is not linked into Archivist: the separate
+`archivist-render` helper loads it at run time (through the `pdfium-render` crate,
+MIT OR Apache-2.0) to draw the first page of a PDF.
+
+- PDFium itself: BSD-3-Clause (`Copyright 2014 The PDFium Authors`).
+- It is built with third-party code under their own permissive licences: FreeType
+  (FTL), HarfBuzz, ICU, Little CMS, libjpeg-turbo (IJG + BSD), libpng, OpenJPEG
+  (BSD-2), zlib, Abseil, Highway, simdutf, fast_float, dragonbox, llvm-libc, AGG 2.3.
+- The packaging (build scripts) of pdfium-binaries: MIT (`Copyright 2014-2025 Benoit
+  Blanchon`).
+
+Every one of these licences asks for its notice to travel with the binary. The fetch
+script copies the archive's `LICENSE` and `licenses/*.txt` next to the library, and
+the bundles carry them: `pdfium\LICENSE` and `pdfium\licenses\` in the Windows install
+folder, `Contents/Resources/pdfium/` in the macOS app. Keep them when changing the
+packaging.
+
 ## Online look-ups
 
 Metron (<https://metron.cloud>) and ComicVine (<https://comicvine.gamespot.com>) are

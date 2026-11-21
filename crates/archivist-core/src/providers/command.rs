@@ -140,7 +140,7 @@ impl Drop for WorkDir {
 
 /// The command and every process it starts, killed together.
 #[cfg(windows)]
-mod tree {
+pub(crate) mod tree {
     #![allow(unsafe_code)]
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::{
@@ -153,14 +153,14 @@ mod tree {
     };
 
     /// A Job Object that kills its processes when closed.
-    pub(super) struct Tree {
+    pub(crate) struct Tree {
         job: HANDLE,
     }
 
-    pub(super) fn configure(_command: &mut std::process::Command) {}
+    pub(crate) fn configure(_command: &mut std::process::Command) {}
 
     impl Tree {
-        pub(super) fn attach(child: &std::process::Child) -> Tree {
+        pub(crate) fn attach(child: &std::process::Child) -> Tree {
             // SAFETY: plain Win32 calls on a handle we own and the child's live handle;
             // the info struct outlives the call that reads it.
             unsafe {
@@ -180,7 +180,7 @@ mod tree {
             }
         }
 
-        pub(super) fn kill(&mut self) {
+        pub(crate) fn kill(&mut self) {
             if !self.job.is_null() {
                 // SAFETY: `job` is a valid job handle owned by `self`.
                 unsafe {
@@ -204,27 +204,27 @@ mod tree {
 
 /// The command and every process it starts, killed together.
 #[cfg(unix)]
-mod tree {
+pub(crate) mod tree {
     #![allow(unsafe_code)]
     use std::os::unix::process::CommandExt;
 
     /// The command's own process group.
-    pub(super) struct Tree {
+    pub(crate) struct Tree {
         group: libc::pid_t,
     }
 
-    pub(super) fn configure(command: &mut std::process::Command) {
+    pub(crate) fn configure(command: &mut std::process::Command) {
         command.process_group(0);
     }
 
     impl Tree {
-        pub(super) fn attach(child: &std::process::Child) -> Tree {
+        pub(crate) fn attach(child: &std::process::Child) -> Tree {
             Tree {
                 group: child.id() as libc::pid_t,
             }
         }
 
-        pub(super) fn kill(&mut self) {
+        pub(crate) fn kill(&mut self) {
             if self.group > 0 {
                 // SAFETY: a plain syscall; at worst the group is already gone (ESRCH).
                 unsafe {
@@ -242,14 +242,14 @@ mod tree {
 }
 
 #[cfg(not(any(windows, unix)))]
-mod tree {
-    pub(super) struct Tree;
-    pub(super) fn configure(_command: &mut std::process::Command) {}
+pub(crate) mod tree {
+    pub(crate) struct Tree;
+    pub(crate) fn configure(_command: &mut std::process::Command) {}
     impl Tree {
-        pub(super) fn attach(_child: &std::process::Child) -> Tree {
+        pub(crate) fn attach(_child: &std::process::Child) -> Tree {
             Tree
         }
-        pub(super) fn kill(&mut self) {}
+        pub(crate) fn kill(&mut self) {}
     }
 }
 

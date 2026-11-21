@@ -1,0 +1,12 @@
+{
+  "bundle": {
+    "externalBin": ["binaries/archivist-render"],
+    "resources": {
+      "resources/pdfium/LICENSE": "pdfium/LICENSE",
+      "resources/pdfium/licenses/": "pdfium/licenses/"
+    },
+    "macOS": {
+      "frameworks": ["resources/pdfium/libpdfium.dylib"]
+    }
+  }
+}

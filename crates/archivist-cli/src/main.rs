@@ -3,7 +3,7 @@ mod output;
 use anyhow::{Context, Result};
 use archivist_core::{
     backup, providers, recent, teach_candidates, AssignOptions, ItemFilter, Library, OpenOptions,
-    PlanScope, Preset, ProviderScope, SuggestionFilter, HIGH_CONFIDENCE,
+    PlanScope, Preset, ProviderScope, RenderConfig, SuggestionFilter, HIGH_CONFIDENCE,
 };
 use clap::{Parser, Subcommand};
 use std::{
@@ -59,6 +59,14 @@ enum Command {
         /// Print the report as JSON instead of text.
         #[arg(long)]
         json: bool,
+        /// PDFium library for drawing PDF pages (with --render-helper; default:
+        /// $ARCHIVIST_PDFIUM). Without both, PDF covers come from embedded images only.
+        #[arg(long, value_name = "FILE")]
+        pdfium: Option<PathBuf>,
+        /// The archivist-render helper that draws PDF pages (default:
+        /// $ARCHIVIST_RENDER_HELPER).
+        #[arg(long, value_name = "FILE")]
+        render_helper: Option<PathBuf>,
     },
     /// Show a library's configuration.
     Info {
@@ -364,8 +372,37 @@ fn main() -> Result<()> {
                 output::print_recent(&list);
             }
         }
-        Command::Thumbs { dir, clear, json } => {
-            let library = open_library(dir)?;
+        Command::Thumbs {
+            dir,
+            clear,
+            json,
+            pdfium,
+            render_helper,
+        } => {
+            let mut library = open_library(dir)?;
+            let env = |name| {
+                std::env::var_os(name)
+                    .filter(|v| !v.is_empty())
+                    .map(PathBuf::from)
+            };
+            let helper = render_helper.or_else(|| env(archivist_core::thumbs::render::HELPER_ENV));
+            let pdfium = pdfium.or_else(|| env(archivist_core::thumbs::render::PDFIUM_ENV));
+            match (helper, pdfium) {
+                (Some(helper), Some(pdfium)) => {
+                    let renderer = RenderConfig::new(helper, pdfium);
+                    for file in [renderer.helper(), renderer.pdfium()] {
+                        if !file.is_file() {
+                            anyhow::bail!("{} does not exist", file.display());
+                        }
+                    }
+                    library.set_renderer(Some(renderer));
+                }
+                (None, None) => {}
+                _ => anyhow::bail!(
+                    "drawing PDF pages needs both --pdfium and --render-helper \
+                     (or ARCHIVIST_PDFIUM and ARCHIVIST_RENDER_HELPER)"
+                ),
+            }
             if clear {
                 library.thumbs().clear()?;
                 println!("Removed the thumbnail cache.");

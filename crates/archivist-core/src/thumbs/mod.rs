@@ -12,8 +12,9 @@
 //! sniffed, not taken from the extension) — an image named `cover*`, else the first
 //! image in natural order (`__MACOSX/` and hidden entries skipped); EPUB — the OPF cover
 //! (`properties="cover-image"`, `<meta name="cover">`), else the first image of the
-//! first spine document; PDF — the largest JPEG or 8-bit raw/Flate image on page 1
-//! (no page rendering); plain JPEG/PNG/GIF/WebP files.
+//! first spine document; PDF — page 1 drawn by PDFium in a helper process when a
+//! [`RenderConfig`] is set ([`render`]), else (or when that fails) the largest JPEG or
+//! 8-bit raw/Flate image on page 1; plain JPEG/PNG/GIF/WebP files.
 //!
 //! Generating never needs the library lock: [`Thumbs`] is a cheap, cloneable handle
 //! (`Send + Sync`) and [`ThumbSource`]s are looked up once with
@@ -21,9 +22,12 @@
 //! while the library is busy.
 
 mod cover;
+pub mod render;
+
+pub use render::RenderConfig;
 
 use crate::{
-    extract::{ByteBudget, ReadError},
+    extract::{pdfsafe, ByteBudget, ReadError},
     hash::ContentHash,
     Error, Result,
 };
@@ -42,7 +46,11 @@ use std::{
 pub const THUMB_DIR: &str = "thumbs";
 /// Bump when cover selection or rendering changes: "no cover" markers of older
 /// versions are retried. (Existing thumbnails are kept; delete the folder to redo them.)
-pub const THUMB_VERSION: u32 = 2;
+/// 3: PDF page rendering, so PDFs that had no cover are tried again.
+pub const THUMB_VERSION: u32 = 3;
+/// Written after the version in a PDF's "no cover" marker when no renderer was set:
+/// retried once one is.
+const UNRENDERED: &str = "unrendered";
 /// JPEG quality of the cached files.
 const QUALITY: u8 = 85;
 /// Files rendered at the same time by [`Thumbs::generate_all`] (each may hold up to
@@ -146,6 +154,16 @@ pub struct ThumbReport {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Thumbs {
     dir: PathBuf,
+    renderer: Option<RenderConfig>,
+}
+
+/// What the page renderer did for one PDF.
+enum PageRender {
+    /// No renderer (or it could not run): the cover comes from embedded images.
+    Off,
+    /// It was tried (now or, for a file that crashed it, before) and gave nothing.
+    Tried,
+    Image(DynamicImage),
 }
 
 impl Thumbs {
@@ -153,7 +171,18 @@ impl Thumbs {
     pub fn new(meta_dir: &Path) -> Thumbs {
         Thumbs {
             dir: meta_dir.join(THUMB_DIR),
+            renderer: None,
         }
+    }
+
+    /// Draw PDF covers with this page renderer (`None`: embedded images only).
+    pub fn with_renderer(mut self, renderer: Option<RenderConfig>) -> Thumbs {
+        self.renderer = renderer;
+        self
+    }
+
+    pub fn renderer(&self) -> Option<&RenderConfig> {
+        self.renderer.as_ref()
     }
 
     /// The cache folder.
@@ -181,14 +210,77 @@ impl Thumbs {
         if path.is_file() {
             return Cached::Hit(path);
         }
-        let marked = fs::read_to_string(self.marker(hash))
-            .ok()
-            .and_then(|v| v.trim().parse::<u32>().ok())
+        let Ok(text) = fs::read_to_string(self.marker(hash)) else {
+            return Cached::Unknown;
+        };
+        let mut words = text.split_whitespace();
+        let current = words
+            .next()
+            .and_then(|v| v.parse::<u32>().ok())
             .is_some_and(|v| v >= THUMB_VERSION);
-        if marked {
+        // A PDF looked at without a renderer gets another chance with one.
+        let unrendered = words.next() == Some(UNRENDERED);
+        if current && !(unrendered && self.renderer.is_some()) {
             Cached::NoCover
         } else {
             Cached::Unknown
+        }
+    }
+
+    /// Marks a PDF that stopped the render helper (crash or timeout): not rendered
+    /// again until [`THUMB_VERSION`] changes.
+    fn no_render_marker(&self, hash: &ContentHash) -> PathBuf {
+        self.shard(hash).join(format!("{}.norender", hash.to_hex()))
+    }
+
+    fn render_failed_before(&self, hash: &ContentHash) -> bool {
+        fs::read_to_string(self.no_render_marker(hash))
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .is_some_and(|v| v >= THUMB_VERSION)
+    }
+
+    /// Page 1 of a PDF through the render helper, when one is set. Only an I/O error
+    /// reading the file is an error; everything else falls back to embedded images.
+    fn render_page(&self, source: &ThumbSource) -> Result<PageRender> {
+        let Some(config) = &self.renderer else {
+            return Ok(PageRender::Off);
+        };
+        if self.render_failed_before(&source.hash) {
+            return Ok(PageRender::Tried);
+        }
+        // The same gates as for reading the file here: the size cap and the nesting
+        // pre-scan (refused files get no cover either way).
+        if fs::metadata(&source.path)?.len() > crate::extract::MAX_PDF_BYTES {
+            return Ok(PageRender::Tried);
+        }
+        match pdfsafe::check_file(&source.path) {
+            Ok(()) => {}
+            Err(ReadError::Io(e)) => return Err(Error::Io(e)),
+            Err(ReadError::Bad(message)) => {
+                tracing::debug!(path = %source.path.display(), %message, "not rendered");
+                return Ok(PageRender::Tried);
+            }
+        }
+        match render::render(config, &source.path, ThumbSize::Large.px()) {
+            render::Outcome::Image(image) => Ok(PageRender::Image(image)),
+            render::Outcome::Declined(message) => {
+                tracing::debug!(path = %source.path.display(), %message, "page not rendered");
+                Ok(PageRender::Tried)
+            }
+            render::Outcome::Crashed(message) => {
+                tracing::warn!(path = %source.path.display(), %message, "the page renderer failed on this file; not rendering it again");
+                fs::create_dir_all(self.shard(&source.hash))?;
+                write_replace(
+                    &self.no_render_marker(&source.hash),
+                    THUMB_VERSION.to_string().as_bytes(),
+                )?;
+                Ok(PageRender::Tried)
+            }
+            render::Outcome::Unavailable(message) => {
+                tracing::warn!(%message, "page renderer not available");
+                Ok(PageRender::Off)
+            }
         }
     }
 
@@ -218,34 +310,45 @@ impl Thumbs {
             crate::attempt::Begin::Go(attempt) => attempt,
             crate::attempt::Begin::Crashed => {
                 tracing::warn!(path = %source.path.display(), "reading this file stopped the program last time; no cover");
-                let result = self.mark_no_cover(&source.hash);
+                let result = self.mark_no_cover(&source.hash, false);
                 crate::attempt::clear(&marker);
                 return result;
             }
         };
-        let found = match catch_unwind(AssertUnwindSafe(|| {
-            cover::cover(&source.path, &source.media_type, budget)
-        })) {
-            Ok(found) => found,
-            Err(_) => Err(ReadError::Bad("cover reader panicked".to_owned())),
+        let pdf = cover::kind(&source.path, &source.media_type) == cover::Kind::Pdf;
+        let page = if pdf {
+            self.render_page(source)?
+        } else {
+            PageRender::Off
+        };
+        // Without a renderer, a PDF without a cover is looked at again once there is one.
+        let unrendered = pdf && matches!(page, PageRender::Off);
+        let found = match page {
+            PageRender::Image(image) => Ok(Some(image)),
+            PageRender::Off | PageRender::Tried => match catch_unwind(AssertUnwindSafe(|| {
+                cover::cover(&source.path, &source.media_type, budget)
+            })) {
+                Ok(found) => found,
+                Err(_) => Err(ReadError::Bad("cover reader panicked".to_owned())),
+            },
         };
         let image = match found {
             Ok(Some(image)) => image,
-            Ok(None) => return self.mark_no_cover(&source.hash),
+            Ok(None) => return self.mark_no_cover(&source.hash, unrendered),
             Err(ReadError::Io(e)) => return Err(Error::Io(e)),
             Err(ReadError::Bad(message)) => {
                 tracing::debug!(path = %source.path.display(), %message, "no thumbnail");
-                return self.mark_no_cover(&source.hash);
+                return self.mark_no_cover(&source.hash, unrendered);
             }
         };
-        let rendered = catch_unwind(AssertUnwindSafe(|| render(&image)))
+        let rendered = catch_unwind(AssertUnwindSafe(|| encode_sizes(&image)))
             .unwrap_or_else(|_| Err("thumbnail encoder panicked".to_owned()));
         drop(attempt);
         let files = match rendered {
             Ok(files) => files,
             Err(message) => {
                 tracing::debug!(path = %source.path.display(), %message, "thumbnail not encoded");
-                return self.mark_no_cover(&source.hash);
+                return self.mark_no_cover(&source.hash, false);
             }
         };
         fs::create_dir_all(self.shard(&source.hash))?;
@@ -256,9 +359,15 @@ impl Thumbs {
         Ok(Generated::Written)
     }
 
-    fn mark_no_cover(&self, hash: &ContentHash) -> Result<Generated> {
+    /// `unrendered`: a PDF looked at without a page renderer.
+    fn mark_no_cover(&self, hash: &ContentHash, unrendered: bool) -> Result<Generated> {
         fs::create_dir_all(self.shard(hash))?;
-        write_replace(&self.marker(hash), THUMB_VERSION.to_string().as_bytes())?;
+        let text = if unrendered {
+            format!("{THUMB_VERSION} {UNRENDERED}")
+        } else {
+            THUMB_VERSION.to_string()
+        };
+        write_replace(&self.marker(hash), text.as_bytes())?;
         Ok(Generated::NoCover)
     }
 
@@ -390,7 +499,7 @@ impl crate::catalog::Catalog {
 }
 
 /// Encode `image` at every [`ThumbSize`] as JPEG.
-fn render(image: &DynamicImage) -> std::result::Result<Vec<(ThumbSize, Vec<u8>)>, String> {
+fn encode_sizes(image: &DynamicImage) -> std::result::Result<Vec<(ThumbSize, Vec<u8>)>, String> {
     let large = ThumbSize::Large.px();
     // A box filter first takes huge scans down cheaply; Lanczos does the final step.
     let mut base = if image.width().max(image.height()) > large * 4 {
