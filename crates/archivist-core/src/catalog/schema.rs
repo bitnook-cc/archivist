@@ -1,0 +1,115 @@
+//! Catalog schema migrations. Each entry is applied once, in order, inside a
+//! transaction; `PRAGMA user_version` records how many have been applied.
+//!
+//! Never edit a released migration: append a new one instead.
+
+/// All migrations, oldest first. `MIGRATIONS.len()` is the current schema version.
+pub const MIGRATIONS: &[&str] = &[V1];
+
+/// v1: the full data model from design §4 plus `provider_cache` (§7.3) and `meta`.
+const V1: &str = r#"
+CREATE TABLE meta (
+  key   TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+) WITHOUT ROWID;
+
+-- Ontology ------------------------------------------------------------
+CREATE TABLE node_types (
+  id           TEXT PRIMARY KEY,
+  label        TEXT NOT NULL,
+  parent_type  TEXT REFERENCES node_types,
+  hierarchical INTEGER NOT NULL
+);
+CREATE INDEX node_types_parent ON node_types(parent_type);
+
+CREATE TABLE nodes (
+  id        INTEGER PRIMARY KEY,
+  type_id   TEXT NOT NULL REFERENCES node_types,
+  parent_id INTEGER REFERENCES nodes,
+  name      TEXT NOT NULL,
+  sort_name TEXT NOT NULL,
+  status    TEXT NOT NULL DEFAULT 'confirmed',
+  UNIQUE(type_id, parent_id, name)
+);
+CREATE INDEX nodes_parent ON nodes(parent_id);
+
+CREATE TABLE node_aliases (
+  node_id INTEGER NOT NULL REFERENCES nodes ON DELETE CASCADE,
+  alias   TEXT NOT NULL,
+  PRIMARY KEY(alias, node_id)
+);
+CREATE INDEX node_aliases_node ON node_aliases(node_id);
+
+-- Items -----------------------------------------------------------------
+CREATE TABLE items (
+  id        INTEGER PRIMARY KEY,
+  uid       TEXT NOT NULL UNIQUE,
+  title     TEXT NOT NULL,
+  leaf_node INTEGER REFERENCES nodes,
+  fields    TEXT NOT NULL DEFAULT '{}',
+  reading   TEXT NOT NULL DEFAULT 'unmarked',
+  status    TEXT NOT NULL DEFAULT 'inbox'
+);
+CREATE INDEX items_leaf_node ON items(leaf_node);
+CREATE INDEX items_title ON items(title COLLATE NOCASE, id);
+CREATE INDEX items_status_title ON items(status, title COLLATE NOCASE, id);
+
+CREATE TABLE item_tags (
+  item_id INTEGER NOT NULL REFERENCES items ON DELETE CASCADE,
+  node_id INTEGER NOT NULL REFERENCES nodes,
+  PRIMARY KEY(item_id, node_id)
+);
+CREATE INDEX item_tags_node ON item_tags(node_id);
+
+-- Content (primary identity) --------------------------------------------
+CREATE TABLE blobs (
+  hash       BLOB PRIMARY KEY,
+  size       INTEGER NOT NULL,
+  media_type TEXT NOT NULL,
+  item_id    INTEGER REFERENCES items ON DELETE SET NULL,
+  role       TEXT NOT NULL DEFAULT 'main',
+  preferred  INTEGER NOT NULL DEFAULT 0,
+  supersedes BLOB REFERENCES blobs,
+  first_seen INTEGER NOT NULL
+) WITHOUT ROWID;
+CREATE INDEX blobs_item ON blobs(item_id);
+CREATE INDEX blobs_supersedes ON blobs(supersedes);
+CREATE UNIQUE INDEX blobs_one_preferred ON blobs(item_id) WHERE preferred = 1;
+
+-- Where content lives right now (a cache of the filesystem) -------------
+CREATE TABLE locations (
+  path     TEXT PRIMARY KEY,
+  hash     BLOB REFERENCES blobs,
+  size     INTEGER NOT NULL,
+  mtime    INTEGER NOT NULL,
+  file_key TEXT,
+  state    TEXT NOT NULL DEFAULT 'present'
+) WITHOUT ROWID;
+CREATE INDEX locations_hash ON locations(hash);
+CREATE INDEX locations_state ON locations(state);
+
+-- Evidence ----------------------------------------------------------------
+CREATE TABLE signals (
+  hash       BLOB NOT NULL REFERENCES blobs ON DELETE CASCADE,
+  source     TEXT NOT NULL,
+  key        TEXT NOT NULL,
+  value      TEXT NOT NULL,
+  confidence REAL NOT NULL
+);
+CREATE INDEX signals_hash ON signals(hash);
+
+-- Tag providers (§7.3) ------------------------------------------------------
+CREATE TABLE provider_cache (
+  hash     BLOB NOT NULL,
+  provider TEXT NOT NULL,
+  version  TEXT NOT NULL,
+  response TEXT NOT NULL,
+  created  INTEGER NOT NULL,
+  PRIMARY KEY(hash, provider, version)
+) WITHOUT ROWID;
+
+-- Search ------------------------------------------------------------------
+-- rowid = items.id
+CREATE VIRTUAL TABLE items_fts USING fts5(title, path_text, tags_text,
+  tokenize = 'unicode61 remove_diacritics 2');
+"#;

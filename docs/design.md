@@ -182,6 +182,21 @@ Hash encoding: 32 raw bytes in SQLite (`BLOB`, `WITHOUT ROWID` tables); shown in
 CLI, sidecars and provider requests as `b3:` + lowercase hex (shortenable to a unique prefix,
 like git).
 
+Implementation notes (M1), deviations from the sketch below:
+
+- `locations.mtime` is nanoseconds since the Unix epoch. `file_key` is `dev:inode` on
+  Unix and not yet set on Windows (that needs `GetFileInformationByHandle`).
+- There are extra indexes (`items(title COLLATE NOCASE, id)` for keyset pagination, and
+  `locations(state)`, `blobs(supersedes)`, plus one per remaining foreign key) and a
+  `meta(key, value)` table. Migrations are tracked with `PRAGMA user_version`.
+- Ignore globs that contain `/` match the whole relative path. Globs without `/` match
+  any file or folder name, as in `.gitignore`. Matching is case-insensitive.
+- If a placeholder's stat still matches its cached hash, it stays `present` with that
+  hash, because its identity is already known. Only placeholders the catalog has never
+  hashed are recorded as `pending`.
+- A cancelled scan keeps the batches it already committed and skips marking files as
+  missing.
+
 ```sql
 -- Ontology ------------------------------------------------------------
 CREATE TABLE node_types (

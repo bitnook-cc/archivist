@@ -3,11 +3,18 @@
 //! This crate is UI-agnostic: the desktop app and the CLI are thin layers over it.
 //! See `docs/design.md` for the overall design and milestones.
 
+pub mod catalog;
+pub mod hash;
 pub mod library;
+pub mod lock;
 pub mod preset;
+pub mod scan;
 
-pub use library::{Library, LibraryConfig, Schema};
+pub use catalog::{Catalog, ItemCursor, ItemFilter};
+pub use hash::ContentHash;
+pub use library::{Library, LibraryConfig, ScanConfig, Schema, META_DIR};
 pub use preset::Preset;
+pub use scan::{NoProgress, ProgressSink, ScanPhase, ScanProgress, ScanReport};
 
 /// Version of the core library, shown in the app's About box and `archivist --version`.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -27,6 +34,22 @@ pub enum Error {
     UnsupportedFormat { found: u32, supported: u32 },
     #[error("invalid library.toml: {0}")]
     InvalidConfig(#[from] toml::de::Error),
+    #[error("library is already open elsewhere (lock held on {0})")]
+    Locked(std::path::PathBuf),
+    #[error(
+        "unsupported catalog schema version {found} (this version supports up to {supported})"
+    )]
+    UnsupportedCatalog { found: usize, supported: usize },
+    #[error("invalid ignore pattern {0}")]
+    InvalidGlob(String),
+    #[error("'{0}' is not a valid hash or hash prefix")]
+    InvalidHash(String),
+    #[error("no content with hash {0}")]
+    HashNotFound(String),
+    #[error("hash prefix {0} is ambiguous")]
+    AmbiguousHash(String),
+    #[error("catalog error: {0}")]
+    Sqlite(#[from] rusqlite::Error),
     #[error(transparent)]
     Io(#[from] std::io::Error),
 }
