@@ -7,6 +7,7 @@ pub mod analyze;
 pub(crate) mod attempt;
 pub mod backup;
 pub mod catalog;
+pub mod cloud;
 pub mod extract;
 pub mod filing;
 pub mod format;

@@ -6,8 +6,9 @@ pub mod reading;
 mod schema;
 
 pub use query::{
-    BlobInfo, DuplicateGroup, FacetCount, FacetValueCount, ItemCursor, ItemDetail, ItemFilter,
-    ItemList, ItemPage, ItemSort, ItemSummary, LocationInfo, SignalInfo, SortKey, Stats,
+    BlobInfo, CloudFileRow, DuplicateGroup, FacetCount, FacetValueCount, ItemCursor, ItemDetail,
+    ItemFilter, ItemList, ItemPage, ItemSort, ItemSummary, LocationInfo, SignalInfo, SortKey,
+    Stats,
 };
 pub use reading::{ReadingProgress, ReadingUpdate};
 pub use schema::MIGRATIONS;

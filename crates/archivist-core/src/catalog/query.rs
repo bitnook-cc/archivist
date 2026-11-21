@@ -191,6 +191,21 @@ pub struct LocationInfo {
     pub state: String,
 }
 
+/// One file of [`Catalog::cloud_files`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CloudFileRow {
+    pub item_uid: String,
+    pub item_title: String,
+    /// Catalog path (relative, `/`-separated, NFC).
+    pub path: String,
+    /// The on-disk spelling of `path` (use it to touch the file).
+    pub disk_path: String,
+    /// Full size (an online-only file reports it too).
+    pub size: u64,
+    /// `present` | `pending`.
+    pub state: String,
+}
+
 /// Content present at more than one path.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct DuplicateGroup {
@@ -250,6 +265,10 @@ fn trimmed(
         total,
         values,
     }
+}
+
+fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    super::natural_sort_key(a).cmp(&super::natural_sort_key(b))
 }
 
 /// Catalog-wide counts.
@@ -864,6 +883,49 @@ impl Catalog {
                 })
             })
             .optional()?)
+    }
+
+    /// Files of the items `uids` that are not missing (present or online-only), or with
+    /// `None` every online-only file of the library; sorted by item title, then path.
+    /// What a download or "free up space" request works on (`cloud.rs`).
+    pub fn cloud_files(&self, uids: Option<&[String]>) -> Result<Vec<CloudFileRow>> {
+        let base = "SELECT i.uid, i.title, l.path, COALESCE(l.disk_path, l.path), l.size, l.state
+             FROM locations l
+             LEFT JOIN blobs b ON b.hash = l.hash
+             JOIN items i ON i.id = COALESCE(b.item_id, l.item_id)
+             WHERE l.state != 'missing'";
+        let row = |r: &Row| {
+            Ok(CloudFileRow {
+                item_uid: r.get(0)?,
+                item_title: r.get(1)?,
+                path: r.get(2)?,
+                disk_path: r.get(3)?,
+                size: r.get(4)?,
+                state: r.get(5)?,
+            })
+        };
+        let conn = self.conn();
+        let mut out = match uids {
+            None => conn
+                .prepare(&format!("{base} AND l.state = 'pending'"))?
+                .query_map([], row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?,
+            Some(uids) => {
+                let mut stmt = conn.prepare_cached(&format!("{base} AND i.uid = ?1"))?;
+                let mut out = Vec::new();
+                for uid in uids {
+                    for r in stmt.query_map([uid], row)? {
+                        out.push(r?);
+                    }
+                }
+                out
+            }
+        };
+        out.sort_by(|a, b| {
+            natural_cmp(&a.item_title, &b.item_title).then_with(|| a.path.cmp(&b.path))
+        });
+        out.dedup_by(|a, b| a.path == b.path);
+        Ok(out)
     }
 
     /// Blobs present at more than one path, largest first.
