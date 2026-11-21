@@ -1,0 +1,75 @@
+import { Sparkles, X } from "lucide-react";
+import { api, type LookupProgress } from "../../api";
+import { inSentence, resultText } from "../../lib/lookups";
+import { useUI } from "../../state/store";
+import { Button, IconButton, ProgressBar, Spinner } from "../../ui";
+
+/** What the look-up is doing, in plain words. */
+export function lookupLabel(p: LookupProgress) {
+  if (p.phase === "analyzing") return "Sorting in the new suggestions…";
+  const of = p.total ? ` ${p.done.toLocaleString()} of ${p.total.toLocaleString()}` : "";
+  return `Asking ${p.lookup ? inSentence(p.lookup) : "the look-up"}…${of}`;
+}
+
+/** A running look-up, or how the last one went. */
+export function LookupBanner() {
+  const lookup = useUI((s) => s.lookup);
+  return lookup ? <LookupProgressBanner p={lookup} /> : <LookupResultBanner />;
+}
+
+function LookupProgressBanner({ p }: { p: LookupProgress }) {
+  return (
+    <div className="scan-banner" role="status" aria-live="polite">
+      <Spinner size={14} />
+      <span className="scan-banner__label">{lookupLabel(p)}</span>
+      <div className="scan-banner__bar">
+        <ProgressBar value={p.total ? p.done : undefined} max={p.total || 1} size="sm" label="Look-up progress" />
+      </div>
+      <Button size="sm" variant="ghost" onClick={() => api.providersCancel()}>
+        Stop
+      </Button>
+    </div>
+  );
+}
+
+function LookupResultBanner() {
+  const done = useUI((s) => s.lookupDone);
+  const setDone = useUI((s) => s.setLookupDone);
+  const go = useUI((s) => s.go);
+  const view = useUI((s) => s.view);
+  if (!done?.result) return null;
+  const r = done.result;
+  const onReview = view.kind === "list" && view.list === "review";
+  const hasDetails = r.failures.length > 0 || r.notAllowed.length > 0;
+  return (
+    <div className="notice" role="status">
+      <Sparkles size={16} className="notice__icon" aria-hidden />
+      <div className="notice__body">
+        <strong>{done.automatic ? "Looked up the new items after the scan" : `Asked ${r.askedLookups.map(inSentence).join(" and ") || "the look-ups"}`}</strong>
+        <p>{resultText(r, done.phase === "cancelled")}</p>
+        {hasDetails && (
+          <details className="notice__details">
+            <summary>Details</summary>
+            <ul role="list">
+              {r.notAllowed.length > 0 && <li>Not asked, because they aren’t allowed on this computer: {r.notAllowed.join(", ")}</li>}
+              {r.failures.map((f) => (
+                <li key={f.lookup + f.path}>
+                  <span className="mono">{f.path}</span> — {f.message}
+                </li>
+              ))}
+              {r.failed > r.failures.length && <li>…and {(r.failed - r.failures.length).toLocaleString()} more</li>}
+            </ul>
+          </details>
+        )}
+        {r.touched > 0 && !onReview && (
+          <div className="notice__actions">
+            <Button size="sm" variant="secondary" onClick={() => (setDone(null), go({ kind: "list", list: "review" }))}>
+              Review suggestions
+            </Button>
+          </div>
+        )}
+      </div>
+      <IconButton label="Dismiss" icon={<X size={14} />} size="sm" onClick={() => setDone(null)} />
+    </div>
+  );
+}

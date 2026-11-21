@@ -1,4 +1,4 @@
-import { Archive, ChevronRight, EyeOff, FolderTree, GripVertical, Plus, Settings2, X } from "lucide-react";
+import { Archive, ChevronRight, EyeOff, FolderTree, GripVertical, Plus, Settings2, Sparkles, X } from "lucide-react";
 import { useEffect, useState, type DragEvent, type ReactNode } from "react";
 import type { LibrarySettings } from "../../api";
 import { api } from "../../api";
@@ -11,14 +11,17 @@ import { PART_LABELS, presetMeta, renderTemplate, syncTemplate } from "../../lib
 import { useUI } from "../../state/store";
 import { Button, Dialog, ExamplePath, IconButton, Loading, Segmented, TextField, toast } from "../../ui";
 import logo from "../../../app-icon.svg";
+import { LookupsPane } from "./LookupsPane";
 import "./settings.css";
 
-// Tag providers are hidden until M7: they need per-machine consent first (D1, S8).
-type Section = "general" | "folders" | "ignore" | "backups";
+// Look-ups (tag providers) take effect right away, outside the draft: each one needs
+// "Allow on this computer" (D1), and its definition lives in library.toml.
+type Section = "general" | "folders" | "ignore" | "lookups" | "backups";
 const SECTIONS: { id: Section; label: string; icon: ReactNode }[] = [
   { id: "general", label: "General", icon: <Settings2 size={16} /> },
   { id: "folders", label: "Folder structure", icon: <FolderTree size={16} /> },
   { id: "ignore", label: "Skipped files", icon: <EyeOff size={16} /> },
+  { id: "lookups", label: "Look-ups", icon: <Sparkles size={16} /> },
   { id: "backups", label: "Backups", icon: <Archive size={16} /> },
 ];
 
@@ -104,6 +107,7 @@ export function SettingsSheet() {
             {section === "general" && <General draft={draft} update={update} />}
             {section === "folders" && <Folders draft={draft} update={update} />}
             {section === "ignore" && <Ignore draft={draft} update={update} />}
+            {section === "lookups" && <LookupsPane />}
             {section === "backups" && <Backups />}
           </div>
         </div>

@@ -2,13 +2,13 @@
 //! arguments, JSON shapes and `scan://progress` events, as the webview sees them.
 
 use archivist_app_lib::testing::{
-    allow, hold_scans, open_error, with_commands, OpenLog, RecentStore, IMPORT_EVENT, PLAN_EVENT,
-    SCAN_EVENT, THUMBS_PROGRESS, THUMBS_READY,
+    allow, hold_scans, open_error, provider_env, with_commands, OpenLog, RecentStore, IMPORT_EVENT,
+    PLAN_EVENT, PROVIDERS_EVENT, SCAN_EVENT, THUMBS_PROGRESS, THUMBS_READY,
 };
 use serde_json::{json, Value};
 use std::{
     fs,
-    sync::{mpsc, Mutex},
+    sync::{mpsc, Arc, Mutex},
     time::Duration,
 };
 use tauri::{
@@ -26,6 +26,7 @@ struct Harness {
     thumb_events: mpsc::Receiver<Value>,
     thumb_progress: mpsc::Receiver<Value>,
     import_events: mpsc::Receiver<Value>,
+    provider_events: mpsc::Receiver<Value>,
 }
 
 /// Tests that hold scans (a process-wide switch) run one at a time.
@@ -69,6 +70,7 @@ impl Harness {
         let thumb_events = listen(THUMBS_READY);
         let thumb_progress = listen(THUMBS_PROGRESS);
         let import_events = listen(IMPORT_EVENT);
+        let provider_events = listen(PROVIDERS_EVENT);
         let webview = WebviewWindowBuilder::new(&app, "main", Default::default())
             .build()
             .unwrap();
@@ -80,6 +82,7 @@ impl Harness {
             thumb_events,
             thumb_progress,
             import_events,
+            provider_events,
         }
     }
 
@@ -111,6 +114,22 @@ impl Harness {
         self.events
             .recv_timeout(Duration::from_millis(300))
             .is_err()
+    }
+
+    /// Look-up events until the terminal one.
+    fn wait_providers(&self) -> Vec<Value> {
+        let mut seen = Vec::new();
+        loop {
+            let e = self
+                .provider_events
+                .recv_timeout(Duration::from_secs(30))
+                .expect("providers event");
+            let phase = e["phase"].as_str().unwrap().to_owned();
+            seen.push(e);
+            if ["done", "cancelled", "error"].contains(&phase.as_str()) {
+                return seen;
+            }
+        }
     }
 
     /// Plan events until the terminal one.
@@ -1411,4 +1430,216 @@ fn updater_is_off_without_a_public_key() {
     let tmp = tempfile::tempdir().unwrap();
     let h = Harness::new(&tmp.path().join("config"));
     assert_eq!(h.ok("updater_enabled", json!({})), json!(false));
+}
+
+/// A command look-up that prints `response` (no fake binary needed: `type` / `cat`).
+fn command_lookup(root: &std::path::Path, response: &std::path::Path, extra: &str) {
+    let command = if cfg!(windows) {
+        format!("['cmd', '/C', 'type', '{}']", response.display())
+    } else {
+        format!("['cat', '{}']", response.display())
+    };
+    let path = root.join(".archivist").join("library.toml");
+    let text = fs::read_to_string(&path).unwrap();
+    let base = text.split("\n[providers]").next().unwrap().to_owned();
+    fs::write(
+        &path,
+        format!(
+            "{base}\n[providers]\nenabled = [\"fake\"]\n\n[providers.fake]\nkind = \"command\"\ncommand = {command}\n{extra}\n"
+        ),
+    )
+    .unwrap();
+}
+
+fn lookup<'a>(list: &'a Value, id: &str) -> &'a Value {
+    list["lookups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|l| l["id"] == id)
+        .unwrap_or_else(|| panic!("no look-up {id}: {list}"))
+}
+
+#[test]
+fn lookups_need_consent_and_run_in_the_background() {
+    use archivist_core::providers::{Approvals, MemorySecrets};
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("Comics");
+    fs::create_dir_all(&root).unwrap();
+    fixture(&root);
+    let h = Harness::new(&tmp.path().join("config"));
+    // Never this user's approval file or keychain.
+    provider_env(
+        &h.app,
+        archivist_core::ProviderEnv::new(
+            Approvals::at(tmp.path().join("approvals.json")),
+            Arc::new(MemorySecrets::new()),
+        ),
+    );
+    h.create(&root, "comics");
+    let list = h.ok("providers_list", json!({}));
+    assert_eq!(list, json!({ "lookups": [], "auto": false, "busy": false }));
+    assert_eq!(
+        h.call("providers_run", json!({ "scope": { "kind": "inbox" } }))
+            .unwrap_err(),
+        json!(
+            "No look-up is allowed on this computer yet. You can allow one in Settings › Look-ups."
+        )
+    );
+
+    let response = tmp.path().join("response.json");
+    fs::write(
+        &response,
+        r#"{"tags":[{"type":"publisher","value":"Looked Up","confidence":0.9},
+                    {"type":"series","value":"Found Series","confidence":0.9}]}"#,
+    )
+    .unwrap();
+    command_lookup(&root, &response, "");
+    let list = h.ok("providers_list", json!({}));
+    let fake = lookup(&list, "fake");
+    assert_eq!(fake["status"], "not-allowed", "{fake}");
+    assert_eq!(fake["kind"], "command");
+    assert_eq!(fake["name"], "Your script “fake”");
+    assert_eq!(fake["ready"], false);
+    assert!(
+        fake["summary"].as_str().unwrap().starts_with("Runs "),
+        "{fake}"
+    );
+    assert!(fake["runs"].is_string());
+    let shown = fake["configHash"].as_str().unwrap().to_owned();
+    // Enabled is only an intent: it doesn't run.
+    assert!(h
+        .call("providers_run", json!({ "scope": { "kind": "inbox" } }))
+        .is_err());
+
+    // The definition changes after it was shown: allowing what was shown is refused.
+    command_lookup(&root, &response, "timeout = 30");
+    let refused = h
+        .call(
+            "provider_allow",
+            json!({ "id": "fake", "configHash": shown }),
+        )
+        .unwrap_err();
+    assert!(
+        refused
+            .as_str()
+            .unwrap()
+            .contains("changed since you looked"),
+        "{refused}"
+    );
+    let list = h.ok("providers_list", json!({}));
+    assert_eq!(lookup(&list, "fake")["status"], "not-allowed");
+    let hash = lookup(&list, "fake")["configHash"].clone();
+    let list = h.ok(
+        "provider_allow",
+        json!({ "id": "fake", "configHash": hash }),
+    );
+    assert_eq!(lookup(&list, "fake")["status"], "allowed");
+    assert_eq!(lookup(&list, "fake")["ready"], true);
+
+    // Asking runs in the background, with progress events and a result.
+    assert_eq!(
+        h.call(
+            "providers_run",
+            json!({ "scope": { "kind": "items", "uids": [] } })
+        )
+        .unwrap_err(),
+        json!("Please choose at least one item first.")
+    );
+    h.ok("providers_run", json!({ "scope": { "kind": "inbox" } }));
+    let events = h.wait_providers();
+    let done = events.last().unwrap();
+    assert_eq!(done["phase"], "done", "{events:?}");
+    assert_eq!(done["automatic"], false);
+    let result = &done["result"];
+    assert!(result["asked"].as_u64().unwrap() > 0, "{result}");
+    assert!(result["touched"].as_u64().unwrap() > 0, "{result}");
+    assert_eq!(result["failed"], 0);
+    assert_eq!(result["askedLookups"], json!(["Your script “fake”"]));
+    assert!(events
+        .iter()
+        .any(|e| e["phase"] == "asking" && e["lookup"] == "Your script “fake”"));
+    assert_eq!(h.ok("providers_status", json!({})), json!(null));
+    // The answers show up as plain clues on the suggestions.
+    let proposals = h.ok("proposals_list", json!({})).to_string();
+    assert!(
+        proposals.contains("Your script “fake” suggested “Looked Up › Found Series”"),
+        "{proposals}"
+    );
+
+    // After a scan, when the library asks for it (answers come from the cache now).
+    let list = h.ok("providers_set_auto", json!({ "auto": true }));
+    assert_eq!(list["auto"], true);
+    h.ok("scan_start", json!({}));
+    assert_eq!(h.wait_scan().last().unwrap()["phase"], "done");
+    let auto = h.wait_providers();
+    let done = auto.last().unwrap();
+    assert_eq!(done["phase"], "done", "{auto:?}");
+    assert_eq!(done["automatic"], true);
+    assert!(done["result"]["reused"].as_u64().unwrap() > 0, "{done}");
+    h.ok("providers_set_auto", json!({ "auto": false }));
+
+    // Stop allowing: it doesn't run any more.
+    let list = h.ok("provider_revoke", json!({ "id": "fake" }));
+    assert_eq!(lookup(&list, "fake")["status"], "not-allowed");
+    assert!(h
+        .call("providers_run", json!({ "scope": { "kind": "all" } }))
+        .is_err());
+
+    // The two common cases are added through the app (still to be allowed).
+    let added = h.ok(
+        "provider_add",
+        json!({ "draft": { "kind": "openlibrary" } }),
+    );
+    assert_eq!(added["id"], "openlibrary");
+    let ol = lookup(&added["list"], "openlibrary");
+    assert_eq!(ol["status"], "not-allowed");
+    assert_eq!(ol["name"], "Open Library");
+    assert_eq!(
+        ol["summary"],
+        "Looks up books by their ISBN at https://openlibrary.org."
+    );
+    let added = h.ok(
+        "provider_add",
+        json!({ "draft": { "kind": "llm", "address": "http://localhost:11434/v1", "model": "qwen2.5:14b", "textChars": 4000 } }),
+    );
+    let id = added["id"].as_str().unwrap().to_owned();
+    let ai = lookup(&added["list"], &id);
+    assert_eq!(ai["name"], "Your AI model");
+    assert_eq!(ai["local"], true);
+    assert_eq!(
+        ai["summary"],
+        "Sends file names and the first 4,000 characters of text to http://localhost:11434 (on this computer)."
+    );
+    assert_eq!(ai["hasKey"], false);
+    let text = fs::read_to_string(root.join(".archivist/library.toml")).unwrap();
+    assert!(
+        text.contains("[providers.fake]") && text.contains("timeout = 30"),
+        "{text}"
+    );
+
+    // Keys: only for the address the user was shown; never sent back.
+    let wrong = h.call(
+        "provider_set_key",
+        json!({ "id": id, "origin": "https://elsewhere.example", "key": "sk-secret" }),
+    );
+    assert!(wrong.is_err());
+    let list = h.ok(
+        "provider_set_key",
+        json!({ "id": id, "origin": "http://localhost:11434", "key": "sk-secret" }),
+    );
+    assert_eq!(lookup(&list, &id)["hasKey"], true);
+    assert!(!list.to_string().contains("sk-secret"));
+    let list = h.ok(
+        "provider_clear_key",
+        json!({ "id": id, "origin": "http://localhost:11434" }),
+    );
+    assert_eq!(lookup(&list, &id)["hasKey"], false);
+
+    let list = h.ok("provider_remove", json!({ "id": id }));
+    assert!(list["lookups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|l| l["id"] != id.as_str()));
 }

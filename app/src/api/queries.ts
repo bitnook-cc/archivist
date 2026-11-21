@@ -4,7 +4,7 @@
 import { QueryClient, useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useUI } from "../state/store";
 import { api } from "./index";
-import type { ItemQuery, LibrarySettings } from "./types";
+import type { ItemQuery, LibrarySettings, Lookups } from "./types";
 
 export const queryClient = new QueryClient({
   defaultOptions: {
@@ -27,6 +27,7 @@ export const keys = {
   pending: (root: string) => [...libKey(root), "pending"] as const,
   settings: (root: string) => [...libKey(root), "settings"] as const,
   backups: (root: string) => [...libKey(root), "backups"] as const,
+  providers: (root: string) => [...libKey(root), "providers"] as const,
 };
 
 /** Refresh everything that belongs to the open library. */
@@ -108,3 +109,19 @@ export const useUndo = () => useLibMutation((id: string) => api.planUndo(id));
 export const useResume = () => useLibMutation((id: string) => api.journalResume(id));
 export const useRollback = () => useLibMutation((id: string) => api.journalRollback(id));
 export const useSaveSettings = () => useLibMutation((s: LibrarySettings) => api.settingsSave(s));
+
+/** Look-ups (tag providers) with this computer's permission. */
+export function useProviders(enabled = true) {
+  return useQuery({ queryKey: keys.providers(useRoot()), queryFn: () => api.providersList(), enabled });
+}
+
+/** A change to the look-ups: the answer is the new list. */
+export function useLookupChange<A>(fn: (a: A) => Promise<Lookups>) {
+  const qc = useQueryClient();
+  const root = useRoot();
+  return useMutation({
+    mutationFn: fn,
+    onSuccess: (list) => qc.setQueryData(keys.providers(root), list),
+    onError: () => qc.invalidateQueries({ queryKey: keys.providers(root) }),
+  });
+}

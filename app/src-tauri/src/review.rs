@@ -173,7 +173,7 @@ fn node_ref(id: i64, kind: &str, name: &str) -> NodeRef {
     }
 }
 
-pub fn proposals_list(catalog: &Catalog) -> Res<Proposals> {
+pub fn proposals_list(catalog: &Catalog, names: &clues::Names) -> Res<Proposals> {
     let suggestions = all_suggestions(catalog)?;
     let mut items = Vec::with_capacity(suggestions.len());
     // Example titles per node (for every node on a suggested path).
@@ -217,7 +217,7 @@ pub fn proposals_list(catalog: &Catalog) -> Res<Proposals> {
                 })
                 .collect(),
             confidence: s.confidence,
-            signals: clues::from_reasons(&s.reasons, &s.fields, &crumbs(&s.path)),
+            signals: clues::from_reasons(&s.reasons, &s.fields, &crumbs(&s.path), names),
             teach: archivist_core::teach_candidates(s),
             file_name: detail::main_file(&d)
                 .map(|p| p.rsplit('/').next().unwrap_or(p).to_owned())

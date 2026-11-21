@@ -42,7 +42,7 @@ export const STATUS: Record<ItemStatus, { label: string; tone: Tone }> = {
 };
 
 export function sourceLabel(source: string) {
-  if (source.startsWith("provider:")) return `Looked up online · ${source.slice(9)}`;
+  if (source.startsWith("provider:")) return "Look-up";
   return (
     {
       path: "Folder name",
@@ -92,7 +92,7 @@ export function clueText(s: Signal): string {
     case "inferred":
       return `Similar items are already under “${s.value}”`;
   }
-  if (s.source.startsWith("provider:")) return `${s.source.slice(9)} suggests ${what} “${s.value}”`;
+  if (s.source.startsWith("provider:")) return `A look-up suggested the ${what} “${s.value}”`;
   return `${fieldLabel(s.key)}: ${s.value}`;
 }
 

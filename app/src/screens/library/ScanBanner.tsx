@@ -4,6 +4,7 @@ import { api, type LibraryWarning, type ScanProgress } from "../../api";
 import { plural, relativeTime } from "../../lib/format";
 import { useUI } from "../../state/store";
 import { Button, IconButton, ProgressBar, Spinner, toast } from "../../ui";
+import { LookupBanner } from "./LookupBanner";
 
 const of = (p: ScanProgress) => (p.total ? ` ${p.done.toLocaleString()} of ${p.total.toLocaleString()}` : "");
 
@@ -41,6 +42,7 @@ export function ScanBanner() {
   return (
     <>
       {scan ? <ScanProgressBanner scan={scan} /> : <ScanNoticeBanner />}
+      {!scan && <LookupBanner />}
       <WarningsBanner />
     </>
   );

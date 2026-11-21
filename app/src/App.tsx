@@ -6,6 +6,7 @@ import { Welcome } from "./screens/welcome/Welcome";
 import { useThumbEvents } from "./state/covers";
 import { useUI } from "./state/store";
 import { useMenuEvents } from "./state/useMenuEvents";
+import { useLookupEvents } from "./state/useLookupEvents";
 import { useScanEvents } from "./state/useScanEvents";
 import { useUpdates } from "./state/updates";
 import { ErrorBoundary, ToastViewport, TooltipProvider } from "./ui";
@@ -15,6 +16,7 @@ export function App() {
   const library = useUI((s) => s.library);
   useMenuEvents();
   useScanEvents();
+  useLookupEvents();
   useThumbEvents();
   useUpdates();
   return (

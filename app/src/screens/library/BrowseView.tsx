@@ -8,6 +8,7 @@ import { Button, EmptyState, IconButton, Loading, SearchField, Segmented, toast,
 import { ItemGrid } from "./ItemGrid";
 import { ItemTable } from "./ItemTable";
 import { ScanBanner } from "./ScanBanner";
+import { AskLookupsButton } from "./AskLookups";
 import { useItemList } from "./useItemList";
 
 const LIST_TITLES: Record<string, string> = {
@@ -112,6 +113,14 @@ export const BrowseView = forwardRef<HTMLInputElement>(function BrowseView(_prop
           disabled={!!scan}
           onClick={() => api.scanStart().catch((e) => toast({ tone: "error", title: "Couldn’t start a scan", description: String(e) }))}
         />
+        {/* Unsorted items: ask the allowed look-ups (all loaded rows, else every undecided item). */}
+        {view.kind === "list" && view.list === "unsorted" && !search && list.total > 0 && (
+          list.items.length >= list.total ? (
+            <AskLookupsButton scope={{ kind: "items", uids: list.items.map((i) => i.uid) }} count={list.total} />
+          ) : (
+            <AskLookupsButton scope={{ kind: "inbox" }} count={(stats.data?.unsorted ?? 0) + (stats.data?.review ?? 0)} />
+          )
+        )}
         {/* The primary action appears only when there is something to organize. */}
         {ready > 0 && (
           <Tooltip content={busy ? "You can organize as soon as Archivist has finished looking through your files." : `${plural(ready, "item")} ready to move into place`}>

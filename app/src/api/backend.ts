@@ -20,6 +20,10 @@ import type {
   RecentLibrary,
   ScanProgress,
   LegacyLibrary,
+  Lookups,
+  LookupDraft,
+  LookupProgress,
+  LookupScope,
   ThumbReady,
   UpdateInfo,
 } from "./types";
@@ -106,6 +110,26 @@ export interface Backend {
   backupsList(): Promise<BackupRef[]>;
   /** Put the open library's catalog back to a snapshot (closes and reopens it). */
   backupRestore(id: string): Promise<OpenOutcome>;
+
+  /** Look-ups (tag providers) with this computer's permission. */
+  providersList(): Promise<Lookups>;
+  /** Allow a look-up on this computer, for the definition the user was shown. */
+  providerAllow(id: string, configHash: string): Promise<Lookups>;
+  providerRevoke(id: string): Promise<Lookups>;
+  /** Save a key in the system keychain for the address (origin) the user was shown. */
+  providerSetKey(id: string, origin: string, key: string): Promise<Lookups>;
+  providerClearKey(id: string, origin: string): Promise<Lookups>;
+  /** Add an AI model or Open Library (still needs "Allow on this computer"). */
+  providerAdd(draft: LookupDraft): Promise<{ id: string; list: Lookups }>;
+  providerRemove(id: string): Promise<Lookups>;
+  /** Ask the allowed look-ups after each scan. */
+  providersSetAuto(auto: boolean): Promise<Lookups>;
+  /** Ask the allowed look-ups in the background (`providers://progress`). */
+  providersRun(scope: LookupScope): Promise<void>;
+  providersCancel(): Promise<void>;
+  /** The running look-up's latest progress, or null. */
+  providersStatus(): Promise<LookupProgress | null>;
+  onProvidersProgress(cb: (p: LookupProgress) => void): Promise<Unlisten>;
 
   /** A newer version on GitHub Releases, or null (none, or this build can't update itself). */
   updateCheck(): Promise<UpdateInfo | null>;

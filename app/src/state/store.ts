@@ -1,6 +1,6 @@
 // UI state + a tiny state-based router.
 import { create } from "zustand";
-import type { LibraryInfo, OpenOutcome, ScanProgress, SmartList } from "../api";
+import type { LibraryInfo, LookupProgress, OpenOutcome, ScanProgress, SmartList } from "../api";
 
 /** Opening a library hit something the user can resolve (another computer, a damaged catalog). */
 export type OpenProblem = { root: string; outcome: Exclude<OpenOutcome, { kind: "opened" }> };
@@ -47,6 +47,10 @@ interface UIState {
   openProblem: OpenProblem | null;
   /** What the last finished scan left out (skip rules, empty files), for Settings › Skipped files. */
   lastSkipped: SkippedCounts | null;
+  /** A look-up run in progress. */
+  lookup: LookupProgress | null;
+  /** How the last look-up run went (shown until dismissed). */
+  lookupDone: LookupProgress | null;
 
   openLibrary: (lib: LibraryInfo, opts?: { firstRun?: boolean }) => void;
   closeLibrary: () => void;
@@ -64,6 +68,8 @@ interface UIState {
   setScanNotice: (n: ScanNotice | null) => void;
   setOpenProblem: (p: OpenProblem | null) => void;
   setLastSkipped: (c: SkippedCounts | null) => void;
+  setLookup: (p: LookupProgress | null) => void;
+  setLookupDone: (p: LookupProgress | null) => void;
 }
 
 export interface SkippedCounts {
@@ -117,6 +123,8 @@ export const useUI = create<UIState>((set, get) => ({
   scanNotice: null,
   openProblem: null,
   lastSkipped: null,
+  lookup: null,
+  lookupDone: null,
 
   openLibrary: (library, opts) =>
     set({
@@ -130,9 +138,11 @@ export const useUI = create<UIState>((set, get) => ({
       scan: null,
       scanNotice: null,
       lastSkipped: null,
+      lookup: null,
+      lookupDone: null,
       firstRun: !!opts?.firstRun,
     }),
-  closeLibrary: () => set({ library: null, sheet: null, sheetLocked: false, scan: null, scanNotice: null, selectedUid: null, firstRun: false }),
+  closeLibrary: () => set({ library: null, sheet: null, sheetLocked: false, scan: null, scanNotice: null, selectedUid: null, firstRun: false, lookup: null, lookupDone: null }),
   setLibrary: (library) => set({ library }),
   go: (view) => set({ view, selectedUid: null }),
   setViewMode: (viewMode) => {
@@ -158,10 +168,12 @@ export const useUI = create<UIState>((set, get) => ({
   setScanNotice: (scanNotice) => set({ scanNotice }),
   setOpenProblem: (openProblem) => set({ openProblem }),
   setLastSkipped: (lastSkipped) => set({ lastSkipped }),
+  setLookup: (lookup) => set({ lookup }),
+  setLookupDone: (lookupDone) => set({ lookupDone }),
 }));
 
 /** True while a scan (or the sorting after it) runs; review changes wait until it is done. */
-export const useBusy = () => useUI((s) => !!s.scan && !["done", "cancelled", "error"].includes(s.scan.phase));
+export const useBusy = () => useUI((s) => (!!s.scan && !["done", "cancelled", "error"].includes(s.scan.phase)) || !!s.lookup);
 export const BUSY_HINT = "Archivist is still sorting your files. This will be available in a moment.";
 export const ORGANIZING_HINT = "Archivist is organizing your files right now. Please wait until it's finished.";
 

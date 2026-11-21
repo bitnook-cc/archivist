@@ -10,6 +10,11 @@ import type {
   ItemSummary,
   LibraryInfo,
   LibrarySettings,
+  Lookup,
+  LookupProgress,
+  LookupResult,
+  LookupScope,
+  Lookups,
   NodeProposal,
   NodeRef,
   OntologyNode,
@@ -57,6 +62,8 @@ const TYPE_LABELS: Record<string, string> = {
  * - damaged: opening a library finds its catalog damaged ("Restore the latest backup")
  * - legacy: the folder picker returns a Library Desk library ("Bring it into Archivist?")
  * - update: a newer version is available ("Restart to update"; the daily check runs 8 s after start)
+ * - lookups: the library defines look-ups (Open Library not allowed yet, a local AI model allowed,
+ *   a script changed since it was allowed), so "Ask …" and Settings › Look-ups can be tried
  */
 const DEMO = new Set(
   (typeof location !== "undefined" ? new URLSearchParams(location.search).get("demo") ?? "" : "")
@@ -164,7 +171,143 @@ function need(): Session {
 function needIdle(): Session {
   const s = need();
   if (scanTimer) throw new Error("Archivist is still sorting your files. You can make changes as soon as it's done.");
+  if (lookupTimer) throw new Error(LOOKING_UP);
+  if (filing) throw new Error("Archivist is organizing your files right now. Please wait until it's finished.");
   return s;
+}
+
+// ---- Look-ups (tag providers) ----------------------------------------------------------
+
+const LOOKING_UP = "Archivist is checking your items with a look-up. You can do this as soon as it's done.";
+let lookups: Lookup[] = [];
+let lookupAuto = false;
+let lookupTimer: ReturnType<typeof setInterval> | null = null;
+let lastLookup: LookupProgress | null = null;
+let lookupCancel: (() => void) | null = null;
+/** Origins with a saved key (the keys themselves are never kept, like the keychain). */
+const savedKeys = new Set<string>();
+const lookupListeners = new Set<(p: LookupProgress) => void>();
+const hash = () => `b3:${Math.random().toString(16).slice(2).padEnd(16, "0")}`;
+const isLocal = (origin: string) => /^https?:\/\/(localhost|127\.|\[::1\])/i.test(origin);
+const thousands = (n: number) => n.toLocaleString("en-US");
+
+function makeLookup(id: string, kind: Lookup["kind"], opts: { address?: string; model?: string; textChars?: number; runs?: string; status?: Lookup["status"] }): Lookup {
+  const status = opts.status ?? "not-allowed";
+  const origin = opts.address ? new URL(opts.address).origin : null;
+  const local = !!origin && isLocal(origin);
+  const place = origin ? `${origin}${local ? " (on this computer)" : ""}` : "";
+  const text = opts.textChars ? ` and the first ${thousands(opts.textChars)} characters of text` : "";
+  const summary =
+    kind === "llm" ? `Sends file names${text} to ${place}.` : kind === "openlibrary" ? `Looks up books by their ISBN at ${place}.` : `Runs ${opts.runs} in this library’s folder.`;
+  const sends =
+    kind === "llm"
+      ? ["The file name and its path inside the library", "Extracted metadata (title, author, series, …)", ...(opts.textChars ? [`Up to ${opts.textChars} characters of the file's text`] : []), "Names already in this library (for consistent answers)"]
+      : kind === "openlibrary"
+        ? ["The ISBN of books that have one"]
+        : ["The file's full path on this computer (the command can read the whole file)", "Its file name, folder and extracted metadata", "Names already in this library (for consistent answers)"];
+  return {
+    id, kind, name: id, status, problem: null, summary, sends,
+    runs: opts.runs ?? null, address: opts.address ?? null, origin, local, model: opts.model ?? null,
+    usesKey: kind === "llm", hasKey: !!origin && savedKeys.has(origin), enabled: true,
+    ready: status === "allowed", configHash: hash(),
+  };
+}
+
+/** Names like the app's: "Open Library", "Your AI model", "Your script “tagger”". */
+function named(list: Lookup[]): Lookup[] {
+  const models = list.filter((l) => l.kind === "llm").length;
+  return list.map((l) => ({
+    ...l,
+    hasKey: !!l.origin && savedKeys.has(l.origin),
+    name: l.kind === "openlibrary" ? "Open Library" : l.kind === "llm" ? (models <= 1 ? "Your AI model" : `AI model “${l.model ?? l.id}”`) : `Your script “${l.id}”`,
+  }));
+}
+
+function seedLookups() {
+  lookupAuto = false;
+  lookups = DEMO.has("lookups")
+    ? named([
+        makeLookup("openlibrary", "openlibrary", { address: "https://openlibrary.org" }),
+        makeLookup("ai-model", "llm", { address: "http://localhost:11434/v1", model: "qwen2.5:14b", textChars: 4000, status: "allowed" }),
+        makeLookup("tagger", "command", { runs: "python tools/tag.py", status: "changed" }),
+      ])
+    : [];
+}
+
+function lookupList(): Lookups {
+  return { lookups: named(lookups).map((l) => ({ ...l })), auto: lookupAuto, busy: !!scanTimer || filing || !!lookupTimer };
+}
+
+function findLookup(id: string): Lookup {
+  const l = lookups.find((x) => x.id === id);
+  if (!l) throw new Error("That look-up isn't in this library any more. Try refreshing.");
+  return l;
+}
+
+function emitLookup(p: LookupProgress) {
+  lastLookup = ["done", "cancelled", "error"].includes(p.phase) ? null : p;
+  emit(lookupListeners, p);
+}
+
+/** A simulated look-up run: asks each allowed look-up about the items, then sorts again. */
+function startLookups(scope: LookupScope, automatic: boolean) {
+  const s = need();
+  if (filing) throw new Error("Archivist is organizing your files right now. Please wait until it's finished.");
+  if (scanTimer) throw new Error("Archivist is still looking through your files. You can ask as soon as it's done.");
+  if (lookupTimer) return;
+  const ready = named(lookups).filter((l) => l.ready);
+  if (!ready.length) throw new Error("No look-up is allowed on this computer yet. You can allow one in Settings › Look-ups.");
+  const targets =
+    scope.kind === "all" ? s.lib.items : scope.kind === "items" ? s.lib.items.filter((i) => scope.uids.includes(i.uid)) : s.lib.items.filter((i) => i.status === "inbox" || i.status === "proposed");
+  const total = targets.length;
+  const leaves = s.lib.items.filter((i) => i.leaf != null && i.status === "filed").map((i) => i.leaf!);
+  const r = rng(total * 7 + 3);
+  let step = 0;
+  const per = Math.max(1, Math.ceil(total / 30));
+  const ticks = ready.length * Math.ceil(total / per);
+  const result: LookupResult = { items: total, touched: 0, failed: 0, reused: 0, asked: 0, askedLookups: ready.map((l) => l.name), notAllowed: named(lookups).filter((l) => l.enabled && !l.ready).map((l) => l.name), failures: [] };
+  const finish = (phase: "done" | "cancelled") => {
+    clearInterval(lookupTimer!);
+    lookupTimer = null;
+    lookupCancel = null;
+    emitLookup({ phase, lookup: null, done: total, total, currentPath: null, automatic, result });
+  };
+  lookupCancel = () => finish("cancelled");
+  emitLookup({ phase: "asking", lookup: ready[0].name, done: 0, total, currentPath: null, automatic });
+  lookupTimer = setInterval(() => {
+    if (step < ticks) {
+      const lookup = ready[Math.floor(step / Math.ceil(total / per))];
+      const from = (step % Math.ceil(total / per)) * per;
+      const batch = targets.slice(from, from + per);
+      for (const it of batch) {
+        result.asked++;
+        // A few files can't be checked (e.g. the model took too long).
+        if (result.failed < 3 && total > 8 && r.chance(0.08)) {
+          result.failed++;
+          result.failures.push({ lookup: lookup.name, path: it.files[0]?.path ?? it.title, message: "No answer within 120 seconds" });
+          continue;
+        }
+        if (!r.chance(0.65) || !leaves.length) continue;
+        const leaf = it.proposal?.leaf ?? r.pick(leaves);
+        const crumbs = ancestors(s.lib, leaf);
+        const value = crumbs.map((n) => n.name).join(" › ");
+        const text = lookup.kind === "openlibrary" ? `Open Library says the ${crumbs[crumbs.length - 1].type} is “${crumbs[crumbs.length - 1].name}”` : `${lookup.name} suggested “${value}”`;
+        it.signals = [...it.signals.filter((x) => x.source !== `provider:${lookup.id}`), { source: `provider:${lookup.id}`, key: crumbs[crumbs.length - 1].type, value, confidence: 0.7, text }];
+        if (it.status === "inbox") {
+          it.status = "proposed";
+          it.proposal = { id: s.lib.nextProposalId++, leaf, confidence: 0.62 + r.next() * 0.15 };
+        }
+        result.touched++;
+      }
+      emitLookup({ phase: "asking", lookup: lookup.name, done: Math.min(total, from + per), total, currentPath: batch[batch.length - 1]?.files[0]?.path ?? null, automatic });
+    } else if (step < ticks + 6) {
+      emitLookup({ phase: "analyzing", lookup: null, done: step - ticks, total: 6, currentPath: null, automatic });
+    } else {
+      finish("done");
+      return;
+    }
+    step++;
+  }, 110);
 }
 
 const HIGH_CONFIDENCE = 0.8;
@@ -190,6 +333,7 @@ function openSession(info: LibraryInfo, lib: MLibrary) {
     journals: seeded ? seedJournals() : [],
   };
   if (seeded && DEMO.has("interrupted")) session.journals.unshift(interruptedJournal(lib));
+  seedLookups();
   const r = recent.find((x) => x.root === info.root);
   if (r) r.openedAt = new Date().toISOString();
   else recent.unshift({ root: info.root, name: info.name, kind: info.kind, openedAt: new Date().toISOString(), available: true });
@@ -302,6 +446,7 @@ function acceptOne(lib: MLibrary, it: MItem, leaf: number) {
 async function runScan(confirm: boolean) {
   const s = need();
   if (scanTimer) return;
+  if (lookupTimer) throw new Error(LOOKING_UP);
   if (filing) throw new Error("Archivist is organizing your files right now. Please wait until it's finished.");
 
     const fresh = s.lib.items.length === 0;
@@ -364,6 +509,8 @@ async function runScan(confirm: boolean) {
         emitScan({ phase: "done", done: total, total, currentPath: null, newItems: added, needsReview, ...extra });
         // Like the app: covers are rendered after the scan, off the library.
         setTimeout(generateThumbs, 150);
+        // `[providers] auto`: the allowed look-ups are asked about the undecided items.
+        if (lookupAuto && lookups.some((l) => l.ready)) setTimeout(() => { try { startLookups({ kind: "inbox" }, true); } catch { /* nothing allowed */ } }, 300);
       }
     }, 90);
 }
@@ -375,6 +522,7 @@ async function runScan(confirm: boolean) {
 async function runJournal(s: Session, j: MJournal, phase: PlanProgress["phase"], forward: boolean): Promise<FilingResult> {
   if (filing) throw new Error("Archivist is organizing your files right now. Please wait until it's finished.");
   if (scanTimer) throw new Error("Archivist is still looking through your files. You can organize as soon as it's done.");
+  if (lookupTimer) throw new Error(LOOKING_UP);
   filing = true;
   filingCancel = false;
   const todo = j.moves.filter((m) => m.done !== forward);
@@ -475,6 +623,11 @@ export const mockBackend: Backend = {
       clearInterval(scanTimer);
       scanTimer = null;
       lastScan = null;
+    }
+    if (lookupTimer) {
+      clearInterval(lookupTimer);
+      lookupTimer = null;
+      lastLookup = null;
     }
     session = null;
     stopThumbs();
@@ -923,6 +1076,88 @@ export const mockBackend: Backend = {
     const r = recent.find((x) => x.root === s.info.root);
     if (r) r.name = settings.name;
     return s.info;
+  },
+
+  async providersList() {
+    await delay(90);
+    need();
+    return lookupList();
+  },
+  async providerAllow(id, configHash) {
+    await delay(200);
+    needIdle();
+    const l = findLookup(id);
+    if (l.configHash !== configHash) throw new Error("This look-up was changed since you looked at it. Please check it again before allowing it.");
+    Object.assign(l, { status: "allowed", ready: true, enabled: true });
+    return lookupList();
+  },
+  async providerRevoke(id) {
+    await delay(150);
+    needIdle();
+    Object.assign(findLookup(id), { status: "not-allowed", ready: false, configHash: hash() });
+    return lookupList();
+  },
+  async providerSetKey(id, origin, key) {
+    await delay(200);
+    needIdle();
+    const l = findLookup(id);
+    if (!key.trim()) throw new Error("Please paste the key first.");
+    if (l.origin !== origin) throw new Error("The address of this look-up changed. Please check it again before saving a key.");
+    savedKeys.add(origin);
+    return lookupList();
+  },
+  async providerClearKey(id, origin) {
+    await delay(150);
+    needIdle();
+    if (findLookup(id).origin !== origin) throw new Error("The address of this look-up changed. Please check it again before saving a key.");
+    savedKeys.delete(origin);
+    return lookupList();
+  },
+  async providerAdd(draft) {
+    await delay(250);
+    needIdle();
+    if (draft.kind === "openlibrary") {
+      if (!lookups.some((l) => l.id === "openlibrary")) lookups.push(makeLookup("openlibrary", "openlibrary", { address: "https://openlibrary.org" }));
+      return { id: "openlibrary", list: lookupList() };
+    }
+    try {
+      if (!/^https?:/.test(new URL(draft.address.trim()).origin)) throw new Error();
+    } catch {
+      throw new Error("That address doesn't look right. It should start with http:// or https://, for example http://localhost:11434/v1.");
+    }
+    if (!draft.model.trim()) throw new Error("Please enter the model's name, for example qwen2.5:14b.");
+    let id = "ai-model";
+    for (let n = 2; lookups.some((l) => l.id === id); n++) id = `ai-model-${n}`;
+    lookups.push(makeLookup(id, "llm", { address: draft.address.trim(), model: draft.model.trim(), textChars: draft.textChars }));
+    return { id, list: lookupList() };
+  },
+  async providerRemove(id) {
+    await delay(150);
+    needIdle();
+    findLookup(id);
+    lookups = lookups.filter((l) => l.id !== id);
+    return lookupList();
+  },
+  async providersSetAuto(auto) {
+    await delay(120);
+    needIdle();
+    lookupAuto = auto;
+    return lookupList();
+  },
+  async providersRun(scope) {
+    await delay(120);
+    if (scope.kind === "items" && !scope.uids.length) throw new Error("Please choose at least one item first.");
+    startLookups(scope, false);
+  },
+  async providersCancel() {
+    lookupCancel?.();
+  },
+  async providersStatus() {
+    return session && lookupTimer ? lastLookup : null;
+  },
+  async onProvidersProgress(cb): Promise<Unlisten> {
+    lookupListeners.add(cb);
+    return () => lookupListeners.delete(cb);
   },
 
   async updateCheck() {

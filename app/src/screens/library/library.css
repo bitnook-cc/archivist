@@ -717,3 +717,7 @@ button.chip:hover {
   list-style: none;
   font-size: var(--text-sm);
 }
+
+.insp__ask {
+  margin-top: var(--space-2);
+}

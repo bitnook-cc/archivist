@@ -24,6 +24,8 @@ import type {
   RecentLibrary,
   ScanProgress,
   LegacyLibrary,
+  Lookups,
+  LookupProgress,
   ThumbReady,
   UpdateInfo,
 } from "./types";
@@ -105,6 +107,19 @@ export const tauriBackend: Backend = {
   settingsSave: (settings) => invoke<LibraryInfo>("settings_save", { settings }),
   backupsList: () => invoke<BackupRef[]>("backups_list"),
   backupRestore: (id) => invoke<OpenOutcome>("backup_restore", { id }),
+
+  providersList: () => invoke<Lookups>("providers_list"),
+  providerAllow: (id, configHash) => invoke<Lookups>("provider_allow", { id, configHash }),
+  providerRevoke: (id) => invoke<Lookups>("provider_revoke", { id }),
+  providerSetKey: (id, origin, key) => invoke<Lookups>("provider_set_key", { id, origin, key }),
+  providerClearKey: (id, origin) => invoke<Lookups>("provider_clear_key", { id, origin }),
+  providerAdd: (draft) => invoke<{ id: string; list: Lookups }>("provider_add", { draft }),
+  providerRemove: (id) => invoke<Lookups>("provider_remove", { id }),
+  providersSetAuto: (auto) => invoke<Lookups>("providers_set_auto", { auto }),
+  providersRun: (scope) => invoke<void>("providers_run", { scope }),
+  providersCancel: () => invoke<void>("providers_cancel"),
+  providersStatus: () => invoke<LookupProgress | null>("providers_status"),
+  onProvidersProgress: (cb) => listen<LookupProgress>("providers://progress", (e) => cb(e.payload)),
 
   async updateCheck(): Promise<UpdateInfo | null> {
     // Dev builds (no update key configured) never check.

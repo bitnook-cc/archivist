@@ -513,3 +513,146 @@ pub struct ThumbsProgress {
     pub total: u64,
     pub finished: bool,
 }
+
+// ---- Look-ups (tag providers, design §7) -------------------------------------------
+
+/// One look-up defined in `library.toml` (`[providers.<id>]`), with this computer's
+/// consent status, in plain words.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Lookup {
+    pub id: String,
+    /// `openlibrary` | `llm` | `command` | `invalid`
+    pub kind: String,
+    /// "Open Library", "Your AI model", "Your script “tag”"
+    pub name: String,
+    /// `not-allowed` | `allowed` | `changed` | `problem`
+    pub status: &'static str,
+    /// Why it can't be used (status `problem`).
+    pub problem: Option<String>,
+    /// One sentence: what runs or where data goes, and what is sent.
+    pub summary: String,
+    /// What each request contains, one line each.
+    pub sends: Vec<String>,
+    /// Command look-ups: the command line that runs in the library folder.
+    pub runs: Option<String>,
+    /// Web look-ups: the address requests go to.
+    pub address: Option<String>,
+    /// Web look-ups: scheme, host and port (what a key is saved for).
+    pub origin: Option<String>,
+    /// The address is on this computer (localhost).
+    pub local: bool,
+    /// AI models: the model name.
+    pub model: Option<String>,
+    /// A key can be saved for it (AI models).
+    pub uses_key: bool,
+    /// A key for `origin` is saved in the system keychain (never sent to the webview).
+    pub has_key: bool,
+    /// Listed in `[providers] enabled`.
+    pub enabled: bool,
+    /// Allowed on this computer and enabled: it runs when asked.
+    pub ready: bool,
+    /// Pass back to `provider_allow` (refused when the definition changed meanwhile).
+    pub config_hash: String,
+}
+
+/// `providers_list` result.
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Lookups {
+    pub lookups: Vec<Lookup>,
+    /// `[providers] auto`: ask the allowed look-ups after each scan.
+    pub auto: bool,
+    /// The library is busy (scan, organize or a look-up run): the list is the last one
+    /// seen and changes are refused until it is done.
+    pub busy: bool,
+}
+
+/// `provider_add` result.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LookupAdded {
+    pub id: String,
+    pub list: Lookups,
+}
+
+/// `provider_add` argument: the two common cases (command look-ups are added by
+/// editing `library.toml`).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum LookupDraft {
+    #[serde(rename_all = "camelCase")]
+    Llm {
+        address: String,
+        model: String,
+        #[serde(default)]
+        text_chars: usize,
+    },
+    Openlibrary,
+}
+
+/// One file a look-up couldn't check.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LookupFailure {
+    pub lookup: String,
+    pub path: String,
+    pub message: String,
+}
+
+/// What a look-up run did (on the terminal `providers://progress` event).
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LookupResult {
+    /// Items in scope.
+    pub items: u64,
+    /// Items whose look-up answers changed (new suggestions).
+    pub touched: u64,
+    /// Files that couldn't be checked (all look-ups together).
+    pub failed: u64,
+    /// Answers reused from earlier runs.
+    pub reused: u64,
+    /// Requests made.
+    pub asked: u64,
+    /// Names of the look-ups that ran.
+    pub asked_lookups: Vec<String>,
+    /// Enabled look-ups that are not allowed on this computer (did not run).
+    pub not_allowed: Vec<String>,
+    /// The first failures, for "details".
+    pub failures: Vec<LookupFailure>,
+}
+
+/// Payload of the `providers://progress` event.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LookupProgress {
+    /// asking | analyzing | done | cancelled | error
+    pub phase: &'static str,
+    /// The look-up being asked (its name), while asking.
+    pub lookup: Option<String>,
+    pub done: u64,
+    pub total: u64,
+    pub current_path: Option<String>,
+    /// Started by itself after a scan (`[providers] auto`).
+    pub automatic: bool,
+    /// On `done` (and `cancelled`): what happened.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result: Option<LookupResult>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+impl LookupProgress {
+    pub fn phase(phase: &'static str, automatic: bool) -> Self {
+        LookupProgress {
+            phase,
+            lookup: None,
+            done: 0,
+            total: 0,
+            current_path: None,
+            automatic,
+            result: None,
+            error: None,
+        }
+    }
+}

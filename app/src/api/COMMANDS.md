@@ -340,12 +340,82 @@ Secrets (API keys) are never part of this payload; they live in the OS keychain.
 `settings_save` validates (non-empty name, lowercase level ids, valid templates and ignore globs,
 known filing mode) and applies the settings to the open library through `Library::save_config`
 (atomic, keeps unknown sections and comments; no reopen). It is refused while a scan or organize
-runs. `kind` is not changed. Tag providers are not part of the settings until M7 (decision D1: they
-need per-machine consent first); the UI does not show a provider editor.
+runs. `kind` is not changed. Tag providers ("look-ups") are not part of this payload: they have
+their own commands below, because each one also needs this computer's permission (decision D1).
 
 | `backups_list` | – | `BackupRef[]` `{ id, createdAt, size }`, newest first | ✅ |
 |---|---|---|---|
 | `backup_restore` | `{ id: string }` | `OpenOutcome` — closes the library, restores the snapshot, reopens | ✅ |
+
+## Look-ups (tag providers, M7)
+
+The UI calls tag providers **look-ups** ("Ask Open Library about 34 items"). Definitions live in
+`library.toml` (`[providers]`, design §7); a look-up runs only after *this computer* allowed it for
+exactly that definition (review D1). `[providers] enabled` is the order and an intent, never
+permission.
+
+| Command | Args | Returns | |
+|---|---|---|---|
+| `providers_list` | – | `Lookups` | ✅ |
+| `provider_allow` | `{ id: string, configHash: string }` (the hash the user was shown) | `Lookups` — also adds it to `enabled`; refused when the definition changed meanwhile | ✅ |
+| `provider_revoke` | `{ id: string }` | `Lookups` — "Stop allowing" | ✅ |
+| `provider_set_key` | `{ id: string, origin: string, key: string }` | `Lookups` — saved in the system keychain for that origin; refused when `origin` is no longer the look-up's origin | ✅ |
+| `provider_clear_key` | `{ id: string, origin: string }` | `Lookups` | ✅ |
+| `provider_add` | `{ draft: LookupDraft }` | `{ id: string, list: Lookups }` — written to `library.toml` (enabled, **not** allowed) | ✅ |
+| `provider_remove` | `{ id: string }` | `Lookups` — removed from `library.toml`, permission withdrawn | ✅ |
+| `providers_set_auto` | `{ auto: boolean }` | `Lookups` — `[providers] auto` ("Ask automatically after each scan") | ✅ |
+| `providers_run` | `{ scope: { kind: "inbox" } \| { kind: "items", uids: string[] } \| { kind: "all" } }` | `null` (returns immediately; runs in the background) | ✅ |
+| `providers_cancel` | – | `null` — stops after the current file | ✅ |
+| `providers_status` | – | `LookupProgress \| null` — the running look-up's latest progress | ✅ |
+
+```jsonc
+// Lookups
+{ "lookups": Lookup[], "auto": false,
+  "busy": false }   // true while a scan, organize or look-up holds the library: the last list seen, changes refused
+
+// Lookup
+{ "id": "ai-model", "kind": "llm" | "openlibrary" | "command" | "invalid",
+  "name": "Your AI model",            // "Open Library", "AI model “x”" when there are several, "Your script “id”"
+  "status": "not-allowed" | "allowed" | "changed" | "problem", "problem": null | "…",
+  "summary": "Sends file names and the first 4,000 characters of text to http://localhost:11434 (on this computer).",
+  "sends": ["The file name and its path inside the library", "…"],   // shown before allowing
+  "runs": "python tools/tag.py" | null,  // command look-ups (run in the library folder)
+  "address": "http://localhost:11434/v1" | null, "origin": "http://localhost:11434" | null, "local": true,
+  "model": "qwen2.5:14b" | null, "usesKey": true, "hasKey": false,   // the key itself never leaves Rust
+  "enabled": true, "ready": false,      // ready = allowed + enabled: it runs when asked
+  "configHash": "…" }
+
+// LookupDraft (command look-ups are added by editing library.toml)
+{ "kind": "llm", "address": "http://localhost:11434/v1", "model": "qwen2.5:14b", "textChars": 0 | 4000 | 12000 }
+{ "kind": "openlibrary" }
+```
+
+Event **`providers://progress`**, payload `LookupProgress` (at most ~10/s, one terminal event per run):
+
+```jsonc
+{ "phase": "asking" | "analyzing" | "done" | "cancelled" | "error",
+  "lookup": "Open Library" | null,      // while asking
+  "done": 12, "total": 34, "currentPath": "…" | null,
+  "automatic": false,                   // started by itself after a scan ([providers] auto)
+  "result": { "items": 34, "touched": 21 /* items with new suggestions */, "failed": 3, "reused": 0, "asked": 34,
+              "askedLookups": ["Open Library"], "notAllowed": ["Your script “tagger”"],
+              "failures": [ { "lookup": "…", "path": "…", "message": "…" } ] },   // on done / cancelled (first 20 failures)
+  "error": "…" }                        // only on error
+```
+
+Rules: `providers_run` is refused while a scan runs ("You can ask as soon as it's done"), while
+organizing, and when no look-up is allowed ("No look-up is allowed on this computer yet. You can allow
+one in Settings › Look-ups."); during a run it is a no-op. The run holds the library: review/ontology
+writes, settings, scans and organize are refused with "Archivist is checking your items with a
+look-up. You can do this as soon as it's done." Afterwards analysis runs again, so answers reach the
+suggestions (never a direct assignment); the UI refreshes on the terminal event. After a successful
+scan, when `[providers] auto = true` and a look-up is allowed, the scan thread starts a run over the
+inbox (`automatic: true`) before the scan counts as finished. Closing or switching libraries cancels a
+run quietly. Look-up answers show in "Why here?" as plain clues ("Open Library says the series is
+“Discworld”", "Your AI model suggested “Pathfinder › 2e”"), `source` `provider:<id>`.
+
+`library.toml` edits use `toml_edit` (comments, formatting and unknown keys are kept; written
+atomically). The approval store and keychain are only touched when the library defines look-ups.
 
 ## Files
 

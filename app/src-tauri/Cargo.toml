@@ -18,6 +18,7 @@ archivist-core.workspace = true
 globset = "0.4"
 serde.workspace = true
 serde_json.workspace = true
+toml_edit.workspace = true
 tauri = { version = "2", features = ["protocol-asset"] }
 tauri-plugin-dialog = "2"
 tauri-plugin-opener = "2"

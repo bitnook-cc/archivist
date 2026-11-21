@@ -326,3 +326,125 @@
   align-items: center;
   gap: var(--space-2);
 }
+
+/* ---- Look-ups ---- */
+.lookups {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  margin: 0 0 var(--space-4);
+  padding: 0;
+  list-style: none;
+}
+.lookups__empty,
+.lookups__busy {
+  margin: 0 0 var(--space-4);
+}
+.lookups__busy {
+  color: var(--text-secondary, inherit);
+  font-size: var(--text-sm, 13px);
+}
+.lookup {
+  display: flex;
+  gap: var(--space-3);
+  padding: var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md, 8px);
+}
+.lookup__icon {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 28px;
+  height: 28px;
+  border-radius: var(--radius-sm, 6px);
+  background: var(--surface-2, var(--primary-soft));
+}
+.lookup__body {
+  flex: 1;
+  min-width: 0;
+}
+.lookup__head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+.lookup__summary {
+  margin: var(--space-1, 4px) 0 0;
+  overflow-wrap: anywhere;
+}
+.lookup__key {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin: var(--space-1, 4px) 0 0;
+  font-size: var(--text-sm, 13px);
+  opacity: 0.8;
+}
+.lookup__actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  margin-top: var(--space-2);
+}
+.lookups__add {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: var(--space-2);
+}
+.lookups__option {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-3);
+  padding: var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md, 8px);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.lookups__option > span {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 2px;
+}
+.lookups__option:hover:not(:disabled) {
+  border-color: var(--primary);
+}
+.lookups__option:disabled {
+  cursor: default;
+  opacity: 0.6;
+}
+.lookups__auto {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--space-4);
+  margin: var(--space-4) 0;
+}
+.lookups__auto .field__hint {
+  margin: 2px 0 0;
+}
+.allow {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+.allow p {
+  margin: 0;
+}
+.allow__box {
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-sm, 6px);
+  background: var(--surface-2, var(--primary-soft));
+  overflow-wrap: anywhere;
+}
+.allow__sends {
+  margin: 0;
+  padding-left: 1.2em;
+}

@@ -14,19 +14,25 @@
 //! Review and ontology changes go through [`OpenLibrary::write`] and are refused while
 //! a scan or an Organize run is going on.
 //!
+//! Look-ups (tag providers, `lookups.rs`) run like a scan: on their own thread holding the
+//! library, started by `providers_run` or by the scan thread after a scan when the library asks
+//! for it (`[providers] auto`). Writes, scans and Organize are refused meanwhile.
+//!
 //! Two helpers never take the library lock: the heartbeat (a `StampHandle`), so the
 //! machine stamp stays fresh during long scans and Organize runs, and the thumbnail
 //! worker (`thumbs::ThumbWorker`), which renders covers after each scan.
 
 use crate::{
-    dto::{LibraryInfo, ScanProgress},
-    items, organize,
+    dto::{LibraryInfo, Lookups, ScanProgress},
+    items,
+    lookups::{self, LookupTask},
+    organize,
     recent::RecentStore,
     thumbs::{ThumbJob, ThumbWorker},
 };
 use archivist_core::{
     catalog::CATALOG_FILE, scan::ScanPhase, AnalysisPhase, AnalysisProgress, Catalog, ItemFilter,
-    Library, LibraryConfig, LibraryWarning, Plan, StampHandle, META_DIR,
+    Library, LibraryConfig, LibraryWarning, Plan, ProviderScope, StampHandle, META_DIR,
 };
 use std::{
     panic::{catch_unwind, AssertUnwindSafe},
@@ -94,6 +100,8 @@ pub struct OpenLibrary {
     /// The scan on open was held back because a journal was interrupted; it starts once
     /// the user resumed or rolled back.
     scan_deferred: bool,
+    /// Asking look-ups (tag providers) in the background, and their last listing.
+    lookups: Arc<LookupTask>,
 }
 
 struct ScanTask {
@@ -124,10 +132,13 @@ impl ScanTask {
 impl Drop for OpenLibrary {
     fn drop(&mut self) {
         self.filing.cancel.store(true, Ordering::Release);
+        self.lookups.cancel();
         if let Some(scan) = &mut self.scan {
             scan.stop();
         }
-        // After the scan: a finishing scan may still hand the worker a job.
+        // After the scan: a finishing scan may still hand the worker a job (or start
+        // look-ups). A request in flight may hold the library a little longer.
+        self.lookups.stop(Duration::from_secs(3));
         self.thumbs.stop();
         if let Some(hb) = self.heartbeat.take() {
             hb.stop.store(true, Ordering::Release);
@@ -200,7 +211,7 @@ pub fn open_error(e: archivist_core::Error) -> String {
     }
 }
 
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -250,6 +261,7 @@ impl OpenLibrary {
             plan: None,
             thumbs: Arc::default(),
             scan_deferred: false,
+            lookups: Arc::default(),
         })
     }
 
@@ -270,6 +282,82 @@ impl OpenLibrary {
 
     pub fn organizing(&self) -> bool {
         self.filing.running.load(Ordering::Acquire)
+    }
+
+    /// Look-ups are being asked (they hold the library).
+    pub fn looking_up(&self) -> bool {
+        self.lookups.running()
+    }
+
+    pub fn lookups(&self) -> &LookupTask {
+        &self.lookups
+    }
+
+    /// Start asking the allowed look-ups about `scope` in the background
+    /// (`providers://progress`). A no-op while a run is going on.
+    pub fn start_lookups<R: Runtime>(
+        &mut self,
+        app: &AppHandle<R>,
+        scope: ProviderScope,
+    ) -> Result<(), String> {
+        if self.organizing() {
+            return Err(ORGANIZING.into());
+        }
+        if self.scanning() {
+            return Err(lookups::SCANNING.into());
+        }
+        if self.looking_up() {
+            return Ok(());
+        }
+        if lookups::ready_count(app, &lock(&self.library))? == 0 {
+            return Err(lookups::NONE_READY.into());
+        }
+        if !self.lookups.claim() {
+            return Ok(());
+        }
+        self.plan = None;
+        lookups::spawn(
+            app,
+            self.library.clone(),
+            self.lookups.clone(),
+            scope,
+            false,
+        )
+    }
+
+    /// The look-ups with this computer's status. While the library is busy (a scan,
+    /// organize or look-up run holds it) the last listing comes back with `busy`.
+    pub fn lookups_list<R: Runtime>(&self, app: &AppHandle<R>) -> Result<Lookups, String> {
+        let auto = lookups::read_defs(&self.root).auto;
+        let busy = || Lookups {
+            lookups: self.lookups.listing().unwrap_or_default(),
+            auto,
+            busy: true,
+        };
+        if self.organizing() || self.scanning() || self.looking_up() {
+            return Ok(busy());
+        }
+        let Ok(library) = self.library.try_lock() else {
+            return Ok(busy());
+        };
+        let list = lookups::describe(app, &library)?;
+        drop(library);
+        self.lookups.remember(&list);
+        Ok(Lookups {
+            lookups: list,
+            auto,
+            busy: false,
+        })
+    }
+
+    /// Change the look-up settings through `f` (refused while busy), then list them.
+    pub fn lookups_change<R: Runtime, T>(
+        &mut self,
+        app: &AppHandle<R>,
+        f: impl FnOnce(&Library) -> Result<T, String>,
+    ) -> Result<(T, Lookups), String> {
+        let out = self.with_library(f)?;
+        Ok((out, self.lookups_list(app)?))
     }
 
     /// The scan's latest progress, or `None` when no scan runs.
@@ -319,7 +407,7 @@ impl OpenLibrary {
     /// Render missing cover thumbnails in the background (the library is only needed
     /// briefly, to list the covers). A no-op while busy: the next scan does it.
     pub fn start_thumbs<R: Runtime>(&self, app: &AppHandle<R>) {
-        if self.organizing() || self.scanning() {
+        if self.organizing() || self.scanning() || self.looking_up() {
             return;
         }
         if let Ok(job) = ThumbJob::collect(&lock(&self.library)) {
@@ -350,6 +438,9 @@ impl OpenLibrary {
         if self.organizing() {
             return Err(ORGANIZING.into());
         }
+        if self.looking_up() {
+            return Err(lookups::LOOKING_UP.into());
+        }
         if let Some(mut old) = self.scan.take() {
             old.stop(); // already finished; reap the thread
         }
@@ -366,6 +457,7 @@ impl OpenLibrary {
             finished: finished.clone(),
             confirm_missing,
             thumbs: self.thumbs.clone(),
+            lookups: self.lookups.clone(),
         };
         let throttle = Throttle {
             app: app.clone(),
@@ -394,6 +486,9 @@ impl OpenLibrary {
         }
         if self.scanning() {
             return Err(BUSY.into());
+        }
+        if self.looking_up() {
+            return Err(lookups::LOOKING_UP.into());
         }
         Ok(())
     }
@@ -424,6 +519,9 @@ impl OpenLibrary {
         if self.scanning() {
             return Err(SCANNING_ORGANIZE.into());
         }
+        if self.looking_up() {
+            return Err(lookups::LOOKING_UP.into());
+        }
         if self.filing.running.swap(true, Ordering::AcqRel) {
             return Err(ORGANIZING.into());
         }
@@ -444,7 +542,12 @@ struct ScanJob<R: Runtime> {
     finished: Arc<AtomicBool>,
     confirm_missing: bool,
     thumbs: Arc<ThumbWorker>,
+    lookups: Arc<LookupTask>,
 }
+
+/// What a finished scan job hands back: the terminal event, the covers to render and
+/// whether the allowed look-ups should be asked next (`[providers] auto`).
+type ScanOutcome = (ScanProgress, Option<ThumbJob>, bool);
 
 /// Rate-limits `scan://progress` events; phase (and step) changes always go out.
 struct Throttle<R: Runtime> {
@@ -521,11 +624,11 @@ impl<R: Runtime> Throttle<R> {
 impl<R: Runtime> ScanJob<R> {
     /// Scan, then analyze, holding the library for both. Returns the terminal event
     /// and, after a finished scan, the covers to render.
-    fn work(&self, throttle: &Throttle<R>) -> Result<(ScanProgress, Option<ThumbJob>), String> {
+    fn work(&self, throttle: &Throttle<R>) -> Result<ScanOutcome, String> {
         while HOLD_SCANS.load(Ordering::Acquire) && !self.cancel.load(Ordering::Acquire) {
             std::thread::sleep(Duration::from_millis(5));
         }
-        let cancelled = Ok((ScanProgress::phase("cancelled"), None));
+        let cancelled = Ok((ScanProgress::phase("cancelled"), None, false));
         if self.cancel.load(Ordering::Acquire) {
             return cancelled;
         }
@@ -573,6 +676,7 @@ impl<R: Runtime> ScanJob<R> {
         }
         // Listing the covers is quick; rendering them happens off the library lock.
         let thumbs = ThumbJob::collect(&library).ok();
+        let auto = lookups::wants_auto(&self.app, &library);
         let done = ScanProgress {
             done: files,
             total: files,
@@ -592,7 +696,7 @@ impl<R: Runtime> ScanJob<R> {
             skipped_empty: report.skipped_empty as u64,
             ..ScanProgress::phase("done")
         };
-        Ok((done, thumbs))
+        Ok((done, thumbs, auto))
     }
 
     fn run(self, throttle: &Throttle<R>) {
@@ -601,13 +705,24 @@ impl<R: Runtime> ScanJob<R> {
         let result = catch_unwind(AssertUnwindSafe(|| self.work(throttle))).unwrap_or_else(|_| {
             Err("Something went wrong while scanning. Please try again.".into())
         });
-        let (event, thumbs) = result.unwrap_or_else(|error| {
+        let (event, thumbs, auto) = result.unwrap_or_else(|error| {
             let event = ScanProgress {
                 error: Some(error),
                 ..ScanProgress::phase("error")
             };
-            (event, None)
+            (event, None, false)
         });
+        // `[providers] auto`: ask the allowed look-ups about the undecided items. The run
+        // is claimed before the scan counts as finished, so nothing slips in between.
+        if auto && !throttle.detached.load(Ordering::Acquire) && self.lookups.claim() {
+            let _ = lookups::spawn(
+                &self.app,
+                self.library.clone(),
+                self.lookups.clone(),
+                ProviderScope::Inbox,
+                true,
+            );
+        }
         self.finished.store(true, Ordering::Release);
         throttle.emit(event);
         // Not for a library that was closed meanwhile (its worker is being stopped).

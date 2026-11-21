@@ -96,7 +96,7 @@ fn breadcrumb(
 }
 
 /// Add breadcrumb and clues to an inspector item.
-pub fn enrich(catalog: &Catalog, item: &mut Item) -> Res<()> {
+pub fn enrich(catalog: &Catalog, item: &mut Item, names: &clues::Names) -> Res<()> {
     let uid = item.summary.uid.clone();
     if item.summary.status == "proposed" {
         if let Some(s) = catalog.suggestion_get(&uid).map_err(db_err)? {
@@ -109,8 +109,12 @@ pub fn enrich(catalog: &Catalog, item: &mut Item) -> Res<()> {
                     name: n.name.clone(),
                 })
                 .collect();
-            item.signals =
-                clues::from_reasons(&s.reasons, &s.fields, &crate::review::crumbs(&s.path));
+            item.signals = clues::from_reasons(
+                &s.reasons,
+                &s.fields,
+                &crate::review::crumbs(&s.path),
+                names,
+            );
             return Ok(());
         }
     }

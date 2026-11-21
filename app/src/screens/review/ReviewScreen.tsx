@@ -7,6 +7,7 @@ import { clueStrength, clueText, confidenceLabel, coverSeed, HIGH_CONFIDENCE, pl
 import { BUSY_HINT, useBusy, useUI } from "../../state/store";
 import { Badge, Button, Count, Cover, EmptyState, IconButton, Loading, ProgressBar, Segmented, toast, Toolbar, Tooltip, Truncate } from "../../ui";
 import { ScanBanner, scanLabel } from "../library/ScanBanner";
+import { AskLookupsButton } from "../library/AskLookups";
 import { isForControl } from "../../lib/keys";
 import { HierarchyPicker, type Pick } from "./HierarchyPicker";
 import { useOptimisticHide } from "./optimistic";
@@ -106,6 +107,7 @@ export function ReviewScreen() {
         <div className="spacer" />
         {tab === "items" && items.length > 0 && (
           <>
+            <AskLookupsButton scope={{ kind: "items", uids: items.map((p) => p.item.uid) }} count={items.length} />
             <Segmented
               label="Review style"
               value={mode}

@@ -7,6 +7,9 @@ use crate::dto::Signal;
 use archivist_core::{extract::path_signals, Reason};
 use serde_json::Value;
 
+/// Look-up names by id: `(kind, plain name)` (see `lookups::names`).
+pub use crate::lookups::Names;
+
 /// Lower-case noun for a level / field key.
 fn noun(key: &str) -> String {
     match key {
@@ -37,10 +40,10 @@ pub fn sentence(source: &str, key: &str, value: &str, matched: bool) -> String {
         "pdfinfo" => format!("The PDF’s details say {what} is “{value}”"),
         "user" => format!("You chose “{value}” for this before"),
         "inferred" => format!("Similar items are already under “{value}”"),
-        other => match other.strip_prefix("provider:") {
-            Some(provider) => format!("{provider} suggests {what} “{value}”"),
-            None => format!("{what} looks like “{value}”"),
-        },
+        other if other.starts_with("provider:") => {
+            format!("A look-up suggested the {what} “{value}”")
+        }
+        _ => format!("{what} looks like “{value}”"),
     }
 }
 
@@ -64,11 +67,35 @@ fn push(out: &mut Vec<Signal>, s: Signal) {
 }
 
 /// Clues behind a suggestion: its reasons plus the numbering fields it found.
-/// `path` is the suggested path as `(type, name)`, outermost first.
-pub fn from_reasons(reasons: &[Reason], fields: &Value, path: &[(&str, &str)]) -> Vec<Signal> {
+/// `path` is the suggested path as `(type, name)`, outermost first. Look-up reasons
+/// read "Open Library says the series is “Discworld”"; an AI model's or a script's
+/// read as one suggested path ("Your AI model suggested “Pathfinder › 2e”").
+pub fn from_reasons(
+    reasons: &[Reason],
+    fields: &Value,
+    path: &[(&str, &str)],
+    names: &Names,
+) -> Vec<Signal> {
     let mut out = Vec::new();
+    let mut suggested: Vec<(&str, Vec<&Reason>)> = Vec::new();
     for r in reasons {
         if r.value.trim().is_empty() {
+            continue;
+        }
+        if let Some(id) = r.source.strip_prefix("provider:") {
+            match names.get(id) {
+                Some((kind, name)) if kind == "openlibrary" => {
+                    let text = format!("{name} says the {} is “{}”", noun(&r.level), r.value);
+                    push(
+                        &mut out,
+                        signal(&r.source, &r.level, &r.value, r.confidence, text),
+                    );
+                }
+                _ => match suggested.iter_mut().find(|(s, _)| *s == r.source) {
+                    Some((_, list)) => list.push(r),
+                    None => suggested.push((&r.source, vec![r])),
+                },
+            }
             continue;
         }
         let text = match path.iter().find(|(kind, _)| *kind == r.level) {
@@ -82,6 +109,24 @@ pub fn from_reasons(reasons: &[Reason], fields: &Value, path: &[(&str, &str)]) -
             &mut out,
             signal(&r.source, &r.level, &r.value, r.confidence, text),
         );
+    }
+    for (source, mut list) in suggested {
+        // Outermost level first, as in the suggested path.
+        let depth = |r: &&Reason| path.iter().position(|(k, _)| *k == r.level);
+        list.sort_by_key(|r| depth(r).unwrap_or(usize::MAX));
+        let mut values: Vec<&str> = Vec::new();
+        for r in &list {
+            if !values.iter().any(|v| v.eq_ignore_ascii_case(&r.value)) {
+                values.push(&r.value);
+            }
+        }
+        let joined = values.join(" › ");
+        let id = source.trim_start_matches("provider:");
+        let name = names.get(id).map_or("A look-up", |(_, name)| name.as_str());
+        let confidence = list.iter().map(|r| r.confidence).fold(0.0, f64::max);
+        let key = list.last().map_or("", |r| r.level.as_str());
+        let text = format!("{name} suggested “{joined}”");
+        push(&mut out, signal(source, key, &joined, confidence, text));
     }
     out.sort_by(|a, b| b.confidence.total_cmp(&a.confidence));
     for (key, phrase) in [
@@ -156,6 +201,7 @@ mod tests {
             ],
             &serde_json::json!({ "volume": 3 }),
             &[("publisher", "Image"), ("series", "Saga")],
+            &Names::new(),
         );
         let texts: Vec<&str> = clues.iter().map(|c| c.text.as_str()).collect();
         assert_eq!(
@@ -167,6 +213,38 @@ mod tests {
                 "Looks like volume 3"
             ]
         );
+    }
+
+    #[test]
+    fn lookup_reasons_read_as_plain_clues() {
+        let names: Names = [
+            ("openlibrary", "openlibrary", "Open Library"),
+            ("ai", "llm", "Your AI model"),
+        ]
+        .into_iter()
+        .map(|(id, kind, name)| (id.to_owned(), (kind.to_owned(), name.to_owned())))
+        .collect();
+        let clues = from_reasons(
+            &[
+                reason("series", "Discworld", "provider:openlibrary", false),
+                reason("edition", "2e", "provider:ai", false),
+                reason("system", "Pathfinder", "provider:ai", true),
+                reason("category", "Core", "provider:gone", false),
+            ],
+            &Value::Null,
+            &[("system", "Pathfinder"), ("edition", "2e")],
+            &names,
+        );
+        let texts: Vec<&str> = clues.iter().map(|c| c.text.as_str()).collect();
+        assert!(
+            texts.contains(&"Open Library says the series is “Discworld”"),
+            "{texts:?}"
+        );
+        assert!(
+            texts.contains(&"Your AI model suggested “Pathfinder › 2e”"),
+            "{texts:?}"
+        );
+        assert!(texts.contains(&"A look-up suggested “Core”"), "{texts:?}");
     }
 
     #[test]

@@ -8,6 +8,7 @@ mod dto;
 mod files;
 mod items;
 mod legacy;
+mod lookups;
 mod menu;
 mod organize;
 mod recent;
@@ -20,8 +21,8 @@ mod updates;
 use archivist_core::{Library, PlanScope, Preset};
 use dto::{
     BackupRef, FilingResult, HistoryEntry, ImportResult, Item, ItemPage, ItemQuery, LegacyLibrary,
-    LibraryInfo, LibrarySettings, OntologyNode, OntologyTree, OpenOutcome, PlanPreview, PresetInfo,
-    Proposals, ScanProgress, StatsOut,
+    LibraryInfo, LibrarySettings, LookupAdded, LookupDraft, LookupProgress, Lookups, OntologyNode,
+    OntologyTree, OpenOutcome, PlanPreview, PresetInfo, Proposals, ScanProgress, StatsOut,
 };
 use organize::Progress;
 use recent::{RecentLibrary, RecentStore};
@@ -126,7 +127,11 @@ fn library_create<R: Runtime>(
     let info = state.install(new);
     opened(&app, &info, Some(0));
     // The first scan starts right away; this is the only place that starts it.
-    state.with(|open| open.start_first_scan(&app))?;
+    state.with(|open| {
+        // The look-ups are listed once now: the scan holds the library for a while.
+        let _ = open.lookups_list(&app);
+        open.start_first_scan(&app)
+    })?;
     Ok(info)
 }
 
@@ -191,7 +196,10 @@ fn open_root<R: Runtime>(
     opened(app, &info, count);
     // Pick up changes made while the library was closed (fast with a warm stat
     // cache), and sort anything new. Held back while an organize was interrupted.
-    state.with(|open| open.start_first_scan(app))?;
+    state.with(|open| {
+        let _ = open.lookups_list(app);
+        open.start_first_scan(app)
+    })?;
     Ok(OpenOutcome::Opened { info })
 }
 
@@ -361,7 +369,7 @@ fn items_query(state: State<'_, AppState>, query: ItemQuery) -> CmdResult<ItemPa
 fn item_get(state: State<'_, AppState>, uid: String) -> CmdResult<Item> {
     state.with(|open| {
         let mut item = items::item_get(&open.reader, &uid)?;
-        detail::enrich(&open.reader, &mut item)?;
+        detail::enrich(&open.reader, &mut item, &lookups::names_at(&open.root))?;
         thumbs::fill(
             &open.reader,
             &thumbs::cache(&open.root),
@@ -521,7 +529,7 @@ fn node_reject(state: State<'_, AppState>, id: i64) -> CmdResult<()> {
 #[tauri::command(async)]
 fn proposals_list(state: State<'_, AppState>) -> CmdResult<Proposals> {
     state.with(|open| {
-        let mut proposals = review::proposals_list(&open.reader)?;
+        let mut proposals = review::proposals_list(&open.reader, &lookups::names_at(&open.root))?;
         thumbs::fill(
             &open.reader,
             &thumbs::cache(&open.root),
@@ -734,6 +742,140 @@ fn journal_rollback<R: Runtime>(
     )
 }
 
+// ---- Look-ups (tag providers, design §7) ------------------------------------------
+
+/// The library's look-ups with this computer's consent status.
+#[tauri::command(async)]
+fn providers_list<R: Runtime>(app: AppHandle<R>, state: State<'_, AppState>) -> CmdResult<Lookups> {
+    state.with(|open| open.lookups_list(&app))
+}
+
+/// Allow a look-up on this computer for the definition the user was shown
+/// (`configHash`); refused when it changed meanwhile.
+#[tauri::command(async)]
+fn provider_allow<R: Runtime>(
+    app: AppHandle<R>,
+    state: State<'_, AppState>,
+    id: String,
+    config_hash: String,
+) -> CmdResult<Lookups> {
+    state.with(|open| {
+        open.lookups_change(&app, |lib| lookups::allow(&app, lib, &id, &config_hash))
+            .map(|(_, list)| list)
+    })
+}
+
+/// Stop allowing a look-up on this computer.
+#[tauri::command(async)]
+fn provider_revoke<R: Runtime>(
+    app: AppHandle<R>,
+    state: State<'_, AppState>,
+    id: String,
+) -> CmdResult<Lookups> {
+    state.with(|open| {
+        open.lookups_change(&app, |lib| lookups::revoke(&app, lib, &id))
+            .map(|(_, list)| list)
+    })
+}
+
+/// Save an API key for a look-up's address (`origin` as shown) in the system keychain.
+#[tauri::command(async)]
+fn provider_set_key<R: Runtime>(
+    app: AppHandle<R>,
+    state: State<'_, AppState>,
+    id: String,
+    origin: String,
+    key: String,
+) -> CmdResult<Lookups> {
+    state.with(|open| {
+        open.lookups_change(&app, |lib| lookups::set_key(&app, lib, &id, &origin, &key))
+            .map(|(_, list)| list)
+    })
+}
+
+#[tauri::command(async)]
+fn provider_clear_key<R: Runtime>(
+    app: AppHandle<R>,
+    state: State<'_, AppState>,
+    id: String,
+    origin: String,
+) -> CmdResult<Lookups> {
+    state.with(|open| {
+        open.lookups_change(&app, |lib| lookups::clear_key(&app, lib, &id, &origin))
+            .map(|(_, list)| list)
+    })
+}
+
+/// Add an AI model or Open Library to `library.toml` (not allowed yet).
+#[tauri::command(async)]
+fn provider_add<R: Runtime>(
+    app: AppHandle<R>,
+    state: State<'_, AppState>,
+    draft: LookupDraft,
+) -> CmdResult<LookupAdded> {
+    state.with(|open| {
+        open.lookups_change(&app, |lib| lookups::add(lib, &draft))
+            .map(|(id, list)| LookupAdded { id, list })
+    })
+}
+
+/// Remove a look-up from `library.toml` (and its permission on this computer).
+#[tauri::command(async)]
+fn provider_remove<R: Runtime>(
+    app: AppHandle<R>,
+    state: State<'_, AppState>,
+    id: String,
+) -> CmdResult<Lookups> {
+    state.with(|open| {
+        open.lookups_change(&app, |lib| lookups::remove(&app, lib, &id))
+            .map(|(_, list)| list)
+    })
+}
+
+/// `[providers] auto`: ask the allowed look-ups after each scan.
+#[tauri::command(async)]
+fn providers_set_auto<R: Runtime>(
+    app: AppHandle<R>,
+    state: State<'_, AppState>,
+    auto: bool,
+) -> CmdResult<Lookups> {
+    state.with(|open| {
+        open.lookups_change(&app, |lib| lookups::set_auto(lib, auto))
+            .map(|(_, list)| list)
+    })
+}
+
+/// Ask the allowed look-ups about `scope` in the background (`providers://progress`).
+#[tauri::command(async)]
+fn providers_run<R: Runtime>(
+    app: AppHandle<R>,
+    state: State<'_, AppState>,
+    scope: archivist_core::ProviderScope,
+) -> CmdResult<()> {
+    if matches!(&scope, archivist_core::ProviderScope::Items(uids) if uids.is_empty()) {
+        return Err("Please choose at least one item first.".into());
+    }
+    state.with(|open| open.start_lookups(&app, scope))
+}
+
+/// Stop the running look-up after the current file.
+#[tauri::command(async)]
+fn providers_cancel(state: State<'_, AppState>) -> CmdResult<()> {
+    state.with(|open| {
+        open.lookups().cancel();
+        Ok(())
+    })
+}
+
+/// The running look-up's latest progress, or `null`.
+#[tauri::command(async)]
+fn providers_status(state: State<'_, AppState>) -> Option<LookupProgress> {
+    state
+        .with(|open| Ok(open.lookups().status()))
+        .ok()
+        .flatten()
+}
+
 // ---- Library Desk import ----------------------------------------------------------
 
 /// The Library Desk library in a picked folder, if it is one (`null` otherwise): the
@@ -858,6 +1000,17 @@ fn with_commands<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
             legacy_detect,
             library_import,
             library_import_cancel,
+            providers_list,
+            provider_allow,
+            provider_revoke,
+            provider_set_key,
+            provider_clear_key,
+            provider_add,
+            provider_remove,
+            providers_set_auto,
+            providers_run,
+            providers_cancel,
+            providers_status,
             updates::updater_enabled,
             updates::app_restart,
         ])
@@ -899,6 +1052,7 @@ pub fn run() {
 #[doc(hidden)]
 pub mod testing {
     pub use crate::legacy::IMPORT_EVENT;
+    pub use crate::lookups::PROGRESS_EVENT as PROVIDERS_EVENT;
     pub use crate::organize::PLAN_EVENT;
     pub use crate::recent::RecentStore;
     pub use crate::state::{open_error, SCAN_EVENT};
@@ -918,6 +1072,12 @@ pub mod testing {
     pub fn allow<R: tauri::Runtime>(app: &tauri::App<R>, path: PathBuf) {
         use tauri::Manager;
         app.state::<crate::state::AppState>().allow(path);
+    }
+
+    /// Use these approval and key stores for look-ups (never this user's own).
+    pub fn provider_env<R: tauri::Runtime>(app: &tauri::App<R>, env: archivist_core::ProviderEnv) {
+        use tauri::Manager;
+        app.manage(crate::lookups::TestEnv(env));
     }
 
     /// While set, scans wait before they start (so tests can act on a running scan).

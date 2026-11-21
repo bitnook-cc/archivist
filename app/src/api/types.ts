@@ -387,3 +387,78 @@ export interface LibrarySettings {
   filingMode: "move" | "catalog-only";
   ignore: string[];
 }
+
+// ---- Look-ups (tag providers) ----------------------------------------------------------
+
+/** A look-up defined in the library (`[providers.<id>]` in library.toml), with this computer's permission. */
+export interface Lookup {
+  id: string;
+  kind: "openlibrary" | "llm" | "command" | "invalid";
+  /** "Open Library", "Your AI model", "Your script “tag”". */
+  name: string;
+  status: "not-allowed" | "allowed" | "changed" | "problem";
+  /** Why it can't be used (status "problem"). */
+  problem: string | null;
+  /** One sentence: what runs, or where data goes and what is sent. */
+  summary: string;
+  /** What each request contains, one line each. */
+  sends: string[];
+  /** Command look-ups: the command line that runs in the library folder. */
+  runs: string | null;
+  /** Web look-ups: the address requests go to. */
+  address: string | null;
+  /** Web look-ups: scheme, host and port (what a key is saved for). */
+  origin: string | null;
+  /** The address is on this computer. */
+  local: boolean;
+  model: string | null;
+  /** A key can be saved for it. */
+  usesKey: boolean;
+  /** A key is saved in the system keychain (the key itself is never sent to the UI). */
+  hasKey: boolean;
+  enabled: boolean;
+  /** Allowed on this computer and enabled: it runs when asked. */
+  ready: boolean;
+  /** Pass back to `providerAllow`: a definition changed in between is refused. */
+  configHash: string;
+}
+
+export interface Lookups {
+  lookups: Lookup[];
+  /** Ask the allowed look-ups after each scan. */
+  auto: boolean;
+  /** The library is busy: this is the last list seen, and changes wait until it's done. */
+  busy: boolean;
+}
+
+export type LookupDraft = { kind: "llm"; address: string; model: string; textChars: number } | { kind: "openlibrary" };
+
+export type LookupScope = { kind: "inbox" } | { kind: "items"; uids: string[] } | { kind: "all" };
+
+export interface LookupResult {
+  items: number;
+  /** Items with new suggestions. */
+  touched: number;
+  /** Files that couldn't be checked. */
+  failed: number;
+  /** Answers reused from earlier. */
+  reused: number;
+  asked: number;
+  askedLookups: string[];
+  notAllowed: string[];
+  failures: { lookup: string; path: string; message: string }[];
+}
+
+/** Payload of `providers://progress`. */
+export interface LookupProgress {
+  phase: "asking" | "analyzing" | "done" | "cancelled" | "error";
+  /** The look-up being asked (its name). */
+  lookup: string | null;
+  done: number;
+  total: number;
+  currentPath: string | null;
+  /** Started by itself after a scan. */
+  automatic: boolean;
+  result?: LookupResult;
+  error?: string;
+}

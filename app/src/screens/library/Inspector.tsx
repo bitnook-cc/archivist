@@ -6,6 +6,7 @@ import { basename, clueStrength, clueText, coverSeed, dirname, fieldLabel, forma
 import { BUSY_HINT, fileManager, useBusy, useUI } from "../../state/store";
 import { Badge, Button, Cover, EmptyState, IconButton, Loading, toast, Truncate } from "../../ui";
 import { HierarchyPicker } from "../review/HierarchyPicker";
+import { AskLookupsButton } from "./AskLookups";
 
 const ROLE_LABEL: Record<string, string> = { "alt-format": "Other format", supplement: "Extra", extra: "Extra" };
 
@@ -97,6 +98,11 @@ function InspectorBody({ item }: { item: Item }) {
               Choose a place…
             </Button>
           </>
+        )}
+        {(item.status === "inbox" || item.status === "proposed") && (
+          <div className="insp__ask">
+            <AskLookupsButton scope={{ kind: "items", uids: [item.uid] }} count={1} single size="sm" />
+          </div>
         )}
       </section>
       <HierarchyPicker
