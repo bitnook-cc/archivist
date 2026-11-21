@@ -1,3 +1,5 @@
+<p align="center"><img src="app/app-icon.svg" width="112" alt="Archivist logo"></p>
+
 # Archivist
 
 A desktop app (macOS and Windows) that turns any folder into an organized document

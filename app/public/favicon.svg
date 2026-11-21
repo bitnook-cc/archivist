@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#4a69d9"/>
+      <stop offset="1" stop-color="#2d48ab"/>
+    </linearGradient>
+  </defs>
+  <rect width="1024" height="1024" rx="228" fill="url(#bg)"/>
+  <!-- Four books in shades of grey, standing side by side with clear gaps; none overlap. -->
+  <!-- book 1: wide, lightest -->
+  <rect x="222" y="272" width="168" height="508" rx="22" fill="#f4f5f7"/>
+  <rect x="222" y="340" width="168" height="26" fill="#9aa1ad"/>
+  <rect x="222" y="686" width="168" height="26" fill="#9aa1ad"/>
+  <!-- book 2: slim, shorter, mid grey -->
+  <rect x="420" y="352" width="116" height="428" rx="20" fill="#c9cdd4"/>
+  <rect x="420" y="410" width="116" height="22" fill="#7d8591"/>
+  <rect x="420" y="700" width="116" height="22" fill="#7d8591"/>
+  <!-- book 3: tall, light grey -->
+  <rect x="566" y="224" width="144" height="556" rx="22" fill="#e3e6ea"/>
+  <rect x="566" y="296" width="144" height="26" fill="#8c93a0"/>
+  <rect x="566" y="686" width="144" height="26" fill="#8c93a0"/>
+  <!-- book 4: slim, darker grey -->
+  <rect x="740" y="318" width="80" height="462" rx="18" fill="#a8aeb8"/>
+  <rect x="740" y="380" width="80" height="20" fill="#6b7280"/>
+  <!-- shelf -->
+  <rect x="180" y="780" width="664" height="40" rx="20" fill="#ffffff"/>
+</svg>
