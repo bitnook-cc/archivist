@@ -1577,8 +1577,9 @@ PDF app), no per-book zoom memory, and no touch gestures beyond the mouse equiva
   `**/.archivist/thumbs/**` (plus the open library's thumbnail folder at runtime): the
   only files the webview can load are cover thumbnails, and the pages of a book open in
   the reader through its token on the `archivist-page` scheme (§9.1).
-- **CI**: GitHub Actions matrix `macos-latest` + `windows-latest` on every push and pull
-  request: `npm ci`, `npm run build` (includes the typecheck), `npm test`, `npm run lint`,
+- **CI**: GitHub Actions matrix `macos-latest` + `windows-latest`, started by hand
+  (`workflow_dispatch`) on a branch before it is merged into `main` (Actions minutes are
+  limited; macOS minutes count ×10): `npm ci`, `npm run build` (includes the typecheck), `npm test`, `npm run lint`,
   `scripts/fetch-pdfium.sh` (sets `ARCHIVIST_PDFIUM`, so the real-PDFium tests in
   `crates/archivist-render/tests/pdfium.rs` run), `scripts/build-render-helper.sh`,
   `cargo fmt --check`, `cargo clippy --workspace --all-targets -D warnings`,

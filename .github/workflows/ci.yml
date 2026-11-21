@@ -1,10 +1,10 @@
 name: CI
 
 on:
-  # Every push runs CI, on any branch.
-  push:
-    branches: ["**"]
-  pull_request:
+  # Manual only (Actions minutes are limited): run it on a branch before merging it into
+  # main, which is also what makes a release (see docs/RELEASING.md). Actions > CI >
+  # "Run workflow", or `gh workflow run ci.yml --ref <branch>`.
+  workflow_dispatch:
 
 jobs:
   check:

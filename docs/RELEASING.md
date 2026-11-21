@@ -29,17 +29,23 @@ pages of the in-app PDF reader (`--serve`); without it, PDFs open in the system'
    - `Cargo.toml` → `[workspace.package] version` (all crates use it),
    - `app/src-tauri/tauri.conf.json` → keep `"version": "../package.json"`, which makes
      the app version follow `app/package.json`.
-2. Commit the version bump on your branch and merge it into `main` (via a pull request).
-   Don't create the tag yourself: the workflow tags the merge commit `v<version>` when it
-   creates the draft release.
-3. Wait for both build jobs of the **Release** workflow to finish.
-4. Open the draft release on GitHub, check the files, write the release notes, publish.
+2. Commit the version bump on your branch and **run CI on it**. CI only runs when started
+   by hand: Actions › CI › *Run workflow* (pick the branch), or
+   ```sh
+   gh workflow run ci.yml --ref <branch>
+   gh run watch          # follow it
+   ```
+3. When CI is green, merge the branch into `main` (via a pull request). Don't create the
+   tag yourself: the workflow tags the merge commit `v<version>` when it creates the draft
+   release.
+4. Wait for both build jobs of the **Release** workflow to finish.
+5. Open the draft release on GitHub, check the files, write the release notes, publish.
    Once published, `…/releases/latest/download/latest.json` points at it, and installed
    apps offer the update (they check quietly at most once a day).
 
-A merge that fails CI still builds: let CI pass on the pull request before merging. If a
-release build fails, fix it on a branch and merge again; nothing is released until the
-`v<version>` tag exists.
+Nothing runs CI automatically, and the release workflow doesn't wait for it: run CI on the
+branch before every merge into `main`. If a release build fails, fix it on a branch, run
+CI, and merge again; nothing is released until the `v<version>` tag exists.
 
 ## Secrets
 
