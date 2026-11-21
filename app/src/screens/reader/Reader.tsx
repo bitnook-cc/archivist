@@ -1,6 +1,6 @@
 import { BookOpen, CloudOff, ExternalLink, X } from "lucide-react";
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
-import { api, type ReaderBook, type ReaderPosition } from "../../api";
+import { api, type Item, type ReaderBook, type ReaderPosition } from "../../api";
 import { applyReading, useReader, type ReaderTarget } from "../../state/reader";
 import { Button, IconButton, Spinner, toast } from "../../ui";
 import { EpubReader } from "./EpubReader";
@@ -17,6 +17,14 @@ export function Reader() {
 type Load = { state: "loading" } | { state: "ready"; book: ReaderBook } | { state: "error"; message: string; path?: string };
 
 const OFFLINE = "Make it available offline to read it.";
+/** Errors that send the reader to the PDF app ("too large to show here", no page renderer). */
+const USE_PDF_APP = /Open it in your PDF app/;
+
+/** The PDF the reader would have opened: preferred, else a main one, else any that is here. */
+function pdfToOpen(item: Pick<Item, "files">): string | undefined {
+  const pdfs = item.files.filter((f) => f.state !== "missing" && (f.format === "PDF" || f.mediaType === "application/pdf"));
+  return (pdfs.find((f) => f.preferred) ?? pdfs.find((f) => f.role === "main") ?? pdfs[0])?.path;
+}
 
 function ReaderOverlay({ target }: { target: ReaderTarget }) {
   const close = useReader((s) => s.close);
@@ -63,7 +71,12 @@ function ReaderOverlay({ target }: { target: ReaderTarget }) {
         applyReading(book.uid, { reading: book.reading });
         setLoad({ state: "ready", book });
       })
-      .catch((e) => !gone && setLoad({ state: "error", message: String(e).replace(/^Error: /, "") }));
+      .catch(async (e) => {
+        const message = String(e).replace(/^Error: /, "");
+        // "Open it in your PDF app": offer the button that does it.
+        const path = USE_PDF_APP.test(message) ? await api.itemGet(target.uid).then(pdfToOpen, () => undefined) : undefined;
+        if (!gone) setLoad({ state: "error", message, path });
+      });
     return () => {
       gone = true;
       const book = bookRef.current;
@@ -109,6 +122,7 @@ function ReaderOverlay({ target }: { target: ReaderTarget }) {
         icon={offline ? <CloudOff size={26} /> : <BookOpen size={26} />}
         title={offline ? "This item is online only" : "This can’t be shown here"}
         onClose={close}
+        action={load.path ? <OpenElsewhere kind="pdf" onClick={() => openElsewhere(load.path)} /> : undefined}
       >
         {load.message}
       </ReaderMessage>

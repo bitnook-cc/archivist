@@ -969,7 +969,8 @@ impl Catalog {
         let taken = active_facets(&tx)?
             .iter()
             .any(|(_, existing)| normalize_name(existing) == wanted)
-            || wanted == normalize_name(DECADE_LABEL);
+            || wanted == normalize_name(DECADE_LABEL)
+            || wanted == normalize_name(crate::format::FILE_TYPE_LABEL);
         if taken {
             return Err(Error::Conflict(format!(
                 "there is a tag group called '{label}' already"
@@ -982,6 +983,7 @@ impl Catalog {
             .prepare_cached("SELECT 1 FROM node_types WHERE id = ?1")?
             .exists([&id])?
             || id == DECADE
+            || id == crate::format::FILE_TYPE
         {
             id = format!("{base}_{n}");
             n += 1;

@@ -1,4 +1,5 @@
 // In-memory backend used when the UI runs outside Tauri (npm run dev in a browser).
+import { itemFormats, withFormat } from "./formats";
 import type { Backend, Unlisten } from "../backend";
 import type {
   Facet,
@@ -513,6 +514,7 @@ function summary(lib: MLibrary, it: MItem): ItemSummary {
     reading: it.reading ?? "unmarked",
     progress: it.progress ?? null,
     readKind: readFile(it) ? kindOf(readFile(it)!.path) : null,
+    formats: itemFormats(it.files),
   };
 }
 
@@ -867,7 +869,7 @@ export const mockBackend: Backend = {
     if (!it) throw new Error(`Item ${uid} not found`);
     const item: Item = {
       ...summary(lib, it),
-      files: it.files,
+      files: it.files.map(withFormat),
       signals: it.signals,
       tags: applied(it)
         .map((t) => ({ t, n: lib.nodes.get(t.id) }))
@@ -1474,6 +1476,7 @@ export const mockBackend: Backend = {
     if (!file) throw new Error("Archivist can't show this kind of file. Use Open to read it in another app.");
     const kind = kindOf(file.path)!;
     if (kind === "pdf" && DEMO.has("norender")) throw new Error("PDF pages can't be shown on this computer. Open it in your PDF app instead.");
+    if (kind === "pdf" && DEMO.has("bigpdf")) throw new Error("This PDF is too large to show here. Open it in your PDF app.");
     const token = Math.random().toString(16).slice(2).padEnd(16, "0") + Math.random().toString(16).slice(2).padEnd(16, "0");
     const pages = kind === "comic" ? COMIC_PAGES : kind === "pdf" ? PDF_PAGES : kind === "image" ? 1 : 0;
     books.set(token, { uid, title: it.title, kind, pages });

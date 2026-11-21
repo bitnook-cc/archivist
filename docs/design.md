@@ -262,15 +262,22 @@ not synced: the folder is disposable (`Thumbs::clear`, CLI `archivist thumbs --c
   process: a `RenderConfig` (helper executable + PDFium library path, set with
   `Thumbs::with_renderer` / `Library::set_renderer` by the app and the CLI) makes each
   PDF cover a run of the `archivist-render` helper: `--pdfium <lib> --input <pdf>
-  --output <png> --size 512 --max-bytes <200 MB> --timeout 15`. The helper binds PDFium
+  --output <png> --size 512 --max-bytes <4 GiB> --timeout 15`. The helper binds PDFium
   with `pdfium-render` (`Pdfium::bind_to_library`, feature `pdfium_8125`), opens the file
-  through a reader, draws page 1 on white with its long edge at `--size` (aspect kept,
+  with `load_pdf_from_file` — a seekable reader over the open file
+  (`FPDF_LoadCustomDocument`), so PDFium reads only the cross-reference table and the
+  objects of the pages it draws, never the whole file into memory — draws page 1 on white with its long edge at `--size` (aspect kept,
   at most 2048 px a side) and writes a PNG; exit 0 = written, 3 no pages, 4 needs a
   password, 5 PDFium cannot read it, 6 over `--max-bytes`, 7 its own watchdog fired
   (it exits after `--timeout` even if nobody waits), 8 PDFium not loadable, 2 bad
   arguments (`--version` says `protocol 2`: version 2 added the reader's long-lived
-  `--serve` mode, §9.1). Core checks the size cap and the nesting pre-scan (§6.5) before starting
-  it, runs at most 2 helpers at once (in an empty temp folder, no console window, in
+  `--serve` mode, §9.1). Core checks the render cap before starting it
+  (`thumbs::render::MAX_RENDER_PDF_BYTES`, 4 GiB, `RenderConfig::max_bytes`; the in-process
+  200 MB cap exists because lopdf loads the whole file, which PDFium does not, and PDFium
+  runs out of process with a time limit, so 4 GiB is only a sanity bound beyond real books
+  and scans). There is no nesting pre-scan for the helper (§6.5: it guards lopdf in this
+  process; a helper that overflows its stack only ends itself, which counts as a crash
+  below). It runs at most 2 helpers at once (in an empty temp folder, no console window, in
   the providers' process tree: a Job Object / process group), kills the tree 2 s after
   the timeout, accepts at most 32 MB of PNG and decodes it within the usual limits; the
   512 px page is written as `-512.jpg` and downscaled for `-256.jpg`. Declined (3–6)
@@ -283,8 +290,10 @@ not synced: the folder is disposable (`Thumbs::clear`, CLI `archivist thumbs --c
   treats it as not generated, so turning rendering on later retries it, while
   thumbnails that exist are never redone. The whole run sits inside the `<hash>.attempt`
   guard like any other reader.
-- **Bounds.** PDFs over the extraction cap (200 MB) are not opened and batches keep PDF
-  loads within the 256 MB extraction budget; archive entries and PDF image streams over
+- **Bounds.** lopdf (the embedded-image fallback) does not open PDFs over the extraction
+  cap (200 MB) and batches keep those loads within the 256 MB extraction budget; the
+  helper takes PDFs up to 4 GiB (larger ones get no cover) and needs no budget (nothing is
+  loaded in this process); archive entries and PDF image streams over
   64 MB are not read; archives whose central directory lists more than 100 000 entries
   or exceeds 32 MB are refused before the zip crate reads it, and archive entries are
   read within the same 256 MB byte budget; RAR / 7z: the same entry and count limits,
@@ -763,7 +772,9 @@ signals (`dir`)
   recomputed when the blob's first present path (or `PATH_VERSION`, now 4) changes.
 - **Deeply nested PDFs** (`extract::pdfsafe`). lopdf's parsers recurse once per nesting
   level, and a stack overflow aborts the process (no `catch_unwind`). Three layers, for
-  metadata, covers and provider text excerpts: (1) a bounded, streaming pre-scan of the
+  metadata, embedded-image covers and provider text excerpts (everything lopdf parses in
+  this process; PDFium in the crash-isolated helper — rendered covers, the reader — is not
+  pre-scanned: a helper that dies is a crash there, marked like any other): (1) a bounded, streaming pre-scan of the
   raw bytes tracks the depth of `[` and `<<` (skipping literal strings with escapes and
   nested parentheses, hex strings, comments, names and `stream`…`endstream` bodies) and
   refuses files nested deeper than 256 before lopdf sees them; compressed object
@@ -1401,6 +1412,23 @@ Image › Black Cloak" with Undo (`item_unplace`); the review queue then shows n
 item that now has the same suggested place. Organize's preview heading counts only the
 ticked files and their folders.
 
+**File types.** Each item shows what its files are (module `format`): a calm upper-case
+badge on the cover in the grid, bottom left (10 px, white on a 36 % black chip, above the
+reading bar; the volume badge stays bottom right, the online-only cloud top left), a
+**Type** column in the list (after Location), "File type" in Details › About, and each
+file's type in its line under Files. The type is the sniffed media type's (PDF, CBZ, CBR,
+CB7, EPUB, ZIP, RAR, 7Z, MOBI, AZW3, JPG, PNG, GIF, WEBP, TIFF…), i.e. what the file
+really is: a `.cbr` that is a ZIP shows **CBZ**, with a dotted underline and the tooltip
+"Named .cbr, actually a ZIP comic" (Details: "CBZ (named .cbr)"). Matching names need no
+note, so for almost every file the badge simply repeats the extension the user knows.
+Content that was not recognised, and online-only files never read, use the extension. An
+item lists the types of its main and alternative-format files, the preferred one first,
+each once ("CBZ · PDF"; the grid and list show two, then "+1"); extras and supplements
+(maps, handouts) are left out unless there is nothing else. **Browse by › File type** is
+derived like Decade (`f:PDF` filter keys; SQL function `archivist_format(media_type, path)`
+registered on every catalog connection, the same Rust rule): shown only when the current
+list has two types or more (or one is chosen), not in Settings › Tags, never a folder level.
+
 Platform polish: one instance per user (`tauri-plugin-single-instance`: launching Archivist again unminimizes and focuses the open window and exits), native menus and shortcuts, drag files in from Finder/Explorer,
 "Reveal in Finder/Explorer", open in default app, Quick Look (macOS) on space.
 
@@ -1484,9 +1512,20 @@ document once and answers line-delimited JSON on stdin — `{"op":"render","page
 "width":w}` → a header line `{"ok":true,"width":W,"height":H,"len":L}` and `L` bytes of
 JPEG (quality 88) on stdout; `{"op":"count"}`; `{"op":"quit"}` / end of stdin.
 Out-of-range pages and bad requests get `{"ok":false,"error":…}` and the helper carries
-on. Before it starts: the 200 MB cap and the nesting pre-scan (§6.5); at start a hello
-line with the page count and page sizes, or the one-shot exit codes (password, unreadable,
-too large, no PDFium). The helper's own watchdog ends it after `--timeout` (15 s) on one
+on. Before it starts: the render cap (4 GiB, §3 "Rendering"; no nesting pre-scan, §6.5);
+over it, `ReaderError::TooLarge` and "This PDF is too large to show here. Open it in your
+PDF app." with **Open in your PDF app** (the reader's open errors that name the PDF app —
+this one and "no renderer" — offer that button, opening the item's preferred PDF). At start
+a hello line with the page count and page sizes, or the one-shot exit codes (password,
+unreadable, too large, no PDFium). Large scans are fine within the 15 s per page: measured
+on Windows (release helper, PDFium chromium/8125, file in the OS cache) with a 1 GB PDF of
+89 A4 pages at 600 dpi (one 11 MB JPEG each): open 30–90 ms, a page at 1280 px 160 ms, at
+2560 px 370 ms, at 4096 px 430 ms, the 512 px cover 140 ms; opening it with a damaged
+cross-reference table (PDFium rebuilds it by reading the file) 0.3 s; one A4 page at
+1200 dpi (45 MB JPEG) 0.6 s at 1280 px and 0.9 s at 4096 px
+(`timing_a_1_gb_scanned_pdf` in `crates/archivist-render/tests/pdfium.rs`, `--ignored`). A
+cold read adds the disk's time for the bytes a page needs (a page's own image, not the
+file), so the limit stays 15 s, also for the first page. The helper's own watchdog ends it after `--timeout` (15 s) on one
 page and after `--idle` (300 s) without a request; this side waits timeout + 2 s, caps
 answers at 64 MB and lines at 1 MB, and kills the helper's process tree (Job Object /
 process group, so the helper also dies with the app). A crash, a stall or an answer that
@@ -1513,7 +1552,8 @@ position.
 **Mock.** `npm run dev` without Tauri reads demo books: generated comic pages (24, SVG),
 pre-drawn PDF text pages (14) and a three-chapter EPUB built in memory (one chapter
 carries a script that must not run). `?demo=pagecrash` makes page 3 of a PDF fail,
-`?demo=norender` pretends there is no PDF renderer, `?demo=slowbook` slows opening.
+`?demo=norender` pretends there is no PDF renderer, `?demo=bigpdf` that a PDF is over the
+renderer's cap, `?demo=slowbook` slows opening.
 
 **Checking the real app.** Debug builds only: `ARCHIVIST_READER_SMOKE=<folder>` (with
 `ARCHIVIST_PDFIUM` and `ARCHIVIST_RENDER_HELPER`) opens or creates that library at
@@ -1521,7 +1561,11 @@ start-up, opens every readable item and lets the webview itself load pages throu
 scheme as `<img>` and `fetch`; results are printed as `[reader smoke] …`
 (`app/src-tauri/src/smoke.rs`).
 
-**Not yet.** No search inside books, no bookmarks or highlights, no fixed-layout tuning
+**Not yet.** PDFs over 200 MB open and get covers but have no details (title, author, page
+count) and no look-up text excerpt: those are read in-process by lopdf, which loads the whole
+file. A small `--info` / `--text` mode of the helper could read them through PDFium; it needs
+the render config in the analysis pipeline and a `CONTENT_VERSION` bump, so it is left for
+later. No search inside books, no bookmarks or highlights, no fixed-layout tuning
 for comics made as EPUB, no reading of PDFs without the renderer (they open in the
 PDF app), no per-book zoom memory, and no touch gestures beyond the mouse equivalents.
 

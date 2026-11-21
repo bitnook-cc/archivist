@@ -47,6 +47,7 @@ export const Cover = memo(function Cover({
   cover,
   size = "md",
   badge,
+  format,
   progress,
 }: {
   title: string;
@@ -55,6 +56,8 @@ export const Cover = memo(function Cover({
   cover?: CoverSource;
   size?: "sm" | "md" | "lg";
   badge?: string;
+  /** File type ("CBZ · PDF") in the bottom-left corner; `title` explains a misnamed file. */
+  format?: { label: string; title: string | null } | null;
   /** How far it was read (0..1): a thin bar along the bottom edge. */
   progress?: number | null;
 }) {
@@ -69,6 +72,11 @@ export const Cover = memo(function Cover({
     <div className={["cover", `cover--${size}`, cloud && "cover--online-only"].filter(Boolean).join(" ")} style={{ ["--cover-h" as string]: h }} aria-hidden>
       <span className="cover__initials">{initials(title)}</span>
       {src && <CoverImage key={src} src={src} />}
+      {format && (
+        <span className={["cover__format", format.title && "is-noted"].filter(Boolean).join(" ")} title={format.title ?? undefined}>
+          {format.label}
+        </span>
+      )}
       {badge && <span className="cover__badge">{badge}</span>}
       {progress != null && progress > 0 && (
         <span className={["cover__progress", progress >= 1 && "is-done"].filter(Boolean).join(" ")}>

@@ -37,6 +37,16 @@ pub const PDFIUM_LIBRARY: &str = if cfg!(windows) {
 };
 /// How long one page may take (the helper's own watchdog gets the same).
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(15);
+/// Largest PDF handed to the helper (covers and the reader): 4 GiB.
+///
+/// Much larger than the in-process cap ([`crate::extract::MAX_PDF_BYTES`], 200 MB),
+/// which exists because lopdf reads the whole file into memory. PDFium reads a
+/// document lazily from disk through a seekable reader (the cross-reference table,
+/// then only the objects a page needs), so a big scan costs little more memory than a
+/// small one, and it runs out of process with a time limit per page and its process
+/// tree killed on a stall. The cap is only a sanity bound, well beyond real books and
+/// scans (a 1 000-page 600 dpi scan is around 1–2 GB).
+pub const MAX_RENDER_PDF_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 /// Helpers running at the same time (each may hold a page bitmap and PDFium's caches).
 pub const MAX_HELPERS: usize = 2;
 /// Largest PNG accepted from the helper (a 2048² page is far smaller).
@@ -59,6 +69,7 @@ pub struct RenderConfig {
     helper: PathBuf,
     pdfium: PathBuf,
     timeout: Duration,
+    max_bytes: u64,
 }
 
 impl RenderConfig {
@@ -67,7 +78,16 @@ impl RenderConfig {
             helper: helper.into(),
             pdfium: pdfium.into(),
             timeout: DEFAULT_TIMEOUT,
+            max_bytes: MAX_RENDER_PDF_BYTES,
         }
+    }
+
+    /// Largest PDF handed to the helper ([`MAX_RENDER_PDF_BYTES`] unless set; tests
+    /// set a small one). Larger files get no rendered cover and do not open in the
+    /// reader.
+    pub fn with_max_bytes(mut self, max_bytes: u64) -> RenderConfig {
+        self.max_bytes = max_bytes;
+        self
     }
 
     /// Per-page time limit (at least a second).
@@ -100,6 +120,10 @@ impl RenderConfig {
 
     pub fn timeout(&self) -> Duration {
         self.timeout
+    }
+
+    pub fn max_bytes(&self) -> u64 {
+        self.max_bytes
     }
 
     /// Both files exist.
@@ -182,7 +206,7 @@ pub(crate) fn render(config: &RenderConfig, pdf: &Path, px: u32) -> Outcome {
         .arg("--size")
         .arg(px.to_string())
         .arg("--max-bytes")
-        .arg(crate::extract::MAX_PDF_BYTES.to_string())
+        .arg(config.max_bytes.to_string())
         .arg("--timeout")
         .arg(config.timeout.as_secs().max(1).to_string())
         .current_dir(&temp)

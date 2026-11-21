@@ -229,3 +229,111 @@ fn pdfs_seen_without_a_renderer_are_retried_with_one() {
         Cached::NoCover
     );
 }
+
+/// What the fake helper was told as `--max-bytes`, per start.
+fn caps(src: &ThumbSource) -> Vec<String> {
+    let mut path = src.path.as_os_str().to_owned();
+    path.push(".calls");
+    fs::read_to_string(PathBuf::from(path))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| l.split_once("max-bytes=").map(|(_, v)| v.to_owned()))
+        .collect()
+}
+
+/// A file of `len` bytes that starts like a PDF (the rest is zeros, never written),
+/// with a made-up hash (hashing it would read it all).
+fn big_source(dir: &Path, name: &str, len: u64, key: u8) -> ThumbSource {
+    let path = dir.join(name);
+    let mut file = fs::File::create(&path).unwrap();
+    std::io::Write::write_all(&mut file, b"%PDF-1.4\n").unwrap();
+    file.set_len(len).unwrap();
+    ThumbSource {
+        hash: ContentHash([key; 32]),
+        media_type: "application/pdf".into(),
+        size: len,
+        path,
+    }
+}
+
+const OVER_EXTRACTION_CAP: u64 = 200 * 1024 * 1024 + 1;
+
+#[test]
+fn covers_use_the_render_cap() {
+    let dir = tempfile::tempdir().unwrap();
+    let thumbs = Thumbs::new(&dir.path().join(".archivist")).with_renderer(Some(fake(dir.path())));
+    let src = source(dir.path(), "page.pdf", &pdf(None, "k"));
+    assert_eq!(thumbs.generate(&src).unwrap(), Generated::Written);
+    assert_eq!(
+        caps(&src),
+        [archivist_core::thumbs::render::MAX_RENDER_PDF_BYTES.to_string()]
+    );
+
+    // At the cap: rendered. One byte over: not handed to the helper; the embedded
+    // image is the cover (the file is well under lopdf's cap).
+    let bytes = pdf(Some([10, 120, 220]), "l");
+    let len = bytes.len() as u64;
+    let at = Thumbs::new(&dir.path().join("at"))
+        .with_renderer(Some(fake(dir.path()).with_max_bytes(len)));
+    let src = source(dir.path(), "at.pdf", &bytes);
+    assert_eq!(at.generate(&src).unwrap(), Generated::Written);
+    assert!(close(
+        center(&at.path(&src.hash, ThumbSize::Large)),
+        FAKE_COLOR
+    ));
+    assert_eq!(caps(&src), [len.to_string()]);
+
+    let over = Thumbs::new(&dir.path().join("over"))
+        .with_renderer(Some(fake(dir.path()).with_max_bytes(len - 1)));
+    let src = source(dir.path(), "over.pdf", &bytes);
+    assert_eq!(over.generate(&src).unwrap(), Generated::Written);
+    assert!(close(
+        center(&over.path(&src.hash, ThumbSize::Large)),
+        [10, 120, 220]
+    ));
+    assert_eq!(calls(&src), 0);
+    assert!(!shard_file(&over, &src.hash, "norender").exists());
+}
+
+#[test]
+fn pdfs_over_the_extraction_cap_get_a_rendered_cover() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = big_source(dir.path(), "big.pdf", OVER_EXTRACTION_CAP, 1);
+    // Without the renderer: lopdf does not open it, so no cover…
+    let plain = Thumbs::new(&dir.path().join(".archivist"));
+    assert_eq!(plain.generate(&src).unwrap(), Generated::NoCover);
+    // …with it, page 1 drawn by the helper.
+    let rendering = plain.with_renderer(Some(fake(dir.path())));
+    assert_eq!(rendering.generate(&src).unwrap(), Generated::Written);
+    assert!(close(
+        center(&rendering.path(&src.hash, ThumbSize::Large)),
+        FAKE_COLOR
+    ));
+    assert_eq!(calls(&src), 1);
+}
+
+#[test]
+fn a_crash_on_a_large_pdf_is_still_marked() {
+    let dir = tempfile::tempdir().unwrap();
+    let thumbs = Thumbs::new(&dir.path().join(".archivist")).with_renderer(Some(fake(dir.path())));
+    let src = big_source(dir.path(), "crash-big.pdf", OVER_EXTRACTION_CAP, 2);
+    // Crashed, nothing to fall back to (too large for lopdf): no cover, marked, and
+    // the attempt marker is gone.
+    assert_eq!(thumbs.generate(&src).unwrap(), Generated::NoCover);
+    assert!(shard_file(&thumbs, &src.hash, "norender").exists());
+    assert!(!shard_file(&thumbs, &src.hash, "attempt").exists());
+    fs::remove_file(shard_file(&thumbs, &src.hash, "none")).unwrap();
+    assert_eq!(thumbs.generate(&src).unwrap(), Generated::NoCover);
+    assert_eq!(calls(&src), 1, "not run again");
+}
+
+#[test]
+fn deeply_nested_pdfs_are_left_to_the_helper() {
+    let dir = tempfile::tempdir().unwrap();
+    let thumbs = Thumbs::new(&dir.path().join(".archivist")).with_renderer(Some(fake(dir.path())));
+    let mut bytes = b"%PDF-1.4\n1 0 obj\n".to_vec();
+    bytes.extend(std::iter::repeat_n(b'[', 100_000));
+    let src = source(dir.path(), "deep.pdf", &bytes);
+    assert_eq!(thumbs.generate(&src).unwrap(), Generated::Written);
+    assert_eq!(calls(&src), 1);
+}

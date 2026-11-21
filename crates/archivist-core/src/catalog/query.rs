@@ -25,6 +25,8 @@ pub struct ItemFilter {
     pub tags: Vec<i64>,
     /// Items whose release year lies in one of these decades (`1990`).
     pub decades: Vec<i64>,
+    /// Items with a file of one of these types (`PDF`, `CBZ`; see [`crate::format`]).
+    pub formats: Vec<String>,
     /// Smart list the items belong to.
     pub list: ItemList,
     /// Order of the results (and the shape of the cursor).
@@ -211,11 +213,13 @@ pub struct FacetCount {
     pub values: Vec<FacetValueCount>,
 }
 
-/// A value of a [`FacetCount`]: a tag (`node`) or a decade (`decade`, e.g. 1990).
+/// A value of a [`FacetCount`]: a tag (`node`), a decade (`decade`, e.g. 1990) or a
+/// file type (`format`, e.g. `PDF`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct FacetValueCount {
     pub node: Option<i64>,
     pub decade: Option<i64>,
+    pub format: Option<String>,
     /// `Horror`, `1990s`.
     pub name: String,
     pub count: u64,
@@ -410,6 +414,17 @@ fn filter_sql(filter: &ItemFilter, args: &mut Vec<Value>) -> String {
               AND (r.year / 10) * 10 IN (SELECT value FROM json_each(?{k}))"
         );
     }
+    if !filter.formats.is_empty() {
+        args.push(Value::Text(
+            serde_json::to_string(&filter.formats).expect("formats serialize"),
+        ));
+        let k = args.len();
+        sql += &format!(
+            " AND r.id IN (SELECT f.item_id FROM ({}) f
+                           WHERE f.format IN (SELECT value FROM json_each(?{k})))",
+            crate::format::ITEM_FORMATS_SQL
+        );
+    }
     sql += match filter.list {
         ItemList::All => "",
         ItemList::Inbox => " AND r.status IN ('inbox', 'proposed')",
@@ -486,7 +501,8 @@ impl Catalog {
         Ok(ItemPage { items, next })
     }
 
-    /// "Browse by": for each active tag group (and [`crate::tags::DECADE`]), its values
+    /// "Browse by": for each active tag group (and [`crate::tags::DECADE`] and
+    /// [`crate::format::FILE_TYPE`], the latter only with two types or more), its values
     /// with the number of items matching `filter`, most items first, at most `limit`
     /// per group (values `filter` selects are always included). A group's own
     /// selection is left out of the filter for its counts, so its other values show
@@ -557,6 +573,7 @@ impl Catalog {
                 found.entry(facet).or_default().push(FacetValueCount {
                     node: Some(id),
                     decade: None,
+                    format: None,
                     name,
                     count,
                 });
@@ -601,6 +618,7 @@ impl Catalog {
                     Ok(FacetValueCount {
                         node: None,
                         decade: Some(decade),
+                        format: None,
                         name: crate::tags::decade_name(decade),
                         count: u64::try_from(r.get::<_, i64>(1)?).unwrap_or(0),
                     })
@@ -613,6 +631,47 @@ impl Catalog {
                     all,
                     limit,
                     |v| v.decade.is_some_and(|d| filter.decades.contains(&d)),
+                ));
+            }
+        }
+        if only.is_none_or(|o| o == crate::format::FILE_TYPE) {
+            let mut without = filter.clone();
+            without.formats.clear();
+            let mut args: Vec<Value> = Vec::new();
+            let mut sql = format!("{ROWS_CTE}, m AS (SELECT r.id FROM rows r");
+            sql += &filter_sql(&without, &mut args);
+            sql += &format!(
+                ") SELECT f.format, count(DISTINCT f.item_id) AS c
+                   FROM ({}) f JOIN m ON m.id = f.item_id
+                   WHERE f.format IS NOT NULL GROUP BY f.format ORDER BY c DESC, f.format",
+                crate::format::ITEM_FORMATS_SQL
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let all: Vec<FacetValueCount> = stmt
+                .query_map(rusqlite::params_from_iter(args), |r| {
+                    let format: String = r.get(0)?;
+                    Ok(FacetValueCount {
+                        node: None,
+                        decade: None,
+                        name: format.clone(),
+                        format: Some(format),
+                        count: u64::try_from(r.get::<_, i64>(1)?).unwrap_or(0),
+                    })
+                })?
+                .collect::<rusqlite::Result<_>>()?;
+            // One type for everything says nothing: the group shows once there is a
+            // choice (or a type is chosen).
+            if all.len() > 1 || !filter.formats.is_empty() {
+                out.push(trimmed(
+                    crate::format::FILE_TYPE.into(),
+                    crate::format::FILE_TYPE_LABEL.into(),
+                    all,
+                    limit,
+                    |v| {
+                        v.format
+                            .as_ref()
+                            .is_some_and(|f| filter.formats.contains(f))
+                    },
                 ));
             }
         }

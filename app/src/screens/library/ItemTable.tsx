@@ -1,7 +1,7 @@
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { memo, useCallback, useEffect, useRef } from "react";
 import type { ItemSummary } from "../../api";
-import { coverSeed, formatBytes, readingText, shownProgress, STATUS } from "../../lib/format";
+import { coverSeed, formatBadge, formatBytes, readingText, shownProgress, STATUS } from "../../lib/format";
 import { useUI } from "../../state/store";
 import { Badge, Cover, Truncate } from "../../ui";
 import { useListKeys } from "./useItemList";
@@ -31,6 +31,7 @@ export function ItemTable({ items, onActivate, loadMoreNear, label }: { items: I
       <div className="table__head" aria-hidden>
         <span>Title</span>
         <span>Location</span>
+        <span>Type</span>
         <span className="table__num">Year</span>
         <span>Status</span>
         <span className="table__num">Size</span>
@@ -82,6 +83,7 @@ const Row = memo(function Row({
 }) {
   const status = STATUS[item.status];
   const location = item.path.map((n) => n.name).join(" › ");
+  const format = formatBadge(item.formats);
   return (
     <div
       id={`row-${item.uid}`}
@@ -97,6 +99,9 @@ const Row = memo(function Row({
         <Truncate>{item.title}</Truncate>
       </span>
       <Truncate className="table__muted">{location || "—"}</Truncate>
+      <span className={["table__type", "table__muted", format?.title && "is-noted"].filter(Boolean).join(" ")} title={format?.title ?? undefined}>
+        {format?.label ?? "—"}
+      </span>
       <span className="table__num table__muted">{item.fields.year ?? "—"}</span>
       <span>
         {item.missing ? <Badge tone="danger">Missing</Badge> : <Badge tone={status.tone}>{status.label}</Badge>}

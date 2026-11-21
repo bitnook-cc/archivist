@@ -1,6 +1,7 @@
 //! A fake `archivist-render` for the integration tests (`tests/render.rs`,
-//! `tests/reader.rs`): same arguments, no PDFium. It appends a line to `<input>.calls`,
-//! then acts by the input's file name.
+//! `tests/reader.rs`): same arguments, no PDFium. It appends a line to `<input>.calls`
+//! (`<pid> max-bytes=<n>`), exits 6 like the real helper when the input is larger
+//! than `--max-bytes`, and otherwise acts by the input's file name.
 //!
 //! One-shot (covers):
 //! - contains `crash`: aborts (like a PDFium crash);
@@ -13,6 +14,7 @@
 //! `--serve` (the reader): a document of [`PAGES`] pages of 600×800 points. A page is
 //! answered with the bytes `page <n> at <width>` (as a "JPEG" of `width` × 4/3 width).
 //! - contains `encrypted`: exits 4 before the hello line;
+//! - contains `toolarge`: exits 6 before the hello line (over `--max-bytes`);
 //! - contains `crash`: aborts when asked for page 1;
 //! - contains `hang`: sleeps for a minute when asked for page 1;
 //! - contains `garbage`: answers page 1 with a line that is not JSON;
@@ -31,6 +33,7 @@ const PAGES: usize = 3;
 fn main() {
     let mut args = std::env::args_os().skip(1);
     let (mut input, mut output, mut serve, mut idle) = (None, None, false, 300u64);
+    let mut max_bytes: Option<u64> = None;
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("--input") => input = args.next().map(PathBuf::from),
@@ -42,7 +45,12 @@ fn main() {
                     .and_then(|v| v.to_str().and_then(|s| s.parse().ok()))
                     .unwrap_or(300)
             }
-            Some("--pdfium" | "--size" | "--max-bytes" | "--timeout") => {
+            Some("--max-bytes") => {
+                max_bytes = args
+                    .next()
+                    .and_then(|v| v.to_str().and_then(|s| s.parse().ok()))
+            }
+            Some("--pdfium" | "--size" | "--timeout") => {
                 args.next();
             }
             _ => std::process::exit(2),
@@ -58,7 +66,13 @@ fn main() {
         .append(true)
         .open(PathBuf::from(calls))
     {
-        let _ = writeln!(log, "{}", std::process::id());
+        let max = max_bytes.map_or_else(|| "none".to_owned(), |n| n.to_string());
+        let _ = writeln!(log, "{} max-bytes={max}", std::process::id());
+    }
+    let size = std::fs::metadata(&input).map_or(0, |m| m.len());
+    if max_bytes.is_some_and(|max| size > max) {
+        eprintln!("{size} bytes, more than the cap");
+        std::process::exit(6);
     }
     let name = input
         .file_name()
@@ -96,6 +110,9 @@ fn serve_pages(name: &str, idle: Duration) {
     if name.contains("encrypted") {
         eprintln!("password required");
         std::process::exit(4);
+    }
+    if name.contains("toolarge") {
+        std::process::exit(6);
     }
     let stdout = std::io::stdout();
     let mut out = stdout.lock();

@@ -953,6 +953,30 @@
   padding: 0 5px;
   line-height: 17px;
 }
+/* File type ("PDF", "CBZ · PDF"): small, quiet, bottom left, above the reading bar. */
+.cover__format {
+  position: absolute;
+  bottom: 6px;
+  left: 6px;
+  max-width: calc(60% - 6px);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  color: rgba(255, 255, 255, 0.92);
+  background: rgba(0, 0, 0, 0.36);
+  border-radius: 4px;
+  padding: 0 5px;
+  line-height: 16px;
+}
+/* A misnamed file: a dotted underline hints there's a note on hover. */
+.cover__format.is-noted {
+  text-decoration: underline dotted rgba(255, 255, 255, 0.7);
+  text-underline-offset: 2px;
+  cursor: help;
+}
 /* Online-only cloud file never read: the generated cover, greyed out, with a cloud badge. */
 .cover--online-only::before {
   content: "";
@@ -961,7 +985,8 @@
   background: var(--bg);
   opacity: 0.55;
 }
-.cover--online-only .cover__badge {
+.cover--online-only .cover__badge,
+.cover--online-only .cover__format {
   opacity: 0.7;
 }
 .cover__cloud {

@@ -2,6 +2,7 @@
 // came from, plus the filter and count logic the core runs in SQL.
 import type { FacetCounts, FacetValue } from "../types";
 import { rng, type MItem, type MLibrary } from "./data";
+import { itemFormats } from "./formats";
 
 export interface MTag {
   /** Tag value id (a node of type = the group id). */
@@ -45,6 +46,8 @@ export const PRESET_FACETS: Record<string, MFacet[]> = {
 };
 
 export const DECADE = { id: "decade", label: "Decade" };
+/** Derived like Decade: the items' file types ("f:PDF"). Shown in "Browse by" only, with two types or more. */
+export const FILE_TYPE = { id: "filetype", label: "File type" };
 
 const ARTISTS = ["Fiona Staples", "Cliff Chiang", "Sean Phillips", "Jamie McKelvie", "Fábio Moon", "David Aja", "Becky Cloonan", "Jock", "Dave Gibbons", "Mitch Gerads"];
 const CHARACTERS: Record<string, string[]> = {
@@ -134,12 +137,14 @@ export function itemDecade(it: MItem): number | null {
 /** The group a filter key belongs to ("t:12" → the tag's group, "d:1990" → "decade"). */
 export function keyFacet(lib: MLibrary, key: string): string | null {
   if (key.startsWith("d:")) return DECADE.id;
+  if (key.startsWith("f:")) return FILE_TYPE.id;
   if (key.startsWith("t:")) return lib.nodes.get(Number(key.slice(2)))?.type ?? null;
   return null;
 }
 
 function hasKey(it: MItem, key: string): boolean {
   if (key.startsWith("d:")) return itemDecade(it) === Number(key.slice(2));
+  if (key.startsWith("f:")) return itemFormats(it.files).some((f) => f.format === key.slice(2).toUpperCase());
   const id = Number(key.slice(2));
   return applied(it).some((t) => t.id === id);
 }
@@ -160,7 +165,7 @@ export function matchesTags(lib: MLibrary, it: MItem, keys: string[] | undefined
 
 /** "Browse by" counts: each group counted over `items` with every filter applied except the group's own. */
 export function facetCounts(lib: MLibrary, items: MItem[], keys: string[] | undefined, only?: string, limit = 8): FacetCounts[] {
-  const groups = [...(lib.facets ?? []), DECADE].filter((f) => !only || f.id === only);
+  const groups = [...(lib.facets ?? []), DECADE, FILE_TYPE].filter((f) => !only || f.id === only);
   const out: FacetCounts[] = [];
   for (const f of groups) {
     const others = (keys ?? []).filter((k) => keyFacet(lib, k) !== f.id);
@@ -176,6 +181,15 @@ export function facetCounts(lib: MLibrary, items: MItem[], keys: string[] | unde
         counts.set(key, v);
         continue;
       }
+      if (f.id === FILE_TYPE.id) {
+        for (const { format } of itemFormats(it.files)) {
+          const key = `f:${format}`;
+          const v = counts.get(key) ?? { key, name: format, count: 0 };
+          v.count++;
+          counts.set(key, v);
+        }
+        continue;
+      }
       for (const t of applied(it)) {
         const n = lib.nodes.get(t.id);
         if (!n || n.type !== f.id) continue;
@@ -186,6 +200,7 @@ export function facetCounts(lib: MLibrary, items: MItem[], keys: string[] | unde
       }
     }
     if (!counts.size) continue;
+    if (f.id === FILE_TYPE.id && counts.size < 2 && !(keys ?? []).some((k) => k.startsWith("f:"))) continue;
     const values = [...counts.values()].sort((a, b) =>
       f.id === DECADE.id ? b.name.localeCompare(a.name) : b.count - a.count || a.name.localeCompare(b.name),
     );

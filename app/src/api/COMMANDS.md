@@ -151,7 +151,7 @@ runs. Reads keep working. The UI disables those buttons with that text as a tool
 { "list": "all" | "review" | "unsorted" | "duplicates" | "missing",
   "nodeId": 42,                // hierarchy node (includes descendants) or free tag
   "search": "saga 2012",       // FTS over title, path, places, tag names and aliases; terms are ANDed
-  "tags": ["t:12", "t:40", "d:1990"],   // tag filters (FacetValue.key): values of one group ORed, groups ANDed
+  "tags": ["t:12", "t:40", "d:1990", "f:PDF"],   // tag filters (FacetValue.key): values of one group ORed, groups ANDed
   "sort": "title" | "added" | "size",   // default title (natural sort)
   "cursor": null | "opaque",   // keyset cursor from the previous page
   "limit": 400 }
@@ -172,12 +172,17 @@ runs. Reads keep working. The UI disables those buttons with that text as a tool
                           // cloud badge ("Online only")
   "reading": "unmarked" | "reading" | "read",   // see Reader below
   "progress": 0.42 | null,                       // how far it was read in the app (0..1)
-  "readKind": "comic" | "image" | "pdf" | "epub" | null }   // the reader it opens in; null: open_path only
+  "readKind": "comic" | "image" | "pdf" | "epub" | null,    // the reader it opens in; null: open_path only
+  "formats": [ { "format": "CBZ", "namedAs": "cbr" }, { "format": "PDF", "namedAs": null } ] }
+          // file types of its main and alt-format files, preferred first, each once (may be [])
 
 // Item = ItemSummary + 
 { "files": [ { "hash": "b3:…", "path": "Image/Saga/Saga v01.cbz", "size": 123, "role": "main" | "alt-format" | "supplement" | "extra",
-               "preferred": true, "mediaType": "application/zip", "state": "present" | "pending" | "missing" } ],
+               "preferred": true, "mediaType": "application/zip", "state": "present" | "pending" | "missing",
+               "format": "CBZ" | null, "namedAs": "cbr" | null } ],
                // "pending" = online-only. A file never read has "hash": "" and "mediaType": "".
+               // format: what the file is (below); namedAs: its extension when that names
+               // another type.
                // open_path on it makes the cloud app download it ("Open (downloads it)");
                // reveal_path doesn't.
   "signals": [ { "source": "comicinfo", "key": "series", "value": "Saga", "confidence": 0.95,
@@ -188,6 +193,16 @@ runs. Reads keep working. The UI disables those buttons with that text as a tool
   "details": { "year": "1988", "series_year": "1988", "issue": "1", "pages": "24" } }
           // fields (one value each): the item's own over the suggested ones, strings
 ```
+
+**File types** (`format`, design §9 "File types"): from the sniffed media type, so a file shows what it
+really is — `PDF`, `CBZ`, `CBR`, `CB7`, `EPUB`, `ZIP`, `RAR`, `7Z`, `MOBI`, `AZW3`, `JPG`, `PNG`, `GIF`,
+`WEBP`, `TIFF`, `TXT`, `HTML`… A `.cbr` that is really a ZIP is `{ "format": "CBZ", "namedAs": "cbr" }`
+(the UI: "Named .cbr, actually a ZIP comic"); `namedAs` is set only when the extension names another
+known type (`.jpeg` for a JPEG is not misnamed; `.bin` is not a type). Content that wasn't recognised
+(`application/octet-stream`) and online-only files never read (no media type) use the extension (1–5
+letters/digits, upper case; `jpeg` → `JPG`), else `null`. An item's `formats` are its main and
+alternative-format files' types, the preferred file first, each type once; extras and supplements count
+only when it has nothing else.
 
 For `status = "proposed"` items, `item_get` and `items_query` return the *suggested* breadcrumb in
 `path`; for placed items the node path of their leaf.
@@ -228,7 +243,10 @@ filters; `duplicates`/`missing` as the core defines them), except that a group's
 are left out for that group's counts, so its other values show what adding them (OR) would give. Only
 groups with values are returned; `limit` (default 8, at most 500) values per group, most items first,
 selected values always included; `total` is the number of distinct values. Keys: `t:<tag id>`,
-`d:<decade>` (`"d:1990"`, name `"1990s"`, from the release year). `tag_values.search` matches word
+`d:<decade>` (`"d:1990"`, name `"1990s"`, from the release year), `f:<type>` (group `"filetype"`,
+label `"File type"`, name `"PDF"`: items with a file of that type, the `formats` rule above; returned
+only when the list has two types or more, or one is selected; not in `facets_list`, never a folder
+level). `tag_values.search` matches word
 starts of names and aliases (`"sci"` finds Science Fiction). Writes (`facet_add` … `tags_remove_source`)
 are refused while a scan, look-up run or organize is going on, like other changes. Errors are plain
 sentences ("'nope' is not a tag group of this library.", "Type a name for the tag.").
@@ -551,8 +569,11 @@ normalization. The webview has no opener permission; this is done in Rust.
 
 `reader_open` reads the item's preferred readable file (else a main one, else any). Errors are
 plain sentences: `"Make it available offline to read it."` (online-only), `"PDF pages can't be shown
-on this computer. Open it in your PDF app instead."` (no renderer), `"Archivist can't show this kind
-of file. Use Open to read it in another app."`, `"This file can't be shown (…)."`.
+on this computer. Open it in your PDF app instead."` (no renderer), `"This PDF is too large to show
+here. Open it in your PDF app."` (over the renderer's 4 GiB cap; PDFs over 200 MB open), `"Archivist
+can't show this kind of file. Use Open to read it in another app."`, `"This file can't be shown (…)."`.
+The reader offers **Open in your PDF app** (`open_path` on the item's preferred PDF from `item_get`)
+for the errors that say "Open it in your PDF app".
 
 **Pages** are not commands: the webview loads them from the **`archivist-page`** URI scheme,
 `convertFileSrc("<token>/<n>", "archivist-page")` → `archivist-page://localhost/<token>%2F<n>`

@@ -109,6 +109,24 @@ mod tests {
     use super::*;
     use lopdf::{dictionary, Stream};
 
+    #[test]
+    fn pdfs_over_the_in_process_cap_are_skipped_for_metadata() {
+        // The reader and covers take PDFs up to 4 GiB (PDFium, out of process); lopdf
+        // here still stops at 200 MB, before reading anything.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("big.pdf");
+        std::fs::write(&path, tiny_pdf("Big", "Someone")).unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(MAX_PDF_BYTES + 1)
+            .unwrap();
+        let err = extract(&path).unwrap_err();
+        assert!(err.starts_with("skipped: larger than"), "{err}");
+        const { assert!(MAX_PDF_BYTES < crate::thumbs::render::MAX_RENDER_PDF_BYTES) };
+    }
+
     /// A one-page PDF with an info dictionary.
     pub(crate) fn tiny_pdf(title: &str, author: &str) -> Vec<u8> {
         let mut doc = Document::with_version("1.5");

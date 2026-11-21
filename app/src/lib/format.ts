@@ -1,4 +1,4 @@
-import type { ItemStatus, ItemSummary, Signal } from "../api";
+import type { FileFormat, ItemStatus, ItemSummary, Signal } from "../api";
 import type { Tone } from "../ui";
 
 /** The reading bar on a cover: how far it was read, unless it was marked "Not started". */
@@ -13,6 +13,40 @@ export function readingText(it: Pick<ItemSummary, "reading" | "progress">): stri
   if (it.reading === "read") return "Read";
   if (it.reading === "reading") return it.progress ? `${Math.round(it.progress * 100)}% read` : "Reading";
   return null;
+}
+
+/** What a file type is, in words ("a ZIP comic"), for the misnamed-file note. */
+const FORMAT_WORDS: Record<string, string> = {
+  CBZ: "a ZIP comic",
+  CBR: "a RAR comic",
+  CB7: "a 7z comic",
+  PDF: "a PDF",
+  EPUB: "an EPUB book",
+  ZIP: "a ZIP archive",
+  RAR: "a RAR archive",
+  "7Z": "a 7z archive",
+  JPG: "a JPEG picture",
+  PNG: "a PNG picture",
+  GIF: "a GIF picture",
+  WEBP: "a WebP picture",
+};
+
+/** "Named .cbr, actually a ZIP comic", or null when the file name and the content agree. */
+export function formatNote(f: FileFormat): string | null {
+  if (!f.namedAs) return null;
+  return `Named .${f.namedAs}, actually ${FORMAT_WORDS[f.format] ?? `a ${f.format} file`}`;
+}
+
+/**
+ * The file-type badge of an item: "PDF", "CBZ · PDF" (at most `max` types, then "+1"), with a
+ * tooltip only when a file is misnamed. Null when its type isn't known.
+ */
+export function formatBadge(formats: FileFormat[] | undefined, max = 2): { label: string; title: string | null } | null {
+  if (!formats?.length) return null;
+  const shown = formats.slice(0, max).map((f) => f.format);
+  const more = formats.length - shown.length;
+  const notes = formats.map(formatNote).filter((n): n is string => !!n);
+  return { label: shown.join(" · ") + (more > 0 ? ` +${more}` : ""), title: notes.length ? notes.join(". ") : null };
 }
 
 export function formatBytes(n: number) {

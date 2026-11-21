@@ -102,6 +102,16 @@ export interface FileEntry {
   mediaType: string;
   /** pending = online-only: a cloud file (Dropbox, OneDrive, iCloud) that isn't on this computer. */
   state: "present" | "pending" | "missing";
+  /** What the file is ("PDF", "CBZ", "JPG"): from its content, else (unknown content, online-only) its extension. */
+  format: string | null;
+  /** The file's extension when it names another type than the content: "cbr" for a ZIP named .cbr. */
+  namedAs: string | null;
+}
+
+/** A file type as the library shows it (see `FileEntry.format` / `namedAs`). */
+export interface FileFormat {
+  format: string;
+  namedAs: string | null;
 }
 
 export interface Signal {
@@ -145,6 +155,11 @@ export interface ItemSummary {
   progress: number | null;
   /** The reader it opens in, or null when the app can't show it (it opens in another app). */
   readKind: ReadKind | null;
+  /**
+   * File types of its main and alternative-format files, the preferred one first, each once
+   * (CBZ + PDF of the same volume: two). Extras and supplements are left out. May be empty.
+   */
+  formats: FileFormat[];
 }
 
 export type ReadingStatus = "unmarked" | "reading" | "read";
@@ -244,7 +259,7 @@ export interface FacetCounts {
 }
 
 export interface FacetValue {
-  /** Filter key: "t:<tag id>" for a tag, "d:<decade>" for a decade ("d:1990"). */
+  /** Filter key: "t:<tag id>" for a tag, "d:<decade>" for a decade ("d:1990"), "f:<type>" for a file type ("f:PDF"). */
   key: string;
   /** "Horror", "1990s". */
   name: string;
@@ -259,7 +274,7 @@ export interface ItemQuery {
   nodeId?: number;
   search?: string;
   /**
-   * Tag filters (`FacetValue.key`s, "t:12" / "d:1990"): values of one group are ORed, groups are ANDed.
+   * Tag filters (`FacetValue.key`s, "t:12" / "d:1990" / "f:PDF"): values of one group are ORed, groups are ANDed.
    */
   tags?: string[];
   sort?: "title" | "added" | "size";

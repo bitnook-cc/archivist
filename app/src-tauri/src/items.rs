@@ -67,10 +67,11 @@ fn list_status(list: &str) -> Option<&'static str> {
 }
 
 pub fn base_filter(query: &ItemQuery) -> ItemFilter {
-    let (tags, decades) = crate::tags::filter_keys(&query.tags);
+    let keys = crate::tags::filter_keys(&query.tags);
     ItemFilter {
-        tags,
-        decades,
+        tags: keys.tags,
+        decades: keys.decades,
+        formats: keys.formats,
         text: query
             .search
             .as_deref()
@@ -195,6 +196,7 @@ pub fn to_summary(d: &ItemDetail) -> ItemSummary {
         // Filled in by `reader::fill_progress`.
         progress: None,
         read_kind: crate::reader::read_kind(d),
+        formats: archivist_core::format::item_formats(d),
     }
 }
 
@@ -203,14 +205,19 @@ pub fn to_item(d: &ItemDetail) -> Item {
         .blobs
         .iter()
         .flat_map(|b| {
-            b.locations.iter().map(move |l| FileEntry {
-                hash: b.hash.to_string(),
-                path: l.path.clone(),
-                size: l.size,
-                role: b.role.clone(),
-                preferred: b.preferred,
-                media_type: b.media_type.clone(),
-                state: l.state.clone(),
+            b.locations.iter().map(move |l| {
+                let format = archivist_core::format::format_of(&b.media_type, &l.path);
+                FileEntry {
+                    hash: b.hash.to_string(),
+                    path: l.path.clone(),
+                    size: l.size,
+                    role: b.role.clone(),
+                    preferred: b.preferred,
+                    media_type: b.media_type.clone(),
+                    state: l.state.clone(),
+                    format: format.as_ref().map(|f| f.format.clone()),
+                    named_as: format.and_then(|f| f.named_as),
+                }
             })
         })
         // Online-only files never read: no content (hash) yet.
@@ -222,6 +229,8 @@ pub fn to_item(d: &ItemDetail) -> Item {
             preferred: false,
             media_type: String::new(),
             state: l.state.clone(),
+            format: archivist_core::format::format_label("", &l.path),
+            named_as: None,
         }))
         .collect();
     // Details: the item's own fields over the suggested ones.
@@ -497,5 +506,84 @@ mod tests {
         let item = item_get(cat, &dups.items[0].uid).unwrap();
         assert_eq!(item.files.len(), 2);
         assert!(item.files[0].hash.starts_with("b3:"));
+    }
+
+    #[test]
+    fn rows_and_files_carry_their_file_type() {
+        archivist_core::home::isolate_for_tests();
+        let (dir, mut lib) = library();
+        // A ZIP named .cbr: shown as the CBZ it is, with the name it has.
+        fs::write(
+            dir.path().join("Downloads/Misnamed.cbr"),
+            b"PK\x03\x04\x14\x00\x00\x00\x08\x00rest",
+        )
+        .unwrap();
+        // The same volume as a CBZ and a PDF: one item, both types, the main file first.
+        fs::write(dir.path().join("Image/Saga/Saga v06.cbz"), vec![6u8; 600]).unwrap();
+        fs::write(dir.path().join("Image/Saga/Saga v06.pdf"), b"%PDF-1.4 six").unwrap();
+        lib.scan(&NoProgress, &AtomicBool::new(false)).unwrap();
+        lib.analyze(
+            &|_: archivist_core::AnalysisProgress| {},
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        let cat = lib.catalog();
+        let all = items_query(cat, &ItemQuery::default()).unwrap();
+        let row = |title: &str| all.items.iter().find(|i| i.title.contains(title)).unwrap();
+        let fmt = |title: &str| {
+            row(title)
+                .formats
+                .iter()
+                .map(|f| (f.format.clone(), f.named_as.clone()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(fmt("Manual"), [("PDF".to_owned(), None)]);
+        assert_eq!(fmt("Saga v02"), [("CBZ".to_owned(), None)]);
+        assert_eq!(
+            fmt("Misnamed"),
+            [("CBZ".to_owned(), Some("cbr".to_owned()))]
+        );
+        assert_eq!(
+            fmt("Saga v06"),
+            [("CBZ".to_owned(), None), ("PDF".to_owned(), None)]
+        );
+        let json = serde_json::to_value(row("Misnamed")).unwrap();
+        assert_eq!(json["formats"][0]["namedAs"], "cbr");
+
+        let item = item_get(cat, &row("Misnamed").uid).unwrap();
+        assert_eq!(item.files[0].format.as_deref(), Some("CBZ"));
+        assert_eq!(item.files[0].named_as.as_deref(), Some("cbr"));
+
+        // "Browse by" › File type, and filtering by it.
+        let counts = crate::tags::facet_counts(cat, &ItemQuery::default(), None, None).unwrap();
+        let types = counts.iter().find(|c| c.id == "filetype").unwrap();
+        assert_eq!(types.label, "File type");
+        let keys: Vec<(&str, u64)> = types
+            .values
+            .iter()
+            .map(|v| (v.key.as_str(), v.count))
+            .collect();
+        assert_eq!(keys, [("f:CBZ", 7), ("f:PDF", 2)]);
+        let pdfs = items_query(
+            cat,
+            &ItemQuery {
+                tags: vec!["f:PDF".into()],
+                ..ItemQuery::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(pdfs.total, 2);
+        assert!(pdfs.items.iter().any(|i| i.title == row("Manual").title));
+        // The slow path (sorted by size) filters the same way.
+        let pdfs = items_query(
+            cat,
+            &ItemQuery {
+                tags: vec!["f:pdf".into()],
+                sort: Some("size".into()),
+                ..ItemQuery::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(pdfs.total, 2);
     }
 }

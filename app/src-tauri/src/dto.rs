@@ -163,7 +163,7 @@ pub struct ItemQuery {
     pub list: Option<String>,
     pub node_id: Option<i64>,
     pub search: Option<String>,
-    /// Tag filters: `t:<node id>` or `d:<decade>` (values of one group ORed, groups
+    /// Tag filters: `t:<node id>`, `d:<decade>` or `f:<file type>` (values of one group ORed, groups
     /// ANDed).
     pub tags: Vec<String>,
     pub sort: Option<String>,
@@ -209,6 +209,9 @@ pub struct ItemSummary {
     pub progress: Option<f64>,
     /// The reader it opens in (`comic`, `image`, `pdf`, `epub`), if any.
     pub read_kind: Option<String>,
+    /// File types of its main and alternative-format files, preferred first
+    /// (`[{format: "CBZ", namedAs: "cbr"}, {format: "PDF", namedAs: null}]`).
+    pub formats: Vec<archivist_core::format::FileFormat>,
 }
 
 /// `reader_open`: a book open in the reader.
@@ -265,6 +268,10 @@ pub struct FileEntry {
     pub preferred: bool,
     pub media_type: String,
     pub state: String,
+    /// What the file is (`PDF`, `CBZ`), from its content, else its extension.
+    pub format: Option<String>,
+    /// Its extension when that names another type (`cbr` for a ZIP named `.cbr`).
+    pub named_as: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -336,7 +343,7 @@ pub struct FacetCounts {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FacetValue {
-    /// `t:<tag id>` or `d:<decade>`.
+    /// `t:<tag id>`, `d:<decade>` or `f:<file type>`.
     pub key: String,
     pub name: String,
     pub count: u64,

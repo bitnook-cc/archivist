@@ -2,7 +2,8 @@
 //! Settings › Tags and the look-ups' "Remove all tags from …". The UI says "tags"
 //! and shows each group's label; "facet" is only the internal word.
 //!
-//! Filter keys on the wire: `t:<tag id>` for a tag, `d:<decade>` for a decade.
+//! Filter keys on the wire: `t:<tag id>` for a tag, `d:<decade>` for a decade,
+//! `f:<file type>` for a file type (`f:PDF`).
 
 use crate::{
     dto::{Facet, FacetCounts, FacetValue, ItemQuery, ItemTag, TagValue},
@@ -17,22 +18,35 @@ const DEFAULT_VALUES: usize = 8;
 /// Most values one call returns.
 const MAX_VALUES: usize = 500;
 
-/// `t:12` / `d:1990` keys → (tag ids, decades); unknown keys are ignored.
-pub fn filter_keys(keys: &[String]) -> (Vec<i64>, Vec<i64>) {
-    let mut tags = Vec::new();
-    let mut decades = Vec::new();
+/// Tag filters of a query, by kind.
+#[derive(Debug, Default, PartialEq)]
+pub struct FilterKeys {
+    pub tags: Vec<i64>,
+    pub decades: Vec<i64>,
+    pub formats: Vec<String>,
+}
+
+/// `t:12` / `d:1990` / `f:PDF` keys → tag ids, decades and file types; unknown keys
+/// are ignored.
+pub fn filter_keys(keys: &[String]) -> FilterKeys {
+    let mut out = FilterKeys::default();
     for key in keys {
         if let Some(id) = key.strip_prefix("t:").and_then(|v| v.parse().ok()) {
-            if !tags.contains(&id) {
-                tags.push(id);
+            if !out.tags.contains(&id) {
+                out.tags.push(id);
             }
         } else if let Some(decade) = key.strip_prefix("d:").and_then(|v| v.parse::<i64>().ok()) {
-            if !decades.contains(&decade) {
-                decades.push(decade);
+            if !out.decades.contains(&decade) {
+                out.decades.push(decade);
+            }
+        } else if let Some(format) = key.strip_prefix("f:").filter(|v| !v.is_empty()) {
+            let format = format.to_ascii_uppercase();
+            if !out.formats.contains(&format) {
+                out.formats.push(format);
             }
         }
     }
-    (tags, decades)
+    out
 }
 
 /// Plain words for tag errors.
@@ -99,10 +113,11 @@ pub fn facet_counts(
                 .values
                 .into_iter()
                 .map(|v| FacetValue {
-                    key: match (v.node, v.decade) {
-                        (Some(id), _) => format!("t:{id}"),
-                        (None, Some(decade)) => format!("d:{decade}"),
-                        (None, None) => String::new(),
+                    key: match (v.node, v.decade, v.format) {
+                        (Some(id), _, _) => format!("t:{id}"),
+                        (None, Some(decade), _) => format!("d:{decade}"),
+                        (None, None, Some(format)) => format!("f:{format}"),
+                        (None, None, None) => String::new(),
                     },
                     name: v.name,
                     count: v.count,
@@ -157,10 +172,19 @@ mod tests {
 
     #[test]
     fn keys_parse() {
-        let keys: Vec<String> = ["t:12", "d:1990", "t:12", "x:1", "t:abc", "d:2000"]
-            .iter()
-            .map(|s| (*s).to_owned())
-            .collect();
-        assert_eq!(filter_keys(&keys), (vec![12], vec![1990, 2000]));
+        let keys: Vec<String> = [
+            "t:12", "d:1990", "t:12", "x:1", "t:abc", "d:2000", "f:pdf", "f:PDF", "f:",
+        ]
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect();
+        assert_eq!(
+            filter_keys(&keys),
+            FilterKeys {
+                tags: vec![12],
+                decades: vec![1990, 2000],
+                formats: vec!["PDF".into()],
+            }
+        );
     }
 }

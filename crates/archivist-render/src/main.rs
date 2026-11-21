@@ -54,8 +54,9 @@ const PROTOCOL: u32 = 2;
 /// Largest long edge drawn for a cover, whatever is asked: 2048² RGBA is 16 MB.
 const MAX_SIZE: u32 = 2048;
 const MIN_SIZE: u32 = 16;
-/// Default `--max-bytes` (Archivist's PDF extraction cap).
-const DEFAULT_MAX_BYTES: u64 = 200 * 1024 * 1024;
+/// Default `--max-bytes` (Archivist's render cap, `MAX_RENDER_PDF_BYTES`: 4 GiB).
+/// PDFium reads the document lazily from disk, so a large file is not held in memory.
+const DEFAULT_MAX_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 const DEFAULT_TIMEOUT_SECS: u64 = 15;
 
 struct Request {
@@ -141,6 +142,12 @@ fn target(width: f32, height: f32, size: u32) -> Option<(u32, u32)> {
 }
 
 /// Open the PDF at `input` unless it is larger than `max_bytes`.
+///
+/// `load_pdf_from_file` hands PDFium a seekable reader over the open file
+/// (`FPDF_LoadCustomDocument`): PDFium reads the parts it needs when it needs them (the
+/// cross-reference table, then the objects of the pages drawn), never the whole file,
+/// and the file stays open for the document's lifetime. (`load_pdf_from_bytes` would
+/// hold all of it in memory.)
 fn open<'a>(
     pdfium: &'a Pdfium,
     input: &std::path::Path,
@@ -155,16 +162,15 @@ fn open<'a>(
             format!("{size} bytes, more than {max_bytes}"),
         ));
     }
-    let file = std::fs::File::open(input)
-        .map_err(|e| Fail(exit::ERROR, format!("cannot open {}: {e}", input.display())))?;
-    pdfium
-        .load_pdf_from_reader(file, None)
-        .map_err(|e| match e {
-            PdfiumError::PdfiumLibraryInternalError(PdfiumInternalError::PasswordError) => {
-                Fail(exit::ENCRYPTED, "password required".into())
-            }
-            e => Fail(exit::ERROR, format!("cannot open the PDF: {e:?}")),
-        })
+    pdfium.load_pdf_from_file(input, None).map_err(|e| match e {
+        PdfiumError::IoError(e) => {
+            Fail(exit::ERROR, format!("cannot open {}: {e}", input.display()))
+        }
+        PdfiumError::PdfiumLibraryInternalError(PdfiumInternalError::PasswordError) => {
+            Fail(exit::ENCRYPTED, "password required".into())
+        }
+        e => Fail(exit::ERROR, format!("cannot open the PDF: {e:?}")),
+    })
 }
 
 /// Draw `page` at `width` × `height` pixels on white, as RGB.

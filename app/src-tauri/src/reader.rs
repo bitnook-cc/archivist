@@ -51,6 +51,8 @@ pub const NOT_READABLE: &str =
 pub const NO_RENDERER: &str =
     "PDF pages can't be shown on this computer. Open it in your PDF app instead.";
 pub const CLOSED: &str = "This book was closed. Please open it again.";
+/// A PDF over the page renderer's size cap (4 GiB).
+pub const TOO_LARGE: &str = "This PDF is too large to show here. Open it in your PDF app.";
 
 pub enum Book {
     Comic(ComicBook),
@@ -262,6 +264,7 @@ fn reader_err(e: ReaderError) -> String {
         }
         ReaderError::Io(e) => format!("The file couldn't be read ({e})."),
         ReaderError::Unreadable(why) => format!("This file can't be shown ({why})."),
+        ReaderError::TooLarge => TOO_LARGE.into(),
         ReaderError::Unavailable(_) => NO_RENDERER.into(),
         ReaderError::Crashed(_) => {
             "This document couldn't be opened. Try opening it in your PDF app.".into()
@@ -574,6 +577,7 @@ pub fn respond<R: Runtime>(app: &AppHandle<R>, request: &Request<Vec<u8>>) -> Re
             StatusCode::UNPROCESSABLE_ENTITY,
             &format!("This page can't be shown ({why})."),
         ),
+        Err(ReaderError::TooLarge) => plain(StatusCode::UNPROCESSABLE_ENTITY, TOO_LARGE),
     }
 }
 

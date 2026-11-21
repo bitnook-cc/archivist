@@ -4,7 +4,7 @@ import { Plus, Sparkles, X } from "lucide-react";
 import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import type { Facet, Item, ItemTag } from "../../api";
 import { useFacets, useItemTagAdd, useItemTagRemove, useProviders, useTagValues } from "../../api/queries";
-import { detailRows, tagSourceLabel } from "../../lib/format";
+import { detailRows, formatBadge, tagSourceLabel } from "../../lib/format";
 import { BUSY_HINT, useBusy, useUI } from "../../state/store";
 import { DropdownMenu, toast } from "../../ui";
 import { useDebounced } from "./useItemList";
@@ -28,7 +28,10 @@ export function About({ item }: { item: Item }) {
   const shown = groups.filter((g) => byGroup(g.id).length > 0 || adding === g.id);
   const empty = groups.filter((g) => byGroup(g.id).length === 0 && adding !== g.id);
   const skip = [...(library?.levels ?? []), ...groups.map((g) => g.id)];
-  const details = detailRows(item.details, skip);
+  const details: { key: string; label: string; value: string; title?: string }[] = detailRows(item.details, skip);
+  // What the files are ("CBZ · PDF"), after the details the files told us.
+  const types = formatBadge(item.formats, 9);
+  if (types) details.push({ key: "filetype", label: "File type", value: types.label, title: types.title ?? undefined });
 
   if (!details.length && !groups.length) return null;
   return (
@@ -39,7 +42,9 @@ export function About({ item }: { item: Item }) {
           {details.map((d) => (
             <div key={d.key}>
               <dt>{d.label}</dt>
-              <dd data-selectable>{d.value}</dd>
+              <dd data-selectable title={d.title}>
+                {d.value}
+              </dd>
             </div>
           ))}
         </dl>

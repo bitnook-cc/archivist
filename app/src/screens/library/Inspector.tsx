@@ -3,7 +3,7 @@ import { useState } from "react";
 import { api, type FileEntry, type Item, type ReadingStatus } from "../../api";
 import { applyReading, useReader } from "../../state/reader";
 import { useAssignPath, useItem } from "../../api/queries";
-import { basename, clueStrength, clueText, coverSeed, dirname, fieldLabel, formatBytes, itemSubtitle, sourceLabel, STATUS } from "../../lib/format";
+import { basename, clueStrength, clueText, coverSeed, dirname, fieldLabel, formatBytes, formatNote, itemSubtitle, sourceLabel, STATUS } from "../../lib/format";
 import { BUSY_HINT, fileManager, useBusy, useUI } from "../../state/store";
 import { Badge, Button, Cover, EmptyState, IconButton, Loading, Segmented, toast, Truncate } from "../../ui";
 import { HierarchyPicker } from "../review/HierarchyPicker";
@@ -207,6 +207,7 @@ function FileRow({ file }: { file: FileEntry }) {
   // Online-only: opening it makes the cloud app download it; showing it in the folder doesn't.
   const cloud = file.state === "pending";
   const run = (fn: (p: string) => Promise<void>) => fn(file.path).catch((e) => toast({ tone: "error", title: "Couldn't do that", description: String(e) }));
+  const note = file.format ? formatNote({ format: file.format, namedAs: file.namedAs }) : null;
   return (
     <li className={["file", missing && "is-missing"].filter(Boolean).join(" ")}>
       <div className="file__main">
@@ -223,6 +224,15 @@ function FileRow({ file }: { file: FileEntry }) {
                 <>
                   <span className="file__cloud">
                     <Cloud size={12} aria-hidden /> Online only
+                  </span>
+                  <span aria-hidden>·</span>
+                </>
+              )}
+              {file.format && (
+                <>
+                  <span className="file__format" title={note ?? undefined}>
+                    {file.format}
+                    {file.namedAs && <span className="file__named"> (named .{file.namedAs})</span>}
                   </span>
                   <span aria-hidden>·</span>
                 </>

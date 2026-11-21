@@ -3,7 +3,9 @@
 //! PDFium never runs in this process (design §3, "Rendering"): one helper per open
 //! document loads PDFium and the file once and draws pages on request over a pipe
 //! (the protocol is in `crates/archivist-render/src/serve.rs`). This side bounds it:
-//! the size cap and nesting pre-scan before it starts, a time limit per page after
+//! the helper's size cap ([`RenderConfig::max_bytes`], 4 GiB: PDFium reads lazily
+//! from disk, so this is not the 200 MB in-process cap) before it starts, a time limit
+//! per page after
 //! which the helper (and anything it started) is killed, an answer size cap, and a
 //! cache of drawn pages per document ([`CACHE_BYTES`]). When the helper crashes or
 //! runs out of time on a page, that page reports [`ReaderError::Crashed`] from then
@@ -16,7 +18,6 @@ use super::{
     ReaderError,
 };
 use crate::{
-    extract::{pdfsafe, ReadError},
     providers::tree::{self, Tree},
     thumbs::RenderConfig,
 };
@@ -103,7 +104,7 @@ impl Helper {
             .arg("--input")
             .arg(pdf)
             .arg("--max-bytes")
-            .arg(crate::extract::MAX_PDF_BYTES.to_string())
+            .arg(config.max_bytes().to_string())
             .arg("--timeout")
             .arg(config.timeout().as_secs().max(1).to_string())
             .arg("--idle")
@@ -196,7 +197,7 @@ impl Helper {
             Some(3) => ReaderError::Unreadable("the document has no pages".into()),
             Some(4) => ReaderError::Unreadable("the document is protected by a password".into()),
             Some(5) => ReaderError::Unreadable(self.why("the document can't be read")),
-            Some(6) => ReaderError::Unreadable("the document is too large".into()),
+            Some(6) => ReaderError::TooLarge,
             Some(2) | Some(8) => ReaderError::Unavailable(self.why("the page renderer can't run")),
             Some(code) => {
                 ReaderError::Crashed(self.why(&format!("the page renderer stopped (code {code})")))
@@ -331,8 +332,10 @@ impl std::fmt::Debug for PdfBook {
 
 impl PdfBook {
     /// Open the PDF at `path` with the helper of `config` (it leaves after `idle`
-    /// without a request). Refused like a cover: over the size cap, or nested too
-    /// deeply to parse safely.
+    /// without a request). Refused over the helper's size cap
+    /// ([`ReaderError::TooLarge`]). There is no nesting pre-scan (design §6.5): it
+    /// guards lopdf in this process, while a helper that overflows its stack only
+    /// ends itself, which fails the open ([`ReaderError::Crashed`]) or that page.
     pub fn open(
         config: &RenderConfig,
         path: &Path,
@@ -344,13 +347,8 @@ impl PdfBook {
             ));
         }
         let path = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
-        if std::fs::metadata(&path)?.len() > crate::extract::MAX_PDF_BYTES {
-            return Err(ReaderError::Unreadable("the document is too large".into()));
-        }
-        match pdfsafe::check_file(&path) {
-            Ok(()) => {}
-            Err(ReadError::Io(e)) => return Err(ReaderError::Io(e)),
-            Err(ReadError::Bad(message)) => return Err(ReaderError::Unreadable(message)),
+        if std::fs::metadata(&path)?.len() > config.max_bytes() {
+            return Err(ReaderError::TooLarge);
         }
         let (helper, info) = Helper::start(config, &path, idle)?;
         Ok(PdfBook {

@@ -27,7 +27,7 @@ pub mod render;
 pub use render::RenderConfig;
 
 use crate::{
-    extract::{pdfsafe, ByteBudget, ReadError},
+    extract::{ByteBudget, ReadError},
     hash::ContentHash,
     Error, Result,
 };
@@ -249,18 +249,11 @@ impl Thumbs {
         if self.render_failed_before(&source.hash) {
             return Ok(PageRender::Tried);
         }
-        // The same gates as for reading the file here: the size cap and the nesting
-        // pre-scan (refused files get no cover either way).
-        if fs::metadata(&source.path)?.len() > crate::extract::MAX_PDF_BYTES {
+        // The helper's own size cap (much larger than lopdf's: PDFium reads lazily from
+        // disk). No nesting pre-scan: it protects lopdf in this process, while a
+        // helper that overflows its stack only ends itself (a crash, marked below).
+        if fs::metadata(&source.path)?.len() > config.max_bytes() {
             return Ok(PageRender::Tried);
-        }
-        match pdfsafe::check_file(&source.path) {
-            Ok(()) => {}
-            Err(ReadError::Io(e)) => return Err(Error::Io(e)),
-            Err(ReadError::Bad(message)) => {
-                tracing::debug!(path = %source.path.display(), %message, "not rendered");
-                return Ok(PageRender::Tried);
-            }
         }
         match render::render(config, &source.path, ThumbSize::Large.px()) {
             render::Outcome::Image(image) => Ok(PageRender::Image(image)),

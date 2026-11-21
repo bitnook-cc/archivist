@@ -151,16 +151,95 @@ fn documents_that_cannot_be_opened() {
         PdfBook::open(&missing, &pdf(dir.path(), "a.pdf"), Duration::from_secs(60)),
         Err(ReaderError::Unavailable(_))
     ));
-    // Nested too deeply to be parsed safely: refused before any helper starts.
+    // The helper says the file is too large (the fake by name; the real one by
+    // `--max-bytes`).
+    assert!(matches!(
+        PdfBook::open(
+            &config,
+            &pdf(dir.path(), "toolarge.pdf"),
+            Duration::from_secs(60)
+        ),
+        Err(ReaderError::TooLarge)
+    ));
+}
+
+/// What the fake helper was told as `--max-bytes`, per start.
+fn caps(path: &Path) -> Vec<String> {
+    let mut calls = path.as_os_str().to_owned();
+    calls.push(".calls");
+    fs::read_to_string(PathBuf::from(calls))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| l.split_once("max-bytes=").map(|(_, v)| v.to_owned()))
+        .collect()
+}
+
+/// A file of `len` bytes that starts like a PDF (the rest is zeros, never written).
+fn big_pdf(dir: &Path, name: &str, len: u64) -> PathBuf {
+    let path = dir.join(name);
+    let mut file = fs::File::create(&path).unwrap();
+    std::io::Write::write_all(&mut file, b"%PDF-1.4\n").unwrap();
+    file.set_len(len).unwrap();
+    path
+}
+
+#[test]
+fn the_helper_gets_the_render_cap_not_the_extraction_cap() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = pdf(dir.path(), "book.pdf");
+    let book = PdfBook::open(&fake(dir.path()), &path, Duration::from_secs(60)).unwrap();
+    assert!(book.page(0, 800).is_ok());
+    assert_eq!(
+        caps(&path),
+        [archivist_core::thumbs::render::MAX_RENDER_PDF_BYTES.to_string()]
+    );
+    assert_eq!(
+        archivist_core::thumbs::render::MAX_RENDER_PDF_BYTES,
+        4 * 1024 * 1024 * 1024
+    );
+}
+
+#[test]
+fn the_render_cap_is_checked_before_a_helper_starts() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = pdf(dir.path(), "book.pdf");
+    let len = fs::metadata(&path).unwrap().len();
+    // Exactly at the cap: opens, and the helper is told the same cap.
+    let at = fake(dir.path()).with_max_bytes(len);
+    assert!(PdfBook::open(&at, &path, Duration::from_secs(60)).is_ok());
+    assert_eq!(caps(&path), [len.to_string()]);
+    // One byte over: refused here, no helper started.
+    let under = fake(dir.path()).with_max_bytes(len - 1);
+    let err = PdfBook::open(&under, &path, Duration::from_secs(60)).unwrap_err();
+    assert!(matches!(err, ReaderError::TooLarge), "{err}");
+    assert_eq!(starts(&path), 1);
+}
+
+#[test]
+fn pdfs_over_the_extraction_cap_open_in_the_reader() {
+    let dir = tempfile::tempdir().unwrap();
+    // 200 MB + 1: refused before ("the document is too large"), the helper's now.
+    let path = big_pdf(dir.path(), "big.pdf", 200 * 1024 * 1024 + 1);
+    let book = PdfBook::open(&fake(dir.path()), &path, Duration::from_secs(60)).unwrap();
+    assert_eq!(
+        book.page(0, 900).unwrap().bytes.as_slice(),
+        b"page 0 at 900"
+    );
+}
+
+#[test]
+fn deeply_nested_pdfs_are_left_to_the_helper() {
+    // The nesting pre-scan guards lopdf in this process; the helper is isolated, so a
+    // PDF nested too deeply for lopdf still goes to it (a crash there fails the open
+    // or that page, calmly).
+    let dir = tempfile::tempdir().unwrap();
     let deep = dir.path().join("deep.pdf");
     let mut bytes = b"%PDF-1.4\n1 0 obj\n".to_vec();
     bytes.extend(std::iter::repeat_n(b'[', 100_000));
     fs::write(&deep, bytes).unwrap();
-    assert!(matches!(
-        PdfBook::open(&config, &deep, Duration::from_secs(60)),
-        Err(ReaderError::Unreadable(_))
-    ));
-    assert_eq!(starts(&deep), 0);
+    let book = PdfBook::open(&fake(dir.path()), &deep, Duration::from_secs(60)).unwrap();
+    assert!(book.page(0, 800).is_ok());
+    assert_eq!(starts(&deep), 1);
 }
 
 #[test]

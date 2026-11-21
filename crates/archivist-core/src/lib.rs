@@ -9,6 +9,7 @@ pub mod backup;
 pub mod catalog;
 pub mod extract;
 pub mod filing;
+pub mod format;
 pub mod hash;
 pub mod home;
 pub mod journal;

@@ -28,6 +28,7 @@ const item = {
   reading: "unmarked",
   progress: null,
   readKind: "comic",
+  formats: [{ format: "CBZ", namedAs: null }],
   files: [],
   signals: [],
   tags: [

@@ -60,9 +60,13 @@ pub enum ReaderError {
     /// The file could not be read: gone, locked, offline.
     #[error(transparent)]
     Io(#[from] std::io::Error),
-    /// The content is damaged, too large, encrypted or not supported.
+    /// The content is damaged, encrypted or not supported.
     #[error("{0}")]
     Unreadable(String),
+    /// Larger than the reader takes (a PDF over
+    /// [`crate::thumbs::render::MAX_RENDER_PDF_BYTES`]).
+    #[error("the document is too large")]
+    TooLarge,
     /// The PDF helper crashed or ran out of time on this page.
     #[error("{0}")]
     Crashed(String),

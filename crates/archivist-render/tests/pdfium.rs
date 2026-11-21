@@ -257,3 +257,316 @@ fn serve_mode_answers_the_line_protocol() {
     writeln!(stdin, r#"{{"op":"quit"}}"#).unwrap();
     assert_eq!(child.wait().unwrap().code(), Some(0));
 }
+
+/// Writes a PDF to `path` without holding it in memory: an unreferenced stream of
+/// `pad` zero bytes first (so everything a page needs lies past it), then `pages` A4
+/// pages, each showing `scan` (a JPEG of `w` × `h` pixels, its own copy per page)
+/// over the whole page with the page number on top. Returns the file size.
+fn write_pdf(
+    path: &std::path::Path,
+    pages: usize,
+    scan: Option<(&[u8], u32, u32)>,
+    pad: u64,
+) -> u64 {
+    use std::io::Write;
+    struct Counting<W: Write> {
+        inner: W,
+        at: u64,
+    }
+    impl<W: Write> Write for Counting<W> {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            let n = self.inner.write(buf)?;
+            self.at += n as u64;
+            Ok(n)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.inner.flush()
+        }
+    }
+    let file = fs::File::create(path).unwrap();
+    let mut out = Counting {
+        inner: std::io::BufWriter::with_capacity(1 << 20, file),
+        at: 0,
+    };
+    let mut offsets: Vec<(u32, u64)> = Vec::new();
+    out.write_all(b"%PDF-1.7\n%\xE2\xE3\xCF\xD3\n").unwrap();
+    // Objects: 1 catalog, 2 pages, 3 font, 4 padding, then per page: page, content
+    // and (with a scan) image.
+    let per_page = if scan.is_some() { 3 } else { 2 };
+    let first = 5u32;
+    offsets.push((4, out.at));
+    write!(out, "4 0 obj\n<< /Length {pad} >>\nstream\n").unwrap();
+    let zeros = vec![0u8; 1 << 20];
+    let mut left = pad;
+    while left > 0 {
+        let n = left.min(zeros.len() as u64) as usize;
+        out.write_all(&zeros[..n]).unwrap();
+        left -= n as u64;
+    }
+    out.write_all(b"\nendstream\nendobj\n").unwrap();
+    let mut kids = String::new();
+    for p in 0..pages {
+        let page = first + p as u32 * per_page;
+        let (content, image) = (page + 1, page + 2);
+        kids += &format!("{page} 0 R ");
+        offsets.push((page, out.at));
+        let xobject = if scan.is_some() {
+            format!("/XObject << /Im0 {image} 0 R >>")
+        } else {
+            String::new()
+        };
+        write!(
+            out,
+            "{page} 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] \
+             /Resources << /Font << /F1 3 0 R >> {xobject} >> /Contents {content} 0 R >>\nendobj\n"
+        )
+        .unwrap();
+        let draw = if scan.is_some() {
+            "q 595 0 0 842 0 0 cm /Im0 Do Q "
+        } else {
+            ""
+        };
+        let text = format!("{draw}BT /F1 160 Tf 150 360 Td ({}) Tj ET", p + 1);
+        offsets.push((content, out.at));
+        write!(
+            out,
+            "{content} 0 obj\n<< /Length {} >>\nstream\n{text}\nendstream\nendobj\n",
+            text.len()
+        )
+        .unwrap();
+        if let Some((jpeg, w, h)) = scan {
+            offsets.push((image, out.at));
+            write!(
+                out,
+                "{image} 0 obj\n<< /Type /XObject /Subtype /Image /Width {w} /Height {h} \
+                 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length {} >>\nstream\n",
+                jpeg.len()
+            )
+            .unwrap();
+            out.write_all(jpeg).unwrap();
+            out.write_all(b"\nendstream\nendobj\n").unwrap();
+        }
+    }
+    offsets.push((1, out.at));
+    out.write_all(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
+        .unwrap();
+    offsets.push((2, out.at));
+    write!(
+        out,
+        "2 0 obj\n<< /Type /Pages /Kids [{kids}] /Count {pages} >>\nendobj\n"
+    )
+    .unwrap();
+    offsets.push((3, out.at));
+    out.write_all(
+        b"3 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>\nendobj\n",
+    )
+    .unwrap();
+    offsets.sort();
+    let size = offsets.last().unwrap().0 + 1;
+    let xref = out.at;
+    // Entries are 20 bytes: "nnnnnnnnnn ggggg n" and a space-newline end of line.
+    writeln!(out, "xref\n0 {size}\n0000000000 65535 f ").unwrap();
+    for (_, at) in &offsets {
+        writeln!(out, "{at:010} 00000 n ").unwrap();
+    }
+    write!(
+        out,
+        "trailer\n<< /Size {size} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n"
+    )
+    .unwrap();
+    out.flush().unwrap();
+    out.at
+}
+
+/// A scan-like JPEG of `w` × `h` (paper tone, grain, a few dark bands of "text").
+fn scan_jpeg(w: u32, h: u32, quality: u8) -> Vec<u8> {
+    let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+    let image = image::RgbImage::from_fn(w, h, |x, y| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        let grain = (seed % 40) as u8;
+        let ink = (y / 40) % 3 == 0 && (x / 25) % 7 != 0;
+        let v = if ink { 30 + grain } else { 215 + grain };
+        image::Rgb([v, v.saturating_sub(4), v.saturating_sub(12)])
+    });
+    let mut out = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality)
+        .encode_image(&image)
+        .unwrap();
+    out
+}
+
+#[test]
+fn pdfs_over_200_mb_open_in_the_reader_and_get_a_cover() {
+    use archivist_core::reader::PdfBook;
+    let Some(lib) = pdfium() else {
+        eprintln!("ARCHIVIST_PDFIUM not set: skipped");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let jpeg = scan_jpeg(600, 849, 80);
+    // The writer's cross-reference table is right (checked on a small copy: every
+    // offset names its object), so PDFium is not merely repairing the file.
+    let small = dir.path().join("small.pdf");
+    write_pdf(&small, 3, Some((&jpeg, 600, 849)), 1000);
+    let bytes = fs::read(&small).unwrap();
+    let xref = bytes.windows(6).rposition(|w| w == b"\nxref\n").unwrap() + 1;
+    let table = String::from_utf8(bytes[xref..].to_vec()).unwrap();
+    for (n, entry) in table
+        .lines()
+        .skip(3)
+        .take_while(|l| l.ends_with(" n "))
+        .enumerate()
+    {
+        let at: usize = entry[..10].parse().unwrap();
+        let object = format!("{} 0 obj", n + 1);
+        assert!(bytes[at..].starts_with(object.as_bytes()), "{object}");
+    }
+    assert_eq!(Document::load_mem(&bytes).unwrap().get_pages().len(), 3);
+
+    let path = dir.path().join("big.pdf");
+    let started = std::time::Instant::now();
+    let size = write_pdf(&path, 3, Some((&jpeg, 600, 849)), 210 * 1024 * 1024);
+    eprintln!("wrote {size} bytes in {:?}", started.elapsed());
+    assert!(size > 200 * 1024 * 1024);
+
+    let config = RenderConfig::new(HELPER, &lib);
+    let started = std::time::Instant::now();
+    let book = PdfBook::open(&config, &path, std::time::Duration::from_secs(60)).unwrap();
+    eprintln!("opened in {:?}", started.elapsed());
+    assert_eq!(book.page_count(), 3);
+    for n in 0..3 {
+        let started = std::time::Instant::now();
+        let page = book.page(n, 1280).unwrap();
+        eprintln!("page {n} at 1280 px in {:?}", started.elapsed());
+        let image = image::load_from_memory_with_format(&page.bytes, image::ImageFormat::Jpeg)
+            .unwrap()
+            .to_luma8();
+        assert_eq!(page.width, 1280);
+        let dark = image.pixels().filter(|p| p[0] < 100).count();
+        assert!(dark > 1000, "page {n} shows its scan");
+    }
+    drop(book);
+
+    // Covers: lopdf does not open it (over its 200 MB), PDFium draws page 1.
+    let source = ThumbSource {
+        hash: ContentHash([6; 32]),
+        media_type: "application/pdf".into(),
+        size,
+        path,
+    };
+    let plain = Thumbs::new(&dir.path().join(".archivist"));
+    assert_eq!(plain.generate(&source).unwrap(), Generated::NoCover);
+    let thumbs = plain.with_renderer(Some(config));
+    let started = std::time::Instant::now();
+    assert_eq!(thumbs.generate(&source).unwrap(), Generated::Written);
+    eprintln!("cover in {:?}", started.elapsed());
+    let large = thumbs.path(&source.hash, ThumbSize::Large);
+    assert_eq!(image::image_dimensions(&large).unwrap(), (362, 512));
+    assert!(ink(&large) > 0.05);
+}
+
+/// Timings for a large scanned PDF (about 1 GB: A4 pages scanned at 600 dpi, one
+/// JPEG each) and for one very large page (A4 at 1200 dpi). Slow to generate; run
+/// with `cargo test --release -p archivist-render --test pdfium -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn timing_a_1_gb_scanned_pdf() {
+    use archivist_core::reader::PdfBook;
+    use std::time::{Duration, Instant};
+    let Some(lib) = pdfium() else {
+        eprintln!("ARCHIVIST_PDFIUM not set: skipped");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let config = RenderConfig::new(HELPER, &lib);
+    let time = |what: &str, f: &mut dyn FnMut()| {
+        let started = Instant::now();
+        f();
+        let took = started.elapsed();
+        eprintln!("{what}: {took:.2?}");
+        took
+    };
+
+    let (w, h) = (4960, 7016);
+    let jpeg = scan_jpeg(w, h, 85);
+    let pages = (1_000_000_000 / jpeg.len()).clamp(1, 1000);
+    eprintln!("scan page JPEG: {} bytes, {pages} pages", jpeg.len());
+    let path = dir.path().join("scan-1gb.pdf");
+    let mut size = 0;
+    time("write", &mut || {
+        size = write_pdf(&path, pages, Some((&jpeg, w, h)), 0)
+    });
+    eprintln!("file: {size} bytes");
+    let mut book = None;
+    time("open (hello)", &mut || {
+        book = Some(PdfBook::open(&config, &path, Duration::from_secs(60)).unwrap())
+    });
+    let book = book.unwrap();
+    let mut slowest = Duration::ZERO;
+    for (n, width) in [
+        (0, 1280),
+        (0, 2560),
+        (1, 4096),
+        (pages / 2, 1280),
+        (pages - 1, 2560),
+    ] {
+        let took = time(&format!("page {n} at {width} px"), &mut || {
+            book.page(n, width).unwrap();
+        });
+        slowest = slowest.max(took);
+    }
+    drop(book);
+    let source = ThumbSource {
+        hash: ContentHash([8; 32]),
+        media_type: "application/pdf".into(),
+        size,
+        path,
+    };
+    let thumbs = Thumbs::new(&dir.path().join(".archivist")).with_renderer(Some(config.clone()));
+    time("cover (512 px)", &mut || {
+        assert_eq!(thumbs.generate(&source).unwrap(), Generated::Written);
+    });
+    // A damaged cross-reference table (startxref past the end): PDFium rebuilds it by
+    // reading the whole file, the slowest a document gets to open.
+    {
+        use std::io::{Read, Seek, SeekFrom, Write};
+        let mut file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&source.path)
+            .unwrap();
+        let mut tail = vec![0; 64];
+        file.seek(SeekFrom::End(-64)).unwrap();
+        file.read_exact(&mut tail).unwrap();
+        let start = tail.windows(10).position(|w| w == b"startxref\n").unwrap() + 10;
+        let digits = tail[start..]
+            .iter()
+            .take_while(|b| b.is_ascii_digit())
+            .count();
+        file.seek(SeekFrom::End(start as i64 - 64)).unwrap();
+        file.write_all("9".repeat(digits).as_bytes()).unwrap();
+    }
+    time("open with a damaged xref (hello)", &mut || {
+        let book = PdfBook::open(&config, &source.path, Duration::from_secs(60)).unwrap();
+        assert_eq!(book.page_count(), pages);
+    });
+
+    let (w, h) = (9921, 14031);
+    let huge = scan_jpeg(w, h, 85);
+    let path = dir.path().join("huge-page.pdf");
+    write_pdf(&path, 1, Some((&huge, w, h)), 0);
+    eprintln!("1200 dpi page JPEG: {} bytes", huge.len());
+    let book = PdfBook::open(&config, &path, Duration::from_secs(60)).unwrap();
+    for width in [1280, 4096] {
+        let took = time(&format!("1200 dpi page at {width} px"), &mut || {
+            book.page(0, width).unwrap();
+        });
+        slowest = slowest.max(took);
+    }
+    assert!(
+        slowest < archivist_core::thumbs::render::DEFAULT_TIMEOUT,
+        "slowest page {slowest:?}"
+    );
+}

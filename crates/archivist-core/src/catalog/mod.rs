@@ -69,6 +69,7 @@ impl Catalog {
                 | OpenFlags::SQLITE_OPEN_URI,
         )?;
         conn.busy_timeout(BUSY_TIMEOUT)?;
+        crate::format::register_sql(&conn)?;
         let catalog = Catalog { conn };
         let version = catalog.schema_version()?;
         if version != MIGRATIONS.len() {
@@ -89,6 +90,7 @@ impl Catalog {
         conn.busy_timeout(BUSY_TIMEOUT)?;
         conn.pragma_update(None, "foreign_keys", true)?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
+        crate::format::register_sql(&conn)?;
         let mut catalog = Catalog { conn };
         catalog.migrate()?;
         Ok(catalog)

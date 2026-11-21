@@ -294,18 +294,30 @@
 .table__head,
 .table__row {
   display: grid;
-  grid-template-columns: minmax(180px, 2.2fr) minmax(120px, 2fr) 56px 118px 72px;
+  grid-template-columns: minmax(180px, 2.2fr) minmax(120px, 2fr) 72px 56px 118px 72px;
   align-items: center;
   gap: var(--space-3);
   padding: 0 var(--space-4);
 }
-@media (max-width: 1000px) {
+/* By the room the content column has (the details panel beside it takes some): the year
+   goes first, then the size (both are in Details), so the list never scrolls sideways. */
+@container content (max-width: 760px) {
   .table__head,
   .table__row {
-    grid-template-columns: minmax(160px, 2fr) minmax(100px, 1.4fr) 110px 64px;
+    grid-template-columns: minmax(140px, 2fr) minmax(72px, 1.4fr) 66px 104px 64px;
   }
-  .table__head > :nth-child(3),
-  .table__row > :nth-child(3) {
+  .table__head > :nth-child(4),
+  .table__row > :nth-child(4) {
+    display: none;
+  }
+}
+@container content (max-width: 560px) {
+  .table__head,
+  .table__row {
+    grid-template-columns: minmax(120px, 1.4fr) minmax(64px, 1fr) 66px 104px;
+  }
+  .table__head > :nth-child(6),
+  .table__row > :nth-child(6) {
     display: none;
   }
 }
@@ -367,6 +379,20 @@
 .table__num {
   text-align: right;
   font-variant-numeric: tabular-nums;
+}
+/* File type: "CBZ · PDF", small caps-like, one line. */
+.table__type {
+  font-size: var(--text-sm);
+  font-weight: var(--weight-medium);
+  letter-spacing: 0.03em;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.table__type.is-noted {
+  text-decoration: underline dotted;
+  text-underline-offset: 2px;
+  cursor: help;
 }
 
 /* ---------------------------------------------------------- inspector */
@@ -611,6 +637,18 @@ button.chip:hover {
 }
 .file__meta > span:first-child {
   flex-shrink: 0;
+}
+.file__format {
+  flex-shrink: 0;
+  font-weight: var(--weight-medium);
+  letter-spacing: 0.03em;
+}
+.file__named {
+  font-weight: normal;
+  letter-spacing: normal;
+}
+.file__format[title] {
+  cursor: help;
 }
 .file__cloud {
   display: inline-flex;

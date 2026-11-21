@@ -1,4 +1,5 @@
 // Deterministic fake library data for running the UI in a plain browser.
+import { withFormat } from "./formats";
 import type { FileEntry, FileRole, ReadingStatus, Signal } from "../types";
 import type { MFacet, MTag } from "./tags";
 
@@ -204,15 +205,18 @@ class Builder {
     this.lib.nodes.set(id, { id, type, name, parentId, status });
     return id;
   }
-  file(path: string, size: number, role: FileRole = "main", preferred = true): FileEntry {
+  /** A file; its media type follows the extension unless `sniffed` says what it really is. */
+  file(path: string, size: number, role: FileRole = "main", preferred = true, sniffed?: string): FileEntry {
     const ext = path.split(".").pop()!.toLowerCase();
     const mediaType =
-      ext === "pdf" ? "application/pdf"
+      sniffed ??
+      (ext === "pdf" ? "application/pdf"
       : ext === "epub" ? "application/epub+zip"
       : ext === "zip" ? "application/zip"
+      : ext === "cbr" ? "application/vnd.comicbook-rar"
       : ext === "png" || ext === "jpg" ? `image/${ext === "jpg" ? "jpeg" : "png"}`
-      : "application/vnd.comicbook+zip";
-    return { hash: fakeHash(this.r), path, size, role, preferred, mediaType, state: "present" };
+      : "application/vnd.comicbook+zip");
+    return withFormat({ hash: fakeHash(this.r), path, size, role, preferred, mediaType, state: "present", format: null, namedAs: null });
   }
   push(item: Omit<MItem, "uid" | "added">) {
     const it: MItem = { ...item, uid: `itm_${(++this.uid).toString(36).padStart(5, "0")}`, added: this.uid };
@@ -269,10 +273,14 @@ export function buildComics(target: number, fresh: boolean, seed = 7): MLibrary 
       const year = startYear + Math.floor(v * 0.8);
       const { status, placed } = b.status(fresh);
       const clean = `${pub}/${s}/${s} v${pad(v)}.cbz`;
-      const path = placed ? clean : messy(s, v, year);
+      // Some loose downloads are CBRs, and now and then a ".cbr" is really a ZIP (a CBZ).
+      const loose = placed ? clean : messy(s, v, year);
+      const cbr = !placed && v % 3 === 0;
+      const misnamed = cbr && v % 9 === 0;
+      const path = placed ? clean : cbr ? loose.replace(/\.cbz$/, ".cbr") : loose;
       const conf = b.confidence();
-      const files = [b.file(path, b.r.int(28, 260) * 1_000_000)];
-      if (b.r.chance(0.04)) files.push(b.file(path.replace(/\.cbz$/, ".pdf"), b.r.int(40, 400) * 1_000_000, "alt-format", false));
+      const files = [b.file(path, b.r.int(28, 260) * 1_000_000, "main", true, misnamed ? "application/vnd.comicbook+zip" : undefined)];
+      if (b.r.chance(0.04)) files.push(b.file(path.replace(/\.cb[zr]$/, ".pdf"), b.r.int(40, 400) * 1_000_000, "alt-format", false));
       b.push({
         title: `${s} v${pad(v)}`,
         status,
