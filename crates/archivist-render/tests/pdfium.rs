@@ -133,3 +133,127 @@ fn text_pdfs_get_a_rendered_cover_through_core() {
     assert_eq!(image::image_dimensions(&small).unwrap(), (181, 256));
     assert!(ink(&large) > 0.01);
 }
+
+/// `pages` A4 pages, each with its number in large text.
+fn text_pdf_pages(pages: usize) -> Vec<u8> {
+    let mut doc = Document::with_version("1.5");
+    let pages_id = doc.new_object_id();
+    let font = doc.add_object(dictionary! {
+        "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica-Bold",
+    });
+    let kids: Vec<Object> = (1..=pages)
+        .map(|n| {
+            let content = doc.add_object(Stream::new(
+                dictionary! {},
+                format!("BT /F1 200 Tf 120 400 Td ({n}) Tj ET").into_bytes(),
+            ));
+            doc.add_object(dictionary! {
+                "Type" => "Page",
+                "Parent" => pages_id,
+                "Contents" => content,
+                "Resources" => dictionary! { "Font" => dictionary! { "F1" => font } },
+                "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+            })
+            .into()
+        })
+        .collect();
+    doc.objects.insert(
+        pages_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Pages", "Kids" => kids, "Count" => pages as i64,
+        }),
+    );
+    let catalog = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+    doc.trailer.set("Root", catalog);
+    let mut out = Vec::new();
+    doc.save_to(&mut out).unwrap();
+    out
+}
+
+#[test]
+fn the_reader_draws_pages_through_the_serve_mode() {
+    use archivist_core::reader::{PdfBook, ReaderError};
+    let Some(lib) = pdfium() else {
+        eprintln!("ARCHIVIST_PDFIUM not set: skipped");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("three.pdf");
+    fs::write(&path, text_pdf_pages(3)).unwrap();
+    let book = PdfBook::open(
+        &RenderConfig::new(HELPER, lib),
+        &path,
+        std::time::Duration::from_secs(60),
+    )
+    .unwrap();
+    assert_eq!(book.page_count(), 3);
+    assert_eq!(book.info().sizes[0], [595.0, 842.0]);
+    for (n, width) in [(0, 800), (2, 1200), (1, 300)] {
+        let page = book.page(n, width).unwrap();
+        let image = image::load_from_memory_with_format(&page.bytes, image::ImageFormat::Jpeg)
+            .unwrap()
+            .to_luma8();
+        assert_eq!((image.width(), image.height()), (page.width, page.height));
+        assert_eq!(page.width, width);
+        assert_eq!(page.height, (width as f32 * 842.0 / 595.0).round() as u32);
+        let dark = image.pixels().filter(|p| p[0] < 128).count();
+        assert!(dark > 100, "page {n} has its number on it");
+    }
+    assert!(matches!(book.page(3, 800), Err(ReaderError::OutOfRange(3))));
+    assert!(book.helper_running());
+}
+
+#[test]
+fn serve_mode_answers_the_line_protocol() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let Some(lib) = pdfium() else {
+        eprintln!("ARCHIVIST_PDFIUM not set: skipped");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("two.pdf");
+    fs::write(&input, text_pdf_pages(2)).unwrap();
+    let mut child = Command::new(HELPER)
+        .arg("--pdfium")
+        .arg(&lib)
+        .arg("--serve")
+        .arg("--input")
+        .arg(&input)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut out = BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    out.read_line(&mut line).unwrap();
+    let hello: serde_json::Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(hello["ok"], true);
+    assert_eq!(hello["pages"], 2);
+    let mut ask = |request: &str| -> serde_json::Value {
+        writeln!(stdin, "{request}").unwrap();
+        stdin.flush().unwrap();
+        let mut line = String::new();
+        out.read_line(&mut line).unwrap();
+        let header: serde_json::Value = serde_json::from_str(&line).unwrap();
+        if let Some(len) = header["len"].as_u64() {
+            let mut body = vec![0; len as usize];
+            out.read_exact(&mut body).unwrap();
+            assert!(body.starts_with(&[0xFF, 0xD8]), "a JPEG");
+        }
+        header
+    };
+    assert_eq!(ask(r#"{"op":"count"}"#)["pages"], 2);
+    let page = ask(r#"{"op":"render","page":1,"width":640}"#);
+    assert_eq!(page["ok"], true);
+    assert_eq!(page["width"], 640);
+    assert_eq!(
+        ask(r#"{"op":"render","page":2,"width":640}"#)["error"],
+        "out-of-range"
+    );
+    assert_eq!(ask(r#"{"op":"render","page":0}"#)["error"], "bad-request");
+    assert_eq!(ask("not json")["error"], "bad-request");
+    drop(ask);
+    writeln!(stdin, r#"{{"op":"quit"}}"#).unwrap();
+    assert_eq!(child.wait().unwrap().code(), Some(0));
+}

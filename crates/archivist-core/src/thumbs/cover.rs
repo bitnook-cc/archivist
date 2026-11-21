@@ -103,7 +103,7 @@ pub(crate) fn decode(bytes: &[u8], format: Option<ImageFormat>) -> Result<Dynami
     reader.decode().map_err(|e| e.to_string())
 }
 
-fn is_image_name(name: &str) -> bool {
+pub(crate) fn is_image_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     IMAGE_EXTENSIONS
         .iter()
@@ -111,7 +111,7 @@ fn is_image_name(name: &str) -> bool {
 }
 
 /// Entries that are not pages: folders, macOS resource forks, hidden files.
-fn is_junk_entry(name: &str) -> bool {
+pub(crate) fn is_junk_entry(name: &str) -> bool {
     name.ends_with('/')
         || name
             .split('/')

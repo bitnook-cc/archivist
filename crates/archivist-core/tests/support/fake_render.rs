@@ -1,31 +1,54 @@
-//! A fake `archivist-render` for the integration tests (`tests/render.rs`): same
-//! arguments, no PDFium. It appends a line to `<input>.calls`, then acts by the input's
-//! file name:
+//! A fake `archivist-render` for the integration tests (`tests/render.rs`,
+//! `tests/reader.rs`): same arguments, no PDFium. It appends a line to `<input>.calls`,
+//! then acts by the input's file name.
+//!
+//! One-shot (covers):
 //! - contains `crash`: aborts (like a PDFium crash);
 //! - contains `hang`: sleeps for a minute (ignores `--timeout`, like a stuck renderer);
 //! - contains `encrypted`: exits 4 (needs a password);
 //! - contains `nolib`: exits 8 (PDFium not loadable);
 //! - contains `garbage`: exits 0 after writing a file that is not a PNG;
 //! - otherwise: writes a 362×512 PNG filled with [`COLOR`] and exits 0.
+//!
+//! `--serve` (the reader): a document of [`PAGES`] pages of 600×800 points. A page is
+//! answered with the bytes `page <n> at <width>` (as a "JPEG" of `width` × 4/3 width).
+//! - contains `encrypted`: exits 4 before the hello line;
+//! - contains `crash`: aborts when asked for page 1;
+//! - contains `hang`: sleeps for a minute when asked for page 1;
+//! - contains `garbage`: answers page 1 with a line that is not JSON;
+//! - `--idle <s>`: leaves (exit 0) after that long without a request.
 
-use std::{io::Write, path::PathBuf};
+use std::{
+    io::{BufRead, Write},
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
 
 const COLOR: [u8; 3] = [40, 160, 90];
+const PAGES: usize = 3;
 
 fn main() {
     let mut args = std::env::args_os().skip(1);
-    let (mut input, mut output) = (None, None);
+    let (mut input, mut output, mut serve, mut idle) = (None, None, false, 300u64);
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("--input") => input = args.next().map(PathBuf::from),
             Some("--output") => output = args.next().map(PathBuf::from),
+            Some("--serve") => serve = true,
+            Some("--idle") => {
+                idle = args
+                    .next()
+                    .and_then(|v| v.to_str().and_then(|s| s.parse().ok()))
+                    .unwrap_or(300)
+            }
             Some("--pdfium" | "--size" | "--max-bytes" | "--timeout") => {
                 args.next();
             }
             _ => std::process::exit(2),
         }
     }
-    let (Some(input), Some(output)) = (input, output) else {
+    let Some(input) = input else {
         std::process::exit(2)
     };
     let mut calls = input.as_os_str().to_owned();
@@ -41,11 +64,17 @@ fn main() {
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
+    if serve {
+        return serve_pages(&name, Duration::from_secs(idle));
+    }
+    let Some(output) = output else {
+        std::process::exit(2)
+    };
     if name.contains("crash") {
         std::process::abort();
     }
     if name.contains("hang") {
-        std::thread::sleep(std::time::Duration::from_secs(60));
+        std::thread::sleep(Duration::from_secs(60));
         return;
     }
     if name.contains("encrypted") {
@@ -61,4 +90,85 @@ fn main() {
     image::RgbImage::from_pixel(362, 512, image::Rgb(COLOR))
         .save_with_format(&output, image::ImageFormat::Png)
         .unwrap();
+}
+
+fn serve_pages(name: &str, idle: Duration) {
+    if name.contains("encrypted") {
+        eprintln!("password required");
+        std::process::exit(4);
+    }
+    let stdout = std::io::stdout();
+    let mut out = stdout.lock();
+    let sizes: Vec<String> = (0..PAGES).map(|_| "[600,800]".to_owned()).collect();
+    writeln!(
+        out,
+        "{{\"ok\":true,\"protocol\":2,\"pages\":{PAGES},\"sizes\":[{}]}}",
+        sizes.join(",")
+    )
+    .unwrap();
+    out.flush().unwrap();
+    let last = Arc::new(Mutex::new(Instant::now()));
+    let seen = last.clone();
+    std::thread::spawn(move || loop {
+        std::thread::sleep(Duration::from_millis(20));
+        if seen.lock().unwrap().elapsed() > idle {
+            std::process::exit(0);
+        }
+    });
+    for line in std::io::stdin().lock().lines() {
+        let Ok(line) = line else { return };
+        *last.lock().unwrap() = Instant::now();
+        if line.contains("\"quit\"") {
+            return;
+        }
+        let field = |key: &str| -> Option<u64> {
+            let at = line.find(&format!("\"{key}\":"))? + key.len() + 3;
+            line[at..]
+                .chars()
+                .take_while(char::is_ascii_digit)
+                .collect::<String>()
+                .parse()
+                .ok()
+        };
+        let (Some(page), Some(width)) = (field("page"), field("width")) else {
+            writeln!(
+                out,
+                "{{\"ok\":false,\"error\":\"bad-request\",\"message\":\"?\"}}"
+            )
+            .unwrap();
+            out.flush().unwrap();
+            continue;
+        };
+        if page as usize >= PAGES {
+            writeln!(
+                out,
+                "{{\"ok\":false,\"error\":\"out-of-range\",\"message\":\"no page {page}\"}}"
+            )
+            .unwrap();
+            out.flush().unwrap();
+            continue;
+        }
+        if page == 1 && name.contains("crash") {
+            std::process::abort();
+        }
+        if page == 1 && name.contains("hang") {
+            std::thread::sleep(Duration::from_secs(60));
+        }
+        if page == 1 && name.contains("garbage") {
+            writeln!(out, "this is not json").unwrap();
+            out.flush().unwrap();
+            continue;
+        }
+        let body = format!("page {page} at {width}");
+        writeln!(
+            out,
+            "{{\"ok\":true,\"page\":{page},\"width\":{width},\"height\":{},\"len\":{}}}",
+            width * 4 / 3,
+            body.len()
+        )
+        .unwrap();
+        out.write_all(body.as_bytes()).unwrap();
+        out.flush().unwrap();
+        *last.lock().unwrap() = Instant::now();
+    }
 }

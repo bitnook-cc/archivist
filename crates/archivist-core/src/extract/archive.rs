@@ -127,6 +127,56 @@ pub(crate) fn read<'b>(
     }
 }
 
+/// Whether reaching an entry means decompressing the entries before it (a solid RAR,
+/// or a 7z with several files in one block). Such archives are read in runs
+/// ([`read_run`]).
+pub(crate) fn is_solid(path: &Path, container: Container) -> Result<bool, ReadError> {
+    match container {
+        Container::Zip => Ok(false),
+        Container::Rar => rar::is_solid(path),
+        Container::SevenZ => sevenz::is_solid(path),
+    }
+}
+
+/// Several entries decoded in one pass, in archive order: what a reader wants when it
+/// pages forward through a solid archive (one pass instead of one per page). Entries
+/// named in `wanted` are kept (each at most `max`, larger ones left out) until `keep`
+/// bytes are held (at least one entry is kept); the others are decompressed and
+/// dropped, at most [`MAX_SOLID_BYTES`] of them. The bytes being decoded are taken
+/// from `budget` while this runs.
+pub(crate) fn read_run(
+    path: &Path,
+    container: Container,
+    wanted: &[&str],
+    max: u64,
+    keep: u64,
+    budget: Option<&ByteBudget>,
+) -> Result<Vec<(String, Vec<u8>)>, ReadError> {
+    let _permit = budget.map(|b| b.acquire(keep));
+    match container {
+        Container::Zip => {
+            let mut out = Vec::new();
+            let mut held = 0u64;
+            for name in wanted {
+                if !out.is_empty() && held >= keep {
+                    break;
+                }
+                match read(path, container, name, max, None) {
+                    Ok((bytes, _)) => {
+                        held += bytes.len() as u64;
+                        out.push(((*name).to_owned(), bytes));
+                    }
+                    Err(ReadError::Io(e)) => return Err(ReadError::Io(e)),
+                    Err(_) => {}
+                }
+            }
+            Ok(out)
+        }
+        Container::Rar => rar::read_run(path, wanted, max, keep, MAX_SOLID_BYTES),
+        Container::SevenZ => sevenz::read_run(path, wanted, max, keep, MAX_SOLID_BYTES),
+    }
+}
+
 fn too_large(name: &str, max: u64) -> ReadError {
     ReadError::Bad(format!("{name} is larger than {max} bytes"))
 }
@@ -231,6 +281,58 @@ mod rar {
                 before = before.saturating_add(entry.unpacked_size);
                 if before > solid_cap {
                     return Err(too_deep(name, solid_cap));
+                }
+            }
+            archive = at.skip().map_err(bad)?;
+        }
+        Err(too_many())
+    }
+
+    pub(super) fn is_solid(path: &Path) -> Result<bool, ReadError> {
+        Ok(open_for_processing(path)?.is_solid())
+    }
+
+    pub(super) fn read_run(
+        path: &Path,
+        wanted: &[&str],
+        max: u64,
+        keep: u64,
+        solid_cap: u64,
+    ) -> Result<Vec<(String, Vec<u8>)>, ReadError> {
+        let wanted: std::collections::HashSet<&str> = wanted.iter().copied().collect();
+        let mut archive = open_for_processing(path)?;
+        let solid = archive.is_solid();
+        let (mut out, mut held, mut skipped) = (Vec::new(), 0u64, 0u64);
+        for _ in 0..MAX_ZIP_ENTRIES {
+            if out.len() == wanted.len() || (!out.is_empty() && held >= keep) {
+                return Ok(out);
+            }
+            let Some(at) = archive.read_header().map_err(bad)? else {
+                return Ok(out);
+            };
+            let entry = at.entry();
+            let name = name_of(entry);
+            let usable = entry.is_file()
+                && !entry.is_encrypted()
+                && !entry.is_split()
+                && entry.unpacked_size <= max;
+            if usable && wanted.contains(name.as_str()) {
+                let (bytes, next) = at.read().map_err(bad)?;
+                if bytes.len() as u64 <= max {
+                    held += bytes.len() as u64;
+                    out.push((name, bytes));
+                }
+                archive = next;
+                continue;
+            }
+            if solid {
+                skipped = skipped.saturating_add(entry.unpacked_size);
+                if skipped > solid_cap {
+                    return if out.is_empty() {
+                        Err(too_deep(&name, solid_cap))
+                    } else {
+                        Ok(out)
+                    };
                 }
             }
             archive = at.skip().map_err(bad)?;
@@ -369,6 +471,79 @@ mod sevenz {
             None if skipped > solid_cap => Err(too_deep(name, solid_cap)),
             None => Err(ReadError::Bad(format!("{name} could not be decoded"))),
         }
+    }
+
+    pub(super) fn is_solid(path: &Path) -> Result<bool, ReadError> {
+        let (_, archive) = open(path)?;
+        let mut per_block = std::collections::HashMap::new();
+        for block in archive.stream_map.file_block_index.iter().flatten() {
+            *per_block.entry(*block).or_insert(0usize) += 1;
+        }
+        Ok(per_block.values().any(|&n| n > 1))
+    }
+
+    pub(super) fn read_run(
+        path: &Path,
+        wanted: &[&str],
+        max: u64,
+        keep: u64,
+        solid_cap: u64,
+    ) -> Result<Vec<(String, Vec<u8>)>, ReadError> {
+        let (mut file, archive) = open(path)?;
+        let wanted: std::collections::HashSet<&str> = wanted.iter().copied().collect();
+        // Blocks holding wanted entries, in archive order.
+        let mut blocks: Vec<usize> = Vec::new();
+        for (index, f) in archive.files.iter().enumerate() {
+            if f.is_directory() || !wanted.contains(name_of(f).as_str()) {
+                continue;
+            }
+            if let Some(Some(block)) = archive.stream_map.file_block_index.get(index) {
+                if !blocks.contains(block) {
+                    blocks.push(*block);
+                }
+            }
+        }
+        let password = Password::empty();
+        let (mut out, mut held, mut skipped) = (Vec::new(), 0u64, 0u64);
+        for block in blocks {
+            if !out.is_empty() && held >= keep {
+                break;
+            }
+            let mut too_deep_here = false;
+            BlockDecoder::new(1, block, &archive, &password, &mut file)
+                .for_each_entries(&mut |entry, reader| {
+                    if !out.is_empty() && held >= keep {
+                        return Ok(false);
+                    }
+                    let name = name_of(entry);
+                    if wanted.contains(name.as_str()) && entry.size() <= max {
+                        let mut bytes =
+                            Vec::with_capacity(usize::try_from(entry.size()).unwrap_or(0));
+                        reader.take(max + 1).read_to_end(&mut bytes)?;
+                        if bytes.len() as u64 <= max {
+                            held += bytes.len() as u64;
+                            out.push((name, bytes));
+                        }
+                        return Ok(true);
+                    }
+                    let left = solid_cap.saturating_sub(skipped);
+                    let n = std::io::copy(&mut reader.take(left + 1), &mut std::io::sink())?;
+                    skipped += n;
+                    too_deep_here = skipped > solid_cap;
+                    Ok(!too_deep_here)
+                })
+                .map_err(bad)?;
+            if too_deep_here {
+                break;
+            }
+        }
+        if out.is_empty() && skipped > solid_cap {
+            return Err(too_deep(
+                wanted.iter().next().copied().unwrap_or("page"),
+                solid_cap,
+            ));
+        }
+        Ok(out)
     }
 }
 
@@ -640,6 +815,68 @@ mod tests {
             let err = read_capped(5000).unwrap_err().to_string();
             assert!(err.contains("solid archive"), "{name}: {err}");
         }
+    }
+
+    #[test]
+    fn runs_read_several_entries_in_one_pass_within_the_caps() {
+        let dir = tempfile::tempdir().unwrap();
+        let big = vec![7u8; 4000];
+        let files: &[(&str, &[u8])] = &[
+            ("skip.bin", &big),
+            ("p1.jpg", b"one"),
+            ("p2.jpg", b"two"),
+            ("p3.jpg", b"three"),
+        ];
+        let solid = RarOptions {
+            solid: true,
+            ..RarOptions::default()
+        };
+        for (name, bytes, container) in [
+            ("a.cbr", rar5(files, solid), Container::Rar),
+            ("b.cb7", sevenz(files, true), Container::SevenZ),
+            ("c.cbr", rar4(files, RarOptions::default()), Container::Rar),
+        ] {
+            let path = write(dir.path(), name, &bytes);
+            assert_eq!(
+                is_solid(&path, container).unwrap(),
+                name != "c.cbr",
+                "{name}"
+            );
+            let run = read_run(
+                &path,
+                container,
+                &["p1.jpg", "p2.jpg", "p3.jpg"],
+                64,
+                1 << 20,
+                None,
+            )
+            .unwrap();
+            let got: Vec<(&str, &[u8])> = run
+                .iter()
+                .map(|(n, b)| (n.as_str(), b.as_slice()))
+                .collect();
+            assert_eq!(
+                got,
+                [
+                    ("p1.jpg", &b"one"[..]),
+                    ("p2.jpg", b"two"),
+                    ("p3.jpg", b"three")
+                ],
+                "{name}"
+            );
+            // `keep` stops the run (at least one entry comes back).
+            let run = read_run(&path, container, &["p1.jpg", "p2.jpg"], 64, 1, None).unwrap();
+            assert_eq!(run.len(), 1, "{name}");
+            // Entries over `max` are left out.
+            let run = read_run(&path, container, &["p3.jpg"], 4, 1 << 20, None).unwrap();
+            assert!(run.is_empty(), "{name}");
+        }
+        // The skipped bytes are capped in a solid archive.
+        let path = write(dir.path(), "d.cbr", &rar5(files, solid));
+        assert!(rar::read_run(&path, &["p1.jpg"], 64, 1 << 20, 100).is_err());
+        let path = write(dir.path(), "e.cb7", &sevenz(files, true));
+        assert!(sevenz::read_run(&path, &["p1.jpg"], 64, 1 << 20, 100).is_err());
+        assert!(!is_solid(&path, Container::Zip).unwrap());
     }
 
     #[test]

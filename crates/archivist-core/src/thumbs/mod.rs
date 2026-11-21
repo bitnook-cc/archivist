@@ -21,7 +21,7 @@
 //! [`crate::Library::thumb_sources`], so an app can render covers on a worker thread
 //! while the library is busy.
 
-mod cover;
+pub(crate) mod cover;
 pub mod render;
 
 pub use render::RenderConfig;

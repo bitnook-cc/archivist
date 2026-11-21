@@ -18,6 +18,7 @@ pub mod ontology;
 pub mod plan;
 pub mod preset;
 pub mod providers;
+pub mod reader;
 pub mod recent;
 pub mod review;
 pub mod scan;

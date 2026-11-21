@@ -514,12 +514,18 @@ pub(crate) struct Permit<'a> {
 }
 
 impl ByteBudget {
-    pub(crate) fn new(limit: u64) -> ByteBudget {
+    pub(crate) const fn new(limit: u64) -> ByteBudget {
         ByteBudget {
             limit,
             used: std::sync::Mutex::new(0),
             freed: std::sync::Condvar::new(),
         }
+    }
+
+    /// Bytes taken right now.
+    #[cfg(test)]
+    pub(crate) fn in_use(&self) -> u64 {
+        *self.used.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Wait until `bytes` fit (a file larger than the whole budget waits until it can

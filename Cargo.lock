@@ -216,6 +216,8 @@ dependencies = [
  "image",
  "lopdf",
  "pdfium-render",
+ "serde",
+ "serde_json",
  "tempfile",
 ]
 

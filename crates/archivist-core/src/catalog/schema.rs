@@ -4,7 +4,28 @@
 //! Never edit a released migration: append a new one instead.
 
 /// All migrations, oldest first. `MIGRATIONS.len()` is the current schema version.
-pub const MIGRATIONS: &[&str] = &[V1, V2, V3, V4];
+pub const MIGRATIONS: &[&str] = &[V1, V2, V3, V4, V5];
+
+/// v5: the in-app reader (design §9.1). `reading_progress` is where the reader left
+/// off in an item: `position` is a page index (comics, images, PDFs) or an EPUB CFI,
+/// `page` / `pages` the page shown and the page count when known, `fraction` 0..1 for
+/// the progress bar on covers, `updated` unix seconds. `reading_prefs` keeps reader
+/// choices that belong to a group of items, e.g. `rtl:<series key>` = `1` for manga
+/// read right to left. `items.reading` (since v1) is `unmarked` | `reading` | `read`.
+const V5: &str = r#"
+CREATE TABLE reading_progress (
+  item_id  INTEGER PRIMARY KEY REFERENCES items ON DELETE CASCADE,
+  position TEXT NOT NULL,
+  page     INTEGER,
+  pages    INTEGER,
+  fraction REAL NOT NULL DEFAULT 0,
+  updated  INTEGER NOT NULL
+);
+CREATE TABLE reading_prefs (
+  key   TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+) WITHOUT ROWID;
+"#;
 
 /// v4: tags grouped by facet (design §4.2). `item_tags` records where a tag came from
 /// (`source`: `comicinfo` | `opf` | `pdfinfo` | `filename` | `provider:<id>` | `user`),

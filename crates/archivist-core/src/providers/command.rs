@@ -157,6 +157,11 @@ pub(crate) mod tree {
         job: HANDLE,
     }
 
+    // SAFETY: a job object handle is a plain kernel handle that any thread of the process
+    // may use or close; `Tree` owns it exclusively (the reader keeps one per open PDF
+    // behind a mutex).
+    unsafe impl Send for Tree {}
+
     pub(crate) fn configure(_command: &mut std::process::Command) {}
 
     impl Tree {

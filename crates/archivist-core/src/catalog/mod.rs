@@ -2,12 +2,14 @@
 //! applies migrations and exposes the read-side query API ([`query`]).
 
 pub mod query;
+pub mod reading;
 mod schema;
 
 pub use query::{
     BlobInfo, DuplicateGroup, FacetCount, FacetValueCount, ItemCursor, ItemDetail, ItemFilter,
     ItemList, ItemPage, ItemSort, ItemSummary, LocationInfo, SignalInfo, SortKey, Stats,
 };
+pub use reading::{ReadingProgress, ReadingUpdate};
 pub use schema::MIGRATIONS;
 
 use crate::{Error, Result};
@@ -465,6 +467,8 @@ mod tests {
                 "nodes",
                 "placeholder_signals",
                 "provider_cache",
+                "reading_prefs",
+                "reading_progress",
                 "signals",
                 "suggestions",
             ]
@@ -539,7 +543,7 @@ mod tests {
             .unwrap();
         }
         let catalog = Catalog::open(&path).unwrap();
-        assert_eq!(catalog.schema_version().unwrap(), 4);
+        assert_eq!(catalog.schema_version().unwrap(), MIGRATIONS.len());
         let row: (String, String, i64) = catalog
             .conn()
             .query_row("SELECT source, state, added FROM item_tags", [], |r| {
@@ -570,6 +574,51 @@ mod tests {
             "Horror",
             "an active tag group now"
         );
+    }
+
+    #[test]
+    fn a_v4_catalog_migrates_to_reading_progress() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(CATALOG_FILE);
+        {
+            let conn = Connection::open(&path).unwrap();
+            for sql in &MIGRATIONS[..4] {
+                conn.execute_batch(sql).unwrap();
+            }
+            conn.pragma_update(None, "user_version", 4).unwrap();
+            conn.execute_batch(
+                "INSERT INTO items(uid, title, reading) VALUES ('i1', 'Saga', 'read');",
+            )
+            .unwrap();
+        }
+        let catalog = Catalog::open(&path).unwrap();
+        assert_eq!(catalog.schema_version().unwrap(), 5);
+        // Existing reading status stays; no progress until the reader saves some.
+        assert_eq!(catalog.reading_status("i1").unwrap(), "read");
+        assert_eq!(catalog.reading_progress("i1").unwrap(), None);
+        let saved = catalog
+            .reading_progress_save(
+                "i1",
+                &ReadingUpdate {
+                    position: "3".into(),
+                    page: Some(3),
+                    pages: Some(10),
+                    fraction: 0.3,
+                    finished: false,
+                },
+            )
+            .unwrap();
+        assert_eq!(saved, "read", "never downgraded");
+        // The progress row goes with its item.
+        catalog
+            .conn()
+            .execute("DELETE FROM items WHERE uid = 'i1'", [])
+            .unwrap();
+        let rows: i64 = catalog
+            .conn()
+            .query_row("SELECT count(*) FROM reading_progress", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rows, 0);
     }
 
     #[test]
