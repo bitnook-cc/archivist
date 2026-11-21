@@ -233,8 +233,15 @@ impl Values<'_> {
     }
 }
 
+/// An item in scope: the item, its blobs with their locations, and its online-only
+/// files that were never read (placeholder locations, no content yet).
+type Loaded = (ItemRow, Vec<BlobRow>, Vec<String>);
+
+/// [`Skipped::reason`] of an online-only cloud file (not on this computer).
+pub const CLOUD_REASON: &str = "cloud file not downloaded yet";
+
 /// Load the items in scope with their blobs and locations.
-fn load(catalog: &Catalog, scope: &PlanScope) -> Result<Vec<(ItemRow, Vec<BlobRow>)>> {
+fn load(catalog: &Catalog, scope: &PlanScope) -> Result<Vec<Loaded>> {
     let conn = catalog.conn();
     let (filter, args): (&str, Vec<SqlValue>) = match scope {
         PlanScope::All => ("i.status IN ('accepted', 'filed')", Vec::new()),
@@ -273,7 +280,7 @@ fn load(catalog: &Catalog, scope: &PlanScope) -> Result<Vec<(ItemRow, Vec<BlobRo
          WHERE {filter}
          ORDER BY b.item_id, b.preferred DESC, b.hash, l.path"
     ))?;
-    let rows = stmt.query_map(rusqlite::params_from_iter(args), |r| {
+    let rows = stmt.query_map(rusqlite::params_from_iter(args.clone()), |r| {
         Ok((
             r.get::<_, i64>(0)?,
             r.get::<_, ContentHash>(1)?,
@@ -295,12 +302,25 @@ fn load(catalog: &Catalog, scope: &PlanScope) -> Result<Vec<(ItemRow, Vec<BlobRo
             }),
         }
     }
+    drop(stmt);
+    let mut placeholders: HashMap<i64, Vec<String>> = HashMap::new();
+    let mut stmt = conn.prepare(&format!(
+        "SELECT l.item_id, l.path FROM items i JOIN locations l ON l.item_id = i.id
+         WHERE {filter} AND l.state = 'pending' ORDER BY l.item_id, l.path"
+    ))?;
+    for row in stmt.query_map(rusqlite::params_from_iter(args), |r| {
+        Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+    })? {
+        let (item, path) = row?;
+        placeholders.entry(item).or_default().push(path);
+    }
     items.sort_by(|a, b| a.uid.cmp(&b.uid).then(a.id.cmp(&b.id)));
     Ok(items
         .into_iter()
         .map(|item| {
             let rows = blobs.remove(&item.id).unwrap_or_default();
-            (item, rows)
+            let cloud = placeholders.remove(&item.id).unwrap_or_default();
+            (item, rows, cloud)
         })
         .collect())
 }
@@ -380,7 +400,7 @@ pub fn plan_build(
     let mut candidates: Vec<Candidate> = Vec::new();
     let mut spelling = FolderSpelling::new(root);
 
-    for (item, blobs) in load(catalog, scope)? {
+    for (item, blobs, cloud) in load(catalog, scope)? {
         let path = match item.leaf {
             Some(leaf) => match node_paths.get(&leaf) {
                 Some(path) => path.clone(),
@@ -398,6 +418,16 @@ pub fn plan_build(
             product_level,
         };
         let mut complete = true;
+        // Online-only files never read are never moved (reading them would download
+        // them): the item waits until they are available offline.
+        for path in cloud {
+            complete = false;
+            plan.skipped.push(Skipped {
+                item_uid: item.uid.clone(),
+                path: Some(path),
+                reason: CLOUD_REASON.into(),
+            });
+        }
         // One present location per blob: the first; a duplicate already at its target
         // is preferred below.
         let mut chosen: Vec<(&BlobRow, Vec<&Loc>)> = Vec::new();
@@ -414,7 +444,7 @@ pub fn plan_build(
                     item_uid: item.uid.clone(),
                     path: blob.locations.first().map(|l| l.path.clone()),
                     reason: if pending.is_some() {
-                        "cloud file not downloaded yet".into()
+                        CLOUD_REASON.into()
                     } else {
                         "file is missing".into()
                     },

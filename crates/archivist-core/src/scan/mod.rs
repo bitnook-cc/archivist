@@ -86,6 +86,15 @@ pub struct ScanReport {
     pub duplicates: usize,
     /// Cloud placeholders recorded without content.
     pub pending: usize,
+    /// Online-only files (placeholders) whose content was never read: they stand in
+    /// the library as placeholder items until they are downloaded. Counted among
+    /// `pending`.
+    pub online_only: usize,
+    /// The first [`ONLINE_ONLY_PATHS`] of those, in path order.
+    pub online_only_paths: Vec<String>,
+    /// Online-only files read for the first time: their placeholder items now have
+    /// content (or were merged into the item that already had it).
+    pub hydrated: usize,
     /// Files actually read and hashed (stat-cache misses).
     pub hashed: usize,
     /// `(path, message)` for files that could not be read; they do not abort the scan.
@@ -113,20 +122,39 @@ pub struct ScanReport {
 /// A vanished location: path, content and file key.
 type Vanished = (String, ContentHash, Option<String>);
 
+/// Most paths listed in [`ScanReport::online_only_paths`].
+pub const ONLINE_ONLY_PATHS: usize = 50;
+
 /// Vanished locations by stat, to recognize renamed files without reading them.
 struct MovedIndex {
     /// (size, mtime) → vanished paths with a known hash and their file keys.
     vanished: HashMap<(u64, i64), Vec<Vanished>>,
     /// New paths (not in the catalog) per (size, mtime).
     new_paths: HashMap<(u64, i64), usize>,
+    /// (size, mtime) → vanished placeholder paths that were never read, with their
+    /// placeholder items.
+    vanished_placeholders: HashMap<(u64, i64), Vec<(String, i64)>>,
+    /// New placeholder paths per (size, mtime).
+    new_placeholders: HashMap<(u64, i64), usize>,
 }
 
 impl MovedIndex {
     fn new(recorder: &Recorder<'_>, files: &[FileEntry]) -> MovedIndex {
         let mut vanished: HashMap<(u64, i64), Vec<Vanished>> = HashMap::new();
+        let mut vanished_placeholders: HashMap<(u64, i64), Vec<(String, i64)>> = HashMap::new();
         for (path, cached) in &recorder.cache {
+            if recorder.on_disk.contains(path) || recorder.under_unreadable(path) {
+                continue;
+            }
+            if let (None, Some(item)) = (cached.hash, cached.item_id) {
+                vanished_placeholders
+                    .entry((cached.size, cached.mtime))
+                    .or_default()
+                    .push((path.clone(), item));
+                continue;
+            }
             let Some(hash) = cached.hash else { continue };
-            if cached.state == record::PENDING || recorder.on_disk.contains(path) {
+            if cached.state == record::PENDING {
                 continue;
             }
             vanished
@@ -135,15 +163,36 @@ impl MovedIndex {
                 .push((path.clone(), hash, cached.file_key.clone()));
         }
         let mut new_paths: HashMap<(u64, i64), usize> = HashMap::new();
+        let mut new_placeholders: HashMap<(u64, i64), usize> = HashMap::new();
         for file in files {
-            if !file.placeholder && !recorder.cache.contains_key(&file.rel) {
-                *new_paths.entry((file.size, file.mtime)).or_default() += 1;
+            if recorder.cache.contains_key(&file.rel) {
+                continue;
             }
+            let counts = if file.placeholder {
+                &mut new_placeholders
+            } else {
+                &mut new_paths
+            };
+            *counts.entry((file.size, file.mtime)).or_default() += 1;
         }
         MovedIndex {
             vanished,
             new_paths,
+            vanished_placeholders,
+            new_placeholders,
         }
+    }
+
+    /// A new placeholder `file` that is a never-read placeholder moved or renamed while
+    /// online-only: exactly one vanished placeholder and one new one share its size and
+    /// mtime. Returns the old path and its placeholder item.
+    fn take_placeholder(&mut self, file: &FileEntry) -> Option<(String, i64)> {
+        let stat = (file.size, file.mtime);
+        let candidates = self.vanished_placeholders.get_mut(&stat)?;
+        if candidates.len() != 1 || self.new_placeholders.get(&stat) != Some(&1) {
+            return None;
+        }
+        candidates.pop()
     }
 
     /// The known content of `file` if exactly one vanished location matches it: same
@@ -248,7 +297,14 @@ pub fn scan(
             // Placeholders first: a dehydrated file keeps its stat but has no content
             // on disk, so it must not count as present.
             if file.placeholder {
-                recorder.record_pending(&tx, file)?;
+                match cached
+                    .is_none()
+                    .then(|| moved.take_placeholder(file))
+                    .flatten()
+                {
+                    Some((old, item)) => recorder.record_pending_moved(&tx, file, &old, item)?,
+                    None => recorder.record_pending(&tx, file)?,
+                }
             } else if hit {
                 recorder.record_unchanged(&tx, file)?;
             } else if let Some(hashed) = cached

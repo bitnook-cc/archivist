@@ -1,8 +1,8 @@
-import { CloudOff, Copy, FileWarning, Info, MonitorSmartphone, Network, X } from "lucide-react";
+import { Cloud, CloudOff, Copy, FileWarning, Info, MonitorSmartphone, Network, X } from "lucide-react";
 import { useState } from "react";
 import { api, type LibraryWarning, type ScanProgress } from "../../api";
 import { plural, relativeTime } from "../../lib/format";
-import { useUI } from "../../state/store";
+import { dismissOnlineOnly, onlineOnlyText, useUI } from "../../state/store";
 import { Button, IconButton, ProgressBar, Spinner, toast } from "../../ui";
 import { LookupBanner } from "./LookupBanner";
 
@@ -84,8 +84,16 @@ function ScanProgressBanner({ scan }: { scan: ScanProgress }) {
 function ScanNoticeBanner() {
   const notice = useUI((s) => s.scanNotice);
   const setNotice = useUI((s) => s.setScanNotice);
+  const root = useUI((s) => s.library?.root);
   if (!notice) return null;
-  const dismiss = () => setNotice(null);
+  // Dismissing another notice leaves the online-only one (it has its own memory).
+  const dismiss = () => setNotice(notice.onlineOnly ? { ...notice, unreadable: 0, unreadablePaths: [], parked: [], suspiciousVanish: false } : null);
+  // Remembered per library: it only comes back when the number of online-only files changes.
+  const dismissCloud = () => {
+    if (root) dismissOnlineOnly(root, notice.onlineOnly);
+    const rest = { ...notice, onlineOnly: 0, onlineOnlyPaths: [] };
+    setNotice(rest.unreadable || rest.parked.length ? rest : null);
+  };
 
   if (notice.suspiciousVanish) {
     return (
@@ -110,8 +118,22 @@ function ScanNoticeBanner() {
       </div>
     );
   }
+  const cloud = notice.onlineOnly > 0 ? onlineOnlyText(notice.onlineOnly) : null;
   return (
     <>
+      {cloud && (
+        <div className="notice" role="status">
+          <Cloud size={16} className="notice__icon" aria-hidden />
+          <div className="notice__body">
+            <strong>{cloud.title}</strong>
+            <p>{cloud.text}</p>
+            {notice.onlineOnlyPaths.length > 0 && (
+              <PathList paths={notice.onlineOnlyPaths} all={notice.onlineOnlyPaths.length === notice.onlineOnly} label="Show files" />
+            )}
+          </div>
+          <IconButton label="Dismiss" icon={<X size={14} />} size="sm" onClick={dismissCloud} />
+        </div>
+      )}
       {notice.unreadable > 0 && (
         <div className="notice" role="status">
           <FileWarning size={16} className="notice__icon" aria-hidden />
@@ -143,10 +165,10 @@ function ScanNoticeBanner() {
   );
 }
 
-function PathList({ paths, all }: { paths: string[]; all: boolean }) {
+function PathList({ paths, all, label }: { paths: string[]; all: boolean; label?: string }) {
   return (
     <details className="notice__details">
-      <summary>Show {all ? "them" : "some of them"}</summary>
+      <summary>{label ? (all ? label : `${label} (the first ${paths.length.toLocaleString()})`) : `Show ${all ? "them" : "some of them"}`}</summary>
       <ul role="list">
         {paths.map((p) => (
           <li key={p} className="mono">

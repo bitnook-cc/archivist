@@ -708,6 +708,8 @@ impl<R: Runtime> ScanJob<R> {
             excluded: report.excluded as u64,
             skipped_empty: report.skipped_empty as u64,
             parked: report.parked.clone(),
+            online_only: report.online_only as u64,
+            online_only_paths: report.online_only_paths.clone(),
             ..ScanProgress::phase("done")
         };
         Ok((done, thumbs, auto))

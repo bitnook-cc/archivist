@@ -115,6 +115,13 @@ pub struct ScanProgress {
     /// paths). Finishing or putting back that organize moves them.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub parked: Vec<String>,
+    /// On `done`: online-only cloud files that were never read (they show as greyed
+    /// placeholder items until they are available offline).
+    #[serde(skip_serializing_if = "is_zero")]
+    pub online_only: u64,
+    /// On `done`: the first 50 of those paths.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub online_only_paths: Vec<String>,
 }
 
 fn is_zero(n: &u64) -> bool {
@@ -140,6 +147,8 @@ impl ScanProgress {
             excluded: 0,
             skipped_empty: 0,
             parked: Vec::new(),
+            online_only: 0,
+            online_only_paths: Vec::new(),
         }
     }
 }
@@ -185,11 +194,15 @@ pub struct ItemSummary {
     pub size: u64,
     pub duplicate: bool,
     pub missing: bool,
+    /// Nothing of it is on this computer: online-only cloud files (never read, or made
+    /// online-only by the cloud app). Organize leaves it where it is.
+    pub online_only: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FileEntry {
+    /// `b3:` + hex; empty for an online-only file that was never read.
     pub hash: String,
     pub path: String,
     pub size: u64,

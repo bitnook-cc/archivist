@@ -142,6 +142,15 @@ Decisions:
 - **Nested libraries:** a scan stops at any subfolder containing `.archivist/`.
 - **Ignored paths:** `.archivist/`, dotfiles, OS junk (`Thumbs.db`, `.DS_Store`), plus
   user globs in `library.toml`.
+- **Online-only files.** In a sync folder some files may be online-only (Dropbox,
+  OneDrive "Files On-Demand", iCloud "Optimize storage"). Reading one would download
+  it, so a scan never does: it notes the file (§4.1, placeholder items) and the app
+  says, calmly and once per change of the number, "42 files are online-only (Dropbox,
+  OneDrive or iCloud) and weren't read. Make them available offline to include them."
+  (dismissal remembered per library; the `done` scan event carries the count and the
+  first 50 paths). The files show as greyed items with a cloud badge until they are
+  downloaded; Archivist never triggers a download itself (only "Open (downloads it)"
+  in the details panel does, through the OS).
 
 ### `library.toml`
 
@@ -309,6 +318,8 @@ Costs and mitigations:
   The user sees it as "file updated", not "new file".
 - **Cloud placeholders** (iCloud/OneDrive files-on-demand) cannot be hashed without
   downloading. They are recorded as `pending` locations and hashed when available.
+  One that was never read still gets an item (a *placeholder item*, below), so the
+  library looks complete.
 
 Hash encoding: 32 raw bytes in SQLite (`BLOB`, `WITHOUT ROWID` tables); shown in the UI,
 CLI, journals and provider requests as `b3:` + lowercase hex (shortenable to a unique prefix,
@@ -324,13 +335,54 @@ Implementation notes (M1), deviations from the sketch below:
   `meta(key, value)` table. The schema below plus the later additions (§6.5, §8.1, §7.3)
   is catalog version 1 (`PRAGMA user_version = 1`); a future change appends a
   migration, and a catalog with a newer version than the build knows is refused
-  (`Error::UnsupportedCatalog`).
+  (`Error::UnsupportedCatalog`). Version 2 adds `suggestions.missing` (§6.5); version
+  3 adds `locations.item_id` (partial index `locations_item`) and the
+  `placeholder_signals` table for placeholder items (below). Pending locations left
+  without an item by an older version get their placeholder item on the next scan.
 - Ignore globs that contain `/` match the whole relative path. Globs without `/` match
   any file or folder name, as in `.gitignore`. Matching is case-insensitive.
 - A placeholder is always recorded as `pending` (checked before the stat cache, since a
   dehydrated file keeps its stat); if its stat still matches the cached hash, the hash
   is kept, because its identity is already known. (Changed in M3: pending files are
   never moved by filing.)
+- **Placeholder items** (catalog v3). A placeholder whose content was never read has
+  no hash, so no blob; it gets an item anyway, linked through `locations.item_id` (set
+  only while `hash` is NULL; the blob link replaces it once content is known). The
+  item is titled from the file name like any other (`title_from_path`). Nothing is
+  read from it: no hashing, content extraction, covers or look-ups; analysis builds
+  its evidence from its path and file name only (`extract::path_signals`, computed,
+  never stored, since `signals` is keyed by hash), so it gets a suggestion and can be
+  reviewed and placed by name. User decisions that are normally `user` signals on the
+  content (the chosen place, a rejected path) are kept in `placeholder_signals`
+  (item id, key, value) until the content arrives. `ItemSummary::online_only` is true
+  when nothing of the item is on this computer: a placeholder item, or an item whose
+  known files were all made online-only again; `ItemDetail::placeholders` lists the
+  never-read files. Placeholder items count in "All items", have `added` from the
+  file's mtime, are found by search (their paths are in the FTS row), and are never
+  duplicates (no hash).
+  - *Download.* When a later scan finds the file present and hashes it, a new blob
+    joins the same item: uid, place, status, fields, reading status and tags stay;
+    `placeholder_signals` move to `signals` on the new hash; extraction, covers and
+    look-ups then run as usual (`ScanReport::hydrated`). If the content is already
+    known (an exact duplicate of an existing blob), the existing item is kept and the
+    placeholder item is merged into it (`review::join_items`, its uid redirected via
+    `item_redirects`); when the existing item is undecided and the placeholder item was
+    placed by the user, the placement (leaf, fields, title, status, `assigned_by`)
+    carries over, as do a reading status and tags.
+  - *Known file made online-only again:* keeps its blob and item (stat matches). If its
+    stat changed while online-only, the location loses its hash and becomes a
+    placeholder of the same item (no second item); the downloaded content joins it.
+  - *Moved while online-only:* a new placeholder path whose size and mtime match exactly
+    one vanished never-read placeholder (and no other new placeholder) takes over its
+    item (`renamed`).
+  - *Gone:* a vanished placeholder is marked `missing` like any file (the item shows as
+    missing); one the `[scan]` rules now exclude is dropped, and a placeholder item left
+    with neither content nor a path is deleted.
+  - `ScanReport::online_only` counts never-read placeholders seen by the scan (also
+    counted in `pending`), `online_only_paths` lists the first 50.
+  - Tests simulate online-only files with iCloud stubs (`.Name.pdf.icloud`), which the
+    walker recognizes by name on every platform, so they use the real detection path
+    (`tests/placeholders.rs`).
 - Locations keep the NFC `path` as their key and, in `disk_path`, the on-disk spelling
   when it differs (NTFS does not equate NFC and NFD names). Every file access (extract,
   filing) uses the disk spelling; two NFC-equal names in one folder are reported.
@@ -999,7 +1051,9 @@ the app (a "virtual view").
 Windows specifics: use `\\?\` long paths internally; handle files locked by other
 processes (retry, then skip with a clear error). Cloud placeholders are never read or
 moved until downloaded: Windows Files On-Demand attributes, macOS dataless files
-(`SF_DATALESS`) and old iCloud `.icloud` stubs.
+(`SF_DATALESS`) and old iCloud `.icloud` stubs. Placeholder items (§4.1) can be placed
+in review by name, but Organize skips their files ("Online only. Make it available
+offline to organize it.").
 
 ### 8.1 Implementation notes (M3)
 
@@ -1034,7 +1088,8 @@ journal_resume, journal_rollback, history_list, save_config}`.
   re-files them; in-place files are `unchanged`), or given uids. Per blob one present
   location: one already at its target, else the first path; other copies are
   `duplicates` (left in place). Pending (cloud) and missing files are `skipped` and the
-  item is not `complete` (it is not marked filed). Collisions compare paths
+  item is not `complete` (it is not marked filed); so are the never-read files of
+  placeholder items (`plan::CLOUD_REASON`, "cloud file not downloaded yet"). Collisions compare paths
   case-insensitively after NFC (`schema::path_key`): two moves to one target, a target
   that stays occupied by an unchanged/duplicate file, or a target that exists on disk
   and is not moved away block the items involved (iterated to a fixed point); the rest
@@ -1149,8 +1204,11 @@ Screens:
    other bar (scan progress, scan notice, look-up result, review nudge) is showing:
    one bar at a time.
 
-UI notes (usability pass): the Details panel appears only for a selected item (its
-toggle still decides whether it opens); the toolbar title keeps at least ~100 px and
+UI notes (usability pass): when the window is wide enough for the Details panel to sit
+beside the items (≥ 1100 px), it is always there, showing "Nothing selected" when
+nothing is, so selecting never makes the grid's covers jump or the list's columns
+resize; in narrower windows it floats over the content and comes only with a
+selection. Its toggle (Ctrl/⌘ I) is remembered per view mode (grid, list). The toolbar title keeps at least ~100 px and
 the item count and search box give way first (container queries on the content
 column). Sheets and the place picker are modal over a full-window dimmed, blurred
 backdrop and fit the window with 24 px margins. Placing an item says "Placed in

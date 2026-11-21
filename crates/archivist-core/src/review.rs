@@ -143,6 +143,17 @@ fn item_hashes(conn: &Connection, item: i64) -> Result<Vec<ContentHash>> {
     Ok(hashes)
 }
 
+/// Keep `user` signals for a placeholder item (no content to put them on yet).
+fn insert_placeholder_signals(conn: &Connection, item: i64, signals: &[Signal]) -> Result<()> {
+    let mut stmt = conn.prepare_cached(
+        "INSERT INTO placeholder_signals(item_id, key, value) VALUES (?1, ?2, ?3)",
+    )?;
+    for s in signals {
+        stmt.execute(params![item, s.key, s.value])?;
+    }
+    Ok(())
+}
+
 /// Place an item: set its leaf node, merge fields (and title), mark it accepted.
 fn place(
     conn: &Connection,
@@ -203,12 +214,21 @@ pub(crate) fn assign_user(
         .iter()
         .map(|n| Signal::new(SOURCE_USER, &n.type_id, &n.name, 1.0))
         .collect();
-    for hash in item_hashes(conn, id)? {
+    let hashes = item_hashes(conn, id)?;
+    for &hash in &hashes {
         conn.execute(
             "DELETE FROM signals WHERE hash = ?1 AND source = 'user' AND key != 'rejected_path'",
             [hash],
         )?;
         insert_signals(conn, hash, &signals)?;
+    }
+    if hashes.is_empty() {
+        // A placeholder item (no content yet): kept until its file is downloaded.
+        conn.execute(
+            "DELETE FROM placeholder_signals WHERE item_id = ?1 AND key != 'rejected_path'",
+            [id],
+        )?;
+        insert_placeholder_signals(conn, id, &signals)?;
     }
     place(conn, id, leaf, fields, "user")?;
     conn.execute("UPDATE items SET grouping = 'user' WHERE id = ?1", [id])?;
@@ -249,6 +269,9 @@ pub(crate) fn join_items(
             )?
             .execute(params![hash, target, role])?;
         }
+        // Online-only files never read (placeholder locations) follow too.
+        conn.prepare_cached("UPDATE locations SET item_id = ?2 WHERE item_id = ?1")?
+            .execute(params![source, target])?;
         conn.prepare_cached("DELETE FROM items_fts WHERE rowid = ?1")?
             .execute([source])?;
         // Remember where the item went (and re-point older redirects to it).
@@ -492,12 +515,20 @@ impl Catalog {
                 .map(|n| n.name)
                 .collect();
             let signal = Signal::new(SOURCE_USER, "rejected_path", &names.join("/"), 1.0);
-            for hash in item_hashes(&tx, id)? {
+            let hashes = item_hashes(&tx, id)?;
+            for &hash in &hashes {
                 tx.execute(
                     "DELETE FROM signals WHERE hash = ?1 AND source = 'user' AND key = 'rejected_path'",
                     [hash],
                 )?;
                 insert_signals(&tx, hash, std::slice::from_ref(&signal))?;
+            }
+            if hashes.is_empty() {
+                tx.execute(
+                    "DELETE FROM placeholder_signals WHERE item_id = ?1 AND key = 'rejected_path'",
+                    [id],
+                )?;
+                insert_placeholder_signals(&tx, id, std::slice::from_ref(&signal))?;
             }
         }
         tx.execute("DELETE FROM suggestions WHERE item_id = ?1", [id])?;

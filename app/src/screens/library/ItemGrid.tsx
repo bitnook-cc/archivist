@@ -121,6 +121,7 @@ const GridCard = memo(function GridCard({
       </div>
       <div className="grid-card__text">
         <Truncate className="grid-card__title">{item.title}</Truncate>
+        {item.onlineOnly && <span className="sr-only">Online only</span>}
         {subtitle && <Truncate className="grid-card__sub">{subtitle}</Truncate>}
       </div>
     </div>

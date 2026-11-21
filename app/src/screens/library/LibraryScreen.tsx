@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useSyncExternalStore } from "react";
 import { useUI } from "../../state/store";
 import { SplitView } from "../../ui";
 import { HistoryScreen } from "../history/HistoryScreen";
@@ -18,10 +18,20 @@ function isTyping(el: EventTarget | null) {
   return !!t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SELECT" || t.isContentEditable);
 }
 
+/** Below this width the Details panel floats over the content (library.css), so it reflows nothing. */
+const SIDE_BY_SIDE = "(min-width: 1100px)";
+const subscribeWide = (cb: () => void) => {
+  const mq = window.matchMedia?.(SIDE_BY_SIDE);
+  mq?.addEventListener("change", cb);
+  return () => mq?.removeEventListener("change", cb);
+};
+const isWide = () => window.matchMedia?.(SIDE_BY_SIDE).matches ?? true;
+
 export function LibraryScreen() {
   const view = useUI((s) => s.view);
   const inspectorOpen = useUI((s) => s.inspectorOpen);
   const selectedUid = useUI((s) => s.selectedUid);
+  const wide = useSyncExternalStore(subscribeWide, isWide);
   const searchRef = useRef<HTMLInputElement>(null);
 
   const isBrowse = view.kind === "node" || (view.kind === "list" && view.list !== "review");
@@ -56,8 +66,10 @@ export function LibraryScreen() {
 
   return (
     <>
-      {/* Details only for a selected item: an empty column would just squeeze the grid. */}
-      <SplitView sidebar={<LibrarySidebar />} inspector={isBrowse && inspectorOpen && selectedUid ? <Inspector /> : undefined}>
+      {/* Side by side, the Details panel stays put ("Nothing selected" when empty): selecting must not
+          make the covers jump or the list columns resize. In narrow windows it floats over the
+          content, so it only comes with a selection. Hiding it is remembered per view mode. */}
+      <SplitView sidebar={<LibrarySidebar />} inspector={isBrowse && inspectorOpen && (wide || selectedUid) ? <Inspector /> : undefined}>
         {view.kind === "history" ? <HistoryScreen /> : isBrowse ? <BrowseView ref={searchRef} /> : <ReviewScreen />}
       </SplitView>
       <OrganizeSheet />

@@ -4,7 +4,24 @@
 //! Never edit a released migration: append a new one instead.
 
 /// All migrations, oldest first. `MIGRATIONS.len()` is the current schema version.
-pub const MIGRATIONS: &[&str] = &[V1, V2];
+pub const MIGRATIONS: &[&str] = &[V1, V2, V3];
+
+/// v3: placeholder items (design §4.1). `locations.item_id` links an online-only cloud
+/// file that was never read (`hash` NULL, state `pending` or `missing`) to the item
+/// that stands for it until its content arrives; it is NULL for every location with a
+/// hash. `placeholder_signals` keeps the user's decisions about such an item (its
+/// `user` signals: the chosen place, a rejected path) until the content arrives and
+/// they move to `signals`.
+const V3: &str = r#"
+ALTER TABLE locations ADD COLUMN item_id INTEGER REFERENCES items ON DELETE SET NULL;
+CREATE INDEX locations_item ON locations(item_id) WHERE item_id IS NOT NULL;
+CREATE TABLE placeholder_signals (
+  item_id INTEGER NOT NULL REFERENCES items ON DELETE CASCADE,
+  key     TEXT NOT NULL,
+  value   TEXT NOT NULL
+);
+CREATE INDEX placeholder_signals_item ON placeholder_signals(item_id);
+"#;
 
 /// v2: `suggestions.missing`, the first required level an incomplete suggestion has no
 /// value for (NULL = complete). Incomplete suggestions are never bulk-accepted.

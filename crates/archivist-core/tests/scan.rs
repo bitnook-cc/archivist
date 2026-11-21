@@ -509,10 +509,12 @@ fn icloud_stub_is_pending() {
     let (_dir, mut lib) = library(&[("Saga/.Saga v02.pdf.icloud", b"stub plist")]);
     let report = scan(&mut lib);
     assert_eq!((report.pending, report.hashed, report.added), (1, 0, 0));
+    assert_eq!(report.online_only, 1);
     let stats = lib.catalog().stats().unwrap();
+    // Never read, so no content; a placeholder item stands for it (tests/placeholders.rs).
     assert_eq!(
         (stats.locations_pending, stats.blobs, stats.items),
-        (1, 0, 0)
+        (1, 0, 1)
     );
 }
 

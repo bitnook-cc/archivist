@@ -41,17 +41,21 @@ impl PathCache {
     }
 }
 
-/// Path of the item's main file: the preferred blob's first present location.
+/// Path of the item's main file: the preferred blob's first present location, else
+/// its first online-only file that was never read (a placeholder item).
 pub fn main_file(d: &ItemDetail) -> Option<&str> {
     let mut blobs: Vec<_> = d.blobs.iter().filter(|b| !b.locations.is_empty()).collect();
     blobs.sort_by_key(|b| !b.preferred);
-    blobs.iter().find_map(|b| {
-        b.locations
-            .iter()
-            .find(|l| l.state == "present")
-            .or_else(|| b.locations.first())
-            .map(|l| l.path.as_str())
-    })
+    blobs
+        .iter()
+        .find_map(|b| {
+            b.locations
+                .iter()
+                .find(|l| l.state == "present")
+                .or_else(|| b.locations.first())
+                .map(|l| l.path.as_str())
+        })
+        .or_else(|| d.placeholders.first().map(|l| l.path.as_str()))
 }
 
 /// Fill `path` of item rows (suggested place for proposed items).

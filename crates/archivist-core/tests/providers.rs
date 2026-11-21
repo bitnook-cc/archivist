@@ -220,6 +220,24 @@ fn approved_command_tags_become_capped_suggestions_and_are_cached() {
 }
 
 #[test]
+fn online_only_files_are_not_looked_up() {
+    archivist_core::home::isolate_for_tests();
+    let mut files = comic();
+    // An online-only file never read (an iCloud stub): a placeholder item.
+    files.push((".0002.cbz.icloud", b"stub".to_vec()));
+    let mut f = fixture("comics", &files);
+    assert_eq!(f.library.catalog().stats().unwrap().items, 2);
+    f.fake_provider("tags", "");
+    f.fake_response(SAGA);
+    f.approve("fake");
+    let report = f.run();
+    assert_eq!(report.providers[0].asked, 1, "{report:?}");
+    let requests = f.fake_requests();
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0]["path"].as_str().unwrap().ends_with("0001.cbz"));
+}
+
+#[test]
 fn provider_tags_naming_confirmed_nodes_count_fully() {
     archivist_core::home::isolate_for_tests();
     let mut f = fixture("comics", &comic());

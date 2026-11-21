@@ -32,7 +32,13 @@ interface UIState {
   library: LibraryInfo | null;
   view: View;
   viewMode: "grid" | "list";
+  /** The Details panel is shown in the current view mode (see `inspectorByMode`). */
   inspectorOpen: boolean;
+  /**
+   * Whether the user wants the Details panel, per view mode. When it fits beside the items it is always
+   * there (an empty "Nothing selected" panel when nothing is), so selecting never moves anything.
+   */
+  inspectorByMode: Record<"grid" | "list", boolean>;
   selectedUid: string | null;
   search: string;
   sheet: Sheet;
@@ -102,10 +108,56 @@ export interface ScanNotice {
   suspiciousVanish: boolean;
   /** Files an interrupted organize left under a temporary name. */
   parked: string[];
+  /** Online-only cloud files that weren't read (0 when the user already dismissed this count). */
+  onlineOnly: number;
+  /** The first few of those paths. */
+  onlineOnlyPaths: string[];
 }
 
-/** The notice a finished scan deserves, if any. */
-export function noticeFor(p: ScanProgress): ScanNotice | null {
+const onlineOnlyKey = (root: string) => `archivist.onlineOnly.${root}`;
+
+/** The online-only count the user dismissed for this library, if any. */
+function dismissedOnlineOnly(root: string | undefined): number | null {
+  if (!root) return null;
+  try {
+    const v = localStorage.getItem(onlineOnlyKey(root));
+    return v == null ? null : Number(v);
+  } catch {
+    return null;
+  }
+}
+
+/** Don't nag: the online-only notice comes back only when the count changed since it was dismissed. */
+export function dismissOnlineOnly(root: string, count: number) {
+  try {
+    localStorage.setItem(onlineOnlyKey(root), String(count));
+  } catch {
+    /* ignore */
+  }
+}
+
+function forgetOnlineOnly(root: string) {
+  try {
+    localStorage.removeItem(onlineOnlyKey(root));
+  } catch {
+    /* ignore */
+  }
+}
+
+/** "42 files are online-only (Dropbox, OneDrive or iCloud) and weren't read. Make them available offline to include them." */
+export function onlineOnlyText(n: number): { title: string; text: string } {
+  const one = n === 1;
+  return {
+    title: `${n.toLocaleString()} ${one ? "file is" : "files are"} online-only (Dropbox, OneDrive or iCloud) and ${one ? "wasn’t" : "weren’t"} read.`,
+    text: `Make ${one ? "it" : "them"} available offline to include ${one ? "it" : "them"}.`,
+  };
+}
+
+/** The notice a finished scan deserves, if any. `root` is the library the scan was for. */
+export function noticeFor(p: ScanProgress, root?: string): ScanNotice | null {
+  const cloud = p.onlineOnly ?? 0;
+  // Everything is offline again: a later batch of online-only files deserves a word.
+  if (!cloud && root && p.phase === "done") forgetOnlineOnly(root);
   const n: ScanNotice = {
     unreadable: p.unreadable ?? 0,
     unreadablePaths: p.unreadablePaths ?? [],
@@ -113,15 +165,25 @@ export function noticeFor(p: ScanProgress): ScanNotice | null {
     vanished: p.vanished ?? 0,
     suspiciousVanish: !!p.suspiciousVanish,
     parked: p.parked ?? [],
+    onlineOnly: cloud && dismissedOnlineOnly(root) !== cloud ? cloud : 0,
+    onlineOnlyPaths: p.onlineOnlyPaths ?? [],
   };
-  return n.unreadable || n.suspiciousVanish || n.parked.length ? n : null;
+  return n.unreadable || n.suspiciousVanish || n.parked.length || n.onlineOnly ? n : null;
 }
+
+const initialMode = load<"grid" | "list">("viewMode", "grid");
+// Older versions kept one switch for both modes.
+const initialInspector = load<Record<"grid" | "list", boolean>>("inspectorByMode", (() => {
+  const both = load("inspector", true);
+  return { grid: both, list: both };
+})());
 
 export const useUI = create<UIState>((set, get) => ({
   library: null,
   view: { kind: "list", list: "all" },
-  viewMode: load("viewMode", "grid"),
-  inspectorOpen: load("inspector", true),
+  viewMode: initialMode,
+  inspectorOpen: initialInspector[initialMode],
+  inspectorByMode: initialInspector,
   selectedUid: null,
   search: "",
   sheet: null,
@@ -158,12 +220,13 @@ export const useUI = create<UIState>((set, get) => ({
   go: (view) => set({ view, selectedUid: null }),
   setViewMode: (viewMode) => {
     save("viewMode", viewMode);
-    set({ viewMode });
+    set({ viewMode, inspectorOpen: get().inspectorByMode[viewMode] });
   },
   toggleInspector: (open) => {
     const v = open ?? !get().inspectorOpen;
-    save("inspector", v);
-    set({ inspectorOpen: v });
+    const inspectorByMode = { ...get().inspectorByMode, [get().viewMode]: v };
+    save("inspectorByMode", inspectorByMode);
+    set({ inspectorOpen: v, inspectorByMode });
   },
   select: (selectedUid) => set({ selectedUid }),
   setSearch: (search) => set({ search }),

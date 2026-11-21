@@ -57,6 +57,8 @@ const TYPE_LABELS: Record<string, string> = {
  * - unreadable: the next rescan can't read a few files
  * - parked: the next rescan finds a file an interrupted organize left under a temporary name
  * - sync: libraries are in a sync folder (location warning)
+ * - cloud: scans report the online-only files they couldn't read (the greyed items with a cloud
+ *   badge, which every mock library has a few of): "N files are online-only … Show files"
  * - elsewhere: opening a library finds it open on another computer ("Open anyway")
  * - damaged: opening a library finds its catalog damaged ("Restore the latest backup")
  * - update: a newer version is available ("Restart to update"; the daily check runs 8 s after start)
@@ -126,6 +128,8 @@ let thumbTimer: ReturnType<typeof setInterval> | null = null;
 
 /** About one in eight files has no cover the app can read (a text-only PDF, an odd archive). */
 const hasCover = (uid: string) => [...uid].reduce((a, c) => a + c.charCodeAt(0), 0) % 8 !== 0;
+/** Online-only files were never read: no cover can be made. */
+const coverable = (it: MItem) => !it.onlineOnly && hasCover(it.uid);
 
 function artFor(lib: MLibrary, it: MItem) {
   const series = it.fields.series ?? ancestors(lib, it.leaf ?? it.proposal?.leaf ?? null).pop()?.name ?? it.title;
@@ -142,7 +146,7 @@ function generateThumbs() {
   stopThumbs();
   const s = session;
   if (!s) return;
-  const todo = s.lib.items.filter((it) => !covers.has(it.uid) && hasCover(it.uid));
+  const todo = s.lib.items.filter((it) => !covers.has(it.uid) && coverable(it));
   thumbTimer = setInterval(() => {
     if (session !== s) return stopThumbs();
     const batch = todo.splice(0, 36).map((it) => {
@@ -304,7 +308,9 @@ function startLookups(scope: LookupScope, automatic: boolean) {
     throw new Error("No look-up is allowed on this computer yet. You can allow one in Settings › Look-ups.");
   }
   const targets =
-    scope.kind === "all" ? s.lib.items : scope.kind === "items" ? s.lib.items.filter((i) => scope.uids.includes(i.uid)) : s.lib.items.filter((i) => i.status === "inbox" || i.status === "proposed");
+    (scope.kind === "all" ? s.lib.items : scope.kind === "items" ? s.lib.items.filter((i) => scope.uids.includes(i.uid)) : s.lib.items.filter((i) => i.status === "inbox" || i.status === "proposed"))
+      // Like the core: online-only files were never read, so there is nothing to ask about.
+      .filter((i) => !i.onlineOnly);
   const total = targets.length;
   const leaves = s.lib.items.filter((i) => i.leaf != null && i.status === "filed").map((i) => i.leaf!);
   const r = rng(total * 7 + 3);
@@ -382,7 +388,7 @@ function openSession(info: LibraryInfo, lib: MLibrary) {
   const seeded = lib.items.length > 0;
   stopThumbs();
   // An existing library has most covers cached already.
-  covers = new Map(lib.items.filter((it, i) => i % 5 !== 0 && hasCover(it.uid)).map((it) => [it.uid, artFor(lib, it)]));
+  covers = new Map(lib.items.filter((it, i) => i % 5 !== 0 && coverable(it)).map((it) => [it.uid, artFor(lib, it)]));
   session = {
     info,
     lib,
@@ -455,6 +461,7 @@ function summary(lib: MLibrary, it: MItem): ItemSummary {
     size: it.files.reduce((a, f) => a + f.size, 0),
     duplicate: it.duplicate,
     missing: it.missing,
+    onlineOnly: !!it.onlineOnly,
   };
 }
 
@@ -589,6 +596,10 @@ async function runScan(confirm: boolean) {
         } else if (!fresh && DEMO.has("parked")) {
           DEMO.delete("parked");
           extra.parked = ["Image/Saga/.archivist-20261121-101500-ab12-3.tmp"];
+        }
+        if (DEMO.has("cloud")) {
+          const cloud = s.lib.items.filter((i) => i.onlineOnly).flatMap((i) => i.files.map((f) => f.path)).sort();
+          Object.assign(extra, { onlineOnly: cloud.length, onlineOnlyPaths: cloud.slice(0, 50) });
         }
         if (s.settings.ignore.length > 2) extra.excluded = 12;
         if (!fresh) extra.skippedEmpty = 3;
@@ -1034,6 +1045,10 @@ export const mockBackend: Backend = {
       if (!(it.status === "accepted" || it.status === "filed") || it.placed) continue;
       if (it.missing) {
         skipped.push({ itemUid: it.uid, title: it.title, path: it.files[0]?.path ?? null, reason: "The file can't be found." });
+        continue;
+      }
+      if (it.onlineOnly) {
+        skipped.push({ itemUid: it.uid, title: it.title, path: it.files[0]?.path ?? null, reason: "Online only. Make it available offline to organize it." });
         continue;
       }
       ready++;

@@ -110,6 +110,11 @@ Event **`scan://progress`**, payload `ScanProgress`:
   "skippedEmpty": 3,                    // on "done", when > 0: empty files left out
   "parked": ["Image/.archivist-…-3.tmp"], // on "done", when any: files an interrupted organize left
                                         // under a temporary name (shown in the scan notice)
+  "onlineOnly": 42,                     // on "done", when > 0: online-only cloud files (Dropbox,
+  "onlineOnlyPaths": ["Image/…/x.cbz"], // OneDrive, iCloud) never read, and the first 50 paths; they
+                                        // are greyed placeholder items. The UI shows a dismissible
+                                        // notice, again only when the count changed since it was
+                                        // dismissed (remembered per library). Nothing is downloaded.
   "error": "…"                          // only on "error"
 }
 ```
@@ -159,11 +164,18 @@ runs. Reads keep working. The UI disables those buttons with that text as a tool
   "fields": { "volume": "1", "year": "2012" },     // string values
   "thumb": "/abs/…/.archivist/thumbs/ab/<hash>-256.jpg" | null,   // file path; the webview converts it
   "thumbLarge": "/abs/…/<hash>-512.jpg" | null,
-  "fileCount": 1, "size": 123456789, "duplicate": false, "missing": false }
+  "fileCount": 1, "size": 123456789, "duplicate": false, "missing": false,
+  "onlineOnly": false }   // nothing of it is on this computer: online-only cloud files. Usually a
+                          // placeholder item (a file never read: titled and placed by its name only,
+                          // no cover, no look-ups, never moved by Organize); shown greyed with a
+                          // cloud badge ("Online only")
 
 // Item = ItemSummary + 
 { "files": [ { "hash": "b3:…", "path": "Image/Saga/Saga v01.cbz", "size": 123, "role": "main" | "alt-format" | "supplement" | "extra",
                "preferred": true, "mediaType": "application/zip", "state": "present" | "pending" | "missing" } ],
+               // "pending" = online-only. A file never read has "hash": "" and "mediaType": "".
+               // open_path on it makes the cloud app download it ("Open (downloads it)");
+               // reveal_path doesn't.
   "signals": [ { "source": "comicinfo", "key": "series", "value": "Saga", "confidence": 0.95,
                  "text": "ComicInfo says series is “Saga”" } ],   // "Why here?" clues
   "tags": [ { "id": 90, "type": "genre", "name": "Sci-Fi" } ] }
@@ -288,6 +300,7 @@ first, then by item count.
   "collisions": [ { "target": "…", "titles": ["…"], "reason": "A file with this name is already there." } ],  // left out
   "duplicates": [ { "itemUid": "…", "title": "…", "path": "Downloads/copy.cbz", "reason": "" } ],  // extra copies stay (D4)
   "skipped": [ { "itemUid": "…", "title": "…", "path": "…" | null, "reason": "The file can't be found." } ] }
+  // reasons include "Online only. Make it available offline to organize it." (cloud files)
 
 // HistoryEntry
 { "id": "…", "appliedAt": "ISO", "moves": 132, "failed": 0, "items": 120,

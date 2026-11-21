@@ -36,6 +36,15 @@ describe("Cover", () => {
     expect(container.querySelector("img")).toBeNull();
     expect(container.querySelector(".cover__initials")).not.toBeNull();
   });
+
+  it("greys out online-only items and marks them with a cloud", () => {
+    const { container } = render(<Cover title="Saga v02" cover={{ ...item, onlineOnly: true }} />);
+    expect(container.querySelector(".cover")?.classList.contains("cover--online-only")).toBe(true);
+    expect(container.querySelector(".cover__cloud")?.getAttribute("title")).toBe("Online only");
+    cleanup();
+    const plain = render(<Cover title="Saga v01" cover={item} />);
+    expect(plain.container.querySelector(".cover__cloud")).toBeNull();
+  });
 });
 
 describe("skippedText", () => {

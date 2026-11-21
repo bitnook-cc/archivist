@@ -104,6 +104,11 @@ pub struct ItemSummary {
     pub has_duplicates: bool,
     /// Some content has only missing locations.
     pub has_missing: bool,
+    /// Nothing of the item is on this computer: its files are online-only cloud files
+    /// (Dropbox, OneDrive, iCloud). Either a placeholder item, whose content was never
+    /// read (no blob yet), or an item whose files the cloud client made online-only.
+    /// Organize leaves such items where they are.
+    pub online_only: bool,
 }
 
 /// A page of items.
@@ -121,6 +126,9 @@ pub struct ItemDetail {
     /// Free-form fields (volume, year, isbn, …); same as `item.fields`.
     pub fields: serde_json::Value,
     pub blobs: Vec<BlobInfo>,
+    /// Online-only files of the item whose content was never read (`hash` is `None`):
+    /// all a placeholder item has until its file is downloaded.
+    pub placeholders: Vec<LocationInfo>,
     /// Evidence about the item's blobs.
     pub signals: Vec<SignalInfo>,
     /// Free (non-hierarchical) tags.
@@ -166,7 +174,8 @@ pub struct LocationInfo {
     pub disk_path: String,
     /// Content at this path; `None` while pending (placeholder not hashed yet).
     pub hash: Option<ContentHash>,
-    /// Item owning the content, if any.
+    /// Item owning the content (or, for an online-only file never read, its placeholder
+    /// item), if any.
     pub item_uid: Option<String>,
     pub size: u64,
     /// Modification time, nanoseconds since the Unix epoch.
@@ -212,30 +221,42 @@ WITH bstat AS (
          count(DISTINCT CASE WHEN state = 'present' THEN COALESCE(file_key, path) END)
            AS present,
          sum(state IN ('present', 'pending')) AS live,
-         sum(state = 'missing') AS gone
+         sum(state = 'missing') AS gone,
+         sum(state = 'present') AS here,
+         sum(state = 'pending') AS cloud
   FROM locations WHERE hash IS NOT NULL GROUP BY hash),
+pstat AS (
+  SELECT item_id, count(*) AS files, sum(size) AS size, min(mtime) AS seen,
+         sum(state = 'pending') AS cloud, sum(state = 'missing') AS gone
+  FROM locations WHERE item_id IS NOT NULL GROUP BY item_id),
 istat AS (
   SELECT b.item_id,
          count(s.hash) AS files,
          COALESCE(sum(CASE WHEN s.hash IS NOT NULL THEN b.size END), 0) AS size,
          min(b.first_seen) AS added,
          max(COALESCE(s.present, 0) > 1) AS dup,
-         max(COALESCE(s.gone > 0 AND s.live = 0, 0)) AS missing
+         max(COALESCE(s.gone > 0 AND s.live = 0, 0)) AS missing,
+         max(COALESCE(s.here, 0) > 0) AS here,
+         max(COALESCE(s.cloud, 0) > 0) AS cloud
   FROM blobs b LEFT JOIN bstat s ON s.hash = b.hash
   WHERE b.item_id IS NOT NULL GROUP BY b.item_id),
 rows AS (
   SELECT i.id, i.uid, i.title, i.status, i.reading, i.leaf_node, i.fields, i.sort_title,
-         COALESCE(a.files, 0) AS files, COALESCE(a.size, 0) AS size,
-         COALESCE(a.added, 0) AS added, COALESCE(a.dup, 0) AS dup,
-         COALESCE(a.missing, 0) AS missing,
-         g.confidence AS confidence, g.leaf_node AS suggested_leaf
+         COALESCE(a.files, 0) + COALESCE(p.files, 0) AS files,
+         COALESCE(a.size, 0) + COALESCE(p.size, 0) AS size,
+         COALESCE(a.added, p.seen / 1000000000, 0) AS added, COALESCE(a.dup, 0) AS dup,
+         COALESCE(a.missing, 0) OR COALESCE(p.gone > 0 AND p.cloud = 0, 0) AS missing,
+         g.confidence AS confidence, g.leaf_node AS suggested_leaf,
+         NOT COALESCE(a.here, 0) AND (COALESCE(a.cloud, 0) OR COALESCE(p.cloud, 0) > 0)
+           AS online_only
   FROM items i
   LEFT JOIN istat a ON a.item_id = i.id
+  LEFT JOIN pstat p ON p.item_id = i.id
   LEFT JOIN suggestions g ON g.item_id = i.id)
 ";
 
 const ROW_COLUMNS: &str = "r.id, r.uid, r.title, r.status, r.reading, r.leaf_node, r.fields, \
-     r.files, r.size, r.added, r.dup, r.missing, r.confidence, r.suggested_leaf, r.sort_title";
+     r.files, r.size, r.added, r.dup, r.missing, r.confidence, r.suggested_leaf, r.sort_title,      r.online_only";
 
 /// A summary row plus the node to build its breadcrumb from and its title sort key.
 struct RawRow {
@@ -265,6 +286,7 @@ fn summary_from_row(row: &Row<'_>) -> rusqlite::Result<RawRow> {
             added: row.get(9)?,
             has_duplicates: row.get(10)?,
             has_missing: row.get(11)?,
+            online_only: row.get(15)?,
         },
         crumb: leaf_node.or(suggested),
         sort_title: row.get(14)?,
@@ -512,6 +534,23 @@ impl Catalog {
                 signals.push(signal?);
             }
         }
+        let placeholders = conn
+            .prepare_cached(
+                "SELECT path, size, mtime, state, COALESCE(disk_path, path) FROM locations
+                 WHERE item_id = ?1 ORDER BY path",
+            )?
+            .query_map([item.id], |r| {
+                Ok(LocationInfo {
+                    path: r.get(0)?,
+                    disk_path: r.get(4)?,
+                    hash: None,
+                    item_uid: Some(item.uid.clone()),
+                    size: r.get(1)?,
+                    mtime: r.get(2)?,
+                    state: r.get(3)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
         let tags = conn
             .prepare_cached(
                 "SELECT n.id, n.type_id, n.name, n.status FROM item_tags t
@@ -532,6 +571,7 @@ impl Catalog {
             fields: item.fields.clone(),
             item,
             blobs,
+            placeholders,
             signals,
             tags,
             suggestion,
@@ -549,7 +589,7 @@ impl Catalog {
                 "SELECT l.path, l.hash, i.uid, l.size, l.mtime, l.state,
                         COALESCE(l.disk_path, l.path) FROM locations l
                  LEFT JOIN blobs b ON b.hash = l.hash
-                 LEFT JOIN items i ON i.id = b.item_id
+                 LEFT JOIN items i ON i.id = COALESCE(b.item_id, l.item_id)
                  WHERE l.path = ?1",
             )?
             .query_row([path], |r| {

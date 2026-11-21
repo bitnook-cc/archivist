@@ -1,5 +1,5 @@
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { ArrowLeft, Check, CheckCheck, ChevronRight, Inbox, ListChecks, PartyPopper, Pencil, SkipForward, Sparkles, TriangleAlert, Wand2 } from "lucide-react";
+import { ArrowLeft, Check, CheckCheck, ChevronRight, Cloud, Inbox, ListChecks, PartyPopper, Pencil, SkipForward, Sparkles, TriangleAlert, Wand2 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactElement } from "react";
 import type { ItemProposal } from "../../api";
 import { keys, useAccept, useAcceptAll, useAssignPath, useProposals, useReject, useStats, useTree, useUnplace } from "../../api/queries";
@@ -63,6 +63,7 @@ export function ReviewScreen() {
   const [pickerFor, setPickerFor] = useState<ItemProposal | null>(null);
 
   const items = useMemo(() => (proposals.data?.items ?? []).filter((p) => !handled.has(p.id)), [proposals.data, handled]);
+  const askable = useMemo(() => items.filter((p) => !p.item.onlineOnly), [items]);
   const nodes = proposals.data?.nodes ?? [];
   // "Sure" is the core's verdict (complete and confident), never the score alone.
   const summary = useMemo(() => reviewSummary(items), [items]);
@@ -157,7 +158,8 @@ export function ReviewScreen() {
         <div className="spacer" />
         {tab === "items" && items.length > 0 && (
           <>
-            <AskLookupsButton scope={{ kind: "items", uids: items.map((p) => p.item.uid) }} count={items.length} />
+            {/* Online-only files were never read: look-ups have nothing to go on. */}
+            {askable.length > 0 && <AskLookupsButton scope={{ kind: "items", uids: askable.map((p) => p.item.uid) }} count={askable.length} />}
             <Segmented
               label="Review style"
               value={mode}
@@ -485,6 +487,7 @@ function CardFlow({
             <Truncate className="flow-card__file mono">{p.fileName}</Truncate>
             <div className="flow-card__badges">
               <ConfidenceBadge p={p} />
+              {p.item.onlineOnly && <Badge icon={<Cloud size={12} />}>Online only</Badge>}
             </div>
           </div>
         </div>

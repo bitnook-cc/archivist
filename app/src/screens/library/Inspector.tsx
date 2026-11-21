@@ -1,4 +1,4 @@
-import { ChevronRight, ExternalLink, FileText, FolderSearch, HelpCircle, PanelRightClose, Pencil, TriangleAlert } from "lucide-react";
+import { ChevronRight, Cloud, ExternalLink, FileText, FolderSearch, HelpCircle, PanelRightClose, Pencil, TriangleAlert } from "lucide-react";
 import { useState } from "react";
 import { api, type FileEntry, type Item } from "../../api";
 import { useAssignPath, useItem } from "../../api/queries";
@@ -60,8 +60,15 @@ function InspectorBody({ item }: { item: Item }) {
           <Badge tone={status.tone}>{status.label}</Badge>
           {item.duplicate && <Badge tone="warning">Duplicate</Badge>}
           {item.missing && <Badge tone="danger">File missing</Badge>}
+          {item.onlineOnly && !item.missing && <Badge icon={<Cloud size={12} />}>Online only</Badge>}
         </div>
       </div>
+      {item.onlineOnly && !item.missing && (
+        <p className="insp__cloud">
+          <Cloud size={14} aria-hidden className="insp__cloud-icon" />
+          <span>Online only — make it available offline in Dropbox (or your cloud app) to include it.</span>
+        </p>
+      )}
 
       <section className="insp__section">
         <div className="insp__section-head">
@@ -99,7 +106,7 @@ function InspectorBody({ item }: { item: Item }) {
             </Button>
           </>
         )}
-        {(item.status === "inbox" || item.status === "proposed") && (
+        {(item.status === "inbox" || item.status === "proposed") && !item.onlineOnly && (
           <div className="insp__ask">
             <AskLookupsButton scope={{ kind: "items", uids: [item.uid] }} count={1} single size="sm" />
           </div>
@@ -165,6 +172,8 @@ function InspectorBody({ item }: { item: Item }) {
 
 function FileRow({ file }: { file: FileEntry }) {
   const missing = file.state === "missing";
+  // Online-only: opening it makes the cloud app download it; showing it in the folder doesn't.
+  const cloud = file.state === "pending";
   const run = (fn: (p: string) => Promise<void>) => fn(file.path).catch((e) => toast({ tone: "error", title: "Couldn't do that", description: String(e) }));
   return (
     <li className={["file", missing && "is-missing"].filter(Boolean).join(" ")}>
@@ -178,6 +187,14 @@ function FileRow({ file }: { file: FileEntry }) {
             <span className="file__warn"><TriangleAlert size={12} /> Can’t find this file</span>
           ) : (
             <>
+              {cloud && (
+                <>
+                  <span className="file__cloud">
+                    <Cloud size={12} aria-hidden /> Online only
+                  </span>
+                  <span aria-hidden>·</span>
+                </>
+              )}
               <span>{formatBytes(file.size)}</span>
               <span aria-hidden>·</span>
               <Truncate>{dirname(file.path) || "Library folder"}</Truncate>
@@ -186,7 +203,7 @@ function FileRow({ file }: { file: FileEntry }) {
         </div>
       </div>
       <div className="file__actions">
-        <IconButton label="Open" icon={<ExternalLink size={15} />} size="sm" disabled={missing} onClick={() => run(api.openPath)} />
+        <IconButton label={cloud ? "Open (downloads it)" : "Open"} icon={<ExternalLink size={15} />} size="sm" disabled={missing} onClick={() => run(api.openPath)} />
         <IconButton label={`Show in ${fileManager}`} icon={<FolderSearch size={15} />} size="sm" disabled={missing} onClick={() => run(api.revealPath)} />
       </div>
     </li>

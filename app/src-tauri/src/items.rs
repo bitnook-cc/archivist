@@ -130,7 +130,8 @@ fn is_missing(d: &ItemDetail) -> bool {
     d.blobs.iter().any(|b| {
         b.locations.iter().any(|l| l.state == "missing")
             && !b.locations.iter().any(|l| is_live(&l.state))
-    })
+    }) || (d.placeholders.iter().any(|l| l.state == "missing")
+        && !d.placeholders.iter().any(|l| is_live(&l.state)))
 }
 
 /// Some content is present at more than one path.
@@ -146,7 +147,8 @@ fn total_size(d: &ItemDetail) -> u64 {
         .iter()
         .filter(|b| !b.locations.is_empty())
         .map(|b| b.size)
-        .sum()
+        .sum::<u64>()
+        + d.placeholders.iter().map(|l| l.size).sum::<u64>()
 }
 
 /// JSON fields → string map (numbers and bools stringified, nested values dropped).
@@ -180,10 +182,12 @@ pub fn to_summary(d: &ItemDetail) -> ItemSummary {
         // Filled in by `thumbs::fill`.
         thumb: None,
         thumb_large: None,
-        file_count: d.blobs.iter().filter(|b| !b.locations.is_empty()).count() as u64,
+        file_count: (d.blobs.iter().filter(|b| !b.locations.is_empty()).count()
+            + d.placeholders.len()) as u64,
         size: total_size(d),
         duplicate: is_duplicate(d),
         missing: is_missing(d),
+        online_only: d.item.online_only,
     }
 }
 
@@ -202,6 +206,16 @@ pub fn to_item(d: &ItemDetail) -> Item {
                 state: l.state.clone(),
             })
         })
+        // Online-only files never read: no content (hash) yet.
+        .chain(d.placeholders.iter().map(|l| FileEntry {
+            hash: String::new(),
+            path: l.path.clone(),
+            size: l.size,
+            role: "main".into(),
+            preferred: false,
+            media_type: String::new(),
+            state: l.state.clone(),
+        }))
         .collect();
     Item {
         summary: to_summary(d),

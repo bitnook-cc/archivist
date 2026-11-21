@@ -13,3 +13,6 @@ app/src-tauri/gen/
 
 # Local Python virtualenvs
 .venv/
+
+# Agent worktrees
+.claude/worktrees/

@@ -100,6 +100,7 @@ const Row = memo(function Row({
       <span className="table__num table__muted">{item.fields.year ?? "—"}</span>
       <span>
         {item.missing ? <Badge tone="danger">Missing</Badge> : <Badge tone={status.tone}>{status.label}</Badge>}
+        {item.onlineOnly && <span className="sr-only">, online only</span>}
       </span>
       <span className="table__num table__muted">{formatBytes(item.size)}</span>
     </div>

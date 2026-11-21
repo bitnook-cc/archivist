@@ -44,6 +44,8 @@ export interface MItem {
   tags: number[];
   duplicate: boolean;
   missing: boolean;
+  /** An online-only cloud file that was never read: placed by its name only, no cover, never moved. */
+  onlineOnly?: boolean;
   /** Files already sit where the template says. */
   placed: boolean;
   proposal: { id: number; leaf: number; confidence: number } | null;
@@ -398,6 +400,13 @@ function finishExtras(b: Builder) {
     const it = b.r.pick(items);
     it.missing = true;
     it.files[0] = { ...it.files[0], state: "missing" };
+  }
+  // A few files are online-only in the cloud and were never read (placeholder items).
+  const undecided = items.filter((i) => (i.status === "inbox" || i.status === "proposed") && !i.duplicate && !i.missing);
+  for (let i = 0; i < Math.min(undecided.length, Math.max(3, Math.round(items.length * 0.005))); i++) {
+    const it = undecided[(i * 37) % undecided.length];
+    it.onlineOnly = true;
+    it.files = [{ ...it.files[0], hash: "", mediaType: "", state: "pending" }];
   }
   // Two unplaced copies of the same volume → a collision in the plan.
   const filedUnplaced = items.filter((i) => i.status === "filed" && !i.placed);

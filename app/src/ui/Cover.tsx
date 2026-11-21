@@ -1,3 +1,4 @@
+import { Cloud } from "lucide-react";
 import { memo, useState } from "react";
 import { useCovers } from "../state/covers";
 
@@ -31,6 +32,8 @@ export interface CoverSource {
   uid: string;
   thumb: string | null;
   thumbLarge: string | null;
+  /** Online-only cloud file never read: shown greyed out with a cloud badge. */
+  onlineOnly?: boolean;
 }
 
 /**
@@ -58,11 +61,17 @@ export const Cover = memo(function Cover({
   const small = cover?.thumb ?? live?.thumb ?? null;
   const large = cover?.thumbLarge ?? live?.thumbLarge ?? null;
   const src = size === "lg" ? (large ?? small) : small;
+  const cloud = !!cover?.onlineOnly;
   return (
-    <div className={`cover cover--${size}`} style={{ ["--cover-h" as string]: h }} aria-hidden>
+    <div className={["cover", `cover--${size}`, cloud && "cover--online-only"].filter(Boolean).join(" ")} style={{ ["--cover-h" as string]: h }} aria-hidden>
       <span className="cover__initials">{initials(title)}</span>
       {src && <CoverImage key={src} src={src} />}
       {badge && <span className="cover__badge">{badge}</span>}
+      {cloud && (
+        <span className="cover__cloud" title="Online only">
+          <Cloud size={size === "sm" ? 10 : 13} strokeWidth={2.25} />
+        </span>
+      )}
     </div>
   );
 });

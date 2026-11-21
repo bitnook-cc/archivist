@@ -318,7 +318,8 @@ fn analyze_round(
     // Evidence per item.
     let mut vocab = Vocab::load(tx, levels.to_vec(), seed)?;
     let items = load_items(tx)?;
-    let signals = load_signals(tx, items.iter().map(|i| i.hash).collect())?;
+    let signals = load_signals(tx, items.iter().filter_map(|i| i.hash).collect())?;
+    let placeholder_signals = load_placeholder_signals(tx, &items)?;
     let product_dirs: Vec<Option<String>> = items
         .iter()
         .map(|item| {
@@ -336,13 +337,17 @@ fn analyze_round(
         .iter()
         .zip(&product_dirs)
         .map(|(item, product_dir)| {
+            let signals = match item.hash {
+                Some(hash) => signals.get(&hash).unwrap_or(&empty),
+                None => placeholder_signals.get(&item.id).unwrap_or(&empty),
+            };
             evidence::build(
                 &vocab,
                 &depth,
                 &ItemInput {
                     item_id: item.id,
                     path: &item.path,
-                    signals: signals.get(&item.hash).unwrap_or(&empty),
+                    signals,
                     product_dir: product_dir.as_deref(),
                     products,
                 },
@@ -534,11 +539,15 @@ fn apply_group(conn: &Connection, files: &[group::FileRef], g: &group::Group) ->
 
 struct ItemRow {
     id: i64,
-    hash: ContentHash,
+    /// `None` for a placeholder item (an online-only file never read): its evidence is
+    /// its path and file name only.
+    hash: Option<ContentHash>,
     path: String,
 }
 
-/// Undecided items with their main blob's first present path.
+/// Undecided items with their main blob's first present path, then undecided items
+/// with nothing present but an online-only file never read (placeholder items) with
+/// that file's path.
 fn load_items(conn: &Connection) -> Result<Vec<ItemRow>> {
     let mut stmt = conn.prepare(
         "SELECT i.id, b.hash, min(l.path)
@@ -564,7 +573,58 @@ fn load_items(conn: &Connection) -> Result<Vec<ItemRow>> {
         }
         items.push(row);
     }
+    drop(stmt);
+    let seen: HashSet<i64> = items.iter().map(|i| i.id).collect();
+    let mut stmt = conn.prepare(
+        "SELECT i.id, min(l.path)
+         FROM items i
+         JOIN locations l ON l.item_id = i.id AND l.state = 'pending'
+         WHERE i.status IN ('inbox', 'proposed') AND i.assigned_by IS NULL
+         GROUP BY i.id
+         ORDER BY i.id",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok(ItemRow {
+            id: r.get(0)?,
+            hash: None,
+            path: r.get(1)?,
+        })
+    })?;
+    for row in rows {
+        let row = row?;
+        if !seen.contains(&row.id) {
+            items.push(row);
+        }
+    }
     Ok(items)
+}
+
+/// Evidence of placeholder items, which have no content to keep signals on: the
+/// signals of their path and file name (computed, never stored) and the user's
+/// decisions kept in `placeholder_signals`.
+fn load_placeholder_signals(
+    conn: &Connection,
+    items: &[ItemRow],
+) -> Result<HashMap<i64, Vec<Signal>>> {
+    let mut user = conn.prepare_cached(
+        "SELECT key, value FROM placeholder_signals WHERE item_id = ?1 ORDER BY rowid",
+    )?;
+    let mut out = HashMap::new();
+    for item in items.iter().filter(|i| i.hash.is_none()) {
+        let mut signals = extract::path_signals(&item.path);
+        for row in user.query_map([item.id], |r| {
+            Ok(Signal::new(
+                extract::SOURCE_USER,
+                &r.get::<_, String>(0)?,
+                &r.get::<_, String>(1)?,
+                1.0,
+            ))
+        })? {
+            signals.push(row?);
+        }
+        out.insert(item.id, signals);
+    }
+    Ok(out)
 }
 
 fn load_signals(

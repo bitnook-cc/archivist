@@ -139,8 +139,8 @@ fn collision_reason(reason: &str) -> String {
 }
 
 fn skipped_reason(reason: &str) -> String {
-    if reason == "cloud file not downloaded yet" {
-        "Not downloaded from the cloud yet.".into()
+    if reason == archivist_core::plan::CLOUD_REASON {
+        "Online only. Make it available offline to organize it.".into()
     } else if reason == "file is missing" {
         "The file can't be found.".into()
     } else if let Some(needs) = reason.strip_prefix("the fallback template needs ") {

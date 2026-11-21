@@ -158,6 +158,18 @@ pub fn print_scan_report(report: &ScanReport, elapsed: Duration) {
     println!("  duplicates {}", report.duplicates);
     println!("  missing    {}", report.removed);
     println!("  pending    {}", report.pending);
+    if report.online_only > 0 {
+        println!(
+            "  online     {} (online-only cloud files never read; make them available offline              to include them)",
+            report.online_only
+        );
+    }
+    if report.hydrated > 0 {
+        println!(
+            "  downloaded {} (online-only files read for the first time)",
+            report.hydrated
+        );
+    }
     println!("  unchanged  {}", report.unchanged);
     println!("  hashed     {}", report.hashed);
     if report.excluded > 0 {

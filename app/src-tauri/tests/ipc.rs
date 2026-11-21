@@ -1846,3 +1846,51 @@ fn incomplete_suggestions_say_what_is_missing_and_are_not_accepted_in_bulk() {
     assert_eq!(left.len(), 2);
     assert!(left.iter().all(|p| p["missing"] == "publisher"));
 }
+
+#[test]
+fn online_only_files_are_reported_and_listed_as_greyed_items() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("Comics");
+    fs::create_dir_all(&root).unwrap();
+    fixture(&root);
+    // Online-only files that were never read (iCloud stubs stand for `Name.cbz`).
+    fs::write(root.join("Image/Saga/.Saga v10.cbz.icloud"), b"stub").unwrap();
+    fs::write(root.join("Downloads/.Paper Girls v01.cbz.icloud"), b"stub").unwrap();
+    let h = Harness::new(&tmp.path().join("config"));
+    h.create(&root, "comics");
+
+    // The first scan's `done` carries them (create waits for it); rescan to see it.
+    h.ok("scan_start", json!({}));
+    let done = h.wait_scan().last().cloned().unwrap();
+    assert_eq!(done["phase"], "done", "{done}");
+    assert_eq!(done["onlineOnly"], 2, "{done}");
+    assert_eq!(
+        done["onlineOnlyPaths"],
+        json!(["Downloads/Paper Girls v01.cbz", "Image/Saga/Saga v10.cbz"])
+    );
+    // They are items, so "All items" counts them.
+    assert_eq!(h.ok("library_stats", json!({}))["all"], 26);
+
+    let page = h.ok(
+        "items_query",
+        json!({ "query": { "list": "all", "search": "Saga v10" } }),
+    );
+    let items = page["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1, "{page}");
+    assert_eq!(items[0]["onlineOnly"], true);
+    assert_eq!(items[0]["title"], "Saga v10");
+    assert_eq!(items[0]["thumb"], json!(null));
+    let uid = items[0]["uid"].clone();
+    let item = h.ok("item_get", json!({ "uid": uid }));
+    assert_eq!(item["onlineOnly"], true);
+    assert_eq!(item["fileCount"], 1);
+    assert_eq!(item["files"][0]["state"], "pending");
+    assert_eq!(item["files"][0]["hash"], "");
+    assert_eq!(item["files"][0]["path"], "Image/Saga/Saga v10.cbz");
+    // A normal item is not online-only.
+    let saga = h.ok(
+        "items_query",
+        json!({ "query": { "list": "all", "search": "Saga v02" } }),
+    );
+    assert_eq!(saga["items"][0]["onlineOnly"], false, "{saga}");
+}

@@ -90,7 +90,7 @@ export interface NodeRef {
 export type FileRole = "main" | "alt-format" | "supplement" | "extra";
 
 export interface FileEntry {
-  /** "b3:" + hex */
+  /** "b3:" + hex; "" for an online-only file that was never read (no content known yet). */
   hash: string;
   /** Relative to the library root, "/"-separated. */
   path: string;
@@ -98,6 +98,7 @@ export interface FileEntry {
   role: FileRole;
   preferred: boolean;
   mediaType: string;
+  /** pending = online-only: a cloud file (Dropbox, OneDrive, iCloud) that isn't on this computer. */
   state: "present" | "pending" | "missing";
 }
 
@@ -131,6 +132,11 @@ export interface ItemSummary {
   size: number;
   duplicate: boolean;
   missing: boolean;
+  /**
+   * Nothing of it is on this computer: its files are online-only cloud files. Usually a file that was
+   * never read (titled and placed by its name only, no cover); Organize leaves it where it is.
+   */
+  onlineOnly: boolean;
 }
 
 export interface Item extends ItemSummary {
@@ -344,6 +350,10 @@ export interface ScanProgress {
   skippedEmpty?: number;
   /** On "done": files an interrupted organize left under a temporary name (library paths). */
   parked?: string[];
+  /** On "done": online-only cloud files that were never read (they show as greyed items). */
+  onlineOnly?: number;
+  /** On "done": the first 50 of those paths. */
+  onlineOnlyPaths?: string[];
 }
 
 export interface LibrarySettings {

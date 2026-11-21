@@ -243,7 +243,7 @@ fn label_for(id: &str) -> String {
 }
 
 /// Rebuild the derived text of the given items: their full-text rows (title, squashed
-/// title words, paths of present and pending locations, free tag names, names and
+/// title words, paths of present and pending locations (placeholders included), free tag names, names and
 /// aliases of the assigned hierarchy path) and the natural sort key `items.sort_title`.
 /// Called after every change to an item's title, files, tags or placement, and for the
 /// items under a node whose name, aliases or position changed.
@@ -266,9 +266,11 @@ pub(crate) fn refresh_fts(
     let mut insert = conn.prepare_cached(
         "INSERT INTO items_fts(rowid, title, title_alt, path_text, tags_text, nodes_text)
          SELECT i.id, i.title, ?2,
-                COALESCE((SELECT group_concat(l.path, ' ')
+                trim(COALESCE((SELECT group_concat(l.path, ' ')
                           FROM blobs b JOIN locations l ON l.hash = b.hash
-                          WHERE b.item_id = i.id AND l.state != 'missing'), ''),
+                          WHERE b.item_id = i.id AND l.state != 'missing'), '') || ' ' ||
+                     COALESCE((SELECT group_concat(l.path, ' ') FROM locations l
+                          WHERE l.item_id = i.id AND l.state != 'missing'), '')),
                 COALESCE((SELECT group_concat(n.name, ' ')
                           FROM item_tags t JOIN nodes n ON n.id = t.node_id
                           WHERE t.item_id = i.id), ''),
@@ -455,6 +457,7 @@ mod tests {
                 "node_rejections",
                 "node_types",
                 "nodes",
+                "placeholder_signals",
                 "provider_cache",
                 "signals",
                 "suggestions",
@@ -473,11 +476,13 @@ mod tests {
                 "items_status_title",
                 "items_title",
                 "locations_hash",
+                "locations_item",
                 "locations_state",
                 "node_aliases_node",
                 "node_types_parent",
                 "nodes_parent",
                 "nodes_top_unique",
+                "placeholder_signals_item",
                 "signals_hash",
                 "signals_hash_source",
                 "suggestions_confidence",
@@ -501,6 +506,7 @@ mod tests {
         assert!(columns("provider_cache").contains(&"config".to_owned()));
         assert!(columns("items").contains(&"sort_title".to_owned()));
         assert!(columns("locations").contains(&"disk_path".to_owned()));
+        assert!(columns("locations").contains(&"item_id".to_owned()));
         assert_eq!(
             columns("items_fts"),
             ["title", "title_alt", "path_text", "tags_text", "nodes_text"]

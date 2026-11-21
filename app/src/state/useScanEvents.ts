@@ -41,7 +41,7 @@ export function handleScanEvent(p: ScanProgress, lastRefresh: { at: number }) {
     toast({ tone: "error", title: "The scan didn't finish", description: p.error, duration: 0 });
     return;
   }
-  s.setScanNotice(noticeFor(p));
+  s.setScanNotice(noticeFor(p, s.library.root));
   const skipped = { excluded: p.excluded ?? 0, skippedEmpty: p.skippedEmpty ?? 0 };
   s.setLastSkipped(skipped);
   const { view, go } = useUI.getState();
