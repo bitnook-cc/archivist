@@ -41,6 +41,8 @@ export function EpubReader({ book, onProgress, onClose }: { book: ReaderBook; on
   const [prefs, setPrefs] = useState(epubPrefs);
   const [toc, setToc] = useState<TocItem[]>([]);
   const [tocOpen, setTocOpen] = useState(false);
+  // A fixed-layout (pre-paginated) book: no text size, since its pages don't reflow.
+  const [fixedLayout, setFixedLayout] = useState(false);
   const [optionsOpen, setOptionsOpen] = useState(false);
   const [where, setWhere] = useState<{ fraction: number; chapter?: string; href?: string }>({ fraction: 0 });
   const chrome = useChrome();
@@ -165,10 +167,17 @@ export function EpubReader({ book, onProgress, onClose }: { book: ReaderBook; on
         if (d.cfi) progressRef.current({ position: d.cfi, fraction: finished ? 1 : d.fraction, finished });
       });
       await view.open(bookObj);
-      view.renderer.setAttribute("flow", "paginated");
-      view.renderer.setAttribute("margin", "48px");
-      view.renderer.setAttribute("max-inline-size", "720px");
-      view.renderer.setStyles(bookCss(prefsRef.current));
+      // Fixed-layout EPUBs (common for comics) get foliate's fixed-layout renderer:
+      // pages are laid out by the book, so there is no reflow, text size or book
+      // stylesheet to apply.
+      const reflowable = typeof view.renderer.setStyles === "function";
+      if (!cancelled) setFixedLayout(!reflowable);
+      if (reflowable) {
+        view.renderer.setAttribute("flow", "paginated");
+        view.renderer.setAttribute("margin", "48px");
+        view.renderer.setAttribute("max-inline-size", "720px");
+        view.renderer.setStyles(bookCss(prefsRef.current));
+      }
       setToc(bookObj.toc ?? []);
       await view.init({ lastLocation: book.position?.startsWith("epubcfi(") ? book.position : null, showTextStart: !book.position });
       if (!cancelled) setState({ state: "ready" });
@@ -237,6 +246,7 @@ export function EpubReader({ book, onProgress, onClose }: { book: ReaderBook; on
           chrome.pin("options", false);
         }}
       >
+        {!fixedLayout && (
         <OptionRow label="Text size">
           <div className="reader__zoom">
             <IconButton size="sm" label="Smaller text" icon={<Minus size={14} />} disabled={sizeAt <= 0} onClick={() => setPrefs((p) => ({ ...p, fontSize: FONT_SIZES[Math.max(0, sizeAt - 1)] }))} />
@@ -246,6 +256,7 @@ export function EpubReader({ book, onProgress, onClose }: { book: ReaderBook; on
             <IconButton size="sm" label="Larger text" icon={<Plus size={14} />} disabled={sizeAt >= FONT_SIZES.length - 1} onClick={() => setPrefs((p) => ({ ...p, fontSize: FONT_SIZES[Math.min(FONT_SIZES.length - 1, sizeAt + 1)] }))} />
           </div>
         </OptionRow>
+        )}
         <OptionRow label="Page colour">
           <Segmented
             label="Page colour"

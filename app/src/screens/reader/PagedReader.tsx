@@ -6,6 +6,7 @@ import { IconButton, Segmented } from "../../ui";
 import { BottomBar, keyForControl, OptionRow, OptionsPanel, TopBar, useChrome } from "./Chrome";
 import { clickZone, displayOrder, keyMove, pageFromPosition, progressAt, renderWidth, step, viewOf, views, zoomStep, type Fit, type Layout, type Move } from "./nav";
 import { pagedPrefs, savePagedPrefs } from "./prefs";
+import { useUI } from "../../state/store";
 import { OpenElsewhere } from "./Reader";
 
 /** Width ÷ height assumed for a comic page until it has loaded. */
@@ -59,12 +60,16 @@ export function PagedReader({
   onOpenElsewhere: () => void;
 }) {
   const kind = book.kind === "pdf" ? "pdf" : "comic";
+  // In a comics library a PDF is almost always a comic: it reads like one (single
+  // page, fit page, right-to-left option) and shares the comic layout choices.
+  const libraryKind = useUI((s) => s.library?.kind);
+  const look = kind === "pdf" && libraryKind !== "comics" ? "pdf" : "comic";
   const single = book.kind === "image" || book.pages <= 1;
-  const [prefs, setPrefs] = useState(() => pagedPrefs(kind));
+  const [prefs, setPrefs] = useState(() => pagedPrefs(look));
   const layout: Layout = single ? "single" : prefs.layout;
   const fit = prefs.fit;
   const [zoom, setZoom] = useState(1);
-  const [rtl, setRtl] = useState(book.rtl && kind === "comic");
+  const [rtl, setRtl] = useState(book.rtl && look === "comic");
   const [page, setPage] = useState(() => pageFromPosition(book.position, book.pages));
   const [aspects, setAspects] = useState<Record<number, number>>(() =>
     Object.fromEntries(book.sizes.map(([w, h], i) => [i, w > 0 && h > 0 ? w / h : DEFAULT_ASPECT])),
@@ -87,7 +92,7 @@ export function PagedReader({
   const setPref = (p: Partial<typeof prefs>) => {
     const next = { ...prefs, ...p };
     setPrefs(next);
-    savePagedPrefs(kind, next);
+    savePagedPrefs(look, next);
   };
 
   const learn = useCallback((p: number, ratio: number) => {
@@ -398,7 +403,7 @@ export function PagedReader({
             <IconButton size="sm" label="Zoom in" shortcut="+" icon={<Plus size={14} />} disabled={zoom >= 4} onClick={() => setZoom((z) => zoomStep(z, 1))} />
           </div>
         </OptionRow>
-        {kind === "comic" && !single && (
+        {look === "comic" && !single && (
           <OptionRow label="Reading direction">
             <Segmented
               label="Reading direction"
