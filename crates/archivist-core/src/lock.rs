@@ -29,13 +29,25 @@ impl LibraryLock {
             .create(true)
             .truncate(false)
             .open(&path)?;
-        // Fully qualified: std has an inherent `File::try_lock` since Rust 1.89, newer
-        // than our MSRV.
-        match fs4::FileExt::try_lock(&file) {
-            Ok(()) => Ok(LibraryLock { _file: file, path }),
-            Err(fs4::TryLockError::WouldBlock) => Err(Error::Locked(path)),
-            Err(fs4::TryLockError::Error(e)) => Err(Error::Io(e)),
+        // A lock released a moment ago can linger briefly: on Unix a child process that
+        // another thread is starting holds a copy of every descriptor until it execs. So
+        // a library closed and reopened straight away must not look "open elsewhere":
+        // retry for a short while before giving up.
+        const ATTEMPTS: u32 = 20;
+        const PAUSE: std::time::Duration = std::time::Duration::from_millis(25);
+        for attempt in 1..=ATTEMPTS {
+            // Fully qualified: std has an inherent `File::try_lock` since Rust 1.89,
+            // newer than our MSRV.
+            match fs4::FileExt::try_lock(&file) {
+                Ok(()) => return Ok(LibraryLock { _file: file, path }),
+                Err(fs4::TryLockError::WouldBlock) if attempt < ATTEMPTS => {
+                    std::thread::sleep(PAUSE)
+                }
+                Err(fs4::TryLockError::WouldBlock) => return Err(Error::Locked(path)),
+                Err(fs4::TryLockError::Error(e)) => return Err(Error::Io(e)),
+            }
         }
+        unreachable!("the last attempt always returns")
     }
 
     /// Path of the lock file.
