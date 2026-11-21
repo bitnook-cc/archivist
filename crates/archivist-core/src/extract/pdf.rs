@@ -8,8 +8,9 @@ use super::{Signal, SOURCE_PDFINFO};
 use lopdf::{Document, Object};
 use std::path::Path;
 
-/// PDFs larger than this are not opened for metadata.
-pub(crate) const MAX_PDF_BYTES: u64 = 500 * 1024 * 1024;
+/// PDFs larger than this are not opened for metadata (lopdf reads the whole file into
+/// memory; see also `extract::PDF_BUDGET_BYTES`).
+pub(crate) const MAX_PDF_BYTES: u64 = 200 * 1024 * 1024;
 
 /// Info dictionary entries we read: (PDF key, signal key, confidence).
 const FIELDS: &[(&[u8], &str, f64)] = &[

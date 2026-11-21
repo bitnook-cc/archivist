@@ -1,11 +1,14 @@
 mod output;
 
 use anyhow::{Context, Result};
-use archivist_core::{ItemFilter, Library, PlanScope, Preset, SuggestionFilter, HIGH_CONFIDENCE};
+use archivist_core::{
+    backup, teach_candidates, AssignOptions, ItemFilter, Library, OpenOptions, PlanScope, Preset,
+    SuggestionFilter, HIGH_CONFIDENCE,
+};
 use clap::{Parser, Subcommand};
 use std::{
     path::{Path, PathBuf},
-    sync::atomic::AtomicBool,
+    sync::atomic::{AtomicBool, Ordering},
     time::Instant,
 };
 
@@ -15,7 +18,14 @@ use std::{
 struct Cli {
     #[command(subcommand)]
     command: Command,
+    /// Open the library even though another computer seems to have it open (only if
+    /// that computer is off or crashed, or the sync is behind).
+    #[arg(long, global = true)]
+    force_open: bool,
 }
+
+/// `--force-open` was given.
+static FORCE_OPEN: AtomicBool = AtomicBool::new(false);
 
 #[derive(Subcommand)]
 enum Command {
@@ -132,12 +142,34 @@ enum Command {
         args: Vec<String>,
     },
     /// Place an item by hand: `assign [dir] <uid> "D&D/5e/Adventures/Curse of Strahd"`.
+    /// The correction applies to this item only, unless `--teach` is given.
     Assign {
         /// Optional library folder, the item uid (or prefix) and the path of names.
         args: Vec<String>,
         /// Extra fields, `key=value` (repeatable).
         #[arg(long = "field")]
         fields: Vec<String>,
+        /// Also file what analysis extracted for this item (e.g. a series name it read)
+        /// under the chosen nodes from now on, so similar items follow.
+        #[arg(long)]
+        teach: bool,
+    },
+    /// List the automatic catalog snapshots, newest first.
+    Backups {
+        /// Any folder inside the library (defaults to the current directory).
+        dir: Option<PathBuf>,
+        /// Print JSON instead of text.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Replace the catalog with a snapshot: `restore [dir] <snapshot>` or
+    /// `restore [dir] --latest`. Works when the catalog cannot be opened.
+    Restore {
+        /// Optional library folder, then the snapshot id (see `backups`).
+        args: Vec<String>,
+        /// Restore the newest snapshot.
+        #[arg(long)]
+        latest: bool,
     },
     /// Edit the ontology: `node [dir] rename <node> <name>`, `merge <into> <node>…`,
     /// `confirm <node>`, `reject <node>`, `move <node> <parent|->`, `alias <node> <alias>`.
@@ -191,15 +223,21 @@ enum Command {
     },
 }
 
-/// Open the library enclosing `dir` (or the current directory).
-fn open_library(dir: Option<PathBuf>) -> Result<Library> {
+/// The root of the library enclosing `dir` (or the current directory).
+fn library_root(dir: Option<PathBuf>) -> Result<PathBuf> {
     let start = match dir {
         Some(dir) => dir,
         None => std::env::current_dir()?,
     };
-    let root = Library::find(&start)
-        .with_context(|| format!("{} is not inside a library", start.display()))?;
-    Ok(Library::open(root)?)
+    Library::find(&start).with_context(|| format!("{} is not inside a library", start.display()))
+}
+
+/// Open the library enclosing `dir` (or the current directory).
+fn open_library(dir: Option<PathBuf>) -> Result<Library> {
+    let options = OpenOptions {
+        force: FORCE_OPEN.load(Ordering::Relaxed),
+    };
+    Ok(Library::open_with(library_root(dir)?, options)?)
 }
 
 /// Exit quietly when stdout is closed early (`archivist tree | head`) instead of
@@ -222,7 +260,9 @@ fn quiet_broken_pipe() {
 
 fn main() -> Result<()> {
     quiet_broken_pipe();
-    match Cli::parse().command {
+    let cli = Cli::parse();
+    FORCE_OPEN.store(cli.force_open, Ordering::Relaxed);
+    match cli.command {
         Command::Init { dir, name, kind } => {
             let name = match name {
                 Some(name) => name,
@@ -244,14 +284,25 @@ fn main() -> Result<()> {
         Command::Info { dir, json } => {
             let library = open_library(dir)?;
             let config = library.config();
+            let warnings = library.warnings();
             if json {
-                println!("{}", serde_json::to_string_pretty(config)?);
+                let info = serde_json::json!({
+                    "config": config,
+                    "location_warning": library.location_warning(),
+                    "warnings": warnings,
+                    "backups": library.backups()?.len(),
+                });
+                println!("{}", serde_json::to_string_pretty(&info)?);
             } else {
                 println!("Name:     {}", config.name);
                 println!("Type:     {}", config.kind);
                 println!("Root:     {}", library.root().display());
                 println!("Levels:   {}", config.schema.levels.join(" › "));
                 println!("Template: {}", config.schema.template);
+                println!("Backups:  {}", library.backups()?.len());
+                for warning in warnings {
+                    println!("Warning:  {warning}");
+                }
             }
         }
         Command::Types => {
@@ -418,7 +469,11 @@ fn main() -> Result<()> {
                 println!("Rejected the suggestion for {}", short(&uid));
             }
         }
-        Command::Assign { args, fields } => {
+        Command::Assign {
+            args,
+            fields,
+            teach,
+        } => {
             let (dir, rest) = split_dir(args, 2);
             let [prefix, path] = rest.as_slice() else {
                 anyhow::bail!("usage: archivist assign [dir] <uid> \"Level/Level/…\"");
@@ -437,7 +492,21 @@ fn main() -> Result<()> {
                 map.insert(key.trim().to_owned(), value);
             }
             let names: Vec<&str> = path.split('/').collect();
-            let leaf = library.item_assign_path(&uid, &names, map)?;
+            let mut options = AssignOptions::default();
+            if teach {
+                if let Some(suggestion) = library.catalog().suggestion_get(&uid)? {
+                    options.teach = teach_candidates(&suggestion)
+                        .into_iter()
+                        .filter(|c| {
+                            !names
+                                .iter()
+                                .any(|n| n.trim().eq_ignore_ascii_case(&c.value))
+                        })
+                        .map(|c| c.value)
+                        .collect();
+                }
+            }
+            let leaf = library.item_assign_path_with(&uid, &names, map, &options)?;
             let shown = match leaf {
                 Some(leaf) => library
                     .catalog()
@@ -449,6 +518,40 @@ fn main() -> Result<()> {
                 None => "(nowhere)".to_owned(),
             };
             println!("Assigned {} to {shown}", short(&uid));
+            for value in &options.teach {
+                println!("  '{value}' is now filed there too");
+            }
+        }
+        Command::Backups { dir, json } => {
+            let root = library_root(dir)?;
+            let backups = backup::list(&root)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&backups)?);
+            } else if backups.is_empty() {
+                println!("No snapshots yet (one is taken when the library is opened).");
+            } else {
+                for b in &backups {
+                    println!("{}  {:>10} bytes", b.id, b.size);
+                }
+            }
+        }
+        Command::Restore { args, latest } => {
+            let (dir, rest) = split_dir(args, usize::from(!latest));
+            let root = library_root(dir)?;
+            let id = match (latest, rest.as_slice()) {
+                (true, []) => backup::list(&root)?
+                    .first()
+                    .map(|b| b.id.clone())
+                    .context("there are no snapshots to restore")?,
+                (false, [id]) => id.clone(),
+                _ => anyhow::bail!("usage: archivist restore [dir] <snapshot> | --latest"),
+            };
+            backup::restore(&root, &id)?;
+            println!(
+                "Restored snapshot {id}; the replaced catalog was kept in .archivist/{}/. \
+                 Run `archivist scan` to reconcile the files.",
+                backup::BACKUP_DIR
+            );
         }
         Command::Node { args } => {
             let (dir, rest) = split_dir(args, 2);

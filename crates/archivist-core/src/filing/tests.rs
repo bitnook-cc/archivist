@@ -1,12 +1,8 @@
 //! End-to-end filing tests on real temporary folders: plan → apply → undo, collisions,
-//! crash injection with resume and rollback, catalog-only mode and sidecars.
+//! crash injection with resume and rollback, catalog-only mode.
 
 use super::*;
-use crate::{
-    library::{FilingMode, SidecarMode},
-    plan::PlanScope,
-    ItemFilter, Library, NoProgress,
-};
+use crate::{library::FilingMode, plan::PlanScope, ItemFilter, Library, NoProgress};
 use serde_json::json;
 use std::{collections::BTreeSet, fs, path::Path};
 use tempfile::TempDir;
@@ -100,10 +96,9 @@ fn assert_consistent(library: &Library) {
     assert_eq!(present, disk_files(library.root()));
 }
 
-fn set_filing(library: &mut Library, mode: FilingMode, sidecars: SidecarMode) {
+fn set_filing(library: &mut Library, mode: FilingMode) {
     let mut config = library.config().clone();
     config.filing.mode = mode;
-    config.filing.sidecars = sidecars;
     library.save_config(config).unwrap();
 }
 
@@ -634,7 +629,7 @@ fn cancel_leaves_a_resumable_journal() {
 #[test]
 fn catalog_only_mode_never_moves_files() {
     let (dir, mut lib) = library("comics", &[("in/a.cbz", b"a")]);
-    set_filing(&mut lib, FilingMode::CatalogOnly, SidecarMode::Off);
+    set_filing(&mut lib, FilingMode::CatalogOnly);
     let uid = assign(
         &mut lib,
         "in/a.cbz",
@@ -660,21 +655,14 @@ fn catalog_only_mode_never_moves_files() {
 }
 
 #[test]
-fn sidecars_rebuild_a_lost_catalog() {
-    let (dir, mut lib) = library(
-        "comics",
-        &[
-            ("in/a.cbz", b"aaa"),
-            ("in/b.cbz", b"bbb"),
-            ("in/c.cbz", b"ccc"),
-        ],
-    );
-    set_filing(&mut lib, FilingMode::Move, SidecarMode::On);
-    let a = assign(
+fn filing_writes_no_sidecars() {
+    // Review C16: everything stays in the catalog; no `.archivist.json` anywhere.
+    let (dir, mut lib) = library("comics", &[("in/a.cbz", b"aaa"), ("in/b.cbz", b"bbb")]);
+    assign(
         &mut lib,
         "in/a.cbz",
         &["Image", "Saga"],
-        json!({"volume": 1, "year": 2012}),
+        json!({"volume": 1}),
     );
     assign(
         &mut lib,
@@ -682,47 +670,17 @@ fn sidecars_rebuild_a_lost_catalog() {
         &["Image", "Saga"],
         json!({"volume": 2}),
     );
-    let report = apply(&mut lib);
-    assert_eq!(report.sidecars_written, 1);
-    let sidecar = dir
-        .path()
-        .join("Image/Saga")
-        .join(crate::sidecar::SIDECAR_FILE);
-    let text = fs::read_to_string(&sidecar).unwrap();
-    assert!(
-        text.contains(&a) && text.contains("\"publisher\""),
-        "{text}"
-    );
-
-    // Lose the catalog.
-    drop(lib);
-    for name in [
-        "catalog.sqlite3",
-        "catalog.sqlite3-wal",
-        "catalog.sqlite3-shm",
-    ] {
-        let _ = fs::remove_file(dir.path().join(crate::META_DIR).join(name));
+    apply(&mut lib);
+    let mut stack = vec![dir.path().to_owned()];
+    while let Some(folder) = stack.pop() {
+        for entry in fs::read_dir(&folder).unwrap() {
+            let entry = entry.unwrap();
+            assert_ne!(entry.file_name(), ".archivist.json", "{:?}", entry.path());
+            if entry.file_type().unwrap().is_dir() {
+                stack.push(entry.path());
+            }
+        }
     }
-    let mut lib = Library::open(dir.path()).unwrap();
-    let scan = lib.scan(&NoProgress, &AtomicBool::new(false)).unwrap();
-    assert_eq!(scan.restored, 2);
-    let item = lib.catalog().item_get(&a).unwrap().unwrap();
-    assert_eq!(item.item.status, "filed");
-    let names: Vec<&str> = item.item.path.iter().map(|n| n.name.as_str()).collect();
-    assert_eq!(names, ["Image", "Saga"]);
-    assert_eq!(item.fields["year"], 2012);
-    // The restored items are already in place.
-    let plan = lib.plan(&PlanScope::All).unwrap();
-    assert!(plan.moves.is_empty());
-    assert_eq!(plan.unchanged.len(), 2);
-
-    // Undo removes the sidecar with the last filed item.
-    drop(lib);
-    let mut lib = Library::open(dir.path()).unwrap();
-    let last = lib.last_undoable().unwrap().unwrap();
-    lib.undo(&last, &NoProgress, &AtomicBool::new(false))
-        .unwrap();
-    assert!(!sidecar.exists());
 }
 
 #[test]

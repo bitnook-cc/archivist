@@ -889,50 +889,88 @@ fn user_correction_survives_reanalysis_and_teaches_aliases() {
 
 #[test]
 fn correction_alias_converges_similar_items() {
-    let dir = tempfile::tempdir().unwrap();
-    for rel in [
-        "Homebrew/Kingdoms of Ash - Core Rulebook.pdf",
-        "Homebrew/Kingdoms of Ash - Bestiary.pdf",
-    ] {
-        write(dir.path(), rel, &junk(rel));
+    // Review C6: a correction applies to its item only; teaching the extracted value
+    // as an alias is an explicit opt-in.
+    for teach in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        for rel in [
+            "Homebrew/Kingdoms of Ash - Core Rulebook.pdf",
+            "Homebrew/Kingdoms of Ash - Bestiary.pdf",
+        ] {
+            write(dir.path(), rel, &junk(rel));
+        }
+        let mut library = Library::create(dir.path(), "RPGs", "ttrpg").unwrap();
+        analyze(&mut library);
+        let uid = uid_of(&library, "Homebrew/Kingdoms of Ash - Core Rulebook.pdf");
+        let suggestion = library.catalog().suggestion_get(&uid).unwrap().unwrap();
+        let candidates = archivist_core::teach_candidates(&suggestion);
+        assert!(
+            candidates
+                .iter()
+                .any(|c| c.level == "system" && c.value == "Kingdoms of Ash"),
+            "{candidates:?}"
+        );
+        // The user files the first one under a system with a different name.
+        let options = archivist_core::AssignOptions {
+            teach: if teach {
+                vec!["Kingdoms of Ash".into()]
+            } else {
+                Vec::new()
+            },
+        };
+        library
+            .item_assign_path_with(
+                &uid,
+                &["Ashen Realms", "Core Rules", "Core Rulebook"],
+                Default::default(),
+                &options,
+            )
+            .unwrap();
+        let ashen = library
+            .catalog()
+            .node_find("system", None, "Ashen Realms")
+            .unwrap()
+            .unwrap();
+        let aliases = library.catalog().node_get(ashen).unwrap().unwrap().aliases;
+        assert_eq!(
+            aliases.contains(&"kingdoms of ash".to_owned()),
+            teach,
+            "{aliases:?}"
+        );
+        library
+            .analyze(&NoProgress, &AtomicBool::new(false))
+            .unwrap();
+        let other = uid_of(&library, "Homebrew/Kingdoms of Ash - Bestiary.pdf");
+        let s = library.catalog().suggestion_get(&other).unwrap().unwrap();
+        let systems = library.catalog().ontology_tree().unwrap();
+        if teach {
+            assert_eq!(path_of(&s), "Ashen Realms/Bestiaries");
+            // The old proposed system was pruned: nothing uses it any more.
+            assert_eq!(
+                library
+                    .catalog()
+                    .node_find("system", None, "Kingdoms of Ash")
+                    .unwrap(),
+                Some(ashen)
+            );
+            assert_eq!(systems.len(), 1, "{systems:#?}");
+        } else {
+            assert_eq!(path_of(&s), "Kingdoms of Ash/Bestiaries");
+            assert_eq!(systems.len(), 2, "{systems:#?}");
+        }
     }
+    // A value that is not one of the item's extracted values is refused.
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "x/Foo - Core.pdf", &junk("x"));
     let mut library = Library::create(dir.path(), "RPGs", "ttrpg").unwrap();
     analyze(&mut library);
-    let uid = uid_of(&library, "Homebrew/Kingdoms of Ash - Core Rulebook.pdf");
-    // The user files the first one under a system with a different name.
-    library
-        .item_assign_path(
-            &uid,
-            &["Ashen Realms", "Core Rules", "Core Rulebook"],
-            Default::default(),
-        )
-        .unwrap();
-    let ashen = library
-        .catalog()
-        .node_find("system", None, "Ashen Realms")
-        .unwrap()
-        .unwrap();
-    let aliases = library.catalog().node_get(ashen).unwrap().unwrap().aliases;
-    assert!(
-        aliases.contains(&"kingdoms of ash".to_owned()),
-        "{aliases:?}"
-    );
-    library
-        .analyze(&NoProgress, &AtomicBool::new(false))
-        .unwrap();
-    let other = uid_of(&library, "Homebrew/Kingdoms of Ash - Bestiary.pdf");
-    let s = library.catalog().suggestion_get(&other).unwrap().unwrap();
-    assert_eq!(path_of(&s), "Ashen Realms/Bestiaries");
-    // The old proposed system was pruned: nothing uses it any more.
-    assert!(
-        library
-            .catalog()
-            .node_find("system", None, "Kingdoms of Ash")
-            .unwrap()
-            == Some(ashen)
-    );
-    let systems = library.catalog().ontology_tree().unwrap();
-    assert_eq!(systems.len(), 1, "{systems:#?}");
+    let uid = uid_of(&library, "x/Foo - Core.pdf");
+    let options = archivist_core::AssignOptions {
+        teach: vec!["Never Seen".into()],
+    };
+    assert!(library
+        .item_assign_path_with(&uid, &["Bar", "Core Rules"], Default::default(), &options)
+        .is_err());
 }
 
 #[test]

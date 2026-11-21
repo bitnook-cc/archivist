@@ -4,6 +4,7 @@
 //! See `docs/design.md` for the overall design and milestones.
 
 pub mod analyze;
+pub mod backup;
 pub mod catalog;
 pub mod extract;
 pub mod filing;
@@ -17,24 +18,28 @@ pub mod preset;
 pub mod review;
 pub mod scan;
 pub mod schema;
-pub mod sidecar;
+pub mod stamp;
 
 pub use analyze::{
     AnalysisPhase, AnalysisProgress, AnalysisSink, AnalyzeReport, Reason, HIGH_CONFIDENCE,
 };
+pub use backup::BackupInfo;
 pub use catalog::{Catalog, ItemCursor, ItemFilter, ItemList, ItemSort, SortKey};
 pub use filing::{FilingProgress, FilingReport, FilingSink};
 pub use hash::ContentHash;
 pub use journal::{HistoryEntry, Journal, JournalState};
 pub use library::{
-    FilingConfig, FilingMode, Library, LibraryConfig, ScanConfig, Schema, SidecarMode, META_DIR,
+    BackupConfig, FilingConfig, FilingMode, Library, LibraryConfig, LibraryWarning,
+    LocationWarning, OpenOptions, ScanConfig, Schema, META_DIR,
 };
 pub use ontology::{NodeInfo, PathNode, TreeNode};
 pub use plan::{Collision, Move, Plan, PlanScope};
 pub use preset::{Preset, SeedNode};
-pub use review::{Suggestion, SuggestionCursor, SuggestionFilter, SuggestionPage};
+pub use review::{
+    teach_candidates, AssignOptions, Suggestion, SuggestionCursor, SuggestionFilter,
+    SuggestionPage, TeachCandidate,
+};
 pub use scan::{NoProgress, ProgressSink, ScanPhase, ScanProgress, ScanReport};
-pub use sidecar::SidecarReport;
 
 /// Version of the core library, shown in the app's About box and `archivist --version`.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -56,6 +61,31 @@ pub enum Error {
     InvalidConfig(#[from] toml::de::Error),
     #[error("library is already open elsewhere (lock held on {0})")]
     Locked(std::path::PathBuf),
+    /// Another machine has the library open (its stamp is fresh; see [`stamp`]).
+    /// Open with [`OpenOptions::force`] only if that machine is off or crashed, or the
+    /// sync is behind.
+    #[error(
+        "this library is open on {host} (last active {}); close it there first, or open it anyway if {host} is off or crashed",
+        describe_time(*since)
+    )]
+    OpenElsewhere {
+        host: String,
+        /// Unix seconds of that machine's last heartbeat.
+        since: i64,
+    },
+    /// The catalog failed its integrity check or is not a database. Offer
+    /// [`backup::restore`] with the latest snapshot ([`backup::list`]).
+    #[error("the catalog {} is damaged ({detail}); restore a snapshot (`archivist restore --latest`)", path.display())]
+    CatalogDamaged {
+        path: std::path::PathBuf,
+        detail: String,
+    },
+    /// The catalog belongs to another library (its `library_id` differs from
+    /// `library.toml`), e.g. it was copied in from elsewhere.
+    #[error("the catalog {} belongs to another library; restore a snapshot of this library or remove the file to start a new catalog", path.display())]
+    WrongCatalog { path: std::path::PathBuf },
+    #[error("no catalog snapshot {0}")]
+    BackupNotFound(String),
     #[error(
         "unsupported catalog schema version {found} (this version supports up to {supported})"
     )]
@@ -89,3 +119,23 @@ pub enum Error {
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
+
+/// "3 minutes ago", "at 2026-11-21 15:30 UTC".
+fn describe_time(unix: i64) -> String {
+    let ago = journal::unix_now() - unix;
+    match ago {
+        i64::MIN..=59 => "just now".into(),
+        60..=3599 => format!("{} minutes ago", ago / 60),
+        _ => {
+            let (date, time) = journal::utc_parts(unix);
+            format!(
+                "on {}-{}-{} at {}:{} UTC",
+                &date[..4],
+                &date[4..6],
+                &date[6..],
+                &time[..2],
+                &time[2..4]
+            )
+        }
+    }
+}

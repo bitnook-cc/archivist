@@ -25,6 +25,7 @@ toml_edit.workspace = true
 tracing = "0.1.44"
 unicode-normalization = "0.1.26"
 uuid.workspace = true
+dirs = "7.0.0"
 walkdir = "2.5.0"
 zip = { version = "4.2.0", default-features = false, features = ["deflate"] }
 
@@ -33,6 +34,7 @@ libc = "0.2.191"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
+winapi-util = "0.1.11"
 
 [dev-dependencies]
 lopdf = { version = "0.36.0", default-features = false }

@@ -96,11 +96,13 @@ impl Option_ {
     fn score(&self, vocab: &Vocab) -> f64 {
         let combined = 1.0 - self.by_source.values().fold(1.0, |acc, c| acc * (1.0 - c));
         let mut score = combined * self.quality;
+        // Confirmed and seeded nodes are known; a node analysis only proposed is not,
+        // even once it is in the catalog (review C2), unless other items of this run
+        // agree on it.
         let known = match &self.key {
             Key::Node(n) => {
-                vocab.nodes[*n].status != Status::Proposed
-                    || vocab.nodes[*n].uses > 0
-                    || vocab.nodes[*n].db.is_some()
+                let node = &vocab.nodes[*n];
+                node.status == Status::Confirmed || node.seeded || node.uses > 0
             }
             Key::Template(_) => true,
             Key::New(_) => false,
@@ -161,6 +163,11 @@ fn target_of(
 ) -> Option<(Key, f64)> {
     let text = match &cand.value {
         CandValue::Known(Target::Node(n)) if vocab.nodes[*n].parent == parent => {
+            let node = &vocab.nodes[*n];
+            if node.db.is_none() && vocab.is_rejected(level, parent, &vocab.key(level, &node.name))
+            {
+                return None; // a rejected seed name
+            }
             return Some((Key::Node(*n), 1.0));
         }
         CandValue::Known(Target::Node(n)) => vocab.nodes[*n].name.clone(),
@@ -260,7 +267,13 @@ pub(crate) fn resolve(vocab: &mut Vocab, ev: &Evidence) -> Outcome {
             Key::New(name) => vocab.add_node(level, parent, name, Status::Proposed),
         };
         if vocab.nodes[node].db.is_none() {
-            for (raw, ..) in &option.cands {
+            // Only raw values found for this level name the node; an inferred or
+            // implied candidate carries a deeper level's text ("Daredevil" for Marvel),
+            // which must not become an alias (review C2: it changed the next run).
+            for (raw, source, _, matched) in &option.cands {
+                if *matched || source == "inferred" {
+                    continue;
+                }
                 if vocab.key(level, raw) != vocab.key(level, &vocab.nodes[node].name.clone()) {
                     vocab.add_alias(node, raw);
                 }
@@ -273,7 +286,10 @@ pub(crate) fn resolve(vocab: &mut Vocab, ev: &Evidence) -> Outcome {
                 value: value.clone(),
                 source: source.clone(),
                 confidence: *confidence,
-                matched: *matched,
+                // Matching a node analysis itself proposed is not known vocabulary:
+                // such values stay teachable (review C6).
+                matched: *matched
+                    && (vocab.nodes[node].status == Status::Confirmed || vocab.nodes[node].seeded),
             });
         }
         confs.push(conf);

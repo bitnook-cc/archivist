@@ -47,6 +47,10 @@ pub const SOURCE_USER: &str = "user";
 const CONTENT_SOURCES: &str = "'comicinfo', 'opf', 'pdfinfo'";
 /// Blobs whose content is extracted per committed batch.
 const BATCH: usize = 64;
+/// Bytes of PDFs loaded at the same time across all threads (lopdf reads whole files):
+/// peak memory stays near this instead of cores × file size. A larger file waits until
+/// it can load alone.
+pub(crate) const PDF_BUDGET_BYTES: u64 = 256 * 1024 * 1024;
 /// Largest metadata file read out of an archive.
 const MAX_ENTRY_BYTES: u64 = 4 * 1024 * 1024;
 
@@ -163,6 +167,7 @@ pub struct ExtractReport {
 
 struct Pending {
     hash: ContentHash,
+    size: u64,
     media_type: String,
     path: String,
     content_ver: Option<i64>,
@@ -185,7 +190,7 @@ pub(crate) fn run(
     let pending: Vec<Pending> = {
         let mut stmt = catalog.conn().prepare(
             "SELECT b.hash, b.media_type, min(l.path), e.content_ver, e.path_key,
-                    l.disk_path
+                    l.disk_path, b.size
              FROM blobs b
              JOIN locations l ON l.hash = b.hash AND l.state = 'present'
              LEFT JOIN extract_state e ON e.hash = b.hash
@@ -194,6 +199,7 @@ pub(crate) fn run(
         let rows = stmt.query_map([], |r| {
             Ok(Pending {
                 hash: r.get(0)?,
+                size: r.get(6)?,
                 media_type: r.get(1)?,
                 path: r.get(2)?,
                 content_ver: r.get(3)?,
@@ -234,6 +240,7 @@ pub(crate) fn run(
         .collect();
     let total = todo.len() as u64;
     let done = AtomicU64::new(0);
+    let budget = ByteBudget::new(PDF_BUDGET_BYTES);
     for batch in todo.chunks(BATCH) {
         if cancel.load(Ordering::Relaxed) {
             report.cancelled = true;
@@ -241,11 +248,20 @@ pub(crate) fn run(
         }
         let results: Vec<_> = batch
             .par_iter()
-            .map(|blob| {
+            .filter_map(|blob| {
+                // Cancel is checked per file, so it takes effect within a batch.
+                if cancel.load(Ordering::Relaxed) {
+                    return None;
+                }
                 let abs = crate::filing::fsops::abs_path(
                     root,
                     blob.disk_path.as_deref().unwrap_or(&blob.path),
                 );
+                let pdf = blob.media_type == "application/pdf" && blob.size <= pdf::MAX_PDF_BYTES;
+                let _permit = pdf.then(|| budget.acquire(blob.size));
+                if cancel.load(Ordering::Relaxed) {
+                    return None;
+                }
                 let result = content_signals(&abs, &blob.media_type);
                 // A file that cannot even be opened failed for a transient reason
                 // (gone, locked, offline): retry next time instead of caching nothing.
@@ -256,7 +272,7 @@ pub(crate) fn run(
                     total,
                     current_path: Some(blob.path.clone()),
                 });
-                (*blob, result, transient)
+                Some((*blob, result, transient))
             })
             .collect();
         let tx = catalog.conn_mut().transaction()?;
@@ -289,7 +305,56 @@ pub(crate) fn run(
         }
         tx.commit()?;
     }
+    if cancel.load(Ordering::Relaxed) {
+        report.cancelled = true;
+    }
     Ok(report)
+}
+
+/// Limits the bytes of files being loaded at once (see [`PDF_BUDGET_BYTES`]).
+struct ByteBudget {
+    limit: u64,
+    used: std::sync::Mutex<u64>,
+    freed: std::sync::Condvar,
+}
+
+/// Bytes taken from a [`ByteBudget`], given back on drop.
+struct Permit<'a> {
+    budget: &'a ByteBudget,
+    bytes: u64,
+}
+
+impl ByteBudget {
+    fn new(limit: u64) -> ByteBudget {
+        ByteBudget {
+            limit,
+            used: std::sync::Mutex::new(0),
+            freed: std::sync::Condvar::new(),
+        }
+    }
+
+    /// Wait until `bytes` fit (a file larger than the whole budget waits until it can
+    /// run alone).
+    fn acquire(&self, bytes: u64) -> Permit<'_> {
+        let bytes = bytes.min(self.limit);
+        let mut used = self.used.lock().unwrap_or_else(|e| e.into_inner());
+        while *used > 0 && *used + bytes > self.limit {
+            used = self.freed.wait(used).unwrap_or_else(|e| e.into_inner());
+        }
+        *used += bytes;
+        Permit {
+            budget: self,
+            bytes,
+        }
+    }
+}
+
+impl Drop for Permit<'_> {
+    fn drop(&mut self) {
+        let mut used = self.budget.used.lock().unwrap_or_else(|e| e.into_inner());
+        *used -= self.bytes;
+        self.budget.freed.notify_all();
+    }
 }
 
 pub(crate) fn insert_signals(
@@ -304,6 +369,33 @@ pub(crate) fn insert_signals(
         stmt.execute(params![hash, s.source, s.key, s.value, s.confidence])?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod budget_tests {
+    use super::ByteBudget;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    #[test]
+    fn byte_budget_bounds_concurrent_loads() {
+        let budget = ByteBudget::new(100);
+        let in_flight = AtomicU64::new(0);
+        let peak = AtomicU64::new(0);
+        std::thread::scope(|scope| {
+            for size in [60, 60, 30, 30, 250, 10, 90] {
+                let (budget, in_flight, peak) = (&budget, &in_flight, &peak);
+                scope.spawn(move || {
+                    let permit = budget.acquire(size);
+                    let now = in_flight.fetch_add(permit.bytes, Ordering::SeqCst) + permit.bytes;
+                    peak.fetch_max(now, Ordering::SeqCst);
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    in_flight.fetch_sub(permit.bytes, Ordering::SeqCst);
+                });
+            }
+        });
+        assert!(peak.load(Ordering::SeqCst) <= 100);
+        assert_eq!(*budget.used.lock().unwrap(), 0);
+    }
 }
 
 #[cfg(test)]

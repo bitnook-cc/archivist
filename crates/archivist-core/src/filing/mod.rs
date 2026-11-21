@@ -18,7 +18,7 @@ use crate::{
     library::{FilingMode, Library},
     plan::{order_steps, parent_of, Plan},
     scan::{hasher, platform, walk::mtime_nanos, NoProgress},
-    sidecar, Error, Result,
+    Error, Result,
 };
 use rusqlite::{params, OptionalExtension};
 use serde::Serialize;
@@ -74,7 +74,6 @@ pub struct FilingReport {
     pub items_restored: usize,
     /// Folders removed because they were left empty.
     pub folders_removed: Vec<String>,
-    pub sidecars_written: usize,
     /// Stopped early; the journal stays pending and can be resumed.
     pub cancelled: bool,
 }
@@ -144,7 +143,7 @@ fn verify(catalog: &Catalog, abs: &Path, catalog_path: &str, expected: ContentHa
         .ok()
         .flatten();
     if let Some((Some(hash), size, mtime, key)) = row {
-        let key_matches = match (key, platform::file_key(&metadata)) {
+        let key_matches = match (key, platform::file_key(&fsops::long_path(abs), &metadata)) {
             (Some(a), Some(b)) => platform::same_file_key(&a, &b),
             _ => true,
         };
@@ -174,7 +173,7 @@ fn catalog_move(
     let (size, mtime, key) = (
         metadata.len(),
         mtime_nanos(&metadata),
-        platform::file_key(&metadata),
+        platform::file_key(&fsops::long_path(&abs), &metadata),
     );
     let tx = catalog.conn_mut().transaction()?;
     if from != to {
@@ -339,7 +338,7 @@ fn reconcile(ctx: &mut Ctx<'_>, journal: &mut Journal) -> Result<()> {
 }
 
 /// Run the pending entries forward (apply) or the done entries in reverse (undo), then
-/// finish: item statuses, sidecars, empty folders, journal state.
+/// finish: item statuses, empty folders, journal state.
 fn run(
     library: &mut Library,
     journal: &mut Journal,
@@ -350,7 +349,6 @@ fn run(
 ) -> Result<FilingReport> {
     let root = root_of(library);
     let meta = library.meta_dir();
-    let sidecars = library.config().filing.sidecars.enabled_for(&root);
     let mut ctx = Ctx {
         root,
         meta,
@@ -442,7 +440,7 @@ fn run(
         report.state = Some(journal.state);
         return Ok(report);
     }
-    finish(&mut ctx, journal, forward, sidecars, &mut report)?;
+    finish(&mut ctx, journal, forward, &mut report)?;
     report.state = Some(journal.state);
     Ok(report)
 }
@@ -467,15 +465,11 @@ fn finish(
     ctx: &mut Ctx<'_>,
     journal: &mut Journal,
     forward: bool,
-    sidecars: bool,
     report: &mut FilingReport,
 ) -> Result<()> {
     let now = journal::unix_now();
-    let mut touched: BTreeSet<String> = BTreeSet::new();
     let mut vacated: BTreeSet<String> = BTreeSet::new();
     for e in &journal.entries {
-        touched.insert(parent_of(&e.from).to_owned());
-        touched.insert(parent_of(&e.to).to_owned());
         let done_here = if forward {
             e.state == EntryState::Done
         } else {
@@ -517,14 +511,6 @@ fn finish(
             }
         }
         tx.commit()?;
-    }
-    if sidecars {
-        for uid in journal.items.iter().map(|i| i.uid.as_str()) {
-            if let Some(folder) = sidecar::item_folder(ctx.catalog, uid)? {
-                touched.insert(folder);
-            }
-        }
-        report.sidecars_written = sidecar::write_folders(ctx.catalog, &ctx.root, &touched)?;
     }
     // Deepest first, so parents are checked after their children.
     let mut dirs: Vec<&String> = vacated.iter().filter(|d| !d.is_empty()).collect();

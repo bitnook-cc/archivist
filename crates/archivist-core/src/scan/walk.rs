@@ -61,6 +61,8 @@ pub(crate) struct WalkOutcome {
     pub cancelled: bool,
     /// The root itself could not be listed.
     pub root_error: Option<String>,
+    /// Zero-length files left out (they all share one hash; review C14).
+    pub skipped_empty: usize,
 }
 
 /// Compiled filter rules from `library.toml` `[scan]`.
@@ -209,6 +211,10 @@ pub(crate) fn walk(
             continue;
         }
         if let Some(file) = file_entry(root, filter, &entry, &mut out.errors) {
+            if file.size == 0 && !file.placeholder {
+                out.skipped_empty += 1;
+                continue;
+            }
             out.files.push(file);
             if out.files.len() % WALK_PROGRESS_EVERY == 0 {
                 progress.progress(ScanProgress {
@@ -245,6 +251,30 @@ pub(crate) fn walk(
     }
     out.files = kept;
     out
+}
+
+/// Whether the current rules leave the catalog path `rel` out of the library: a dot or
+/// junk name on the way, an ignore glob, the extension filter, or a nested library
+/// (review C5: such files are excluded, not missing).
+pub(crate) fn excluded(root: &Path, filter: &Filter, rel: &str) -> bool {
+    let parts: Vec<&str> = rel.split('/').collect();
+    let Some((name, dirs)) = parts.split_last() else {
+        return false;
+    };
+    let mut prefix = String::new();
+    for dir in dirs {
+        if !prefix.is_empty() {
+            prefix.push('/');
+        }
+        prefix.push_str(dir);
+        if is_junk(dir) || dir.starts_with('.') || filter.ignored(&prefix, dir) {
+            return true;
+        }
+        if root.join(&prefix).join(META_DIR).is_dir() {
+            return true;
+        }
+    }
+    is_junk(name) || !filter.extension_allowed(name) || filter.ignored(rel, name)
 }
 
 /// Folder/file-name level filtering, applied before descending.
@@ -304,7 +334,11 @@ fn file_entry(
         abs: entry.path().to_owned(),
         size: metadata.len(),
         mtime: mtime_nanos(&metadata),
-        file_key: platform::file_key(&metadata),
+        file_key: if stub_target.is_some() {
+            None
+        } else {
+            platform::file_key(entry.path(), &metadata)
+        },
         placeholder: stub_target.is_some() || platform::is_placeholder(&metadata),
         rel,
         disk_rel,

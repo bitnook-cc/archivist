@@ -160,6 +160,10 @@ pub struct BlobInfo {
 pub struct LocationInfo {
     /// Relative to the library root, `/`-separated, NFC.
     pub path: String,
+    /// The path to use when touching the file: relative to the library root,
+    /// `/`-separated, in the spelling found on disk (may differ from `path` in Unicode
+    /// normalization, e.g. an NFD name on NTFS). Equals `path` when they agree.
+    pub disk_path: String,
     /// Content at this path; `None` while pending (placeholder not hashed yet).
     pub hash: Option<ContentHash>,
     /// Item owning the content, if any.
@@ -473,7 +477,8 @@ impl Catalog {
             .collect::<rusqlite::Result<Vec<_>>>()?;
 
         let mut loc_stmt = conn.prepare_cached(
-            "SELECT path, size, mtime, state FROM locations WHERE hash = ?1 ORDER BY path",
+            "SELECT path, size, mtime, state, COALESCE(disk_path, path) FROM locations
+             WHERE hash = ?1 ORDER BY path",
         )?;
         let mut signal_stmt = conn.prepare_cached(
             "SELECT source, key, value, confidence FROM signals WHERE hash = ?1
@@ -486,6 +491,7 @@ impl Catalog {
                 .query_map([hash], |r| {
                     Ok(LocationInfo {
                         path: r.get(0)?,
+                        disk_path: r.get(4)?,
                         hash: Some(hash),
                         item_uid: Some(item.uid.clone()),
                         size: r.get(1)?,
@@ -532,14 +538,16 @@ impl Catalog {
         }))
     }
 
-    /// The catalog row of one path (relative, `/`-separated; NFC-normalized here).
+    /// The catalog row of one path (relative, `/`-separated; NFC-normalized here): an
+    /// exact lookup by catalog path. Use the returned `disk_path` to touch the file.
     pub fn location_get(&self, path: &str) -> Result<Option<LocationInfo>> {
         use unicode_normalization::UnicodeNormalization;
         let path: String = path.nfc().collect();
         Ok(self
             .conn()
             .prepare_cached(
-                "SELECT l.path, l.hash, i.uid, l.size, l.mtime, l.state FROM locations l
+                "SELECT l.path, l.hash, i.uid, l.size, l.mtime, l.state,
+                        COALESCE(l.disk_path, l.path) FROM locations l
                  LEFT JOIN blobs b ON b.hash = l.hash
                  LEFT JOIN items i ON i.id = b.item_id
                  WHERE l.path = ?1",
@@ -547,6 +555,7 @@ impl Catalog {
             .query_row([path], |r| {
                 Ok(LocationInfo {
                     path: r.get(0)?,
+                    disk_path: r.get(6)?,
                     hash: r.get(1)?,
                     item_uid: r.get(2)?,
                     size: r.get(3)?,
@@ -745,6 +754,21 @@ mod tests {
 
         let loc = catalog.location_get("b/copy.cbz").unwrap().unwrap();
         assert_eq!(loc.item_uid.as_deref(), Some("u1"));
+        assert_eq!(loc.disk_path, "b/copy.cbz");
+        let nfd = "b/cope\u{301}.cbz";
+        catalog
+            .conn()
+            .execute(
+                "INSERT INTO locations(path, size, mtime, state, disk_path)
+                 VALUES (?1, 1, 0, 'pending', ?2)",
+                params!["b/cop\u{e9}.cbz", nfd],
+            )
+            .unwrap();
+        // Exact lookup, NFC-normalized input, on-disk spelling returned.
+        let loc = catalog.location_get(nfd).unwrap().unwrap();
+        assert_eq!(loc.path, "b/cop\u{e9}.cbz");
+        assert_eq!(loc.disk_path, nfd);
+        assert!(catalog.location_get("b/cop").unwrap().is_none());
         assert!(catalog.location_get("nope").unwrap().is_none());
     }
 

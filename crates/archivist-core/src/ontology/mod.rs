@@ -173,7 +173,8 @@ pub(crate) fn find_sibling(
         .optional()?)
 }
 
-/// Insert a node (no constraint checks) and its normalized name as an alias.
+/// Insert a node (no parent checks) and its normalized name as an alias. A name that
+/// already exists there is an [`Error::Conflict`], not a raw SQLite error.
 pub(crate) fn insert_node(
     conn: &Connection,
     type_id: &str,
@@ -181,13 +182,50 @@ pub(crate) fn insert_node(
     name: &str,
     status: &str,
 ) -> Result<i64> {
-    conn.prepare_cached(
-        "INSERT INTO nodes(type_id, parent_id, name, sort_name, status) VALUES (?1, ?2, ?3, ?4, ?5)",
-    )?
-    .execute(params![type_id, parent, name, normalize_name(name), status])?;
+    let inserted = conn
+        .prepare_cached(
+            "INSERT INTO nodes(type_id, parent_id, name, sort_name, status) VALUES (?1, ?2, ?3, ?4, ?5)",
+        )?
+        .execute(params![type_id, parent, name, normalize_name(name), status]);
+    match inserted {
+        Ok(_) => {}
+        Err(rusqlite::Error::SqliteFailure(e, _))
+            if e.code == rusqlite::ErrorCode::ConstraintViolation =>
+        {
+            return Err(Error::Conflict(format!(
+                "a {type_id} named '{name}' already exists there"
+            )));
+        }
+        Err(e) => return Err(e.into()),
+    }
     let id = conn.last_insert_rowid();
     add_alias(conn, id, name)?;
     Ok(id)
+}
+
+/// `node_rejections.parent_id` for a parent: the node id, or 0 at the top level.
+pub(crate) fn rejection_parent(parent: Option<i64>) -> i64 {
+    parent.unwrap_or(0)
+}
+
+/// Forget a rejected name under `parent` (and a legacy rejection of it under any
+/// parent): an explicit user action on that name overrides the rejection.
+pub(crate) fn clear_rejection(
+    conn: &Connection,
+    type_id: &str,
+    parent: Option<i64>,
+    name: &str,
+) -> Result<()> {
+    conn.prepare_cached(
+        "DELETE FROM node_rejections WHERE type_id = ?1 AND alias = ?3
+           AND (parent_id = ?2 OR parent_id = -1)",
+    )?
+    .execute(params![
+        type_id,
+        rejection_parent(parent),
+        normalize_name(name)
+    ])?;
+    Ok(())
 }
 
 /// Add a (normalized) alias to a node; empty aliases are ignored.
@@ -352,6 +390,7 @@ impl Catalog {
             )));
         }
         let id = insert_node(&tx, type_id, parent, name, status)?;
+        clear_rejection(&tx, type_id, parent, name)?;
         bump_rev(&tx)?;
         tx.commit()?;
         Ok(id)
@@ -378,6 +417,8 @@ impl Catalog {
             params![id, name, normalize_name(name)],
         )?;
         add_alias(&tx, id, name)?;
+        clear_rejection(&tx, &type_id, parent, name)?;
+        crate::catalog::refresh_fts_under(&tx, id)?;
         bump_rev(&tx)?;
         tx.commit()?;
         Ok(())
@@ -388,6 +429,7 @@ impl Catalog {
         let tx = self.conn_mut().transaction()?;
         node_row(&tx, id)?;
         add_alias(&tx, id, alias)?;
+        crate::catalog::refresh_fts_under(&tx, id)?;
         bump_rev(&tx)?;
         tx.commit()?;
         Ok(())
@@ -418,6 +460,7 @@ impl Catalog {
             merge_one(&tx, source, into)?;
         }
         confirm_path(&tx, into)?;
+        crate::catalog::refresh_fts_under(&tx, into)?;
         bump_rev(&tx)?;
         tx.commit()?;
         Ok(())
@@ -447,6 +490,7 @@ impl Catalog {
             params![id, new_parent],
         )?;
         confirm_path(&tx, id)?;
+        crate::catalog::refresh_fts_under(&tx, id)?;
         bump_rev(&tx)?;
         tx.commit()?;
         Ok(())
@@ -464,11 +508,13 @@ impl Catalog {
 
     /// Reject a node and its subtree: the nodes are deleted, items assigned or
     /// suggested under them fall back to unassigned (`inbox`), and the node's name is
-    /// remembered so analysis does not propose it again. Fails if filed items would be
-    /// affected. Returns the number of items affected.
+    /// remembered under its parent so analysis does not propose it there again (the
+    /// same name under another parent is unaffected; creating or assigning the name
+    /// explicitly clears the rejection). Fails if filed items would be affected.
+    /// Returns the number of items affected.
     pub fn node_reject(&mut self, id: i64) -> Result<usize> {
         let tx = self.conn_mut().transaction()?;
-        let (type_id, _, name, _) = node_row(&tx, id)?;
+        let (type_id, parent, name, _) = node_row(&tx, id)?;
         let ids = subtree(&tx, id)?;
         let list = ids.iter().map(i64::to_string).collect::<Vec<_>>().join(",");
         let filed: i64 = tx.query_row(
@@ -481,6 +527,10 @@ impl Catalog {
                 "{filed} filed items are placed under '{name}'; move them first"
             )));
         }
+        let unplaced: Vec<i64> = tx
+            .prepare(&format!("SELECT id FROM items WHERE leaf_node IN ({list})"))?
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
         let mut affected = tx.execute(
             &format!(
                 "UPDATE items SET leaf_node = NULL, status = 'inbox', assigned_by = NULL
@@ -488,6 +538,7 @@ impl Catalog {
             ),
             [],
         )?;
+        crate::catalog::refresh_fts(&tx, unplaced)?;
         affected += tx.execute(
             &format!(
                 "UPDATE items SET status = 'inbox' WHERE status = 'proposed' AND id IN
@@ -504,8 +555,9 @@ impl Catalog {
             [],
         )?;
         tx.execute(
-            "INSERT OR IGNORE INTO node_rejections(type_id, alias) VALUES (?1, ?2)",
-            params![type_id, normalize_name(&name)],
+            "INSERT OR IGNORE INTO node_rejections(type_id, parent_id, alias)
+             VALUES (?1, ?2, ?3)",
+            params![type_id, rejection_parent(parent), normalize_name(&name)],
         )?;
         let mut delete = tx.prepare_cached("DELETE FROM nodes WHERE id = ?1")?;
         for node in &ids {

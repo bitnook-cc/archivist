@@ -327,20 +327,42 @@ impl<'a> Recorder<'a> {
 
     /// Mark known locations that are no longer on disk as missing. Paths under folders
     /// that could not be listed are left alone, and so is everything when most of the
-    /// library vanished at once (unless `allow_mass` is set).
-    pub fn mark_missing(&mut self, conn: &Connection, allow_mass: bool) -> Result<()> {
-        let gone: Vec<(String, Option<ContentHash>)> = self
-            .cache
+    /// library vanished at once (unless `allow_mass` is set). Paths the current rules
+    /// exclude (`excluded`) are not missing: their rows are dropped and counted in
+    /// `ScanReport::excluded`, and they do not count towards a mass vanish.
+    pub fn mark_missing(
+        &mut self,
+        conn: &Connection,
+        allow_mass: bool,
+        excluded: &dyn Fn(&str) -> bool,
+    ) -> Result<()> {
+        let mut gone: Vec<(String, Option<ContentHash>)> = Vec::new();
+        let mut dropped: Vec<(String, Option<ContentHash>)> = Vec::new();
+        for (path, cached) in &self.cache {
+            if self.on_disk.contains(path) || self.under_unreadable(path) {
+                continue;
+            }
+            if excluded(path) {
+                dropped.push((path.clone(), cached.hash));
+            } else if cached.state != MISSING {
+                gone.push((path.clone(), cached.hash));
+            }
+        }
+        let dropped_present = dropped
             .iter()
-            .filter(|(path, cached)| {
-                cached.state != MISSING
-                    && !self.on_disk.contains(*path)
-                    && !self.under_unreadable(path)
-            })
-            .map(|(path, cached)| (path.clone(), cached.hash))
-            .collect();
+            .filter(|(path, _)| self.cache.get(path).is_some_and(|c| c.state == PRESENT))
+            .count();
+        let mut delete = conn.prepare_cached("DELETE FROM locations WHERE path = ?1")?;
+        for (path, hash) in dropped {
+            delete.execute([&path])?;
+            self.report.excluded += 1;
+            if let Some(hash) = hash {
+                self.touch_blob(conn, hash)?;
+            }
+        }
+        drop(delete);
         self.report.vanished = gone.len();
-        let known = self.cache.values().filter(|c| c.state == PRESENT).count();
+        let known = self.cache.values().filter(|c| c.state == PRESENT).count() - dropped_present;
         if !allow_mass && gone.len() >= super::MASS_VANISH_MIN && gone.len() * 2 > known {
             self.report.suspicious_vanish = true;
             return Ok(());

@@ -26,6 +26,9 @@ pub(crate) struct FileRef {
     pub path: String,
     /// Analysis may move this blob to another item.
     pub groupable: bool,
+    /// The blob's item takes new files from analysis although it is decided (accepted
+    /// or filed with `grouping = 'auto'`): late additions to a product (review C9).
+    pub attachable: bool,
 }
 
 /// Blobs that belong to one item: `members[0]` is the main file.
@@ -235,10 +238,15 @@ impl DirIndex {
             .map(|files| files.iter().filter(|f| is_main_type(f)).collect())
             .unwrap_or_default();
         let prefix = format!("{folder} ");
-        let named = mains.iter().find(|file| {
-            let stem = stem_key(file);
-            stem == folder || stem.starts_with(&prefix)
-        });
+        // The file named exactly like the folder, else the shortest name extending it
+        // ("Curse of Strahd.pdf" before "Curse of Strahd - Errata.pdf", review C9).
+        let named = mains
+            .iter()
+            .filter(|file| {
+                let stem = stem_key(file);
+                stem == folder || stem.starts_with(&prefix)
+            })
+            .min_by_key(|file| (stem_key(file) != folder, stem_key(file).len()));
         if let Some(file) = named {
             // Every other document in the folder must be an extra of this one; a folder
             // holding several products ("Blades/" with a core book and a quickstart) is
@@ -430,6 +438,7 @@ mod tests {
                 item: Some(i64::try_from(i).unwrap()),
                 path: (*p).to_owned(),
                 groupable: true,
+                attachable: false,
             })
             .collect()
     }

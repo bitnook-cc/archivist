@@ -4,18 +4,22 @@
 use std::sync::OnceLock;
 use unicode_normalization::{char::is_combining_mark, UnicodeNormalization};
 
-/// Lower-case, compatibility-decomposed, accent-free text with `&` spelled out as
-/// `and`, apostrophes dropped (`Player's` → `players`) and every other run of
+/// Lower-case, compatibility-normalized text without Latin accents, with `&` spelled
+/// out as `and`, apostrophes dropped (`Player's` → `players`) and every other run of
 /// punctuation or whitespace collapsed to one space. Dots between digits are kept
 /// (`3.5e`).
 ///
+/// Only the Latin combining accents (U+0300–U+036F) are removed (`Glénat` = `Glenat`);
+/// other marks are part of their word and are recomposed (NFC), so `ガンダム` ≠
+/// `カンタム`, `ばば` ≠ `はは` and `हिंदी` stays whole.
+///
 /// This is the form used for spotting known names inside longer text.
 pub fn normalize_text(text: &str) -> String {
-    let chars: Vec<char> = text
+    let stripped: String = text
         .nfkd()
-        .filter(|c| !is_combining_mark(*c))
-        .flat_map(char::to_lowercase)
+        .filter(|c| !('\u{300}'..='\u{36f}').contains(c))
         .collect();
+    let chars: Vec<char> = stripped.nfc().flat_map(char::to_lowercase).collect();
     let mut out = String::with_capacity(chars.len());
     let mut pending_space = false;
     for (i, &c) in chars.iter().enumerate() {
@@ -23,7 +27,7 @@ pub fn normalize_text(text: &str) -> String {
             && i > 0
             && chars[i - 1].is_ascii_digit()
             && chars.get(i + 1).is_some_and(char::is_ascii_digit);
-        if c.is_alphanumeric() || keep_dot {
+        if c.is_alphanumeric() || is_combining_mark(c) || keep_dot {
             if pending_space && !out.is_empty() {
                 out.push(' ');
             }
@@ -177,6 +181,22 @@ mod tests {
         assert_eq!(normalize_text("Ｆｕｌｌｗｉｄｔｈ"), "fullwidth");
         assert_eq!(normalize_text("Boom! Studios"), "boom studios");
         assert_eq!(normalize_text("  "), "");
+    }
+
+    #[test]
+    fn non_latin_marks_are_kept() {
+        // Review C7: these pairs differ only in marks and are different names.
+        assert_ne!(normalize_name("ガンダム"), normalize_name("カンタム"));
+        assert_ne!(normalize_name("ばば"), normalize_name("はは"));
+        assert_eq!(normalize_name("हिंदी"), "हिंदी");
+        assert_eq!(normalize_name("ガンダム"), "ガンダム");
+        assert_eq!(normalize_name("Glénat"), normalize_name("Glenat"));
+        assert_eq!(normalize_name("Ｇｌéｎａｔ"), "glenat");
+        // A decomposed kana (カ + U+3099) equals the precomposed one.
+        assert_eq!(
+            normalize_name("\u{30ab}\u{3099}"),
+            normalize_name("\u{30ac}")
+        );
     }
 
     #[test]

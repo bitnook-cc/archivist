@@ -4,7 +4,7 @@
 //! Never edit a released migration: append a new one instead.
 
 /// All migrations, oldest first. `MIGRATIONS.len()` is the current schema version.
-pub const MIGRATIONS: &[&str] = &[V1, V2, V3];
+pub const MIGRATIONS: &[&str] = &[V1, V2, V3, V4];
 
 /// v1: the full data model from design §4 plus `provider_cache` (§7.3) and `meta`.
 const V1: &str = r#"
@@ -171,5 +171,28 @@ CREATE INDEX item_redirects_new ON item_redirects(new_uid);
 DROP TABLE items_fts;
 -- rowid = items.id
 CREATE VIRTUAL TABLE items_fts USING fts5(title, title_alt, path_text, tags_text,
+  tokenize = 'unicode61 remove_diacritics 2');
+"#;
+
+/// v4 (review fixes): rejected node names are scoped by parent (C1), the search table
+/// gains the names and aliases of the item's hierarchy path (C8), and `meta` gets a
+/// change counter for snapshot bookkeeping (D3, kept by triggers). `Catalog::migrate`
+/// re-derives the search rows and the normalized node names (C7) after this.
+const V4: &str = r#"
+-- parent_id: the parent node; 0 = top level; -1 = any parent (rows from before v4).
+CREATE TABLE node_rejections_v4 (
+  type_id   TEXT NOT NULL,
+  parent_id INTEGER NOT NULL,
+  alias     TEXT NOT NULL,
+  PRIMARY KEY(type_id, parent_id, alias)
+) WITHOUT ROWID;
+INSERT INTO node_rejections_v4(type_id, parent_id, alias)
+  SELECT type_id, -1, alias FROM node_rejections;
+DROP TABLE node_rejections;
+ALTER TABLE node_rejections_v4 RENAME TO node_rejections;
+
+DROP TABLE items_fts;
+-- rowid = items.id
+CREATE VIRTUAL TABLE items_fts USING fts5(title, title_alt, path_text, tags_text, nodes_text,
   tokenize = 'unicode61 remove_diacritics 2');
 "#;

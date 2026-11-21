@@ -3,14 +3,16 @@
 
 use crate::{
     analyze::{self, AnalysisSink, AnalyzeReport},
+    backup::BackupInfo,
     catalog::{Catalog, CATALOG_FILE},
     filing::{self, FilingReport, FilingSink},
     journal::{self, HistoryEntry, Journal, JournalState},
     lock::LibraryLock,
     plan::{self, Plan, PlanScope},
     preset::Preset,
+    review::AssignOptions,
     scan::{self, ProgressSink, ScanReport},
-    sidecar::{self, SidecarReport},
+    stamp::{self, StampGuard},
     Error, Result,
 };
 use serde::{Deserialize, Serialize};
@@ -44,6 +46,75 @@ pub struct LibraryConfig {
     pub scan: ScanConfig,
     #[serde(default)]
     pub filing: FilingConfig,
+    #[serde(default)]
+    pub backups: BackupConfig,
+}
+
+/// Automatic catalog snapshots (`[backups]` in `library.toml`, see [`crate::backup`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BackupConfig {
+    /// Snapshots to keep; 0 turns snapshots off.
+    pub keep: usize,
+}
+
+impl Default for BackupConfig {
+    fn default() -> Self {
+        BackupConfig {
+            keep: crate::backup::DEFAULT_KEEP,
+        }
+    }
+}
+
+/// How to open a library ([`Library::open_with`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct OpenOptions {
+    /// Open even though another machine's stamp says it has the library open
+    /// ([`Error::OpenElsewhere`]): for when that machine crashed or the sync is behind.
+    pub force: bool,
+}
+
+/// Something about an open library the user should know (see [`Library::warnings`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum LibraryWarning {
+    /// Inside Dropbox / OneDrive / iCloud Drive: open it from one machine at a time.
+    SyncFolder,
+    /// On a network share (no WAL; slower, less safe).
+    NetworkShare,
+    /// A sync client's conflict copy of the catalog in `.archivist/` (file name).
+    ConflictCopy { file: String },
+    /// Another machine's stale stamp was taken over (or overridden with `force`).
+    TookOver { host: String, since: i64 },
+    /// The previous session on this machine did not close cleanly.
+    NotClosedCleanly,
+}
+
+impl std::fmt::Display for LibraryWarning {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            LibraryWarning::SyncFolder => f.write_str(
+                "this library is in a sync folder: open it on one computer at a time, and \
+                 let the sync finish before opening it elsewhere",
+            ),
+            LibraryWarning::NetworkShare => f.write_str(
+                "this library is on a network share: it works, but more slowly and with \
+                 less protection against interruptions",
+            ),
+            LibraryWarning::ConflictCopy { file } => write!(
+                f,
+                "the sync client left a conflict copy of the catalog: .archivist/{file} \
+                 (changes made on another computer may be in it)"
+            ),
+            LibraryWarning::TookOver { host, .. } => write!(
+                f,
+                "{host} had this library open but has not been seen recently; it was taken over"
+            ),
+            LibraryWarning::NotClosedCleanly => {
+                f.write_str("the library was not closed cleanly last time")
+            }
+        }
+    }
 }
 
 /// How filing works (`[filing]` in `library.toml`, design §8).
@@ -53,8 +124,8 @@ pub struct FilingConfig {
     pub mode: FilingMode,
     /// Drop folder for new files, relative to the root.
     pub inbox: String,
-    /// Whether to write `.archivist.json` sidecars next to filed items (design §3).
-    pub sidecars: SidecarMode,
+    // `sidecars` (removed, review C16) is an unknown key now: old files still load,
+    // and `save_config` drops it.
 }
 
 impl Default for FilingConfig {
@@ -62,7 +133,6 @@ impl Default for FilingConfig {
         FilingConfig {
             mode: FilingMode::Move,
             inbox: "_Inbox".into(),
-            sidecars: SidecarMode::Auto,
         }
     }
 }
@@ -88,38 +158,20 @@ pub enum FilingMode {
     CatalogOnly,
 }
 
-/// `filing.sidecars`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum SidecarMode {
-    On,
-    Off,
-    /// On when the library lives in a sync folder (Dropbox, OneDrive, iCloud Drive).
-    #[default]
-    Auto,
-}
-
-/// Folder names that mark a sync folder for `sidecars = "auto"` (case-insensitive;
-/// `OneDrive` also matches `OneDrive - Company`).
+/// Folder names that mark a sync client's folder (case-insensitive; `OneDrive` also
+/// matches `OneDrive - Company`).
 const SYNC_FOLDERS: &[&str] = &["dropbox", "onedrive", "icloud drive", "mobile documents"];
 
-impl SidecarMode {
-    /// Whether sidecars are written for a library at `root`.
-    pub fn enabled_for(self, root: &Path) -> bool {
-        match self {
-            SidecarMode::On => true,
-            SidecarMode::Off => false,
-            SidecarMode::Auto => {
-                let root = std::path::absolute(root).unwrap_or_else(|_| root.to_owned());
-                root.components().any(|c| {
-                    let name = c.as_os_str().to_string_lossy().to_lowercase();
-                    SYNC_FOLDERS.iter().any(|sync| {
-                        name == *sync || (*sync == "onedrive" && name.starts_with("onedrive -"))
-                    })
-                })
-            }
-        }
-    }
+/// Whether `root` lies inside a sync client's folder (Dropbox, OneDrive, iCloud Drive),
+/// as far as its path shows.
+pub fn is_sync_folder(root: &Path) -> bool {
+    let root = std::path::absolute(root).unwrap_or_else(|_| root.to_owned());
+    root.components().any(|c| {
+        let name = c.as_os_str().to_string_lossy().to_lowercase();
+        SYNC_FOLDERS
+            .iter()
+            .any(|sync| name == *sync || (*sync == "onedrive" && name.starts_with("onedrive -")))
+    })
 }
 
 /// Folder hierarchy and naming rules (design §5).
@@ -147,20 +199,46 @@ pub struct ScanConfig {
     pub ignore: Vec<String>,
 }
 
-/// An opened library. Holds the catalog connection and the exclusive library lock until
-/// dropped, so only one `Library` per folder can be open at a time.
+/// An opened library. Holds the catalog connection, the exclusive library lock and this
+/// machine's stamp (see [`crate::stamp`]) until dropped, so only one `Library` per
+/// folder can be open at a time, and one machine at a time.
 #[derive(Debug)]
 pub struct Library {
     root: PathBuf,
     config: LibraryConfig,
     catalog: Catalog,
+    /// Dropped after `catalog` (field order): the stamp goes after the last write.
+    stamp: StampGuard,
     lock: LibraryLock,
+    /// `Catalog::total_changes` right after opening: more means this session wrote.
+    baseline: u64,
+    warnings: Vec<LibraryWarning>,
+    snapshot: Option<BackupInfo>,
+}
+
+impl Drop for Library {
+    fn drop(&mut self) {
+        // Snapshots are skipped while the change counter stays the same.
+        if self.catalog.total_changes() > self.baseline {
+            if let Err(e) = self.catalog.bump_change_counter() {
+                tracing::warn!(%e, "could not record catalog changes");
+            }
+        }
+        // In a sync folder, leave one consistent file behind for the sync client.
+        if self.warnings.contains(&LibraryWarning::SyncFolder) {
+            if let Err(e) =
+                self.catalog
+                    .conn()
+                    .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+            {
+                tracing::warn!(%e, "could not checkpoint the catalog");
+            }
+        }
+    }
 }
 
 /// `meta` table key holding the library id the catalog belongs to.
 const META_LIBRARY_ID: &str = "library_id";
-/// `meta` key set once sidecars were read into this catalog.
-const META_SIDECARS_READ: &str = "sidecars_read";
 
 impl Library {
     /// Turn `root` (an existing directory) into a new library of type `preset`.
@@ -185,16 +263,25 @@ impl Library {
                 ignore: Vec::new(),
             },
             filing: FilingConfig::default(),
+            backups: BackupConfig::default(),
         };
         fs::create_dir_all(&meta)?;
         let lock = LibraryLock::acquire(&meta)?;
         let text = toml::to_string_pretty(&config).expect("config serializes");
         write_atomic(&meta.join(CONFIG_FILE), text.as_bytes())?;
-        Self::finish_open(root, config, lock)
+        Self::finish_open(root, config, lock, OpenOptions::default())
     }
 
-    /// Open the library rooted at `root`.
+    /// Open the library rooted at `root`. Fails with [`Error::OpenElsewhere`] while
+    /// another machine has it open, and with [`Error::CatalogDamaged`] when the catalog
+    /// fails its integrity check (offer [`crate::backup::restore`]).
     pub fn open(root: impl AsRef<Path>) -> Result<Library> {
+        Self::open_with(root, OpenOptions::default())
+    }
+
+    /// [`Library::open`] with options (e.g. `force` to override another machine's
+    /// stamp).
+    pub fn open_with(root: impl AsRef<Path>, options: OpenOptions) -> Result<Library> {
         let root = root.as_ref();
         let path = root.join(META_DIR).join(CONFIG_FILE);
         let text = match fs::read_to_string(&path) {
@@ -212,16 +299,61 @@ impl Library {
             });
         }
         let lock = LibraryLock::acquire(&root.join(META_DIR))?;
-        Self::finish_open(root, config, lock)
+        Self::finish_open(root, config, lock, options)
     }
 
-    /// Open (creating or migrating) the catalog once the lock is held.
-    fn finish_open(root: &Path, config: LibraryConfig, lock: LibraryLock) -> Result<Library> {
-        let mut catalog = Catalog::open(&root.join(META_DIR).join(CATALOG_FILE))?;
-        catalog.sync_node_types(&config.schema.levels)?;
-        if catalog.meta_get(META_LIBRARY_ID)?.is_none() {
-            catalog.meta_set(META_LIBRARY_ID, &config.id)?;
+    /// Once the lock is held: check and take over the machine stamp, snapshot and
+    /// check the catalog, then open (creating or migrating) it.
+    fn finish_open(
+        root: &Path,
+        config: LibraryConfig,
+        lock: LibraryLock,
+        options: OpenOptions,
+    ) -> Result<Library> {
+        let meta = root.join(META_DIR);
+        let now = journal::unix_now();
+        let mut warnings = Vec::new();
+        let mut unclean = false;
+        if let Some(stamp) = stamp::read(&meta) {
+            if stamp.machine_id == stamp::machine_id() {
+                unclean = true;
+                warnings.push(LibraryWarning::NotClosedCleanly);
+            } else if stamp.is_fresh(now) && !options.force {
+                return Err(Error::OpenElsewhere {
+                    host: stamp.host,
+                    since: stamp.heartbeat,
+                });
+            } else {
+                warnings.push(LibraryWarning::TookOver {
+                    host: stamp.host,
+                    since: stamp.heartbeat,
+                });
+            }
         }
+        let stamp = StampGuard::new(&meta, now)?;
+        let snapshot = crate::backup::on_open(&meta, config.backups.keep, unclean)?;
+        let mut catalog = Catalog::open(&meta.join(CATALOG_FILE))?;
+        match catalog.meta_get(META_LIBRARY_ID)? {
+            None => catalog.meta_set(META_LIBRARY_ID, &config.id)?,
+            Some(id) if id != config.id => {
+                return Err(Error::WrongCatalog {
+                    path: meta.join(CATALOG_FILE),
+                })
+            }
+            Some(_) => {}
+        }
+        catalog.sync_node_types(&config.schema.levels)?;
+        let absolute = std::path::absolute(root).unwrap_or_else(|_| root.to_owned());
+        if crate::catalog::is_network_path(&absolute) {
+            warnings.push(LibraryWarning::NetworkShare);
+        } else if is_sync_folder(&absolute) {
+            warnings.push(LibraryWarning::SyncFolder);
+        }
+        warnings.extend(
+            stamp::conflict_copies(&meta)
+                .into_iter()
+                .map(|file| LibraryWarning::ConflictCopy { file }),
+        );
         let pending = journal::load_all(&root.join(META_DIR))
             .map(|all| all.iter().filter(|j| j.is_pending()).count())
             .unwrap_or(0);
@@ -231,18 +363,63 @@ impl Library {
                 "interrupted filing journals; resume or roll them back"
             );
         }
+        let baseline = catalog.total_changes();
         Ok(Library {
             root: root.to_owned(),
             config,
             catalog,
+            stamp,
             lock,
+            baseline,
+            warnings,
+            snapshot,
         })
     }
 
-    /// Walk up from `path` to the nearest enclosing library, if any.
+    /// Refresh this machine's stamp (see [`crate::stamp`]). The app calls this on a
+    /// timer, about every [`crate::stamp::HEARTBEAT_EVERY`]; without it, another
+    /// machine may take the library over after [`crate::stamp::STALE_AFTER_SECS`].
+    pub fn heartbeat(&mut self) -> Result<()> {
+        self.stamp.heartbeat(journal::unix_now())
+    }
+
+    /// What the user should know about this library, found when it was opened: its
+    /// location (sync folder, network share), conflict copies of the catalog left by a
+    /// sync client, a taken-over stamp, an unclean last close. Show them on create and
+    /// open.
+    pub fn warnings(&self) -> &[LibraryWarning] {
+        &self.warnings
+    }
+
+    /// Catalog snapshots, newest first (see [`crate::backup`]).
+    pub fn backups(&self) -> Result<Vec<BackupInfo>> {
+        crate::backup::list(&self.root)
+    }
+
+    /// The snapshot taken when this library was opened, if one was.
+    pub fn opened_snapshot(&self) -> Option<&BackupInfo> {
+        self.snapshot.as_ref()
+    }
+
+    /// Close the library, replace its catalog with snapshot `id` and open it again
+    /// (see [`crate::backup::restore`]; when the catalog cannot be opened at all, call
+    /// that directly). Scan afterwards to reconcile the files.
+    pub fn restore_backup(self, id: &str) -> Result<Library> {
+        let root = self.root.clone();
+        drop(self);
+        crate::backup::restore(&root, id)?;
+        Library::open(root)
+    }
+
+    /// Walk up from `path` (relative paths are taken from the current directory) to
+    /// the nearest enclosing library, if any.
     pub fn find(path: impl AsRef<Path>) -> Option<PathBuf> {
-        path.as_ref()
-            .ancestors()
+        // `components` drops `.` segments (`absolute` keeps them on Unix).
+        let path: PathBuf = std::path::absolute(path.as_ref())
+            .ok()?
+            .components()
+            .collect();
+        path.ancestors()
             .find(|dir| dir.join(META_DIR).join(CONFIG_FILE).is_file())
             .map(Path::to_owned)
     }
@@ -306,25 +483,15 @@ impl Library {
 
     /// Scan the library folder and update the catalog (see [`crate::scan`]).
     /// Set `cancel` (typically shared as an `Arc<AtomicBool>`) to stop early.
-    ///
-    /// The first completed scan of a catalog also restores decisions from sidecars
-    /// (`ScanReport::restored`), so a lost catalog is rebuilt by rescanning.
     pub fn scan(&mut self, progress: &dyn ProgressSink, cancel: &AtomicBool) -> Result<ScanReport> {
-        let mut report = scan::scan(
+        scan::scan(
             &mut self.catalog,
             &self.root,
             &self.config.scan,
             progress,
             cancel,
             false,
-        )?;
-        if !report.cancelled && self.catalog.meta_get(META_SIDECARS_READ)?.is_none() {
-            let sidecars = self.rebuild_from_sidecars()?;
-            report.restored = sidecars.restored;
-            report.errors.extend(sidecars.errors);
-            self.catalog.meta_set(META_SIDECARS_READ, "1")?;
-        }
-        Ok(report)
+        )
     }
 
     /// Scan like [`Library::scan`], but mark vanished files missing even when most of
@@ -345,13 +512,13 @@ impl Library {
         )
     }
 
-    /// Why this library's location needs care, if it does: a sync folder (sidecars
-    /// matter, conflicts possible) or a network share (no WAL; slower, less safe).
+    /// Why this library's location needs care, if it does: a sync folder (open it
+    /// from one machine at a time; conflict copies possible) or a network share (no WAL; slower, less safe).
     pub fn location_warning(&self) -> Option<LocationWarning> {
         let root = std::path::absolute(&self.root).unwrap_or_else(|_| self.root.clone());
         if crate::catalog::is_network_path(&root) {
             Some(LocationWarning::NetworkShare)
-        } else if SidecarMode::Auto.enabled_for(&root) {
+        } else if is_sync_folder(&root) {
             Some(LocationWarning::SyncFolder)
         } else {
             None
@@ -430,13 +597,6 @@ impl Library {
             .collect())
     }
 
-    /// Restore decisions from `.archivist.json` sidecars onto scanned content (see
-    /// [`crate::sidecar`]). Run automatically after the first scan of a new catalog.
-    pub fn rebuild_from_sidecars(&mut self) -> Result<SidecarReport> {
-        let root = std::path::absolute(&self.root).unwrap_or_else(|_| self.root.clone());
-        sidecar::rebuild_from_sidecars(&mut self.catalog, &root)
-    }
-
     /// Known vocabulary of this library's type (empty for types without a preset).
     pub fn seed(&self) -> BTreeMap<String, Vec<crate::preset::SeedNode>> {
         Preset::get(&self.config.kind)
@@ -466,12 +626,25 @@ impl Library {
     /// Assign an item by a path of names, outermost first
     /// (`["D&D", "5e", "Adventures", "Curse of Strahd"]`). Missing nodes are created
     /// (confirmed); in product libraries a name past the last node level is the product
-    /// title. This is a user correction (see [`Catalog::item_assign`]). Returns the leaf.
+    /// title. This is a user correction for this item only (see
+    /// [`Catalog::item_assign`]). Returns the leaf.
     pub fn item_assign_path(
         &mut self,
         uid: &str,
         names: &[&str],
+        fields: Map<String, Value>,
+    ) -> Result<Option<i64>> {
+        self.item_assign_path_with(uid, names, fields, &AssignOptions::default())
+    }
+
+    /// [`Library::item_assign_path`] with options, e.g. extracted values to teach as
+    /// aliases of the chosen nodes (see [`Catalog::item_assign_with`]).
+    pub fn item_assign_path_with(
+        &mut self,
+        uid: &str,
+        names: &[&str],
         mut fields: Map<String, Value>,
+        options: &AssignOptions,
     ) -> Result<Option<i64>> {
         if self.catalog.item_get(uid)?.is_none() {
             return Err(Error::ItemNotFound(uid.to_owned()));
@@ -483,7 +656,7 @@ impl Library {
             fields.insert("product".into(), Value::from(product.clone()));
             fields.insert("title".into(), Value::from(product));
         }
-        self.catalog.item_assign(uid, leaf, &fields)?;
+        self.catalog.item_assign_with(uid, leaf, &fields, options)?;
         Ok(leaf)
     }
 }
@@ -573,6 +746,7 @@ fn is_modelled(table: &str, key: &str) -> bool {
         ("schema", "levels" | "item" | "template" | "fallback")
             | ("scan", "extensions" | "ignore")
             | ("filing", "mode" | "inbox" | "sidecars")
+            | ("backups", "keep")
     )
 }
 
@@ -682,15 +856,32 @@ fallback = "_Unsorted/{original_path}"
     }
 
     #[test]
-    fn sidecars_auto_detects_sync_folders() {
-        assert!(SidecarMode::Auto.enabled_for(Path::new("/Users/me/Dropbox/Comics")));
-        assert!(SidecarMode::Auto.enabled_for(Path::new("C:/Users/me/OneDrive - Acme/Books")));
-        assert!(SidecarMode::Auto.enabled_for(Path::new(
+    fn sync_folders_are_detected() {
+        assert!(is_sync_folder(Path::new("/Users/me/Dropbox/Comics")));
+        assert!(is_sync_folder(Path::new(
+            "C:/Users/me/OneDrive - Acme/Books"
+        )));
+        assert!(is_sync_folder(Path::new(
             "/Users/me/Library/Mobile Documents/com~apple~CloudDocs/RPG"
         )));
-        assert!(!SidecarMode::Auto.enabled_for(Path::new("/Users/me/Documents/Comics")));
-        assert!(SidecarMode::On.enabled_for(Path::new("/x")));
-        assert!(!SidecarMode::Off.enabled_for(Path::new("/Users/me/Dropbox")));
+        assert!(!is_sync_folder(Path::new("/Users/me/Documents/Comics")));
+    }
+
+    #[test]
+    fn old_config_with_sidecars_still_loads_and_save_drops_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut library = Library::create(dir.path(), "A", "comics").unwrap();
+        let path = dir.path().join(META_DIR).join(CONFIG_FILE);
+        let text = fs::read_to_string(&path)
+            .unwrap()
+            .replace("[filing]", "[filing]\nsidecars = \"on\"");
+        assert!(text.contains("sidecars"));
+        fs::write(&path, text).unwrap();
+        drop(library);
+        library = Library::open(dir.path()).unwrap();
+        let config = library.config().clone();
+        library.save_config(config).unwrap();
+        assert!(!fs::read_to_string(&path).unwrap().contains("sidecars"));
     }
 
     #[test]

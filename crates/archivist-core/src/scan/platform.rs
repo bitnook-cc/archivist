@@ -3,19 +3,41 @@
 
 use std::fs::Metadata;
 
-/// Stable per-file identity used as a stat-cache hint: `dev:inode` on Unix.
-///
-/// TODO: on Windows the volume serial + file index needs `GetFileInformationByHandle`
-/// (`MetadataExt::file_index` is unstable), so it is `None` there for now.
+/// Stable per-file identity used as a stat-cache and rename hint: `dev:inode` on Unix,
+/// `volume serial:file index` on Windows (`GetFileInformationByHandle`).
 #[cfg(unix)]
-pub(crate) fn file_key(metadata: &Metadata) -> Option<String> {
+pub(crate) fn file_key(_path: &std::path::Path, metadata: &Metadata) -> Option<String> {
     use std::os::unix::fs::MetadataExt;
     Some(format!("{}:{}", metadata.dev(), metadata.ino()))
 }
 
-/// See the Unix version.
-#[cfg(not(unix))]
-pub(crate) fn file_key(_metadata: &Metadata) -> Option<String> {
+/// See the Unix version. Opens the file without read or write access (attributes
+/// only), so a cloud placeholder is never hydrated; placeholders get no key.
+#[cfg(windows)]
+pub(crate) fn file_key(path: &std::path::Path, metadata: &Metadata) -> Option<String> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    if is_placeholder(metadata) {
+        return None;
+    }
+    let file = std::fs::OpenOptions::new()
+        .access_mode(0)
+        .share_mode(0x7) // read | write | delete
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .ok()?;
+    let info = winapi_util::file::information(&file).ok()?;
+    Some(format!(
+        "{}:{}",
+        info.volume_serial_number(),
+        info.file_index()
+    ))
+}
+
+/// No file key elsewhere.
+#[cfg(not(any(unix, windows)))]
+pub(crate) fn file_key(_path: &std::path::Path, _metadata: &Metadata) -> Option<String> {
     None
 }
 
@@ -49,12 +71,18 @@ pub(crate) fn is_placeholder(metadata: &Metadata) -> bool {
         != 0
 }
 
-/// macOS iCloud stubs (`.Name.ext.icloud`) are detected by name in the walker.
-///
-/// TODO: newer macOS File Provider placeholders (iCloud Drive "optimize storage" on
-/// APFS, Dropbox/OneDrive on macOS) are dataless files flagged with `SF_DATALESS` in
-/// `st_flags`; reading them triggers a download. Detecting that needs `libc`.
-#[cfg(not(windows))]
+/// macOS: dataless files (iCloud Drive "optimize storage", and Dropbox / OneDrive
+/// through File Provider) carry `SF_DATALESS` in `st_flags`; reading one downloads it.
+/// Older iCloud stubs (`.Name.ext.icloud`) are detected by name in the walker.
+#[cfg(target_os = "macos")]
+pub(crate) fn is_placeholder(metadata: &Metadata) -> bool {
+    use std::os::macos::fs::MetadataExt;
+    const SF_DATALESS: u32 = 0x4000_0000;
+    metadata.st_flags() & SF_DATALESS != 0
+}
+
+/// No placeholder detection on other systems.
+#[cfg(not(any(windows, target_os = "macos")))]
 pub(crate) fn is_placeholder(_metadata: &Metadata) -> bool {
     false
 }

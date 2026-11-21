@@ -17,6 +17,9 @@ use std::{path::Path, time::Duration};
 /// File name of the catalog inside the library's meta directory.
 pub const CATALOG_FILE: &str = "catalog.sqlite3";
 
+/// `meta` key of the change counter (see [`Catalog::change_counter`]).
+pub const META_CHANGE_COUNTER: &str = "change_counter";
+
 /// How long a statement waits for a lock held by another connection before failing.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -103,12 +106,8 @@ impl Catalog {
             let tx = self.conn.transaction()?;
             tx.execute_batch(sql)?;
             if index + 1 == 3 {
-                // v3 recreated the search table and added `sort_title`: derive both.
-                let ids: Vec<i64> = tx
-                    .prepare("SELECT id FROM items")?
-                    .query_map([], |r| r.get(0))?
-                    .collect::<rusqlite::Result<_>>()?;
-                refresh_fts(&tx, ids)?;
+                // v3 recreated the search table and added `sort_title`; both are
+                // derived after v4, which recreates the search table again.
                 // UNIQUE(type_id, parent_id, name) does not cover top-level nodes
                 // (NULL parents are distinct in SQL): add a partial index, unless old
                 // data already has such duplicates (they stay until merged by hand).
@@ -130,10 +129,60 @@ impl Catalog {
                     );
                 }
             }
+            if index + 1 == 4 {
+                // Node names are normalized differently since v4 (C7): store the new
+                // key of every name (old keys stay as aliases), then rebuild the
+                // search rows, which now include the hierarchy names (C8).
+                let nodes: Vec<(i64, String)> = tx
+                    .prepare("SELECT id, name FROM nodes")?
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect::<rusqlite::Result<_>>()?;
+                for (id, name) in nodes {
+                    tx.execute(
+                        "UPDATE nodes SET sort_name = ?2 WHERE id = ?1",
+                        params![id, crate::ontology::normalize::normalize_name(&name)],
+                    )?;
+                    crate::ontology::add_alias(&tx, id, &name)?;
+                }
+                let ids: Vec<i64> = tx
+                    .prepare("SELECT id FROM items")?
+                    .query_map([], |r| r.get(0))?
+                    .collect::<rusqlite::Result<_>>()?;
+                refresh_fts(&tx, ids)?;
+            }
             tx.pragma_update(None, "user_version", index + 1)?;
             tx.commit()?;
         }
+        if current < latest && current > 0 {
+            // A migrated catalog differs from the snapshot taken before migrating.
+            self.bump_change_counter()?;
+        }
         Ok(())
+    }
+
+    /// The catalog's change counter (`meta.change_counter`), bumped once per session
+    /// that changed something; snapshots are skipped while it stays the same (D3).
+    pub fn change_counter(&self) -> Result<u64> {
+        Ok(self
+            .meta_get(META_CHANGE_COUNTER)?
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0))
+    }
+
+    /// Increment [`Catalog::change_counter`].
+    pub(crate) fn bump_change_counter(&self) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO meta(key, value) VALUES (?1, '1')
+             ON CONFLICT(key) DO UPDATE SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT)",
+            [META_CHANGE_COUNTER],
+        )?;
+        Ok(())
+    }
+
+    /// Rows changed through this connection since it was opened (including
+    /// rolled-back ones).
+    pub(crate) fn total_changes(&self) -> u64 {
+        self.conn.total_changes()
     }
 
     /// Number of migrations applied (`PRAGMA user_version`).
@@ -148,6 +197,30 @@ impl Catalog {
     /// parented to the previous one; types no longer in `levels` become free tags.
     /// User-edited labels are kept.
     pub fn sync_node_types(&mut self, levels: &[String]) -> Result<()> {
+        // Nothing to do (the common case on every open): do not write at all.
+        let current: Vec<(String, Option<String>, bool)> = self
+            .conn
+            .prepare("SELECT id, parent_type, hierarchical FROM node_types WHERE hierarchical")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        let wanted: Vec<(String, Option<String>, bool)> = levels
+            .iter()
+            .enumerate()
+            .map(|(i, level)| {
+                (
+                    level.clone(),
+                    i.checked_sub(1).map(|p| levels[p].clone()),
+                    true,
+                )
+            })
+            .collect();
+        let mut sorted = current.clone();
+        sorted.sort();
+        let mut wanted_sorted = wanted;
+        wanted_sorted.sort();
+        if sorted == wanted_sorted {
+            return Ok(());
+        }
         let tx = self.conn.transaction()?;
         tx.execute("UPDATE node_types SET hierarchical = 0", [])?;
         let mut parent: Option<&str> = None;
@@ -215,39 +288,74 @@ fn label_for(id: &str) -> String {
 }
 
 /// Rebuild the derived text of the given items: their full-text rows (title, squashed
-/// title words, paths of present and pending locations, free tag names) and the natural
-/// sort key `items.sort_title`. Called after every change to an item's title, files or
-/// tags.
+/// title words, paths of present and pending locations, free tag names, names and
+/// aliases of the assigned hierarchy path) and the natural sort key `items.sort_title`.
+/// Called after every change to an item's title, files, tags or placement, and for the
+/// items under a node whose name, aliases or position changed.
 pub(crate) fn refresh_fts(
     conn: &Connection,
     item_ids: impl IntoIterator<Item = i64>,
 ) -> Result<()> {
-    let mut title = conn.prepare_cached("SELECT title FROM items WHERE id = ?1")?;
+    let mut title = conn.prepare_cached("SELECT title, leaf_node FROM items WHERE id = ?1")?;
     let mut sort = conn.prepare_cached("UPDATE items SET sort_title = ?2 WHERE id = ?1")?;
     let mut delete = conn.prepare_cached("DELETE FROM items_fts WHERE rowid = ?1")?;
+    let mut names = conn.prepare_cached(
+        "WITH RECURSIVE up(id, depth) AS (
+           SELECT ?1, 0 UNION ALL
+           SELECT n.parent_id, up.depth + 1 FROM nodes n JOIN up ON n.id = up.id
+           WHERE n.parent_id IS NOT NULL AND up.depth < 64)
+         SELECT n.name FROM up JOIN nodes n ON n.id = up.id
+         UNION ALL
+         SELECT a.alias FROM up JOIN node_aliases a ON a.node_id = up.id",
+    )?;
     let mut insert = conn.prepare_cached(
-        "INSERT INTO items_fts(rowid, title, title_alt, path_text, tags_text)
+        "INSERT INTO items_fts(rowid, title, title_alt, path_text, tags_text, nodes_text)
          SELECT i.id, i.title, ?2,
                 COALESCE((SELECT group_concat(l.path, ' ')
                           FROM blobs b JOIN locations l ON l.hash = b.hash
                           WHERE b.item_id = i.id AND l.state != 'missing'), ''),
                 COALESCE((SELECT group_concat(n.name, ' ')
                           FROM item_tags t JOIN nodes n ON n.id = t.node_id
-                          WHERE t.item_id = i.id), '')
+                          WHERE t.item_id = i.id), ''),
+                ?3
          FROM items i WHERE i.id = ?1",
     )?;
     for id in item_ids {
         delete.execute([id])?;
-        let Some(text) = title
-            .query_row([id], |r| r.get::<_, String>(0))
+        let Some((text, leaf)) = title
+            .query_row([id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?))
+            })
             .optional()?
         else {
             continue;
         };
+        let nodes = match leaf {
+            Some(leaf) => names
+                .query_map([leaf], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+                .join(" "),
+            None => String::new(),
+        };
         sort.execute(params![id, natural_sort_key(&text)])?;
-        insert.execute(params![id, squashed_words(&text)])?;
+        insert.execute(params![id, squashed_words(&text), nodes])?;
     }
     Ok(())
+}
+
+/// Rebuild the search rows of every item placed under `node` or its descendants.
+pub(crate) fn refresh_fts_under(conn: &Connection, node: i64) -> Result<()> {
+    let ids: Vec<i64> = conn
+        .prepare_cached(
+            "WITH RECURSIVE sub(id, depth) AS (
+               SELECT ?1, 0 UNION ALL
+               SELECT n.id, sub.depth + 1 FROM nodes n JOIN sub ON n.parent_id = sub.id
+               WHERE sub.depth < 64)
+             SELECT i.id FROM items i WHERE i.leaf_node IN (SELECT id FROM sub)",
+        )?
+        .query_map([node], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    refresh_fts(conn, ids)
 }
 
 /// Digits per number in [`natural_sort_key`]; longer numbers keep all their digits.

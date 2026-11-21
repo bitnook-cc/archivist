@@ -18,6 +18,55 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::HashMap;
 
+/// Options of [`Catalog::item_assign_with`] / [`crate::Library::item_assign_path_with`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AssignOptions {
+    /// Extracted values to teach as aliases of the chosen nodes (opt-in, review C6);
+    /// pick them from [`teach_candidates`]. Empty: the correction applies to this item
+    /// only.
+    #[serde(default)]
+    pub teach: Vec<String>,
+}
+
+/// An extracted value of a suggestion that a correction may teach as an alias.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TeachCandidate {
+    /// Level (node type) the value was found for.
+    pub level: String,
+    /// The value as found.
+    pub value: String,
+}
+
+/// Values in `suggestion` that analysis extracted but could not match to known
+/// vocabulary, one per level and normalized value. When the user picks a node whose
+/// name differs, offer "Always file '<value>' under <node>" (unchecked by default) and
+/// pass the checked values as [`AssignOptions::teach`].
+pub fn teach_candidates(suggestion: &Suggestion) -> Vec<TeachCandidate> {
+    candidates_from(&suggestion.reasons)
+}
+
+fn candidates_from(reasons: &[Reason]) -> Vec<TeachCandidate> {
+    let mut out: Vec<TeachCandidate> = Vec::new();
+    for r in reasons {
+        if r.matched || r.source == SOURCE_USER || r.source == "inferred" {
+            continue;
+        }
+        let key = normalize_name(&r.value);
+        if key.is_empty()
+            || out
+                .iter()
+                .any(|c| c.level == r.level && normalize_name(&c.value) == key)
+        {
+            continue;
+        }
+        out.push(TeachCandidate {
+            level: r.level.clone(),
+            value: r.value.clone(),
+        });
+    }
+    out
+}
+
 /// Largest page [`Catalog::suggestions_list`] returns.
 pub const MAX_PAGE: usize = 1000;
 
@@ -418,14 +467,28 @@ impl Catalog {
     }
 
     /// Assign an item by hand (a user correction): place it under `leaf` (or nowhere)
-    /// with `fields`, record the choice as `user` signals, and add the values analysis
-    /// had extracted as aliases of the chosen nodes where they differ, so re-analysis of
-    /// similar items converges on the user's choice.
+    /// with `fields` and record the choice as `user` signals. The correction applies to
+    /// this item only; see [`Catalog::item_assign_with`] to also teach aliases.
     pub fn item_assign(
         &mut self,
         uid: &str,
         leaf: Option<i64>,
         fields: &Map<String, Value>,
+    ) -> Result<()> {
+        self.item_assign_with(uid, leaf, fields, &AssignOptions::default())
+    }
+
+    /// [`Catalog::item_assign`], and add the extracted values in `options.teach` as
+    /// aliases of the chosen nodes at their levels ("always file X under Y"), so
+    /// re-analysis of similar items follows the choice. Each value must be one of the
+    /// item's [`teach_candidates`] for a level on the chosen path; a name a confirmed
+    /// sibling owns is never taken.
+    pub fn item_assign_with(
+        &mut self,
+        uid: &str,
+        leaf: Option<i64>,
+        fields: &Map<String, Value>,
+        options: &AssignOptions,
     ) -> Result<()> {
         let tx = self.conn_mut().transaction()?;
         let id = item_id(&tx, uid)?;
@@ -439,35 +502,43 @@ impl Catalog {
             }
             None => Vec::new(),
         };
-        // Extracted values from the pending suggestion become aliases.
-        let reasons: Vec<Reason> = tx
-            .query_row(
-                "SELECT reasons FROM suggestions WHERE item_id = ?1",
-                [id],
-                |r| r.get::<_, String>(0),
-            )
-            .optional()?
-            .and_then(|text| serde_json::from_str(&text).ok())
-            .unwrap_or_default();
-        for node in &path {
-            let parent: Option<i64> = tx.query_row(
-                "SELECT parent_id FROM nodes WHERE id = ?1",
-                [node.id],
-                |r| r.get(0),
-            )?;
-            for reason in reasons.iter().filter(|r| {
-                r.level == node.type_id
-                    && !r.matched
-                    && r.source != SOURCE_USER
-                    && r.source != "inferred"
-            }) {
-                let alias = normalize_name(&reason.value);
-                if alias.is_empty() {
+        if !options.teach.is_empty() {
+            let reasons: Vec<Reason> = tx
+                .query_row(
+                    "SELECT reasons FROM suggestions WHERE item_id = ?1",
+                    [id],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?
+                .and_then(|text| serde_json::from_str(&text).ok())
+                .unwrap_or_default();
+            let candidates = candidates_from(&reasons);
+            for value in &options.teach {
+                let wanted = normalize_name(value);
+                let Some(candidate) = candidates
+                    .iter()
+                    .find(|c| normalize_name(&c.value) == wanted)
+                else {
+                    return Err(Error::Conflict(format!(
+                        "'{value}' is not a value analysis found for this item"
+                    )));
+                };
+                let Some(node) = path.iter().find(|n| n.type_id == candidate.level) else {
+                    return Err(Error::Conflict(format!(
+                        "'{value}' is a {} and the chosen place has none",
+                        candidate.level
+                    )));
+                };
+                if wanted.is_empty() {
                     continue;
                 }
-                // Never re-route a confirmed node's name; a proposed node with that name
-                // loses to the confirmed choice when matching.
-                let taken = ontology::find_sibling(&tx, &node.type_id, parent, &reason.value)?;
+                let parent: Option<i64> = tx.query_row(
+                    "SELECT parent_id FROM nodes WHERE id = ?1",
+                    [node.id],
+                    |r| r.get(0),
+                )?;
+                // Never re-route a confirmed node's name.
+                let taken = ontology::find_sibling(&tx, &node.type_id, parent, value)?;
                 let taken_by_confirmed = match taken {
                     Some(other) if other != node.id => {
                         tx.query_row("SELECT status FROM nodes WHERE id = ?1", [other], |r| {
@@ -477,7 +548,7 @@ impl Catalog {
                     _ => false,
                 };
                 if !taken_by_confirmed {
-                    ontology::add_alias(&tx, node.id, &alias)?;
+                    ontology::add_alias(&tx, node.id, &wanted)?;
                 }
             }
         }

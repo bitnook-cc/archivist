@@ -74,7 +74,8 @@ pub(crate) enum Match {
     Node(usize, f64),
     /// A template to instantiate under the parent.
     Template(usize, f64),
-    /// The user rejected this name for this level.
+    /// The user rejected this name for this level under this parent, and no existing
+    /// node there has it (analysis must not create it).
     Rejected,
     None,
 }
@@ -86,9 +87,19 @@ pub(crate) struct Vocab {
     by_level: Vec<HashMap<String, Vec<usize>>>,
     pub templates: Vec<Template>,
     template_keys: Vec<HashMap<String, usize>>,
-    rejected: Vec<HashSet<String>>,
+    /// Rejected names: (level, scope, key).
+    rejected: HashSet<(usize, RejectScope, String)>,
     /// (level, key) of seeded deeper-level aliases unique enough to imply their parents.
     distinct: HashSet<(usize, String)>,
+}
+
+/// Where a rejected name applies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum RejectScope {
+    /// Rows from before catalog v4, which had no parent.
+    Any,
+    Top,
+    Under(usize),
 }
 
 /// Whether an edition-like alias is specific enough to be spotted on its own:
@@ -116,7 +127,7 @@ impl Vocab {
         let mut vocab = Vocab {
             by_level: vec![HashMap::new(); levels.len()],
             template_keys: vec![HashMap::new(); levels.len()],
-            rejected: vec![HashSet::new(); levels.len()],
+            rejected: HashSet::new(),
             levels,
             nodes: Vec::new(),
             children_by_key: HashMap::new(),
@@ -176,13 +187,28 @@ impl Vocab {
             }
         }
 
-        let mut stmt = conn.prepare("SELECT type_id, alias FROM node_rejections")?;
-        for row in stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
-            let (type_id, alias) = row?;
-            if let Some(level) = vocab.level_of(&type_id) {
-                let key = vocab.key(level, &alias);
-                vocab.rejected[level].insert(key);
-            }
+        let mut stmt = conn.prepare("SELECT type_id, parent_id, alias FROM node_rejections")?;
+        for row in stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })? {
+            let (type_id, parent, alias) = row?;
+            let Some(level) = vocab.level_of(&type_id) else {
+                continue;
+            };
+            let scope = match parent {
+                -1 => RejectScope::Any,
+                0 => RejectScope::Top,
+                id => match index_of.get(&id) {
+                    Some(&index) => RejectScope::Under(index),
+                    None => continue, // the parent is gone
+                },
+            };
+            let key = vocab.key(level, &alias);
+            vocab.rejected.insert((level, scope, key));
         }
 
         // Seed: top-level entries of the first level form the tree; top-level entries
@@ -399,16 +425,42 @@ impl Vocab {
         None
     }
 
+    /// Whether the user rejected `key` at `level` under `parent`.
+    pub fn is_rejected(&self, level: usize, parent: Option<usize>, key: &str) -> bool {
+        let scope = match parent {
+            None => RejectScope::Top,
+            Some(p) => RejectScope::Under(p),
+        };
+        [RejectScope::Any, scope]
+            .iter()
+            .any(|s| self.rejected.contains(&(level, *s, key.to_owned())))
+    }
+
     /// Match `text` against the children of `parent` at `level`: exact key, then
-    /// templates, then fuzzy (not for editions).
+    /// templates, then fuzzy (not for editions). Existing nodes always match; a name the
+    /// user rejected under this parent only stops a new node (template instance or
+    /// new value) from being created: [`Match::Rejected`].
     pub fn match_text(&self, level: usize, parent: Option<usize>, text: &str) -> Match {
         let key = self.key(level, text);
         if key.is_empty() {
             return Match::None;
         }
-        if self.rejected[level].contains(&key) {
-            return Match::Rejected;
+        let result = self.match_key(level, parent, &key);
+        let creates = match result {
+            // A seed entry not in the catalog yet would be created, too.
+            Match::Node(n, _) => self.nodes[n].db.is_none(),
+            Match::Template(..) | Match::None => true,
+            Match::Rejected => false,
+        };
+        if creates && self.is_rejected(level, parent, &key) {
+            Match::Rejected
+        } else {
+            result
         }
+    }
+
+    fn match_key(&self, level: usize, parent: Option<usize>, key: &str) -> Match {
+        let key = key.to_owned();
         let children = self.children_by_key.get(&(level, parent));
         if let Some(&index) = children.and_then(|m| m.get(&key)) {
             return Match::Node(index, 1.0);
@@ -539,9 +591,7 @@ impl Vocab {
         candidates
             .iter()
             .copied()
-            .filter(|&i| {
-                !self.rejected[0].contains(&key) || self.nodes[i].status == Status::Confirmed
-            })
+            .filter(|&i| self.nodes[i].status != Status::Seed || !self.is_rejected(0, None, &key))
             .max_by_key(|&i| {
                 (
                     self.nodes[i].status == Status::Confirmed,

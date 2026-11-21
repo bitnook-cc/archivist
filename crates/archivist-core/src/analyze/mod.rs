@@ -180,6 +180,89 @@ pub fn analyze(
     let levels = LevelSpec::from_schema(schema);
     let products = product_items(schema);
 
+    // Group, resolve and write until the result no longer changes (review C2): nodes
+    // proposed in one round are folder evidence and grouping vocabulary in the next,
+    // exactly as they would be in the next analysis, so analyzing twice in a row gives
+    // identical results. Everything happens in one transaction; a cancelled run
+    // writes nothing (grouping included).
+    let tx = catalog.conn_mut().transaction()?;
+    let proposed_before: HashSet<i64> = tx
+        .prepare("SELECT id FROM nodes WHERE status = 'proposed'")?
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let max_node_before: i64 =
+        tx.query_row("SELECT COALESCE(max(id), 0) FROM nodes", [], |r| r.get(0))?;
+    let mut rounds = 0;
+    loop {
+        rounds += 1;
+        let Some(round) = analyze_round(&tx, &levels, products, seed, progress, cancel)? else {
+            report.cancelled = true;
+            return Ok(report);
+        };
+        report.joined += round.joined;
+        report.items = round.items;
+        report.suggestions = round.suggestions;
+        report.confident = round.confident;
+        if round.joined == 0 && round.created == 0 && round.pruned == 0 {
+            break;
+        }
+        if rounds >= MAX_ROUNDS {
+            tracing::debug!(rounds, "analysis did not reach a fixed point");
+            break;
+        }
+    }
+    report.nodes_created = tx.query_row(
+        "SELECT count(*) FROM nodes WHERE id > ?1 AND status = 'proposed'",
+        [max_node_before],
+        |r| r.get(0),
+    )?;
+    let mut still = tx.prepare("SELECT 1 FROM nodes WHERE id = ?1")?;
+    let mut pruned = 0;
+    for id in &proposed_before {
+        if !still.exists([id])? {
+            pruned += 1;
+        }
+    }
+    drop(still);
+    report.nodes_pruned = pruned;
+    if report.nodes_created > 0 || report.nodes_pruned > 0 {
+        ontology::bump_rev(&tx)?;
+    }
+    tx.commit()?;
+    Ok(report)
+}
+
+/// Most group → resolve → write rounds of one analysis.
+const MAX_ROUNDS: usize = 4;
+
+/// What one round of [`analyze`] did.
+struct Round {
+    joined: usize,
+    items: usize,
+    suggestions: usize,
+    confident: usize,
+    created: usize,
+    pruned: usize,
+}
+
+/// One round: group files into items, build evidence, resolve, write proposed nodes
+/// and suggestions, prune unused proposed nodes. `None` when cancelled.
+fn analyze_round(
+    tx: &Connection,
+    levels: &[LevelSpec],
+    products: bool,
+    seed: &BTreeMap<String, Vec<SeedNode>>,
+    progress: &dyn AnalysisSink,
+    cancel: &AtomicBool,
+) -> Result<Option<Round>> {
+    let mut round = Round {
+        joined: 0,
+        items: 0,
+        suggestions: 0,
+        confident: 0,
+        created: 0,
+        pruned: 0,
+    };
     // Group files into items.
     progress.progress(AnalysisProgress {
         phase: AnalysisPhase::Grouping,
@@ -187,28 +270,23 @@ pub fn analyze(
         total: 0,
         current_path: None,
     });
-    let vocab = Vocab::load(catalog.conn(), levels.clone(), seed)?;
-    let files = load_files(catalog.conn())?;
+    let vocab = Vocab::load(tx, levels.to_vec(), seed)?;
+    let files = load_files(tx)?;
     let dirs = group::DirIndex::new(files.iter().map(|f| f.path.as_str()));
     let classifier = |name: &str| is_classifier(&vocab, name);
     let groups = group::plan(&files, &dirs, products, &classifier);
-    {
-        let tx = catalog.conn_mut().transaction()?;
-        for g in &groups {
-            report.joined += apply_group(&tx, &files, g)?;
-        }
-        tx.commit()?;
+    for g in &groups {
+        round.joined += apply_group(tx, &files, g)?;
     }
     drop(vocab);
     if cancel.load(Ordering::Relaxed) {
-        report.cancelled = true;
-        return Ok(report);
+        return Ok(None);
     }
 
     // Evidence per item.
-    let mut vocab = Vocab::load(catalog.conn(), levels, seed)?;
-    let items = load_items(catalog.conn())?;
-    let signals = load_signals(catalog.conn(), items.iter().map(|i| i.hash).collect())?;
+    let mut vocab = Vocab::load(tx, levels.to_vec(), seed)?;
+    let items = load_items(tx)?;
+    let signals = load_signals(tx, items.iter().map(|i| i.hash).collect())?;
     let product_dirs: Vec<Option<String>> = items
         .iter()
         .map(|item| {
@@ -252,8 +330,7 @@ pub fn analyze(
     for (i, ev) in evidence.iter().enumerate() {
         if i % 256 == 0 {
             if cancel.load(Ordering::Relaxed) {
-                report.cancelled = true;
-                return Ok(report);
+                return Ok(None);
             }
             progress.progress(AnalysisProgress {
                 phase: AnalysisPhase::Resolving,
@@ -273,12 +350,15 @@ pub fn analyze(
         current_path: None,
     });
     let now = unix_now();
-    let tx = catalog.conn_mut().transaction()?;
     for outcome in &outcomes {
         if outcome.rejected {
-            // Never suggest a rejected path again.
+            // Never suggest a rejected path again; the item stays in the inbox.
             tx.prepare_cached("DELETE FROM suggestions WHERE item_id = ?1")?
                 .execute([outcome.item_id])?;
+            tx.prepare_cached(
+                "UPDATE items SET status = 'inbox' WHERE id = ?1 AND status = 'proposed'",
+            )?
+            .execute([outcome.item_id])?;
             continue;
         }
         let mut leaf = None;
@@ -287,13 +367,13 @@ pub fn analyze(
                 let node = &vocab.nodes[index];
                 let parent = node.parent.and_then(|p| vocab.nodes[p].db);
                 let type_id = &vocab.levels[node.level].type_id;
-                let id = ontology::insert_node(&tx, type_id, parent, &node.name, PROPOSED)?;
+                let id = ontology::insert_node(tx, type_id, parent, &node.name, PROPOSED)?;
                 for alias in &node.new_aliases {
-                    ontology::add_alias(&tx, id, alias)?;
+                    ontology::add_alias(tx, id, alias)?;
                 }
                 vocab.nodes[index].db = Some(id);
                 vocab.nodes[index].status = Status::Proposed;
-                report.nodes_created += 1;
+                round.created += 1;
             }
             leaf = vocab.nodes[last].db;
         }
@@ -314,22 +394,21 @@ pub fn analyze(
             reasons,
             now
         ])?;
+        // Only a suggestion with a place makes an item `proposed` (review C3); the
+        // others keep their pre-filled fields but stay in the inbox.
         tx.prepare_cached(
-            "UPDATE items SET status = 'proposed' WHERE id = ?1 AND status = 'inbox'",
+            "UPDATE items SET status = CASE WHEN ?2 IS NULL THEN 'inbox' ELSE 'proposed' END
+             WHERE id = ?1 AND status IN ('inbox', 'proposed')",
         )?
-        .execute([outcome.item_id])?;
-        report.suggestions += 1;
+        .execute(params![outcome.item_id, leaf])?;
+        round.suggestions += 1;
         if outcome.confidence >= HIGH_CONFIDENCE {
-            report.confident += 1;
+            round.confident += 1;
         }
     }
-    report.items = outcomes.len();
-    report.nodes_pruned = prune_proposed(&tx)?;
-    if report.nodes_created > 0 || report.nodes_pruned > 0 {
-        ontology::bump_rev(&tx)?;
-    }
-    tx.commit()?;
-    Ok(report)
+    round.items = outcomes.len();
+    round.pruned = prune_proposed(tx)?;
+    Ok(Some(round))
 }
 
 /// Delete proposed nodes that no item, suggestion, tag or child uses.
@@ -354,7 +433,8 @@ pub(crate) fn prune_proposed(conn: &Connection) -> Result<usize> {
 fn load_files(conn: &Connection) -> Result<Vec<group::FileRef>> {
     let mut stmt = conn.prepare(
         "SELECT b.hash, b.item_id, min(l.path),
-                i.grouping = 'auto' AND i.status IN ('inbox', 'proposed') AND i.assigned_by IS NULL
+                i.grouping = 'auto' AND i.status IN ('inbox', 'proposed') AND i.assigned_by IS NULL,
+                i.grouping = 'auto'
          FROM blobs b
          JOIN locations l ON l.hash = b.hash AND l.state = 'present'
          LEFT JOIN items i ON i.id = b.item_id
@@ -367,20 +447,28 @@ fn load_files(conn: &Connection) -> Result<Vec<group::FileRef>> {
             item: r.get(1)?,
             path: r.get(2)?,
             groupable: r.get::<_, Option<bool>>(3)?.unwrap_or(false),
+            attachable: r.get::<_, Option<bool>>(4)?.unwrap_or(false),
         })
     })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
-/// Join the members of a planned group into the main file's item.
+/// Join the members of a planned group into the main file's item. When that item is
+/// already decided (accepted or filed) but auto-grouped, undecided files are still
+/// attached to it, leaving its assignment and preferred file alone (review C9). Items
+/// grouped by hand (`grouping = 'user'`) are never changed.
 fn apply_group(conn: &Connection, files: &[group::FileRef], g: &group::Group) -> Result<usize> {
     let Some(&(main, _)) = g.members.first() else {
         return Ok(0);
     };
     let main_file = &files[main];
-    let (Some(target), true) = (main_file.item, main_file.groupable) else {
+    let Some(target) = main_file.item else {
         return Ok(0);
     };
+    if !main_file.groupable && !main_file.attachable {
+        return Ok(0);
+    }
+    let attach_only = !main_file.groupable;
     let mut roles: HashMap<ContentHash, &str> = HashMap::new();
     let mut sources: Vec<i64> = Vec::new();
     for &(index, role) in &g.members {
@@ -398,7 +486,14 @@ fn apply_group(conn: &Connection, files: &[group::FileRef], g: &group::Group) ->
     if sources.is_empty() {
         return Ok(0);
     }
-    crate::review::join_items(conn, target, &sources, &roles, Some(main_file.hash))?;
+    // A decided item keeps its preferred file; one without any gets the main file.
+    let has_preferred: bool = conn.query_row(
+        "SELECT count(*) > 0 FROM blobs WHERE item_id = ?1 AND preferred = 1",
+        [target],
+        |r| r.get(0),
+    )?;
+    let main_hash = (!attach_only || !has_preferred).then_some(main_file.hash);
+    crate::review::join_items(conn, target, &sources, &roles, main_hash)?;
     Ok(sources.len())
 }
 
@@ -548,11 +643,16 @@ pub(crate) fn resolve_user_path(
         }
         let needed = levels.len() - level + usize::from(products);
         let remaining = names.len() - i;
-        if levels[level].optional && remaining < needed {
+        let name = names[i];
+        // Too few names for every level: skip an optional one, unless the name is
+        // known vocabulary of that level ("5e" is an edition; review C4).
+        if levels[level].optional
+            && remaining < needed
+            && !known_at_level(&vocab, level, parent, name)
+        {
             level += 1;
             continue;
         }
-        let name = names[i];
         let node = match vocab.match_text(level, parent, name) {
             vocab::Match::Node(n, q) if q >= 1.0 => n,
             vocab::Match::Template(t, q) if q >= 1.0 => vocab.instantiate(t, parent),
@@ -573,6 +673,8 @@ pub(crate) fn resolve_user_path(
         let type_id = vocab.levels[node.level].type_id.clone();
         ontology::check_parent(&tx, &type_id, parent_id)?;
         let id = ontology::insert_node(&tx, &type_id, parent_id, &node.name, ontology::CONFIRMED)?;
+        // An explicit choice of a rejected name clears the rejection (review C1).
+        ontology::clear_rejection(&tx, &type_id, parent_id, &node.name)?;
         for alias in &node.new_aliases {
             ontology::add_alias(&tx, id, alias)?;
         }
@@ -581,6 +683,20 @@ pub(crate) fn resolve_user_path(
     ontology::bump_rev(&tx)?;
     tx.commit()?;
     Ok((vocab.nodes[leaf].db, product))
+}
+
+/// Whether `name` is known vocabulary at `level` under `parent`: an existing child, a
+/// seed entry or template, or (for editions) an edition marker like `5e`.
+fn known_at_level(vocab: &Vocab, level: usize, parent: Option<usize>, name: &str) -> bool {
+    match vocab.match_text(level, parent, name) {
+        vocab::Match::Node(_, q) | vocab::Match::Template(_, q) if q >= 1.0 => return true,
+        _ => {}
+    }
+    vocab.levels[level].type_id == "edition" && {
+        let key = crate::ontology::normalize::edition_key(name);
+        let digits = key.strip_suffix('e').unwrap_or("");
+        !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit() || c == '.')
+    }
 }
 
 #[cfg(test)]

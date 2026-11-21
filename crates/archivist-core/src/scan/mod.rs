@@ -10,13 +10,15 @@ pub(crate) mod platform;
 mod record;
 pub(crate) mod walk;
 
-use crate::{catalog::Catalog, library::ScanConfig, Error, Result};
+use crate::{catalog::Catalog, hash::ContentHash, library::ScanConfig, Error, Result};
+use hasher::Hashed;
 use rayon::prelude::*;
 pub(crate) use record::title_from_path;
 use record::Recorder;
+use rusqlite::OptionalExtension;
 use serde::Serialize;
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     path::Path,
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
 };
@@ -90,8 +92,6 @@ pub struct ScanReport {
     pub errors: Vec<(String, String)>,
     /// The scan was cancelled; results so far are saved and missing files not marked.
     pub cancelled: bool,
-    /// Items whose decisions were restored from sidecars (first scan of a catalog).
-    pub restored: usize,
     /// More than half of the known files (and at least [`MASS_VANISH_MIN`]) vanished at
     /// once, which usually means a drive or share is not mounted: they were *not*
     /// marked missing. Ask the user, then rescan with
@@ -99,6 +99,90 @@ pub struct ScanReport {
     pub suspicious_vanish: bool,
     /// Known files not found in this scan (whether marked missing or not).
     pub vanished: usize,
+    /// Known paths the current `[scan]` rules no longer include (narrowed extensions,
+    /// a new ignore glob): their location rows were dropped, they are not missing.
+    pub excluded: usize,
+    /// Zero-length files found and left out of the catalog.
+    pub skipped_empty: usize,
+}
+
+/// A vanished location: path, content and file key.
+type Vanished = (String, ContentHash, Option<String>);
+
+/// Vanished locations by stat, to recognize renamed files without reading them.
+struct MovedIndex {
+    /// (size, mtime) → vanished paths with a known hash and their file keys.
+    vanished: HashMap<(u64, i64), Vec<Vanished>>,
+    /// New paths (not in the catalog) per (size, mtime).
+    new_paths: HashMap<(u64, i64), usize>,
+}
+
+impl MovedIndex {
+    fn new(recorder: &Recorder<'_>, files: &[FileEntry]) -> MovedIndex {
+        let mut vanished: HashMap<(u64, i64), Vec<Vanished>> = HashMap::new();
+        for (path, cached) in &recorder.cache {
+            let Some(hash) = cached.hash else { continue };
+            if cached.state == record::PENDING || recorder.on_disk.contains(path) {
+                continue;
+            }
+            vanished
+                .entry((cached.size, cached.mtime))
+                .or_default()
+                .push((path.clone(), hash, cached.file_key.clone()));
+        }
+        let mut new_paths: HashMap<(u64, i64), usize> = HashMap::new();
+        for file in files {
+            if !file.placeholder && !recorder.cache.contains_key(&file.rel) {
+                *new_paths.entry((file.size, file.mtime)).or_default() += 1;
+            }
+        }
+        MovedIndex {
+            vanished,
+            new_paths,
+        }
+    }
+
+    /// The known content of `file` if exactly one vanished location matches it: same
+    /// size and mtime, and the same file key when both have one. Without file keys,
+    /// only when no other new file has that stat either.
+    fn take(&mut self, conn: &rusqlite::Connection, file: &FileEntry) -> Result<Option<Hashed>> {
+        let stat = (file.size, file.mtime);
+        let Some(candidates) = self.vanished.get_mut(&stat) else {
+            return Ok(None);
+        };
+        let keyed: Vec<usize> = match &file.file_key {
+            Some(key) => candidates
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| {
+                    c.2.as_deref()
+                        .is_some_and(|k| platform::same_file_key(k, key))
+                })
+                .map(|(i, _)| i)
+                .collect(),
+            None => Vec::new(),
+        };
+        let index = match keyed.as_slice() {
+            [i] => *i,
+            [] if candidates.len() == 1
+                && self.new_paths.get(&stat) == Some(&1)
+                && (file.file_key.is_none() || candidates[0].2.is_none()) =>
+            {
+                0
+            }
+            _ => return Ok(None),
+        };
+        let (_, hash, _) = candidates.remove(index);
+        let media_type: Option<String> = conn
+            .prepare_cached("SELECT media_type FROM blobs WHERE hash = ?1")?
+            .query_row([hash], |r| r.get(0))
+            .optional()?;
+        Ok(media_type.map(|media_type| Hashed {
+            hash,
+            size: file.size,
+            media_type,
+        }))
+    }
 }
 
 /// Smallest number of vanished files that can trigger
@@ -136,6 +220,7 @@ pub fn scan(
     let mut report = ScanReport {
         errors: walked.errors,
         cancelled: walked.cancelled,
+        skipped_empty: walked.skipped_empty,
         ..ScanReport::default()
     };
     if report.cancelled {
@@ -145,8 +230,10 @@ pub fn scan(
     let on_disk: HashSet<String> = walked.files.iter().map(|f| f.rel.clone()).collect();
     let cache = record::load_locations(catalog.conn())?;
     let mut recorder = Recorder::new(cache, &on_disk, &walked.unreadable_dirs, &mut report);
+    let mut moved = MovedIndex::new(&recorder, &walked.files);
 
-    // Split into stat-cache hits, placeholders and files that need hashing.
+    // Split into stat-cache hits, placeholders, renamed files whose content is known
+    // and files that need hashing.
     let mut to_hash: Vec<&FileEntry> = Vec::new();
     {
         let tx = catalog.conn_mut().transaction()?;
@@ -159,6 +246,15 @@ pub fn scan(
                 recorder.record_pending(&tx, file)?;
             } else if hit {
                 recorder.record_unchanged(&tx, file)?;
+            } else if let Some(hashed) = cached
+                .is_none()
+                .then(|| moved.take(&tx, file))
+                .transpose()?
+                .flatten()
+            {
+                // A new path with the stat of a vanished one: a rename or move
+                // (review C12). Its content is known, so it is not read again.
+                recorder.record_hashed(&tx, file, &hashed)?;
             } else {
                 to_hash.push(file);
             }
@@ -219,7 +315,7 @@ pub fn scan(
         current_path: None,
     });
     let tx = catalog.conn_mut().transaction()?;
-    recorder.mark_missing(&tx, allow_vanish)?;
+    recorder.mark_missing(&tx, allow_vanish, &|rel| walk::excluded(root, &filter, rel))?;
     recorder.flush_fts(&tx)?;
     tx.commit()?;
     Ok(report)

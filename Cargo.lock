@@ -131,8 +131,6 @@ dependencies = [
  "tauri-plugin-opener",
  "tauri-plugin-window-state",
  "tempfile",
- "toml 0.8.23",
- "toml_edit 0.22.27",
 ]
 
 [[package]]
@@ -150,6 +148,7 @@ name = "archivist-core"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "dirs",
  "fs4",
  "globset",
  "infer",
@@ -170,6 +169,7 @@ dependencies = [
  "unicode-normalization",
  "uuid",
  "walkdir",
+ "winapi-util",
  "windows-sys 0.61.2",
  "zip",
 ]

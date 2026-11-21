@@ -134,6 +134,25 @@ pub fn print_scan_report(report: &ScanReport, elapsed: Duration) {
     println!("  pending    {}", report.pending);
     println!("  unchanged  {}", report.unchanged);
     println!("  hashed     {}", report.hashed);
+    if report.excluded > 0 {
+        println!(
+            "  excluded   {} (no longer matched by [scan] rules)",
+            report.excluded
+        );
+    }
+    if report.skipped_empty > 0 {
+        println!(
+            "  empty      {} (zero-length files, skipped)",
+            report.skipped_empty
+        );
+    }
+    if report.suspicious_vanish {
+        println!(
+            "  {} known files were not found, which usually means a drive is not mounted; \
+             none was marked missing",
+            report.vanished
+        );
+    }
     if !report.errors.is_empty() {
         println!("  errors     {}", report.errors.len());
         for (path, message) in &report.errors {
@@ -310,9 +329,24 @@ pub fn print_plan(plan: &Plan) {
         }
     }
     if !plan.duplicates.is_empty() {
+        // One content belongs to one item (design §4): extra copies stay where they are.
         println!("Duplicates left in place: {}", plan.duplicates.len());
         for d in &plan.duplicates {
-            println!("  {}", d.path);
+            let kept = plan
+                .moves
+                .iter()
+                .find(|m| m.hash == d.hash)
+                .map(|m| m.to.as_str())
+                .or_else(|| {
+                    plan.unchanged
+                        .iter()
+                        .find(|u| u.hash == d.hash)
+                        .map(|u| u.path.as_str())
+                });
+            match kept {
+                Some(kept) => println!("  {}  (same content as {kept})", d.path),
+                None => println!("  {}", d.path),
+            }
         }
     }
     if !plan.skipped.is_empty() {

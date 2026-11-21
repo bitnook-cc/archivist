@@ -8,7 +8,8 @@ Archivist turns any folder into a **library**: a self-contained collection that 
 it holds, how its contents relate, and where each file belongs.
 
 1. **Create a library in a folder.** The folder gets a config file and a catalog; the
-   library stays portable (move/copy/sync the folder and everything comes along).
+   library stays portable: the folder can be moved, copied and synced and everything
+   comes along, but it is opened from one machine at a time (§3).
 2. **Analyze contents.** Extract signals from paths, filenames, and embedded metadata.
 3. **Build a tag ontology.** Propose typed, hierarchical tags (e.g. *D&D → 5e*) that the
    user reviews and corrects.
@@ -21,7 +22,7 @@ Platforms: **macOS and Windows** first-class. Linux is "should build", not a tar
 
 - Reading ebooks/comics in-app (open in the system default app; preview first page only).
 - Format conversion, OPDS server, multi-user/sync service, web deployment.
-- Editing file contents (metadata is written to the catalog/sidecars, never into files).
+- Editing file contents (metadata is written to the catalog, never into files).
 
 ## 2. Architecture
 
@@ -71,7 +72,9 @@ first-page render), `image`, `thiserror`, `tracing`, `uuid`, `rayon` (parallel h
   `plan_apply`, `plan_undo`, …
 - **Events** (core → UI): scan/analysis progress, plan apply progress, filesystem changes.
 - Long operations run on a background thread pool and are **cancellable**.
-- Types shared with TS via `specta`/`tauri-specta` so the frontend gets generated bindings.
+- Types shared with TS: today mirrored by hand (`app/src-tauri/src/dto.rs` ↔
+  `app/src/api/types.ts`, checked by the IPC tests); generated bindings via
+  `specta`/`tauri-specta` are planned, not in place.
 - File access is done only in Rust; the webview never gets filesystem access.
 
 ## 3. Library on disk
@@ -82,8 +85,10 @@ MyComics/
 │  ├─ library.toml        human-readable config + schema (source of truth for settings)
 │  ├─ catalog.sqlite3     items, files, ontology, assignments, FTS index
 │  ├─ journal/            one file per plan; written before any move
+│  ├─ backups/            automatic catalog snapshots (`VACUUM INTO`), newest 5 kept
 │  ├─ thumbs/             cover cache keyed by content hash (disposable)
-│  └─ lock                held while the library is open (prevents two writers)
+│  ├─ open-on.json        machine stamp while open: machine id, host, heartbeat
+│  └─ lock                OS lock while open: prevents two writers on one machine
 ├─ Marvel/…
 └─ _Inbox/                optional drop folder for new files
 ```
@@ -95,11 +100,35 @@ Decisions:
   **export/backup** (`.archivist-backup`).
 - **Paths in the catalog are relative** to the library root, stored with `/` separators,
   NFC-normalized.
-- **The catalog is rebuildable.** Optional per-item sidecars (`.archivist.json` next to
-  the item's files, or a per-folder file) hold the user's decisions (assignments, tags,
-  reading status), keyed by content hash. If the DB is lost or conflicted, a rescan reconstructs it. Default:
-  **on** when the library lives in a known sync folder (Dropbox/OneDrive/iCloud), off
-  otherwise.
+- **Everything lives in the catalog; snapshots protect it.** There are no sidecar files
+  (dropped in review C16). When a library is opened, before any migration, the catalog
+  is checked (`PRAGMA quick_check`) and a snapshot is written to `.archivist/backups/`
+  with `VACUUM INTO` (never a file copy of a WAL database), unless nothing changed since
+  the last one (`meta.change_counter`, bumped once per session that wrote). The newest
+  `[backups] keep` (default 5) are kept. `archivist backups` lists them,
+  `archivist restore --latest` restores one (also when the catalog no longer opens:
+  `Error::CatalogDamaged`; the replaced catalog is moved aside, not deleted), and a scan
+  afterwards reconciles the files. If the whole `.archivist/` folder is deleted, a new
+  scan and analysis recover what the folder structure shows; other decisions (aliases,
+  merges, rejections, accepted-but-unfiled items, fields) are lost.
+- **One machine at a time.** The `lock` file is an OS lock and only works on one
+  machine: it does not travel through Dropbox, OneDrive or iCloud. So an open library
+  also keeps `open-on.json` (a separate file, because sync clients cannot upload an
+  exclusively locked file): a stable per-installation machine id (generated once, kept
+  in the user's data directory), the host name and a heartbeat refreshed about once a
+  minute (the app calls `Library::heartbeat` on a timer; there is no background
+  thread). It is written atomically and removed on a clean close. On open, a fresh
+  stamp (heartbeat within 10 minutes) of another machine refuses the open
+  (`Error::OpenElsewhere`, naming the host and time) unless the user opens anyway
+  (`OpenOptions { force }`, CLI `--force-open`); a stale stamp is taken over.
+  `Library::warnings()` reports a sync-folder or network-share location, conflict
+  copies of the catalog left by a sync client (`catalog (conflicted copy …).sqlite3`,
+  `catalog-HOST.sqlite3`, `catalog (1).sqlite3`), a taken-over stamp and an unclean last
+  close; `archivist info` prints them. In a sync folder the WAL is checkpointed
+  (`TRUNCATE`) on close, so a closed library is one consistent file for the sync client.
+- **The catalog belongs to its library.** `meta.library_id` must equal the `id` in
+  `library.toml`; a catalog copied in from another library is refused
+  (`Error::WrongCatalog`).
 - **Nested libraries:** a scan stops at any subfolder containing `.archivist/`.
 - **Ignored paths:** `.archivist/`, dotfiles, OS junk (`Thumbs.db`, `.DS_Store`), plus
   user globs in `library.toml`.
@@ -121,14 +150,16 @@ fallback = "_Unsorted/{original_path}"      # where items with missing levels go
 [filing]
 mode      = "move"        # "move" | "catalog-only" (never touch files)
 inbox     = "_Inbox"
-sidecars  = "auto"        # "on" | "off" | "auto"
+
+[backups]
+keep      = 5             # catalog snapshots kept in .archivist/backups/; 0 = off
 
 [scan]
 extensions = ["cbz", "cbr", "cb7", "pdf", "epub"]
 ignore     = ["**/Scans in progress/**"]
 
-[providers]                  # tag providers (§7), run in this order; empty = fully offline
-enabled = ["metron", "llm-local"]
+[providers]                  # tag providers (§7): definitions only. A provider runs only
+enabled = ["metron", "llm-local"]   # after *this machine* approved it (§7.3)
 
 [providers.llm-local]
 kind     = "llm"
@@ -147,6 +178,14 @@ Four concepts: **ontology nodes** (the tag tree), **items** (the things you coll
 **blobs** (file contents, identified by hash), and **locations** (where a blob currently
 sits on disk).
 
+**One content, one item.** `blobs.item_id` is a single reference, so identical content
+belongs to exactly one item. When the same file ships with two products, it belongs to
+one of them; the other copy is a *duplicate*: it stays where it is when its product is
+filed, and the plan preview names it ("Duplicates left in place", with the path of the
+copy that is filed). This is accepted for v1 (review D4). Zero-length files are the
+degenerate case (they would all be one blob) and are skipped by the scan
+(`ScanReport::skipped_empty`).
+
 ### 4.1 Content addressing
 
 Every file is identified by the **BLAKE3 hash of its contents**, which is the primary key
@@ -161,14 +200,16 @@ Consequences (all intended):
 - **Everything derived from content is cached by hash:** extracted metadata, text
   excerpts, thumbnails (`thumbs/<hash>.webp`), and provider results (§7). Re-analysis of an
   unchanged file costs nothing, even after it moved or the catalog was rebuilt.
-- **Sidecars and the journal reference hashes,** so a rebuilt catalog re-attaches user
-  decisions to the right content regardless of path.
-- **Filing verification is exact:** before and after each move, the blob's hash is checked.
+- **The journal references hashes,** so filing can verify content regardless of path.
+- **Filing verification is exact:** before each move the source must match the catalog
+  stat, else a rehash must equal the expected hash; cross-volume copies are
+  BLAKE3-verified before the source is deleted (§8.1).
 
 Costs and mitigations:
 
-- **Hashing is I/O-bound.** BLAKE3 runs at several GB/s per core (memory-mapped, multithreaded
-  via `rayon`), so disk speed is the limit. A **stat cache** on `locations`
+- **Hashing is I/O-bound.** BLAKE3 runs at several GB/s per core (files are streamed,
+  never memory-mapped; files run in parallel and large ones use `rayon` inside BLAKE3),
+  so disk speed is the limit. A **stat cache** on `locations`
   (`size`, `mtime`, `file_key`) means a file is only rehashed when its stat changes.
   First scan of a large library shows progress and is resumable; items appear as they hash.
 - **Content changes create a new blob.** If a file at a known path changes (e.g. another
@@ -179,13 +220,14 @@ Costs and mitigations:
   downloading. They are recorded as `pending` locations and hashed when available.
 
 Hash encoding: 32 raw bytes in SQLite (`BLOB`, `WITHOUT ROWID` tables); shown in the UI,
-CLI, sidecars and provider requests as `b3:` + lowercase hex (shortenable to a unique prefix,
+CLI, journals and provider requests as `b3:` + lowercase hex (shortenable to a unique prefix,
 like git).
 
 Implementation notes (M1), deviations from the sketch below:
 
 - `locations.mtime` is nanoseconds since the Unix epoch. `file_key` is `dev:inode` on
-  Unix and not yet set on Windows (that needs `GetFileInformationByHandle`).
+  Unix and `volume serial:file index` on Windows (`GetFileInformationByHandle`, opened
+  without data access; placeholders get none).
 - There are extra indexes (`items(title COLLATE NOCASE, id)` for keyset pagination, and
   `locations(state)`, `blobs(supersedes)`, plus one per remaining foreign key) and a
   `meta(key, value)` table. Migrations are tracked with `PRAGMA user_version`.
@@ -209,6 +251,14 @@ Implementation notes (M1), deviations from the sketch below:
   not duplicates.
 - A cancelled scan keeps the batches it already committed and skips marking files as
   missing.
+- Since the review fixes: a new path with the size and mtime of a vanished location
+  (and the same file key where both have one; without keys only when the match is
+  unique) is a rename and is not read again. Known paths that the current `[scan]`
+  rules no longer include (narrowed extensions, a new ignore glob, a new nested library)
+  are *excluded*, not missing: their rows are dropped (`ScanReport::excluded`) and they
+  do not count towards a mass vanish. Zero-length files are skipped. On macOS, dataless
+  files (`SF_DATALESS` in `st_flags`: iCloud Drive "optimize storage", Dropbox and
+  OneDrive via File Provider) are placeholders like OneDrive's Windows placeholders.
 
 ```sql
 -- Ontology ------------------------------------------------------------
@@ -236,7 +286,7 @@ CREATE TABLE node_aliases (                -- "DnD", "Dungeons & Dragons" → D&
 -- Items -----------------------------------------------------------------
 CREATE TABLE items (
   id        INTEGER PRIMARY KEY,
-  uid       TEXT NOT NULL UNIQUE,          -- stable id, also written to sidecars
+  uid       TEXT NOT NULL UNIQUE,          -- stable id (UI state, journals)
   title     TEXT NOT NULL,
   leaf_node INTEGER REFERENCES nodes,      -- deepest hierarchy node (series / product parent)
   fields    TEXT NOT NULL DEFAULT '{}',    -- JSON: volume, year, issue, isbn, category…
@@ -300,10 +350,14 @@ Unicode folding for search.
 
 ## 5. Schemas and presets
 
-A **preset** is a TOML file defining node types, levels, template, extractor hints, and
-seed ontology (known publishers, game systems with editions). Presets ship in `presets/`
-and are copied into `library.toml` on creation so a library never depends on the app
-version's preset.
+A **preset** is a TOML file defining levels, item name, template, fallback, scan
+extensions and a seed ontology (known publishers, game systems with editions). Presets
+ship in `presets/`. On creation the schema (levels, item, template, fallback) and the
+extensions are copied into `library.toml`, so those never depend on the app version.
+The seed is not copied: it is read from the built-in preset named by `type` at analysis
+time (§6.5). Analysis heuristics are also keyed on the level names `publisher`,
+`author`, `series`, `edition` and `category`, so a custom schema with other level names
+gets no seed and none of those heuristics, only generic folder and filename matching.
 
 | Preset  | Levels (folders)                        | Item     | Template |
 |---------|-----------------------------------------|----------|----------|
@@ -369,8 +423,10 @@ tags are stored as signals and resolved exactly like the built-in ones above.
   confirm, rename, merge into…, move under…, mark as alias, reject.
 - **Item review:** grouped by confidence. High-confidence items can be accepted in bulk;
   low-confidence items stay in the inbox with their best guess pre-filled.
-- Every user correction becomes a strong signal (and an alias where relevant) so
-  re-analysis converges instead of repeating mistakes.
+- Every user correction becomes a strong `user` signal for that item. It applies to that
+  item only: teaching an extracted value as an alias ("Always file 'Marvel
+  Masterworks' under X-Men") is an explicit opt-in at correction time, unchecked by
+  default (review C6).
 - Tags from providers land in the **same review queue** as rule-based ones, labelled with
   their source.
 
@@ -446,13 +502,37 @@ What `archivist analyze` / `Library::analyze` actually does (modules `extract`,
   `suggestion_reject` (stores a `user` signal `rejected_path`; since M3 that exact path
   is never suggested again — the item stays in the inbox until new evidence leads
   elsewhere), `item_assign(uid, leaf, fields)` / `Library::item_assign_path`
-  (user correction: `user` signals plus the extracted raw values as aliases of the
-  chosen nodes unless a confirmed node owns them; confirmed nodes win alias ties),
+  (user correction: `user` signals for that item only), `item_assign_with` /
+  `item_assign_path_with` with `AssignOptions { teach }` (also adds the listed extracted
+  values, from `teach_candidates(&suggestion)`, as aliases of the chosen nodes at their
+  levels, unless a confirmed sibling owns the name; CLI `assign --teach`),
   `item_join`, `item_split`. Ontology: `node_create/rename/merge/move/confirm/reject`,
   `alias_add`, `node_find`, `node_resolve_path`, `ontology_tree` (counts of assigned and
   suggested items per subtree), `ontology_rev` (bumped on every change). Renaming,
   moving or merging into a node confirms it; the old name stays an alias. Re-analysis
   skips accepted/user-assigned/filed items and prunes proposed nodes nothing uses.
+- **Review fixes (catalog v4).** One analysis runs group → resolve → write rounds in
+  one transaction until nothing joins, no node is created and none is pruned (at most
+  4), so nodes proposed in a round are vocabulary for the next exactly as they would
+  be for the next analysis: analyzing twice gives identical results. A node analysis
+  only proposed earns the known-node bonus only through agreement of other items in
+  the same run, not by being in the catalog; only confirmed or seeded nodes do.
+  Inferred or implied candidates never become aliases. Only a suggestion with a place
+  makes an item `proposed`; the others keep their pre-filled fields in the `inbox`.
+  Rejections are stored per parent (`node_rejections(type_id, parent_id, alias)`,
+  0 = top level, -1 = any parent for older rows) and only stop analysis from
+  *creating* that name (a new value, template instance or seed entry) there; existing
+  nodes still match, and an explicit `node_create` / `item_assign_path` / rename clears
+  the rejection. Node inserts that hit a uniqueness constraint are `Error::Conflict`.
+  `item_assign_path` takes an optional level when the name is known vocabulary there
+  (`D&D/5e/Adventures` = system, edition, category). Decided (accepted or filed)
+  auto-grouped products take new files from their product folder without changing
+  their assignment; hand-grouped items are never changed. Normalization removes only
+  Latin accents (U+0300–U+036F) and keeps other marks (`ガンダム` ≠ `カンタム`). The search
+  index covers the names and aliases of the item's hierarchy path and is refreshed on
+  assign, accept and node rename, alias, merge, move and reject. PDF extraction holds
+  at most 256 MB of PDFs in memory at once (larger files run alone; the cap is 200 MB
+  per file) and checks cancel per file.
 - **Measured:** the comics fixture (34 items, flat + organized + ComicInfo) and the
   TTRPG fixture (48 items) in `tests/analyze.rs` get every confident expectation right
   (29/29, 43/43) with all ambiguous items below 0.8; 20k items analyze in ~3.5 s
@@ -481,7 +561,7 @@ trait TagProvider {
 // TagRequest
 {
   "hash": "b3:9f2c…",
-  "path": "/abs/path/to/file.pdf",            // read-only access
+  "path": "/abs/path/to/file.pdf",            // command providers; HTTP providers get the relative path
   "media_type": "application/pdf",
   "library": {
     "type": "ttrpg",
@@ -522,19 +602,34 @@ then reported as a provider error.
 
 ### 7.3 Running providers
 
-- **When:** per library, providers run on new inbox files, on "Re-tag" for a selection,
-  or as part of Analyze. Order and enablement are set in `library.toml`.
-- **Caching:** results are cached by `(hash, provider id, provider version)`. Content
+- **Per-machine consent (review D1, implemented in M7).** Provider *definitions* may
+  live in `library.toml`, so a library still describes itself, but a provider runs only
+  after this machine approved it. Approvals live outside the library (app settings; the
+  CLI uses the same store and has a command to grant one), keyed by library id,
+  provider id and a hash of that provider's config table. A changed config is
+  unapproved and asks again, showing what will run (the command) or where data will go
+  (the endpoint). Core takes the set of approved providers as input and never treats
+  `[providers] enabled` in `library.toml` as permission. Opening a library someone
+  else made therefore never runs its commands or sends its data anywhere by itself.
+- **When:** per library, approved providers run on new inbox files, on "Re-tag" for a
+  selection, or as part of Analyze. Order is set in `library.toml`.
+- **Caching:** results are cached by `(hash, provider id, provider version, config
+  hash)`; the config hash covers model, prompt and endpoint, so a changed configuration
+  never reuses old answers. Content
   addressing means a moved, renamed or duplicate file never triggers a second call, and a
   rebuilt catalog keeps its cache if `provider_cache` is preserved.
 - **Limits:** concurrency limit and timeout per provider; failures never block a scan.
 - **Secrets:** API keys live in the OS keychain (macOS Keychain, Windows Credential
-  Manager), referenced by name from app settings, never stored in `library.toml`.
-- **Privacy:** providers are off until enabled per library; the settings screen states
-  what each provider receives (path, extracted text length, page image yes/no).
+  Manager), referenced from app settings, never stored in `library.toml`. A key is
+  bound to the endpoint it was entered for and is never sent to any other endpoint,
+  whatever a `library.toml` says.
+- **Privacy:** providers are off until approved on this machine; the approval screen
+  states what each provider receives (path, extracted text length, page image yes/no).
+  `TagRequest.path` is absolute only for command providers; HTTP providers get the
+  library-relative path.
 
 ```sql
-CREATE TABLE provider_cache (
+CREATE TABLE provider_cache (               -- v1 table; M7 adds the config hash to the key
   hash     BLOB NOT NULL,
   provider TEXT NOT NULL,
   version  TEXT NOT NULL,
@@ -566,15 +661,16 @@ CREATE TABLE provider_cache (
 the app (a "virtual view").
 
 Windows specifics: use `\\?\` long paths internally; handle files locked by other
-processes (retry, then skip with a clear error). macOS: respect iCloud placeholders
-(`.icloud` files are never moved until downloaded).
+processes (retry, then skip with a clear error). Cloud placeholders are never read or
+moved until downloaded: Windows Files On-Demand attributes, macOS dataless files
+(`SF_DATALESS`) and old iCloud `.icloud` stubs.
 
 ### 8.1 Implementation notes (M3)
 
 Modules `schema` (templates, sanitizer), `plan`, `journal`, `filing` (apply, undo,
-resume, rollback; `filing::fsops` for the platform file operations) and `sidecar` in
+resume, rollback; `filing::fsops` for the platform file operations) in
 `archivist-core`; `Library::{plan, apply, undo, last_undoable, pending_journals,
-journal_resume, journal_rollback, history_list, rebuild_from_sidecars, save_config}`.
+journal_resume, journal_rollback, history_list, save_config}`.
 
 - **Templates.** `{field}`, `{field:02}`, `{field?}`, `{field:02?}`, `{{`/`}}`. Values:
   node names by level type id, then item fields (strings, numbers, arrays joined with
@@ -602,7 +698,9 @@ journal_resume, journal_rollback, history_list, rebuild_from_sidecars, save_conf
   and is not moved away block the items involved (iterated to a fixed point); the rest
   proceeds. `new_folders` lists folders to create. Moves are sorted by target; plans
   are deterministic apart from `id` (`YYYYMMDD-HHMMSS-<random>`) and `created`.
-  `Plan::without_items` removes items the user excluded in the preview.
+  `Plan::without_items` removes items the user excluded in the preview. The CLI
+  preview (`archivist plan`) lists the duplicates left in place with the path of the
+  copy that is filed (one content belongs to one item, §4).
 - **Apply.** Steps are ordered so a move never targets a path another move still has
   to vacate; case-only renames and cycles go through a temporary name
   (`.archivist-<id>-<n>.tmp` in the source folder). The journal
@@ -618,8 +716,8 @@ journal_resume, journal_rollback, history_list, rebuild_from_sidecars, save_conf
   violations are retried 3× (100/250/500 ms), then the entry fails with a plain message.
   The catalog row (path, stat, `disk_path`) and the item's search text are updated in
   the same step. A failed second half of a temp move puts the file back. Items whose
-  entries all succeeded (and that were complete) become `filed`. Then sidecars are
-  rewritten for touched folders, and folders left empty are removed (never the root or
+  entries all succeeded (and that were complete) become `filed`. Then folders left
+  empty are removed (never the root or
   `.archivist/`; `.DS_Store`, `Thumbs.db`, `desktop.ini`… do not keep a folder alive and
   are deleted with it). Cancel stops after the current move (never between the halves
   of a temp move); the journal stays `applying`. Apply refuses while another journal
@@ -640,16 +738,9 @@ journal_resume, journal_rollback, history_list, rebuild_from_sidecars, save_conf
   "Filed 12 items (catalog only)").
 - **Catalog-only mode** renders the same plan (for the virtual view) but the journal
   has no entries: apply only marks items filed, undo restores their status.
-- **Sidecars.** When `filing.sidecars` is `on`, or `auto` and a path component of the
-  root is `Dropbox`, `OneDrive`(` - …`), `iCloud Drive` or `Mobile Documents`, a
-  `.archivist.json` (`{format, items: [{uid, title, hashes, path: [{type, name}],
-  fields, reading, tags}]}`) is kept in each folder holding filed items' main files
-  (removed when none is left). The first completed scan of a catalog runs
-  `rebuild_from_sidecars`: content is matched by hash, split items are joined, the uid,
-  title, fields, reading status, path (nodes created confirmed) and tags restored, and
-  the item marked `filed` (`ScanReport::restored`). Items already decided are untouched.
-- **Config.** `[filing]` (`mode`, `inbox`, `sidecars`; serde defaults, so old files
-  parse). `Library::save_config` validates templates and globs, keeps id/format, merges
+- **Config.** `[filing]` (`mode`, `inbox`) and `[backups]` (`keep`), with serde
+  defaults, so old files parse; a leftover `[filing] sidecars` key (sidecars were
+  removed, review C16) is ignored on load and dropped on the next save. `Library::save_config` validates templates and globs, keeps id/format, merges
   the values into the existing TOML with `toml_edit` (unchanged values keep their
   formatting; comments and unknown tables such as `[providers]` survive), writes
   atomically and re-syncs node types.
@@ -695,8 +786,11 @@ Platform polish: native menus and shortcuts, drag files in from Finder/Explorer,
 
 - Tauri bundler: `.dmg` (universal binary, signed + notarized) and `.msi`/NSIS (signed).
 - Auto-update via Tauri updater plugin (GitHub Releases).
-- CI: GitHub Actions matrix `macos-latest` + `windows-latest`: `cargo test`,
-  `cargo clippy -D warnings`, `cargo fmt --check`, `npm run typecheck`, `npm test`, bundle.
+- CI today: GitHub Actions matrix `macos-latest` + `windows-latest` on pushes to `main`
+  and on pull requests: `npm ci`, `npm run build` (includes the typecheck),
+  `cargo fmt --check`, `cargo clippy --workspace --all-targets -D warnings`,
+  `cargo test --workspace`. Planned, not in place: frontend tests and lint (`npm test`)
+  and a bundle step.
 
 ## 11. Migration from the prototype
 
@@ -723,8 +817,8 @@ The Python code moves to `legacy/` and is deleted once the import is verified.
 1. **Default filing mode:** physical moves (proposed default) vs catalog-only.
 2. **LLM providers:** is an OpenAI-compatible endpoint plus the command kind enough, or
    is a native Anthropic/Gemini adapter wanted too?
-3. **Sync folders:** will libraries commonly live in Dropbox/OneDrive/iCloud? Decides
-   whether sidecars default to on.
+3. ~~Sync folders~~ — decided: libraries may live in sync folders and are opened from
+   one machine at a time (machine stamp, warnings, snapshots; §3). No sidecars.
 4. **CBR/RAR support:** RAR extraction needs `unrar` (license constraints); read-only
    support only, or convert-to-CBZ as an explicit action?
 5. **Item granularity for comics:** volume (TPB) only, or also single issues?
