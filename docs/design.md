@@ -88,6 +88,7 @@ MyComics/
 │  ├─ journal/            one file per plan; written before any move
 │  ├─ backups/            automatic catalog snapshots (`VACUUM INTO`), newest 5 kept
 │  ├─ thumbs/             cover cache keyed by content hash (disposable): ab/<hash>-256.jpg
+│  ├─ attempts/           "attempting" markers of content extraction (see §6.5)
 │  ├─ open-on.json        machine stamp while open: machine id, host, heartbeat
 │  └─ lock                OS lock while open: prevents two writers on one machine
 ├─ Marvel/…
@@ -108,7 +109,9 @@ Decisions:
   the last one (`meta.change_counter`, bumped once per session that wrote). The newest
   `[backups] keep` (default 5) are kept. `archivist backups` lists them,
   `archivist restore --latest` restores one (also when the catalog no longer opens:
-  `Error::CatalogDamaged`; the replaced catalog is moved aside, not deleted), and a scan
+  `Error::CatalogDamaged`; the replaced catalog is moved aside to
+  `backups/replaced-<date>-<time>[-n].sqlite3`, never overwriting an earlier one, not
+  deleted), and a scan
   afterwards reconciles the files. If the whole `.archivist/` folder is deleted, a new
   scan and analysis recover what the folder structure shows; other decisions (aliases,
   merges, rejections, accepted-but-unfiled items, fields) are lost.
@@ -175,6 +178,7 @@ send     = { text_chars = 4000 }         # first 4000 characters of text (PDFs)
 [providers.my-script]
 kind    = "command"
 command = ["python", "tools/tag.py"]      # TagRequest on stdin, TagResponse on stdout
+files   = ["lib"]                         # more code it loads (tools/ is covered already)
 timeout = 60
 ```
 
@@ -186,8 +190,13 @@ images are not enlarged). Both sizes come from one decode (a box filter first fo
 scans, then Lanczos3) and are JPEG, quality 85: the `image` crate's WebP encoder is
 lossless only, which makes photographic covers several times larger. A file without a
 readable cover gets `<hash>.none` holding `THUMB_VERSION`, so it is not tried again until
-the version is bumped. A file that cannot be opened (gone, locked, offline) caches
-nothing and is retried. Files are written via a unique temp name and a replacing rename,
+the version is bumped. A file that cannot be read (gone, locked, offline: an I/O error
+from opening or from inside a reader) caches nothing and is retried. Rendering is
+guarded by `<hash>.attempt` (holding `THUMB_VERSION`), written before the reader starts
+and removed when it ends: if the process dies mid-parse (a stack overflow aborts it),
+the next attempt finds the marker and caches "no cover" instead of crashing again,
+until `THUMB_VERSION` changes. Threads of this process working on the same file do not
+take each other's markers for crashes. Files are written via a unique temp name and a replacing rename,
 not synced: the folder is disposable (`Thumbs::clear`, CLI `archivist thumbs --clear`).
 
 - **Sources.** CBZ / ZIP: an image entry named `cover*`, else the first image in natural
@@ -204,9 +213,12 @@ not synced: the folder is disposable (`Thumbs::clear`, CLI `archivist thumbs --c
   their own cover. CBR/CB7: none yet.
 - **Bounds.** PDFs over the extraction cap (200 MB) are not opened and batches keep PDF
   loads within the 256 MB extraction budget; archive entries and PDF image streams over
-  64 MB are not read; decoding is limited to 20 000 px a side and 256 MB of pixels;
+  64 MB are not read; archives whose central directory lists more than 100 000 entries
+  or exceeds 32 MB are refused before the zip crate reads it, and archive entries are
+  read within the same 256 MB byte budget; decoding is limited to 20 000 px a side and 256 MB of pixels;
   inflated output is capped at the expected pixel size. Batches render on at most 4
-  threads. Reader panics become "no cover".
+  threads. Reader panics become "no cover". PDFs are guarded against deep nesting
+  (§6.5).
 - **API.** `Library::thumbnail(hash, size) -> Result<Option<PathBuf>>` (lazy: cached
   path, or render now; `None` = no cover, or no present copy right now;
   `Error::HashNotFound` for an unknown blob), `Library::thumbnails_generate(hashes,
@@ -491,11 +503,25 @@ What `archivist analyze` / `Library::analyze` actually does (modules `extract`,
 - **Extraction.** Content signals (`comicinfo`, `opf`, `pdfinfo`) are extracted once per
   hash and `CONTENT_VERSION`, in parallel, best-effort (errors and panics → no signals +
   a `tracing::debug!` line, listed in the report). PDFs go through `lopdf` with page
-  content streams dropped while loading; files > 500 MB are skipped; encrypted files
+  content streams dropped while loading; files > 200 MB are skipped; encrypted files
   without an empty password yield nothing. CBR/CB7 are not read yet. Path signals (`dir`)
   and filename signals (`cleaned`, `series`, `volume`, `issue`, `year`, `edition`,
   `edition_prefix`, `category`, `product_code`, `tag`) are recomputed when the blob's
   first present path (or `PATH_VERSION`) changes.
+- **Deeply nested PDFs** (`extract::pdfsafe`). lopdf's parsers recurse once per nesting
+  level, and a stack overflow aborts the process (no `catch_unwind`). Three layers, for
+  metadata, covers and provider text excerpts: (1) a bounded, streaming pre-scan of the
+  raw bytes tracks the depth of `[` and `<<` (skipping literal strings with escapes and
+  nested parentheses, hex strings, comments, names and `stream`…`endstream` bodies) and
+  refuses files nested deeper than 256 before lopdf sees them; compressed object
+  streams are checked the same way inside the load filter (and dropped when too deep),
+  page content streams before `extract_text`; (2) lopdf runs on a thread with a 64 MB
+  stack; (3) "attempting" markers: `.archivist/attempts/<hash>.extract` (holding
+  `CONTENT_VERSION`) is written before a file's content is parsed and removed after;
+  a marker left by a process that died makes the next analysis record the file as
+  having no metadata (reported: "reading this file stopped Archivist last time"),
+  retried only when `CONTENT_VERSION` changes. Thumbnails use `<hash>.attempt` the same
+  way (§3).
 - **Levels.** Node levels are the schema levels minus a last level equal to
   `schema.item` (TTRPG `product` is the item title, stored as field `product`). A level
   written `{level?}` in the template is optional; the TTRPG template is now
@@ -657,7 +683,7 @@ still adds up.
 
 | Kind | How it runs | Status |
 |------|-------------|--------|
-| **command** | `command = [argv…]`, no shell, in the library folder (a relative program path with a separator is taken from the library). `TagRequest` JSON on stdin, `TagResponse` JSON on stdout. Timeout (default 60 s, then killed), stdout ≤ 4 MiB, a non-zero exit is an error with an excerpt of stderr. No console window on Windows. | done |
+| **command** | `command = [argv…]`, no shell, in a fresh empty folder outside the library (a relative program path with a separator is taken from the library; relative arguments naming library files or folders are passed absolute; `ARCHIVIST_LIBRARY` names the library; `PYTHONSAFEPATH=1`, `PYTHONDONTWRITEBYTECODE=1`, `NODE_PATH` unset). Optional `files = [...]`: more library files or folders it loads (part of the approval, see §7.3). `TagRequest` JSON on stdin, `TagResponse` JSON on stdout. Timeout (default 60 s, then the command and everything it started are killed: a Windows Job Object with kill-on-close, a Unix process group; leftovers are also killed when the command exits), stdout ≤ 4 MiB, a non-zero exit is an error with an excerpt of stderr. No console window on Windows. | done |
 | **llm** | OpenAI-compatible `POST {endpoint}/chat/completions` (`endpoint` usually ends in `/v1`), `model`, temperature 0, `response_format: json_object` (dropped automatically when the server answers 400; `json_mode = false` turns it off). System prompt: a built-in one per library type (comics, ttrpg, books, generic) or `prompt = "…"` (`{type}`, `{levels}` expand); the user message is the `TagRequest` JSON. The answer's JSON object is taken out of code fences/chatter and validated; an invalid one is retried once with the validation error, then reported. Default timeout 120 s, concurrency 1. | done |
 | **openlibrary** (built-in, books) | ISBN (10/13) from the signals → `GET {endpoint}/api/books?bibkeys=ISBN:…&format=json&jscmd=details` (default endpoint `https://openlibrary.org`, injectable for tests) → author, series (+ index), title, year, publisher. No key; files without an ISBN make no request. Can be enabled by id alone (`enabled = ["openlibrary"]`). | done |
 | Metron / ComicVine (comics), Google Books | need accounts/keys | TODO |
@@ -683,8 +709,19 @@ text_chars, known }` (`known` = include the library's names, default true).
   in `providers/consent.rs`), keyed by **library id, provider id and config hash**.
   The config hash is blake3 over the provider id and its `[providers.<id>]` table in a
   canonical form (key order and formatting do not matter) plus, for command providers,
-  the contents of every argument that names a file inside the library
-  (`tools/tag.py`), so a script changed by a sync needs approval again. A changed
+  the code they can load from the library: the whole folder tree (recursive, sorted,
+  path + content) of every argument that names a file or folder inside the library
+  (`tools/tag.py` covers all of `tools/`, so an edited `tools/helper.py` it imports
+  counts), and every entry of `files = [...]`. Bounded by 2,000 files and 50 MB (over
+  the bound the provider is invalid, with a plain error); a script at the top of the
+  library must be listed in `files` itself, and a folder argument may not be the
+  library. Interpreter flags that load library code by name (`python -m tools.tag`,
+  `node --require/-r/--import/--loader`) are refused unless that code's folder is
+  declared in `files`. So a script changed by a sync needs approval again. The hash is
+  recomputed right before every command start and must still equal the approved one
+  (a script changed during a run is refused, not run), and the command runs outside the
+  library (§7.2), so a stray `json.py` next to the library's files cannot shadow a
+  standard module. A changed
   config is unapproved (`ProviderInfo.changed`) and asks again, showing what will run
   (`runs`) or where data goes (`origin`/`endpoint`) and what is sent (`sends`,
   `summary`). `approve` takes the hash the user was shown and refuses if the config
@@ -817,14 +854,19 @@ journal_resume, journal_rollback, history_list, save_config}`.
   case-insensitively after NFC (`schema::path_key`): two moves to one target, a target
   that stays occupied by an unchanged/duplicate file, or a target that exists on disk
   and is not moved away block the items involved (iterated to a fixed point); the rest
-  proceeds. `new_folders` lists folders to create. Moves are sorted by target; plans
+  proceeds. Target folders are spelled as they already exist on disk (matched
+  case-insensitively after NFC; else as an earlier move of the same plan spells them),
+  so a template saying `Image/Saga` next to an existing `image/saga` files into
+  `image/saga` and records that spelling in the catalog: planning again settles.
+  `new_folders` lists folders to create. Moves are sorted by target; plans
   are deterministic apart from `id` (`YYYYMMDD-HHMMSS-<random>`) and `created`.
   `Plan::without_items` removes items the user excluded in the preview. The CLI
   preview (`archivist plan`) lists the duplicates left in place with the path of the
   copy that is filed (one content belongs to one item, §4).
 - **Apply.** Steps are ordered so a move never targets a path another move still has
   to vacate; case-only renames and cycles go through a temporary name
-  (`.archivist-<id>-<n>.tmp` in the source folder). The journal
+  (`.archivist-<id>-<n>.tmp` in the source folder; a case-only rename's two halves are
+  adjacent). The journal
   (`.archivist/journal/<id>.json`: entries `pending|done|failed|undone`, items with
   their previous status, removed folders, `seq` for ordering) is written via temp file
   + fsync + rename + directory fsync before the first move, and flushed every 32
@@ -840,17 +882,30 @@ journal_resume, journal_rollback, history_list, save_config}`.
   entries all succeeded (and that were complete) become `filed`. Then folders left
   empty are removed (never the root or
   `.archivist/`; `.DS_Store`, `Thumbs.db`, `desktop.ini`… do not keep a folder alive and
-  are deleted with it). Cancel stops after the current move (never between the halves
-  of a temp move); the journal stays `applying`. Apply refuses while another journal
-  is pending. Long paths use `\\?\` / `\\?\UNC\` for the Win32 calls.
+  are deleted with it). Cancel stops after the current move, but never while any file
+  sits at a temporary name (the set of parked files is tracked from the journal: a
+  park done, its unpark not); the journal stays `applying`. **No file is ever left at a
+  temporary name in a finished journal:** at the end of every apply, undo, resume or
+  rollback each parked file is moved on to its target or back to its source (whichever
+  is free, preferring the run's direction); if both are taken, the journal stays
+  pending (`applying`/`undoing`) and the file is reported. Scans list stray
+  `.archivist-*.tmp` files in `ScanReport.parked` (they are dotfiles, never cataloged).
+  While any journal is pending, apply, undo of another plan, scans and
+  `Library::item_assign_path` fail with `Error::OrganizePending { id }`; the app offers
+  resume or rollback first. Long paths use `\\?\` / `\\?\UNC\` for the Win32 calls.
 - **Undo** reverses `done` entries newest first with the same checks; items whose
-  entries were all reversed get their previous status back. If some entry cannot be
+  entries were all reversed get their previous status back. When a step fails, files
+  the undo already parked under a temporary name go back on to where the plan put them
+  (the mirror of the apply side), so that part stays applied and the undo can be
+  retried. If some entry cannot be
   reversed (its original path is taken, the file changed), the journal stays `complete`
   so undo can be retried; otherwise it becomes `undone`.
 - **Resume / rollback.** `Library::open` logs pending journals; `pending_journals()`
   lists them. Both first *reconcile*: an entry whose file is already at its destination
   (and verifies) is recorded as done, which covers a crash between the rename and the
-  journal flush. `journal_resume` finishes the interrupted operation; `journal_rollback`
+  journal flush; the second half of a temporary move only after its first half (on a
+  case-insensitive volume the untouched source would otherwise "verify" at the
+  target). `journal_resume` finishes the interrupted operation; `journal_rollback`
   reverses it (an interrupted undo is rolled back by re-applying). Crash-injection tests
   (`filing::tests`, a `cfg(test)` hook aborting right after the N-th rename, before the
   catalog and journal record it) check that both leave disk and catalog consistent.

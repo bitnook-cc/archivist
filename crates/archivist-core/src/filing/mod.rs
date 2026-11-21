@@ -319,6 +319,25 @@ fn reconcile(ctx: &mut Ctx<'_>, journal: &mut Journal) -> Result<()> {
             (JournalState::Undoing, EntryState::Done) => (reverse_ends(&entry), EntryState::Undone),
             _ => continue,
         };
+        // A file leaves a temporary name only after it got there: the first half must
+        // be recorded before the second can be. (On a case-insensitive volume the
+        // second half of a case-only rename otherwise "is done" before it started.)
+        let first_half_missing = if next == EntryState::Done {
+            is_temp_name(&entry.from)
+                && journal
+                    .entries
+                    .iter()
+                    .any(|p| p.temp && p.to == entry.from && p.state != EntryState::Done)
+        } else {
+            is_temp_name(&entry.to)
+                && journal
+                    .entries
+                    .iter()
+                    .any(|u| u.temp && u.from == entry.to && u.state != EntryState::Undone)
+        };
+        if first_half_missing {
+            continue;
+        }
         let src = fsops::abs_path(&ctx.root, ends.src_disk);
         let dst = fsops::abs_path(&ctx.root, ends.dst_disk.unwrap_or(ends.dst));
         if !exists(&src) && exists(&dst) && verify(ctx.catalog, &dst, ends.src, entry.hash) {
@@ -376,18 +395,35 @@ fn run(
     let mut since_flush = 0usize;
     for (n, &i) in order.iter().enumerate() {
         let entry = journal.entries[i].clone();
-        // Never stop between the two halves of a move through a temporary name.
-        let mid_temp = n > 0 && {
-            let prev = &journal.entries[order[n - 1]];
-            if forward {
-                prev.temp && prev.to == entry.from
-            } else {
-                prev.temp && prev.from == entry.to
-            }
-        };
-        if cancel.load(Ordering::Relaxed) && !mid_temp {
+        // Never stop while a file sits at a temporary name (between the two halves of
+        // a case-only rename or a cycle).
+        if cancel.load(Ordering::Relaxed) && parked(journal).is_empty() {
             report.cancelled = true;
             break;
+        }
+        // Apply: the second half of a temporary move only follows a first half that
+        // happened (else, on a case-insensitive volume, the untouched source would
+        // "verify" as already moved when resuming).
+        if forward
+            && is_temp_name(&entry.from)
+            && journal
+                .entries
+                .iter()
+                .any(|p| p.temp && p.to == entry.from && p.state != EntryState::Done)
+        {
+            let message = format!("{} was not moved to its temporary name", entry.item_uid);
+            journal.entries[i].state = EntryState::Failed;
+            journal.entries[i].error = Some(message.clone());
+            report.failed.push((entry.from.clone(), message));
+            continue;
+        }
+        // Undo: a park whose file was put back on to its target (`repark_forward`) has
+        // nothing at its temporary name to move back.
+        if !forward
+            && is_temp_name(&entry.to)
+            && unpark_of(journal, i).is_some_and(|u| journal.entries[u].state == EntryState::Done)
+        {
+            continue;
         }
         let ends = if forward {
             forward_ends(&entry)
@@ -422,6 +458,11 @@ fn run(
                 if forward && entry.temp {
                     undo_temp_half(&mut ctx, journal, i)?;
                 }
+                if !forward && !entry.temp {
+                    // Mirror of `undo_temp_half`: a file this undo just parked under a
+                    // temporary name goes back to where the plan had put it.
+                    repark_forward(&mut ctx, journal)?;
+                }
             }
         }
         since_flush += 1;
@@ -436,6 +477,20 @@ fn run(
         current_path: None,
     });
     if report.cancelled {
+        journal::save(&ctx.meta, journal)?;
+        report.state = Some(journal.state);
+        return Ok(report);
+    }
+    // A file must never be left at a temporary name in a finished journal (the scanner
+    // does not catalog dotfiles): try both ways out, else keep the journal pending.
+    let stuck = settle_parked(&mut ctx, journal, forward)?;
+    if !stuck.is_empty() {
+        for path in stuck {
+            let message = "left at a temporary name: its original and new paths are both \
+                           taken; free one, then resume or roll back"
+                .to_owned();
+            report.failed.push((path, message));
+        }
         journal::save(&ctx.meta, journal)?;
         report.state = Some(journal.state);
         return Ok(report);
@@ -459,6 +514,106 @@ fn undo_temp_half(ctx: &mut Ctx<'_>, journal: &mut Journal, failed: usize) -> Re
         journal.entries[j].state = EntryState::Undone;
     }
     Ok(())
+}
+
+/// The entry moving a file out of the temporary name entry `park` moved it to.
+fn unpark_of(journal: &Journal, park: usize) -> Option<usize> {
+    let temp = &journal.entries[park].to;
+    journal
+        .entries
+        .iter()
+        .position(|e| e.temp && &e.from == temp)
+}
+
+/// Files sitting at a temporary name now: `(park entry, unpark entry)`. A file is
+/// parked when the move into the temporary name is done and the move out is not.
+pub(crate) fn parked(journal: &Journal) -> Vec<(usize, Option<usize>)> {
+    journal
+        .entries
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| e.temp && is_temp_name(&e.to) && e.state == EntryState::Done)
+        .filter_map(|(k, _)| {
+            let u = unpark_of(journal, k);
+            match u {
+                Some(u) if journal.entries[u].state == EntryState::Done => None,
+                u => Some((k, u)),
+            }
+        })
+        .collect()
+}
+
+/// Move a parked file on to where the plan put it (its unpark entry, forward).
+fn finish_unpark(ctx: &mut Ctx<'_>, journal: &mut Journal, u: usize) -> Result<bool> {
+    let entry = journal.entries[u].clone();
+    if transfer(ctx, &forward_ends(&entry), entry.hash, false)?.is_ok() {
+        journal.entries[u].state = EntryState::Done;
+        journal.entries[u].error = None;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+/// Move a parked file back to where it came from (its park entry, reversed).
+fn reverse_park(ctx: &mut Ctx<'_>, journal: &mut Journal, k: usize) -> Result<bool> {
+    let entry = journal.entries[k].clone();
+    if transfer(ctx, &reverse_ends(&entry), entry.hash, false)?.is_ok() {
+        journal.entries[k].state = EntryState::Undone;
+        journal.entries[k].error = None;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+/// An undo step failed: files the undo already parked under a temporary name go back
+/// to where the plan had put them, so the plan stays applied there and the undo can be
+/// retried.
+fn repark_forward(ctx: &mut Ctx<'_>, journal: &mut Journal) -> Result<()> {
+    for (_, u) in parked(journal) {
+        if let Some(u) = u.filter(|&u| journal.entries[u].state == EntryState::Undone) {
+            finish_unpark(ctx, journal, u)?;
+        }
+    }
+    Ok(())
+}
+
+/// Get every parked file out of its temporary name: on to its target (preferred when
+/// applying) or back to its source (preferred when undoing). Returns the temporary
+/// paths still holding a file.
+fn settle_parked(ctx: &mut Ctx<'_>, journal: &mut Journal, forward: bool) -> Result<Vec<String>> {
+    let mut stuck = Vec::new();
+    for (k, u) in parked(journal) {
+        let onward = |ctx: &mut Ctx<'_>, journal: &mut Journal| match u {
+            Some(u) => finish_unpark(ctx, journal, u),
+            None => Ok(false),
+        };
+        let mut moved = false;
+        for onward_first in [forward, !forward] {
+            moved = if onward_first {
+                onward(ctx, journal)?
+            } else {
+                reverse_park(ctx, journal, k)?
+            };
+            if moved {
+                break;
+            }
+        }
+        if !moved {
+            stuck.push(journal.entries[k].to.clone());
+        }
+    }
+    // Files at a temporary name the journal does not know it put there (a move that
+    // happened but could not be reconciled): never finish over them either.
+    for e in journal
+        .entries
+        .iter()
+        .filter(|e| e.temp && is_temp_name(&e.to))
+    {
+        if !stuck.contains(&e.to) && exists(&fsops::abs_path(&ctx.root, &e.to)) {
+            stuck.push(e.to.clone());
+        }
+    }
+    Ok(stuck)
 }
 
 fn finish(
@@ -552,10 +707,9 @@ pub fn apply(
     cancel: &AtomicBool,
 ) -> Result<FilingReport> {
     if let Some(pending) = pending_journals(library)?.first() {
-        return Err(Error::Conflict(format!(
-            "plan {} was interrupted; resume or roll it back first",
-            pending.id
-        )));
+        return Err(Error::OrganizePending {
+            id: pending.id.clone(),
+        });
     }
     let mode = library.config().filing.mode;
     let steps = match mode {
@@ -616,6 +770,11 @@ pub fn undo(
     progress: &dyn FilingSink,
     cancel: &AtomicBool,
 ) -> Result<FilingReport> {
+    // Undoing one plan while another is half done could move files the other one
+    // still has to put back.
+    if let Some(pending) = pending_journals(library)?.into_iter().find(|j| j.id != id) {
+        return Err(Error::OrganizePending { id: pending.id });
+    }
     let mut journal = journal::load(&library.meta_dir(), id)?;
     if journal.state != JournalState::Complete {
         return Err(Error::Conflict(format!(

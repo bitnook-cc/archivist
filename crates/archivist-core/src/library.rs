@@ -217,6 +217,9 @@ pub struct Library {
     baseline: u64,
     warnings: Vec<LibraryWarning>,
     snapshot: Option<BackupInfo>,
+    /// Id of an interrupted Organize journal, if any (journals are only written through
+    /// this handle, which holds the lock, so it is refreshed after each filing call).
+    organize_pending: Option<String>,
 }
 
 impl Drop for Library {
@@ -357,9 +360,15 @@ impl Library {
                 .into_iter()
                 .map(|file| LibraryWarning::ConflictCopy { file }),
         );
-        let pending = journal::load_all(&root.join(META_DIR))
-            .map(|all| all.iter().filter(|j| j.is_pending()).count())
-            .unwrap_or(0);
+        let pending_ids: Vec<String> = journal::load_all(&root.join(META_DIR))
+            .map(|all| {
+                all.into_iter()
+                    .filter(Journal::is_pending)
+                    .map(|j| j.id)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let pending = pending_ids.len();
         if pending > 0 {
             tracing::warn!(
                 pending,
@@ -376,6 +385,7 @@ impl Library {
             baseline,
             warnings,
             snapshot,
+            organize_pending: pending_ids.into_iter().next(),
         })
     }
 
@@ -494,6 +504,7 @@ impl Library {
     /// Scan the library folder and update the catalog (see [`crate::scan`]).
     /// Set `cancel` (typically shared as an `Arc<AtomicBool>`) to stop early.
     pub fn scan(&mut self, progress: &dyn ProgressSink, cancel: &AtomicBool) -> Result<ScanReport> {
+        self.ensure_no_pending_organize()?;
         scan::scan(
             &mut self.catalog,
             &self.root,
@@ -512,6 +523,7 @@ impl Library {
         progress: &dyn ProgressSink,
         cancel: &AtomicBool,
     ) -> Result<ScanReport> {
+        self.ensure_no_pending_organize()?;
         scan::scan(
             &mut self.catalog,
             &self.root,
@@ -549,7 +561,9 @@ impl Library {
         progress: &dyn FilingSink,
         cancel: &AtomicBool,
     ) -> Result<FilingReport> {
-        filing::apply(self, plan, progress, cancel)
+        let result = filing::apply(self, plan, progress, cancel);
+        self.refresh_organize_pending();
+        result
     }
 
     /// Undo an applied plan by id.
@@ -559,7 +573,25 @@ impl Library {
         progress: &dyn FilingSink,
         cancel: &AtomicBool,
     ) -> Result<FilingReport> {
-        filing::undo(self, id, progress, cancel)
+        let result = filing::undo(self, id, progress, cancel);
+        self.refresh_organize_pending();
+        result
+    }
+
+    /// [`Error::OrganizePending`] while an Organize run (apply or undo) is interrupted:
+    /// scans and assignments would change what its journal relies on. The app offers
+    /// [`Library::journal_resume`] or [`Library::journal_rollback`] first.
+    pub fn ensure_no_pending_organize(&self) -> Result<()> {
+        match &self.organize_pending {
+            Some(id) => Err(Error::OrganizePending { id: id.clone() }),
+            None => Ok(()),
+        }
+    }
+
+    fn refresh_organize_pending(&mut self) {
+        if let Ok(all) = journal::load_all(&self.meta_dir()) {
+            self.organize_pending = all.into_iter().find(Journal::is_pending).map(|j| j.id);
+        }
     }
 
     /// The most recent plan that can be undone.
@@ -586,7 +618,9 @@ impl Library {
         progress: &dyn FilingSink,
         cancel: &AtomicBool,
     ) -> Result<FilingReport> {
-        filing::resume(self, id, progress, cancel)
+        let result = filing::resume(self, id, progress, cancel);
+        self.refresh_organize_pending();
+        result
     }
 
     /// Reverse an interrupted apply or undo.
@@ -596,7 +630,9 @@ impl Library {
         progress: &dyn FilingSink,
         cancel: &AtomicBool,
     ) -> Result<FilingReport> {
-        filing::rollback(self, id, progress, cancel)
+        let result = filing::rollback(self, id, progress, cancel);
+        self.refresh_organize_pending();
+        result
     }
 
     /// Applied plans, newest first.
@@ -752,6 +788,7 @@ impl Library {
         mut fields: Map<String, Value>,
         options: &AssignOptions,
     ) -> Result<Option<i64>> {
+        self.ensure_no_pending_organize()?;
         if self.catalog.item_get(uid)?.is_none() {
             return Err(Error::ItemNotFound(uid.to_owned()));
         }

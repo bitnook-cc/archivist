@@ -1333,3 +1333,103 @@ fn unreadable_files_are_extracted_again_later() {
         detail.signals
     );
 }
+
+/// The reviewer's probe: a PDF with an object nested `depth` levels deep (`[[[…]]]`).
+/// lopdf's parser recursed once per level and overflowed the stack.
+fn nested_pdf(depth: usize) -> Vec<u8> {
+    let mut out = b"%PDF-1.4\n".to_vec();
+    let mut offsets = vec![];
+    let objects = [
+        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 10 10] >>".to_string(),
+        format!("{}{}", "[".repeat(depth), "]".repeat(depth)),
+    ];
+    for (i, o) in objects.iter().enumerate() {
+        offsets.push(out.len());
+        out.extend(format!("{} 0 obj\n{}\nendobj\n", i + 1, o).as_bytes());
+    }
+    let xref = out.len();
+    out.extend(format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes());
+    for o in offsets {
+        out.extend(format!("{o:010} 00000 n \n").as_bytes());
+    }
+    out.extend(
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+            objects.len() + 1
+        )
+        .as_bytes(),
+    );
+    out
+}
+
+#[test]
+fn deeply_nested_pdf_does_not_crash_analysis() {
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "evil.pdf", &nested_pdf(100_000));
+    write(dir.path(), "good.pdf", &pdf("Fine Book", "x"));
+    let mut library = Library::create(dir.path(), "T", "ttrpg").unwrap();
+    let report = analyze(&mut library);
+    assert!(
+        report
+            .extract
+            .errors
+            .iter()
+            .any(|(p, m)| p == "evil.pdf" && m.contains("nested")),
+        "{:?}",
+        report.extract.errors
+    );
+    let detail = library
+        .catalog()
+        .item_get(&uid_of(&library, "good.pdf"))
+        .unwrap()
+        .unwrap();
+    assert!(detail.signals.iter().any(|s| s.source == "pdfinfo"));
+}
+
+#[test]
+fn a_file_that_crashed_extraction_is_skipped_next_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let bytes = pdf("Crashy Title", "x");
+    write(dir.path(), "a.pdf", &bytes);
+    let mut library = Library::create(dir.path(), "T", "ttrpg").unwrap();
+    // What a process that died while parsing leaves behind.
+    let hash = archivist_core::ContentHash::from(blake3::hash(&bytes));
+    let marker = dir
+        .path()
+        .join(archivist_core::META_DIR)
+        .join(archivist_core::extract::ATTEMPTS_DIR)
+        .join(format!("{}.extract", hash.to_hex()));
+    write(
+        dir.path(),
+        marker.strip_prefix(dir.path()).unwrap().to_str().unwrap(),
+        archivist_core::extract::CONTENT_VERSION
+            .to_string()
+            .as_bytes(),
+    );
+    let report = analyze(&mut library);
+    assert!(
+        report
+            .extract
+            .errors
+            .iter()
+            .any(|(p, m)| p == "a.pdf" && m.contains("last time")),
+        "{:?}",
+        report.extract.errors
+    );
+    assert!(!marker.exists(), "the skip is recorded, the marker removed");
+    let uid = uid_of(&library, "a.pdf");
+    let detail = library.catalog().item_get(&uid).unwrap().unwrap();
+    assert!(!detail.signals.iter().any(|s| s.source == "pdfinfo"));
+    // Not retried on the next analysis (only a new CONTENT_VERSION retries).
+    let again = library
+        .analyze(&NoProgress, &AtomicBool::new(false))
+        .unwrap();
+    assert_eq!(again.extract.content, 0);
+    // A normal extraction leaves no marker behind.
+    write(dir.path(), "b.pdf", &pdf("Other", "y"));
+    analyze(&mut library);
+    let attempts = dir.path().join(".archivist").join("attempts");
+    assert_eq!(fs::read_dir(&attempts).map(|d| d.count()).unwrap_or(0), 0);
+}

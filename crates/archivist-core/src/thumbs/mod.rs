@@ -21,7 +21,11 @@
 
 mod cover;
 
-use crate::{extract::ByteBudget, hash::ContentHash, Error, Result};
+use crate::{
+    extract::{ByteBudget, ReadError},
+    hash::ContentHash,
+    Error, Result,
+};
 use image::{imageops::FilterType, DynamicImage};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -188,27 +192,54 @@ impl Thumbs {
     }
 
     /// Render and cache both sizes for `source` (replacing what is cached). A file that
-    /// cannot be opened is an error and nothing is cached, so it is retried; a file that
-    /// opens but has no decodable cover is cached as [`Generated::NoCover`].
+    /// cannot be read (opened, or read later: gone, locked, offline) is an error and
+    /// nothing is cached, so it is retried; a file that reads but has no decodable cover
+    /// is cached as [`Generated::NoCover`]. An "attempting" marker guards the parse: if
+    /// the process dies reading this file, it counts as having no cover next time
+    /// (retried when [`THUMB_VERSION`] changes).
     pub fn generate(&self, source: &ThumbSource) -> Result<Generated> {
+        self.generate_with(source, None)
+    }
+
+    fn attempt_marker(&self, hash: &ContentHash) -> PathBuf {
+        self.shard(hash).join(format!("{}.attempt", hash.to_hex()))
+    }
+
+    fn generate_with(
+        &self,
+        source: &ThumbSource,
+        budget: Option<&ByteBudget>,
+    ) -> Result<Generated> {
         // Transient problems (gone, locked, offline) must not be cached as "no cover".
         fs::File::open(&source.path)?;
+        let marker = self.attempt_marker(&source.hash);
+        let attempt = match crate::attempt::begin(&marker, i64::from(THUMB_VERSION)) {
+            crate::attempt::Begin::Go(attempt) => attempt,
+            crate::attempt::Begin::Crashed => {
+                tracing::warn!(path = %source.path.display(), "reading this file stopped the program last time; no cover");
+                let result = self.mark_no_cover(&source.hash);
+                crate::attempt::clear(&marker);
+                return result;
+            }
+        };
         let found = match catch_unwind(AssertUnwindSafe(|| {
-            cover::cover(&source.path, &source.media_type)
+            cover::cover(&source.path, &source.media_type, budget)
         })) {
             Ok(found) => found,
-            Err(_) => Err("cover reader panicked".to_owned()),
+            Err(_) => Err(ReadError::Bad("cover reader panicked".to_owned())),
         };
         let image = match found {
             Ok(Some(image)) => image,
             Ok(None) => return self.mark_no_cover(&source.hash),
-            Err(message) => {
+            Err(ReadError::Io(e)) => return Err(Error::Io(e)),
+            Err(ReadError::Bad(message)) => {
                 tracing::debug!(path = %source.path.display(), %message, "no thumbnail");
                 return self.mark_no_cover(&source.hash);
             }
         };
         let rendered = catch_unwind(AssertUnwindSafe(|| render(&image)))
             .unwrap_or_else(|_| Err("thumbnail encoder panicked".to_owned()));
+        drop(attempt);
         let files = match rendered {
             Ok(files) => files,
             Err(message) => {
@@ -287,7 +318,7 @@ impl Thumbs {
                     if cancel.load(Ordering::Relaxed) {
                         return None;
                     }
-                    let result = self.generate(source);
+                    let result = self.generate_with(source, Some(&budget));
                     progress.progress(ThumbProgress {
                         done: done.fetch_add(1, Ordering::Relaxed) + 1,
                         total,
@@ -680,6 +711,56 @@ mod tests {
 
         // A stale marker version is retried.
         fs::write(thumbs.marker(&src.hash), "0").unwrap();
+        assert_eq!(thumbs.lookup(&src.hash, ThumbSize::Small), Cached::Unknown);
+    }
+
+    #[test]
+    fn nested_pdfs_and_crash_markers_mean_no_cover() {
+        let dir = tempfile::tempdir().unwrap();
+        let thumbs = Thumbs::new(dir.path());
+        // The reviewer's probe: refused by the pre-scan, not a stack overflow.
+        let evil = crate::extract::pdfsafe::tests::nested_pdf(100_000);
+        let src = source(dir.path(), "evil.pdf", &evil, "application/pdf");
+        assert_eq!(thumbs.generate(&src).unwrap(), Generated::NoCover);
+        assert!(!thumbs.attempt_marker(&src.hash).exists());
+
+        // A marker left by a process that died while reading the file: no cover, and
+        // not retried until THUMB_VERSION changes.
+        let img = encoded(50, 50, [1, 2, 3], ImageFormat::Png);
+        let cbz = zip_bytes(&[("p.png", &img)]);
+        let src = source(dir.path(), "a.cbz", &cbz, "application/vnd.comicbook+zip");
+        fs::create_dir_all(thumbs.shard(&src.hash)).unwrap();
+        fs::write(thumbs.attempt_marker(&src.hash), THUMB_VERSION.to_string()).unwrap();
+        assert_eq!(thumbs.generate(&src).unwrap(), Generated::NoCover);
+        assert!(!thumbs.attempt_marker(&src.hash).exists());
+        assert_eq!(thumbs.lookup(&src.hash, ThumbSize::Small), Cached::NoCover);
+        // An older version's marker is retried.
+        fs::remove_file(thumbs.marker(&src.hash)).unwrap();
+        fs::write(thumbs.attempt_marker(&src.hash), "0").unwrap();
+        assert_eq!(thumbs.generate(&src).unwrap(), Generated::Written);
+        assert!(!thumbs.attempt_marker(&src.hash).exists());
+    }
+
+    #[test]
+    fn read_errors_are_split_into_io_and_content() {
+        use std::io::{Error as IoError, ErrorKind};
+        let io = |kind| ReadError::from(IoError::new(kind, "x"));
+        assert!(matches!(io(ErrorKind::PermissionDenied), ReadError::Io(_)));
+        assert!(matches!(io(ErrorKind::TimedOut), ReadError::Io(_)));
+        assert!(matches!(io(ErrorKind::InvalidData), ReadError::Bad(_)));
+        assert!(matches!(io(ErrorKind::UnexpectedEof), ReadError::Bad(_)));
+        let zip = ReadError::from(zip::result::ZipError::Io(IoError::other("x")));
+        assert!(matches!(zip, ReadError::Io(_)));
+        // An I/O error is returned and nothing is cached.
+        let dir = tempfile::tempdir().unwrap();
+        let thumbs = Thumbs::new(dir.path());
+        let src = ThumbSource {
+            hash: ContentHash([9; 32]),
+            media_type: "application/pdf".into(),
+            size: 1,
+            path: dir.path().join("gone.pdf"),
+        };
+        assert!(thumbs.generate(&src).is_err());
         assert_eq!(thumbs.lookup(&src.hash, ThumbSize::Small), Cached::Unknown);
     }
 

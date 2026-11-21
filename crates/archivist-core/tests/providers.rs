@@ -604,3 +604,83 @@ fn enabled_alone_and_invalid_definitions_never_run() {
     f.set_providers("auto = true\n");
     assert!(providers::auto(&f.library));
 }
+
+#[test]
+fn command_runs_outside_the_library_and_rechecks_its_files_before_each_start() {
+    let mut f = fixture(
+        "comics",
+        &[
+            ("0001.cbz", b"first".to_vec()),
+            ("0002.cbz", b"second".to_vec()),
+            ("tools/x.txt", b"script".to_vec()),
+        ],
+    );
+    let state = f.state.path().to_string_lossy().replace('\\', "\\\\");
+    let fake = FAKE.replace('\\', "\\\\");
+    f.set_providers(&format!(
+        "enabled = [\"fake\"]\n\n[providers.fake]\nkind = \"command\"\nconcurrency = 1\n\
+         command = [\"{fake}\", \"{state}\", \"mutate\", \"tools/x.txt\"]\n"
+    ));
+    f.fake_response(SAGA);
+    f.approve("fake");
+    let report = f.run();
+    // The first answer changed tools/x.txt: the second start is refused.
+    assert_eq!(f.fake_requests().len(), 1, "{report:?}");
+    assert!(
+        report
+            .failures
+            .iter()
+            .any(|e| e.message.contains("changed since it was approved")),
+        "{report:?}"
+    );
+    let env: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(f.state.path().join("env.json")).unwrap())
+            .unwrap();
+    let root = fs::canonicalize(f.dir.path()).unwrap();
+    // A fresh folder outside the library, removed afterwards.
+    let cwd = PathBuf::from(env["cwd"].as_str().unwrap());
+    assert!(
+        !cwd.starts_with(&root) && !cwd.starts_with(f.dir.path()),
+        "runs in {cwd:?}"
+    );
+    assert!(!cwd.exists());
+    assert_eq!(
+        fs::canonicalize(env["library"].as_str().unwrap()).unwrap(),
+        root
+    );
+    // Library paths are passed absolute.
+    let arg = env["args"][3].as_str().unwrap();
+    assert!(Path::new(arg).is_absolute(), "{arg}");
+    assert_eq!(
+        fs::canonicalize(arg).unwrap(),
+        root.join("tools").join("x.txt")
+    );
+    assert_eq!(env["PYTHONSAFEPATH"], "1");
+    assert_eq!(env["PYTHONDONTWRITEBYTECODE"], "1");
+    assert!(env["NODE_PATH"].is_null());
+    // The changed file now needs a new approval.
+    let info = f.info("fake");
+    assert!(info.changed && !info.approved);
+}
+
+#[test]
+fn a_timeout_kills_what_the_command_started_too() {
+    let mut f = fixture("comics", &comic());
+    f.fake_provider("grandchild", "timeout = 2");
+    f.approve("fake");
+    let started = std::time::Instant::now();
+    let report = f.run();
+    assert!(
+        report.failures[0].message.contains("no answer"),
+        "{report:?}"
+    );
+    assert!(started.elapsed() < std::time::Duration::from_secs(20));
+    let beat = f.state.path().join("heartbeat");
+    assert!(beat.exists(), "the grandchild ran");
+    // The grandchild is gone: its heartbeat stops.
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let before = fs::read_to_string(&beat).unwrap_or_default();
+    std::thread::sleep(std::time::Duration::from_millis(600));
+    let after = fs::read_to_string(&beat).unwrap_or_default();
+    assert_eq!(before, after, "the grandchild is still running");
+}

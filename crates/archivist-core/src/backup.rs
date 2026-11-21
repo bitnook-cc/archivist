@@ -192,6 +192,25 @@ fn prune(meta_dir: &Path, keep: usize) -> Result<()> {
 /// catalog is not deleted: it is moved aside to
 /// `.archivist/backups/replaced-<time>.sqlite3` (with its `-wal`), so a restore can be
 /// undone by hand. Scan afterwards to reconcile the files.
+/// A free name for the catalog a restore replaces: `replaced-<date>-<time>.sqlite3`, or
+/// with `-2`, `-3`, … when restores happen within one second (an existing file, or its
+/// `-wal`, is never overwritten).
+fn aside_path(meta: &Path, now: i64) -> PathBuf {
+    let (date, time) = journal::utc_parts(now);
+    let taken = |p: &Path| p.exists() || PathBuf::from(format!("{}-wal", p.display())).exists();
+    (1u32..)
+        .map(|n| {
+            let counter = if n == 1 {
+                String::new()
+            } else {
+                format!("-{n}")
+            };
+            backup_dir(meta).join(format!("replaced-{date}-{time}{counter}{SUFFIX}"))
+        })
+        .find(|p| !taken(p))
+        .expect("some counter is free")
+}
+
 pub fn restore(root: &Path, id: &str) -> Result<()> {
     let meta = root.join(META_DIR);
     let _lock = LibraryLock::acquire(&meta)?;
@@ -201,8 +220,7 @@ pub fn restore(root: &Path, id: &str) -> Result<()> {
         .ok_or_else(|| Error::BackupNotFound(id.to_owned()))?;
     check_catalog(&snapshot.path)?;
     let catalog = meta.join(CATALOG_FILE);
-    let (date, time) = journal::utc_parts(journal::unix_now());
-    let aside = backup_dir(&meta).join(format!("replaced-{date}-{time}{SUFFIX}"));
+    let aside = aside_path(&meta, journal::unix_now());
     // Stage the copy first, so a failure leaves the current catalog in place.
     let staged = meta.join(format!("{CATALOG_FILE}.restore.tmp"));
     fs::copy(&snapshot.path, &staged)?;
@@ -224,6 +242,22 @@ pub fn restore(root: &Path, id: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replaced_catalogs_never_overwrite_each_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let meta = dir.path();
+        fs::create_dir_all(backup_dir(meta)).unwrap();
+        let now = 1_795_000_000;
+        let first = aside_path(meta, now);
+        fs::write(&first, b"a").unwrap();
+        let second = aside_path(meta, now);
+        assert_ne!(first, second);
+        fs::write(format!("{}-wal", second.display()), b"w").unwrap();
+        let third = aside_path(meta, now);
+        assert!(third != first && third != second);
+        assert!(third.to_string_lossy().ends_with(&format!("-3{SUFFIX}")));
+    }
 
     #[test]
     fn ids_round_trip() {

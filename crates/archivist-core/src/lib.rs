@@ -4,6 +4,7 @@
 //! See `docs/design.md` for the overall design and milestones.
 
 pub mod analyze;
+pub(crate) mod attempt;
 pub mod backup;
 pub mod catalog;
 pub mod extract;
@@ -117,6 +118,11 @@ pub enum Error {
     Conflict(String),
     #[error("invalid template {0}")]
     InvalidTemplate(String),
+    /// An Organize run (apply or undo) was interrupted: resume or roll it back first
+    /// ([`Library::journal_resume`], [`Library::journal_rollback`]). Scans, assignments,
+    /// new plans and undos wait until then.
+    #[error("an Organize run (plan {id}) was interrupted; resume it or roll it back first")]
+    OrganizePending { id: String },
     #[error("no filing journal {0}")]
     JournalNotFound(String),
     #[error("invalid journal {0}")]

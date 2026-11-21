@@ -10,6 +10,7 @@ mod comicinfo;
 mod epub;
 pub mod filename;
 mod pdf;
+pub(crate) mod pdfsafe;
 pub(crate) mod xml;
 
 pub use filename::{parse_filename, ParsedName};
@@ -114,20 +115,30 @@ pub fn path_signals(rel: &str) -> Vec<Signal> {
 /// Content signals for the file at `path`, by media type. Errors and panics in the
 /// format parsers become `Err` with a message.
 pub fn content_signals(path: &Path, media_type: &str) -> Result<Vec<Signal>, String> {
+    let Some(extractor) = extractor_for(path, media_type) else {
+        return Ok(Vec::new());
+    };
+    match catch_unwind(AssertUnwindSafe(|| extractor(path))) {
+        Ok(result) => result,
+        Err(_) => Err("extractor panicked".to_owned()),
+    }
+}
+
+type Extractor = fn(&Path) -> Result<Vec<Signal>, String>;
+
+fn extractor_for(path: &Path, media_type: &str) -> Option<Extractor> {
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
         .unwrap_or_default()
         .to_ascii_lowercase();
-    let extractor: fn(&Path) -> Result<Vec<Signal>, String> = match (media_type, ext.as_str()) {
-        ("application/vnd.comicbook+zip", _) | ("application/zip", "cbz") => comicinfo::extract,
-        ("application/epub+zip", _) | ("application/zip", "epub") => epub::extract,
-        ("application/pdf", _) => pdf::extract,
-        _ => return Ok(Vec::new()),
-    };
-    match catch_unwind(AssertUnwindSafe(|| extractor(path))) {
-        Ok(result) => result,
-        Err(_) => Err("extractor panicked".to_owned()),
+    match (media_type, ext.as_str()) {
+        ("application/vnd.comicbook+zip", _) | ("application/zip", "cbz") => {
+            Some(comicinfo::extract)
+        }
+        ("application/epub+zip", _) | ("application/zip", "epub") => Some(epub::extract),
+        ("application/pdf", _) => Some(pdf::extract),
+        _ => None,
     }
 }
 
@@ -137,8 +148,7 @@ pub(crate) fn zip_entry_text(
     path: &Path,
     wanted: impl Fn(&str) -> bool,
 ) -> Result<Option<String>, String> {
-    let file = File::open(path).map_err(|e| e.to_string())?;
-    let mut archive = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
+    let mut archive = open_zip(path).map_err(|e| e.to_string())?;
     let Some(name) = archive.file_names().find(|n| wanted(n)).map(str::to_owned) else {
         return Ok(None);
     };
@@ -153,6 +163,146 @@ pub(crate) fn zip_entry_text(
         .map_err(|e| e.to_string())?;
     Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
 }
+
+/// Why a file's content could not be read: an I/O problem that may go away (gone,
+/// locked, offline: retried later), or content that cannot be parsed (cached).
+#[derive(Debug)]
+pub(crate) enum ReadError {
+    Io(std::io::Error),
+    Bad(String),
+}
+
+impl From<std::io::Error> for ReadError {
+    /// Decoding errors surface as `io::Error`s too (inflate, truncated archives): those
+    /// are about the content, not the device.
+    fn from(e: std::io::Error) -> ReadError {
+        use std::io::ErrorKind::*;
+        match e.kind() {
+            InvalidData | InvalidInput | UnexpectedEof | Unsupported => {
+                ReadError::Bad(e.to_string())
+            }
+            _ => ReadError::Io(e),
+        }
+    }
+}
+
+impl From<String> for ReadError {
+    fn from(message: String) -> ReadError {
+        ReadError::Bad(message)
+    }
+}
+
+impl From<zip::result::ZipError> for ReadError {
+    fn from(e: zip::result::ZipError) -> ReadError {
+        match e {
+            zip::result::ZipError::Io(e) => e.into(),
+            e => ReadError::Bad(e.to_string()),
+        }
+    }
+}
+
+impl std::fmt::Display for ReadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ReadError::Io(e) => e.fmt(f),
+            ReadError::Bad(message) => f.write_str(message),
+        }
+    }
+}
+
+/// Most entries an archive's central directory may list.
+pub(crate) const MAX_ZIP_ENTRIES: u64 = 100_000;
+/// Largest central directory read (the zip crate loads all of it).
+pub(crate) const MAX_ZIP_DIRECTORY: u64 = 32 * 1024 * 1024;
+
+/// Open the ZIP at `path`, refusing archives whose central directory lists more than
+/// [`MAX_ZIP_ENTRIES`] entries or is larger than [`MAX_ZIP_DIRECTORY`] before the zip
+/// crate reads it.
+pub(crate) fn open_zip(path: &Path) -> Result<zip::ZipArchive<File>, ReadError> {
+    let mut file = File::open(path)?;
+    let (entries, size) = zip_directory_size(&mut file)?;
+    if entries > MAX_ZIP_ENTRIES {
+        return Err(ReadError::Bad(format!(
+            "archive lists {entries} entries (more than {MAX_ZIP_ENTRIES})"
+        )));
+    }
+    if size > MAX_ZIP_DIRECTORY {
+        return Err(ReadError::Bad(format!(
+            "archive directory is {size} bytes (more than {MAX_ZIP_DIRECTORY})"
+        )));
+    }
+    Ok(zip::ZipArchive::new(file)?)
+}
+
+/// `(entries, bytes)` of the central directory, from the end-of-central-directory
+/// record (and its ZIP64 version). `(0, 0)` when there is none: the zip crate then
+/// reports the archive as invalid.
+fn zip_directory_size(file: &mut File) -> std::io::Result<(u64, u64)> {
+    use std::io::{Seek, SeekFrom};
+    const EOCD: &[u8] = b"PK\x05\x06";
+    let len = file.seek(SeekFrom::End(0))?;
+    let tail_len = len.min(22 + 65_535);
+    file.seek(SeekFrom::Start(len - tail_len))?;
+    let mut tail = Vec::with_capacity(tail_len as usize);
+    file.by_ref().take(tail_len).read_to_end(&mut tail)?;
+    let Some(at) = tail
+        .windows(4)
+        .rposition(|w| w == EOCD)
+        .filter(|&at| at + 22 <= tail.len())
+    else {
+        return Ok((0, 0));
+    };
+    let u16_at = |i: usize| u64::from(u16::from_le_bytes([tail[at + i], tail[at + i + 1]]));
+    let u32_at = |i: usize| {
+        u64::from(u32::from_le_bytes([
+            tail[at + i],
+            tail[at + i + 1],
+            tail[at + i + 2],
+            tail[at + i + 3],
+        ]))
+    };
+    let (entries, size) = (u16_at(10), u32_at(12));
+    if entries != 0xFFFF && size != 0xFFFF_FFFF {
+        return Ok((entries, size));
+    }
+    // ZIP64: the locator sits right before the record and points at the ZIP64 record.
+    let locator = (len - tail_len) + at as u64;
+    if locator < 20 {
+        return Ok((entries, size));
+    }
+    let mut buf = [0u8; 20];
+    file.seek(SeekFrom::Start(locator - 20))?;
+    file.read_exact(&mut buf)?;
+    if &buf[..4] != b"PK\x06\x07" {
+        return Ok((entries, size));
+    }
+    let record = u64::from_le_bytes(buf[8..16].try_into().unwrap_or_default());
+    let mut rec = [0u8; 56];
+    file.seek(SeekFrom::Start(record))?;
+    if file.read_exact(&mut rec).is_err() || &rec[..4] != b"PK\x06\x06" {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "damaged ZIP64 directory record",
+        ));
+    }
+    let u64_at = |i: usize| u64::from_le_bytes(rec[i..i + 8].try_into().unwrap_or_default());
+    Ok((u64_at(32), u64_at(40)))
+}
+
+/// Media types (and extensions) [`content_signals`] reads.
+fn has_content_extractor(path: &Path, media_type: &str) -> bool {
+    extractor_for(path, media_type).is_some()
+}
+
+/// Marker of an extraction in progress (see [`crate::attempt`]).
+fn extract_marker(root: &Path, hash: &ContentHash) -> std::path::PathBuf {
+    root.join(crate::META_DIR)
+        .join(ATTEMPTS_DIR)
+        .join(format!("{}.extract", hash.to_hex()))
+}
+
+/// Folder of extraction "attempting" markers inside `.archivist/`.
+pub const ATTEMPTS_DIR: &str = "attempts";
 
 /// What [`run`] did.
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
@@ -263,21 +413,34 @@ pub(crate) fn run(
                 if cancel.load(Ordering::Relaxed) {
                     return None;
                 }
-                let result = content_signals(&abs, &blob.media_type);
+                // An "attempting" marker: if parsing kills the process, the file is
+                // skipped (no metadata) next time, until CONTENT_VERSION changes.
+                let marker = extract_marker(root, &blob.hash);
+                let guarded = has_content_extractor(&abs, &blob.media_type);
+                let attempt = guarded.then(|| crate::attempt::begin(&marker, CONTENT_VERSION));
+                let crashed = matches!(attempt, Some(crate::attempt::Begin::Crashed));
+                let result = if crashed {
+                    Err("skipped: reading this file stopped Archivist last time".to_owned())
+                } else {
+                    content_signals(&abs, &blob.media_type)
+                };
+                drop(attempt);
                 // A file that cannot even be opened failed for a transient reason
                 // (gone, locked, offline): retry next time instead of caching nothing.
-                let transient = result.is_err() && File::open(&abs).is_err();
+                let transient = !crashed && result.is_err() && File::open(&abs).is_err();
                 progress.progress(AnalysisProgress {
                     phase: AnalysisPhase::Extracting,
                     done: done.fetch_add(1, Ordering::Relaxed) + 1,
                     total,
                     current_path: Some(blob.path.clone()),
                 });
-                Some((*blob, result, transient))
+                Some((*blob, result, transient, crashed))
             })
             .collect();
         let tx = catalog.conn_mut().transaction()?;
-        for (blob, result, transient) in results {
+        for (blob, result, transient, _) in &results {
+            let (blob, transient) = (*blob, *transient);
+            let result = result.clone();
             if transient {
                 let message = result.err().unwrap_or_default();
                 tracing::debug!(path = %blob.path, %message, "extraction will be retried");
@@ -305,6 +468,12 @@ pub(crate) fn run(
             report.content += 1;
         }
         tx.commit()?;
+        // The skip is recorded (content_ver is current): the crash markers can go.
+        for (blob, _, _, crashed) in &results {
+            if *crashed {
+                crate::attempt::clear(&extract_marker(root, &blob.hash));
+            }
+        }
     }
     if cancel.load(Ordering::Relaxed) {
         report.cancelled = true;
@@ -493,6 +662,47 @@ mod tests {
         assert_eq!(get("author"), Some("Terry Pratchett"));
         assert_eq!(get("series"), Some("Discworld"));
         assert_eq!(get("series_index"), Some("8"));
+    }
+
+    #[test]
+    fn oversized_zip_directories_are_refused_before_reading() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("x.cbz");
+        let good = test_files::zip_with(&[("ComicInfo.xml", "<ComicInfo/>")]);
+        std::fs::write(&path, &good).unwrap();
+        assert!(open_zip(&path).is_ok());
+
+        // An end record claiming a 40 MiB directory.
+        let mut big = good.clone();
+        let at = big.windows(4).rposition(|w| w == b"PK\x05\x06").unwrap();
+        big[at + 12..at + 16].copy_from_slice(&(40u32 * 1024 * 1024).to_le_bytes());
+        std::fs::write(&path, &big).unwrap();
+        let err = open_zip(&path).unwrap_err().to_string();
+        assert!(err.contains("directory"), "{err}");
+
+        // A ZIP64 record claiming 200,000 entries.
+        let mut z64 = Vec::new();
+        z64.extend(b"PK\x06\x06");
+        z64.extend(44u64.to_le_bytes()); // record size
+        z64.extend([45, 0, 45, 0]); // versions
+        z64.extend([0u8; 8]); // disk numbers
+        z64.extend(200_000u64.to_le_bytes()); // entries on this disk
+        z64.extend(200_000u64.to_le_bytes()); // entries
+        z64.extend(1000u64.to_le_bytes()); // directory size
+        z64.extend(0u64.to_le_bytes()); // directory offset
+        z64.extend(b"PK\x06\x07");
+        z64.extend(0u32.to_le_bytes());
+        z64.extend(0u64.to_le_bytes()); // the record is at offset 0
+        z64.extend(1u32.to_le_bytes());
+        z64.extend(b"PK\x05\x06");
+        z64.extend([0u8; 4]);
+        z64.extend([0xFF; 4]); // entries: see ZIP64
+        z64.extend([0xFF; 8]);
+        z64.extend([0u8; 2]);
+        std::fs::write(&path, &z64).unwrap();
+        let err = open_zip(&path).unwrap_err().to_string();
+        assert!(err.contains("200000 entries"), "{err}");
+        assert!(content_signals(&path, "application/vnd.comicbook+zip").is_err());
     }
 
     #[test]

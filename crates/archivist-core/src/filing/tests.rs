@@ -708,3 +708,295 @@ fn nfd_names_are_moved_by_their_disk_spelling() {
     .unwrap();
     assert!(dir.path().join(nfd).is_file());
 }
+
+/// Names in `dir` (dotfiles included).
+fn names_in(root: &Path, dir: &str) -> BTreeSet<String> {
+    fs::read_dir(root.join(dir))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect()
+}
+
+#[test]
+fn a_failed_undo_never_leaves_a_file_at_a_temporary_name() {
+    // The reviewer's probe: a swap (v01 ↔ v03) goes through a temporary name; the
+    // user edits a file after applying; the undo cannot finish.
+    let (dir, mut lib) = library(
+        "comics",
+        &[
+            ("Image/Saga/Saga v01.cbz", b"one"),
+            ("Image/Saga/Saga v03.cbz", b"two"),
+        ],
+    );
+    assign(
+        &mut lib,
+        "Image/Saga/Saga v01.cbz",
+        &["Image", "Saga"],
+        json!({"volume": 3}),
+    );
+    assign(
+        &mut lib,
+        "Image/Saga/Saga v03.cbz",
+        &["Image", "Saga"],
+        json!({"volume": 1}),
+    );
+    let plan = lib.plan(&PlanScope::All).unwrap();
+    let report = lib
+        .apply(&plan, &NoProgress, &AtomicBool::new(false))
+        .unwrap();
+    assert!(report.failed.is_empty(), "{report:?}");
+    fs::write(dir.path().join("Image/Saga/Saga v03.cbz"), b"one-edited").unwrap();
+
+    let report = lib
+        .undo(&plan.id, &NoProgress, &AtomicBool::new(false))
+        .unwrap();
+    assert!(!report.failed.is_empty(), "{report:?}");
+    assert_eq!(
+        names_in(dir.path(), "Image/Saga"),
+        BTreeSet::from(["Saga v01.cbz".into(), "Saga v03.cbz".into()]),
+        "nothing parked"
+    );
+    // The plan is still applied where it could not be undone: undo can be retried.
+    assert_eq!(report.state, Some(JournalState::Complete));
+    assert_eq!(
+        fs::read(dir.path().join("Image/Saga/Saga v01.cbz")).unwrap(),
+        b"two"
+    );
+    assert!(lib.pending_journals().unwrap().is_empty());
+    let scan = lib.scan(&NoProgress, &AtomicBool::new(false)).unwrap();
+    assert!(scan.parked.is_empty());
+    for name in ["Saga v01.cbz", "Saga v03.cbz"] {
+        assert!(lib
+            .catalog()
+            .location_get(&format!("Image/Saga/{name}"))
+            .unwrap()
+            .is_some());
+    }
+}
+
+#[test]
+fn a_parked_file_that_cannot_leave_keeps_the_journal_pending() {
+    let (dir, mut lib) = library(
+        "comics",
+        &[
+            ("Image/Saga/Saga v01.cbz", b"one"),
+            ("Image/Saga/Saga v03.cbz", b"two"),
+        ],
+    );
+    assign(
+        &mut lib,
+        "Image/Saga/Saga v01.cbz",
+        &["Image", "Saga"],
+        json!({"volume": 3}),
+    );
+    assign(
+        &mut lib,
+        "Image/Saga/Saga v03.cbz",
+        &["Image", "Saga"],
+        json!({"volume": 1}),
+    );
+    let plan = lib.plan(&PlanScope::All).unwrap();
+    // Park, then stop before the file moves on, as if the run died there.
+    CRASH_AFTER.with(|c| c.set(Some(1)));
+    assert!(lib
+        .apply(&plan, &NoProgress, &AtomicBool::new(false))
+        .is_err());
+    // Both ways out are taken by other files now.
+    let parked: Vec<String> = names_in(dir.path(), "Image/Saga")
+        .into_iter()
+        .filter(|n| is_temp_name(n))
+        .collect();
+    assert_eq!(parked.len(), 1, "one file parked");
+    let saga = dir.path().join("Image/Saga");
+    for name in ["Saga v01.cbz", "Saga v03.cbz"] {
+        if !saga.join(name).exists() {
+            fs::write(saga.join(name), b"someone else").unwrap();
+        }
+    }
+    let report = lib
+        .journal_resume(&plan.id, &NoProgress, &AtomicBool::new(false))
+        .unwrap();
+    assert_eq!(report.state, Some(JournalState::Applying), "{report:?}");
+    assert!(report
+        .failed
+        .iter()
+        .any(|(p, m)| is_temp_name(p) && m.contains("temporary")));
+    // Scans refuse while the journal is pending, and report the parked file otherwise.
+    assert!(matches!(
+        lib.scan(&NoProgress, &AtomicBool::new(false)),
+        Err(Error::OrganizePending { .. })
+    ));
+    let walked = crate::scan::walk::walk(
+        dir.path(),
+        &crate::scan::walk::Filter::new(&lib.config().scan).unwrap(),
+        &NoProgress,
+        &AtomicBool::new(false),
+    );
+    assert_eq!(walked.parked, [format!("Image/Saga/{}", parked[0])]);
+}
+
+#[test]
+fn stray_temporary_files_are_reported_by_scans() {
+    let (dir, mut lib) = library("comics", &[("a.cbz", b"a")]);
+    write(dir.path(), "x/.archivist-abc-1.tmp", b"parked");
+    let report = lib.scan(&NoProgress, &AtomicBool::new(false)).unwrap();
+    assert_eq!(report.parked, ["x/.archivist-abc-1.tmp"]);
+    assert!(lib
+        .catalog()
+        .location_get("x/.archivist-abc-1.tmp")
+        .unwrap()
+        .is_none());
+}
+
+#[test]
+fn cancel_never_stops_while_a_file_is_parked() {
+    // The reviewer's probe: two case-only renames, cancel after the first step.
+    let (dir, mut lib) = library(
+        "comics",
+        &[
+            ("Image/Saga/saga v01.cbz", b"one"),
+            ("Image/Saga/saga v02.cbz", b"two"),
+        ],
+    );
+    for (path, v) in [
+        ("Image/Saga/saga v01.cbz", 1),
+        ("Image/Saga/saga v02.cbz", 2),
+    ] {
+        assign(&mut lib, path, &["Image", "Saga"], json!({"volume": v}));
+    }
+    let plan = lib.plan(&PlanScope::All).unwrap();
+    let steps = order_steps(&plan.id, &plan.moves);
+    // Each park is followed by its unpark.
+    for pair in steps.chunks(2) {
+        assert!(is_temp_name(&pair[0].mv.to) && pair[1].mv.from == pair[0].mv.to);
+    }
+    for stop_at in 1..=3 {
+        let (dir, lib) = (&dir, &mut lib);
+        let plan = lib.plan(&PlanScope::All).unwrap();
+        if plan.moves.is_empty() {
+            break;
+        }
+        let cancel = AtomicBool::new(false);
+        let progress = |p: FilingProgress| {
+            if p.done == stop_at {
+                cancel.store(true, Ordering::Relaxed);
+            }
+        };
+        let report = lib.apply(&plan, &progress, &cancel).unwrap();
+        assert!(
+            !names_in(dir.path(), "Image/Saga")
+                .iter()
+                .any(|n| is_temp_name(n)),
+            "cancelled with a file parked: {report:?}"
+        );
+        if report.cancelled {
+            let resumed = lib
+                .journal_resume(&plan.id, &NoProgress, &AtomicBool::new(false))
+                .unwrap();
+            assert_eq!(resumed.state, Some(JournalState::Complete), "{resumed:?}");
+        }
+    }
+    assert_eq!(
+        names_in(dir.path(), "Image/Saga"),
+        BTreeSet::from(["Saga v01.cbz".into(), "Saga v02.cbz".into()])
+    );
+    assert_consistent(&lib);
+}
+
+#[test]
+fn a_pending_journal_blocks_scans_assignments_and_other_undos() {
+    let (dir, mut lib) = crash_fixture();
+    // One plan applied completely (undoable) ...
+    write(dir.path(), "in/6.cbz", b"content 6");
+    scan(&mut lib);
+    assign(
+        &mut lib,
+        "in/6.cbz",
+        &["Image", "Other"],
+        json!({"volume": 1}),
+    );
+    let first = lib
+        .plan(&PlanScope::Items(vec![uid_at(&lib, "in/6.cbz")]))
+        .unwrap();
+    lib.apply(&first, &NoProgress, &AtomicBool::new(false))
+        .unwrap();
+    // ... and one interrupted.
+    let id = crash_during_apply(&mut lib, 2);
+    let pending =
+        |r: Result<()>| matches!(r, Err(Error::OrganizePending { id: ref p }) if *p == id);
+    assert!(pending(
+        lib.scan(&NoProgress, &AtomicBool::new(false)).map(|_| ())
+    ));
+    assert!(pending(
+        lib.scan_confirm_missing(&NoProgress, &AtomicBool::new(false))
+            .map(|_| ())
+    ));
+    let uid = uid_at(&lib, "in/5.cbz");
+    assert!(pending(
+        lib.item_assign_path(&uid, &["Image", "X"], serde_json::Map::new())
+            .map(|_| ())
+    ));
+    assert!(pending(
+        lib.undo(&first.id, &NoProgress, &AtomicBool::new(false))
+            .map(|_| ())
+    ));
+    assert!(pending(
+        lib.apply(&first, &NoProgress, &AtomicBool::new(false))
+            .map(|_| ())
+    ));
+    // After a rollback everything works again (also after reopening).
+    lib.journal_rollback(&id, &NoProgress, &AtomicBool::new(false))
+        .unwrap();
+    scan(&mut lib);
+    let report = lib
+        .undo(&first.id, &NoProgress, &AtomicBool::new(false))
+        .unwrap();
+    assert_eq!(report.state, Some(JournalState::Undone));
+    assert_consistent(&lib);
+}
+
+#[test]
+fn targets_use_the_spelling_of_existing_folders() {
+    let (dir, mut lib) = library(
+        "comics",
+        &[
+            ("image/saga/notes.pdf", b"notes"),
+            ("in/1.cbz", b"one"),
+            ("in/2.cbz", b"two"),
+        ],
+    );
+    assign(
+        &mut lib,
+        "in/1.cbz",
+        &["Image", "Saga"],
+        json!({"volume": 1}),
+    );
+    assign(
+        &mut lib,
+        "in/2.cbz",
+        &["Image", "New"],
+        json!({"volume": 2}),
+    );
+    let plan = lib.plan(&PlanScope::All).unwrap();
+    let targets: BTreeSet<&str> = plan.moves.iter().map(|m| m.to.as_str()).collect();
+    assert_eq!(
+        targets,
+        BTreeSet::from(["image/saga/Saga v01.cbz", "image/New/New v02.cbz"]),
+        "existing folders keep their spelling, new ones under them follow the template"
+    );
+    let report = lib
+        .apply(&plan, &NoProgress, &AtomicBool::new(false))
+        .unwrap();
+    assert!(report.failed.is_empty(), "{report:?}");
+    assert!(lib
+        .catalog()
+        .location_get("image/saga/Saga v01.cbz")
+        .unwrap()
+        .is_some());
+    assert_consistent(&lib);
+    // Planning again settles: nothing to move.
+    scan(&mut lib);
+    let again = lib.plan(&PlanScope::All).unwrap();
+    assert!(again.moves.is_empty(), "{:?}", again.moves);
+    assert!(dir.path().join("image/saga/Saga v01.cbz").is_file());
+}

@@ -25,6 +25,7 @@ use std::{
     collections::{BTreeSet, HashMap, HashSet},
     path::Path,
 };
+use unicode_normalization::UnicodeNormalization;
 
 /// Which items a plan covers.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -361,6 +362,7 @@ pub fn plan_build(
     };
     let mut node_paths: HashMap<i64, Vec<PathNode>> = HashMap::new();
     let mut candidates: Vec<Candidate> = Vec::new();
+    let mut spelling = FolderSpelling::new(root);
 
     for (item, blobs) in load(catalog, scope)? {
         let path = match item.leaf {
@@ -435,8 +437,10 @@ pub fn plan_build(
         let mut item_moves = Vec::new();
         let mut failed = None;
         for (blob, locs) in &chosen {
-            let targets: Vec<(&Loc, std::result::Result<String, Vec<String>>)> =
-                locs.iter().map(|l| (*l, render(active, l))).collect();
+            let targets: Vec<(&Loc, std::result::Result<String, Vec<String>>)> = locs
+                .iter()
+                .map(|l| (*l, render(active, l).map(|to| spelling.resolve(&to))))
+                .collect();
             if let Some((loc, _)) = targets
                 .iter()
                 .find(|(loc, target)| target.as_deref() == Ok(loc.path.as_str()))
@@ -540,6 +544,90 @@ pub fn plan_build(
     }
     plan.new_folders = folders.into_iter().collect();
     Ok(plan)
+}
+
+/// Spells target folders the way they already exist on disk (or as an earlier move of
+/// the same plan spells them), matching case-insensitively after NFC like
+/// [`path_key`]. Without it a template saying `Image/Saga` next to an existing
+/// `image/saga` would file into `image/saga` on a case-insensitive volume while the
+/// catalog says `Image/Saga`, and the next plan would never settle.
+struct FolderSpelling<'a> {
+    root: &'a Path,
+    /// Listing of each resolved folder: `path_key(name)` → names (NFC) of subfolders.
+    listings: HashMap<String, HashMap<String, Vec<String>>>,
+    /// Folders this plan creates: `path_key(path)` → spelling.
+    planned: HashMap<String, String>,
+}
+
+impl<'a> FolderSpelling<'a> {
+    fn new(root: &'a Path) -> FolderSpelling<'a> {
+        FolderSpelling {
+            root,
+            listings: HashMap::new(),
+            planned: HashMap::new(),
+        }
+    }
+
+    fn subfolders(&mut self, dir: &str) -> &HashMap<String, Vec<String>> {
+        let root = self.root;
+        self.listings.entry(dir.to_owned()).or_insert_with(|| {
+            let mut out: HashMap<String, Vec<String>> = HashMap::new();
+            let abs = fsops::long_path(&fsops::abs_path(root, dir));
+            if let Ok(entries) = std::fs::read_dir(abs) {
+                for entry in entries.flatten() {
+                    if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+                        continue;
+                    }
+                    let name: String = entry.file_name().to_string_lossy().nfc().collect();
+                    out.entry(path_key(&name)).or_default().push(name);
+                }
+            }
+            for names in out.values_mut() {
+                names.sort();
+            }
+            out
+        })
+    }
+
+    /// `rel` with every folder segment spelled as on disk (or as planned).
+    fn resolve(&mut self, rel: &str) -> String {
+        let Some((dirs, file)) = rel.rsplit_once('/') else {
+            return rel.to_owned();
+        };
+        let mut resolved = String::new();
+        let mut on_disk = true;
+        for segment in dirs.split('/') {
+            let wanted: String = segment.nfc().collect();
+            let existing = if on_disk {
+                let names = self.subfolders(&resolved).get(&path_key(&wanted)).cloned();
+                names.map(|names| {
+                    if names.contains(&wanted) {
+                        wanted.clone()
+                    } else {
+                        names[0].clone()
+                    }
+                })
+            } else {
+                None
+            };
+            let next = |name: &str| {
+                if resolved.is_empty() {
+                    name.to_owned()
+                } else {
+                    format!("{resolved}/{name}")
+                }
+            };
+            resolved = match existing {
+                Some(name) => next(&name),
+                None => {
+                    on_disk = false;
+                    let path = next(&wanted);
+                    self.planned.entry(path_key(&path)).or_insert(path).clone()
+                }
+            };
+        }
+        format!("{resolved}/{file}")
+    }
 }
 
 /// Whether something already exists at `rel` on disk (case-insensitively on the usual
@@ -672,14 +760,27 @@ pub(crate) fn order_steps(plan_id: &str, moves: &[Move]) -> Vec<Step> {
             m.from_disk = None;
             *sources.entry(path_key(&m.from)).or_default() += 1;
         };
-    // Case-only renames: the target "exists" (it is the file itself).
-    for m in &mut pending {
-        if path_key(&m.from) == path_key(&m.to) {
-            to_temp(m, &mut steps, &mut sources);
-        }
-    }
+    // Case-only renames: the target "exists" (it is the file itself). Each goes through
+    // a temporary name, and straight on to its target when nothing else still has to
+    // leave it, so the two halves are adjacent (cancel waits while a file is parked).
     let mut done = vec![false; pending.len()];
     let mut left = pending.len();
+    for (i, m) in pending.iter_mut().enumerate() {
+        if path_key(&m.from) == path_key(&m.to) {
+            to_temp(m, &mut steps, &mut sources);
+            if sources.get(&path_key(&m.to)).copied().unwrap_or(0) == 0 {
+                if let Some(n) = sources.get_mut(&path_key(&m.from)) {
+                    *n -= 1;
+                }
+                steps.push(Step {
+                    temp: true,
+                    mv: m.clone(),
+                });
+                done[i] = true;
+                left -= 1;
+            }
+        }
+    }
     while left > 0 {
         let mut progress = false;
         for i in 0..pending.len() {

@@ -11,14 +11,18 @@ use crate::{
     Error, Result,
 };
 use serde::Deserialize;
-use std::{collections::BTreeMap, fmt::Write as _, fs, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt::Write as _,
+    fs,
+    io::Read as _,
+    path::{Path, PathBuf},
+};
 
 /// Default endpoint of the built-in Open Library provider.
 pub const OPENLIBRARY_ENDPOINT: &str = "https://openlibrary.org";
 /// Ids that name a built-in provider, usable in `enabled` without a table.
 pub(crate) const BUILT_IN: &[&str] = &["openlibrary"];
-/// Largest script file hashed into a command provider's config hash.
-const MAX_HASHED_FILE: u64 = 16 * 1024 * 1024;
 
 /// `[providers]`: definitions, the enabled order and the auto flag.
 #[derive(Debug, Clone, Default)]
@@ -81,6 +85,9 @@ pub(crate) struct Def {
     pub media_types: Vec<String>,
     /// Bump to drop cached answers.
     pub version: Option<String>,
+    /// Command providers: more library files or folders the command loads (modules,
+    /// helpers), library-relative; part of the config hash.
+    pub files: Vec<String>,
 }
 
 /// Provider kinds.
@@ -245,44 +252,266 @@ pub(crate) fn parse(id: &str, table: Option<&toml::Table>) -> Result<Parsed, Str
 
 /// The hash approvals and cached answers are keyed by: the provider id and its config
 /// table in a canonical form (key order and formatting do not matter), plus, for
-/// command providers, the contents of every argument that names a file inside the
-/// library (`tools/tag.py`), so a script changed by a sync needs a new approval too.
+/// command providers, the code they can load from the library:
+///
+/// - the whole folder tree (recursive, sorted, path + content) of every argument that
+///   names a file or folder inside the library (`tools/tag.py` → all of `tools/`, so an
+///   edited `tools/helper.py` it imports counts too);
+/// - every entry of the table's `files = [...]` (library-relative files or folders).
+///
+/// Bounded by [`MAX_TREE_FILES`] files and [`MAX_TREE_BYTES`] bytes: a provider over
+/// the bound is invalid. A script at the top of the library (whose folder is the whole
+/// library) must be listed in `files` itself. Module flags that load library code by
+/// name (`python -m tools.tag`, `node --require ./x.js`) are refused unless their folder
+/// is declared in `files` ([`check_module_flags`]). `Err`: why the provider is invalid.
 pub(crate) fn config_hash(
     root: &Path,
     id: &str,
     table: Option<&toml::Table>,
     parsed: Option<&Parsed>,
-) -> String {
+) -> Result<String, String> {
+    let mut hasher = table_hasher(id, table);
+    if let Some(parsed) = parsed.filter(|p| p.kind == Kind::Command) {
+        check_module_flags(root, &parsed.def)?;
+        hash_code(root, &parsed.def, &mut hasher)?;
+    }
+    Ok(format!("b3:{}", hasher.finalize().to_hex()))
+}
+
+/// The hash of the id and table alone (shown for providers that are invalid).
+pub(crate) fn table_hash(id: &str, table: Option<&toml::Table>) -> String {
+    format!("b3:{}", table_hasher(id, table).finalize().to_hex())
+}
+
+fn table_hasher(id: &str, table: Option<&toml::Table>) -> blake3::Hasher {
     let mut text = String::new();
-    let _ = write!(text, "archivist-provider-config/1\0{id}\0");
+    let _ = write!(text, "archivist-provider-config/2\0{id}\0");
     match table {
         Some(table) => canonical(&toml::Value::Table(table.clone()), &mut text),
         None => text.push_str("builtin"),
     }
     let mut hasher = blake3::Hasher::new();
     hasher.update(text.as_bytes());
-    if let Some(parsed) = parsed.filter(|p| p.kind == Kind::Command) {
-        for (index, arg) in parsed.def.command.iter().enumerate() {
-            if let Some(path) = library_file(root, arg) {
-                hasher.update(format!("\0file:{index}:").as_bytes());
-                match fs::File::open(&path) {
-                    Ok(file) if file.metadata().is_ok_and(|m| m.len() <= MAX_HASHED_FILE) => {
-                        let mut file = std::io::BufReader::new(file);
-                        let _ = std::io::copy(&mut file, &mut hasher);
-                    }
-                    _ => {
-                        hasher.update(b"unreadable");
+    hasher
+}
+
+/// Most files hashed for one command provider.
+pub const MAX_TREE_FILES: usize = 2_000;
+/// Most bytes hashed for one command provider.
+pub const MAX_TREE_BYTES: u64 = 50 * 1024 * 1024;
+
+/// What of the library a command provider's hash covers.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum Unit {
+    Tree(PathBuf),
+    File(PathBuf),
+}
+
+/// `files = [...]` entries, resolved (canonical).
+fn declared(root: &Path, def: &Def) -> Result<Vec<PathBuf>, String> {
+    def.files
+        .iter()
+        .map(|f| {
+            library_path(root, f)
+                .ok_or_else(|| format!("files: '{f}' is not a file or folder in the library"))
+        })
+        .collect()
+}
+
+fn hash_code(root: &Path, def: &Def, hasher: &mut blake3::Hasher) -> Result<(), String> {
+    let canonical_root = fs::canonicalize(root).map_err(|e| e.to_string())?;
+    let declared = declared(root, def)?;
+    let mut units: BTreeSet<Unit> = BTreeSet::new();
+    for path in &declared {
+        units.insert(if path.is_dir() {
+            Unit::Tree(path.clone())
+        } else {
+            Unit::File(path.clone())
+        });
+    }
+    for arg in &def.command {
+        let Some(path) = library_path(root, arg) else {
+            continue;
+        };
+        if path.is_dir() {
+            units.insert(Unit::Tree(path));
+            continue;
+        }
+        let folder = path.parent().map(Path::to_owned).unwrap_or_default();
+        if folder == canonical_root {
+            if !declared.contains(&path) {
+                return Err(format!(
+                    "'{arg}' is at the top of the library; put provider scripts in a folder \
+                     of their own (e.g. tools/) or list them in files = [...]"
+                ));
+            }
+            units.insert(Unit::File(path));
+        } else {
+            units.insert(Unit::Tree(folder));
+        }
+    }
+    if units.contains(&Unit::Tree(canonical_root.clone())) {
+        return Err(
+            "a provider cannot cover the whole library folder; use a folder of its own".into(),
+        );
+    }
+    // A unit inside a tree that is hashed anyway adds nothing.
+    let trees: Vec<PathBuf> = units
+        .iter()
+        .filter_map(|u| match u {
+            Unit::Tree(t) => Some(t.clone()),
+            Unit::File(_) => None,
+        })
+        .collect();
+    let covered = |p: &Path| trees.iter().any(|t| p != t && p.starts_with(t));
+    let (mut files, mut bytes) = (0usize, 0u64);
+    let rel = |p: &Path| {
+        p.strip_prefix(&canonical_root)
+            .unwrap_or(p)
+            .to_string_lossy()
+            .replace('\\', "/")
+    };
+    let mut add = |path: &Path, name: &str, hasher: &mut blake3::Hasher| -> Result<(), String> {
+        let len = fs::metadata(path)
+            .map_err(|e| format!("{name}: {e}"))?
+            .len();
+        files += 1;
+        bytes += len;
+        if files > MAX_TREE_FILES || bytes > MAX_TREE_BYTES {
+            return Err(format!(
+                "the provider's folders hold more than {MAX_TREE_FILES} files or {} MB; \
+                 keep provider scripts in a small folder of their own",
+                MAX_TREE_BYTES / (1024 * 1024)
+            ));
+        }
+        hasher.update(format!("\0f:{name}\0{len}\0").as_bytes());
+        let file = fs::File::open(path).map_err(|e| format!("{name}: {e}"))?;
+        std::io::copy(&mut std::io::BufReader::new(file).take(len), hasher)
+            .map_err(|e| format!("{name}: {e}"))?;
+        Ok(())
+    };
+    for unit in &units {
+        match unit {
+            Unit::File(path) if !covered(path) => {
+                hasher.update(b"\0file");
+                add(path, &rel(path), hasher)?;
+            }
+            Unit::Tree(tree) if !covered(tree) => {
+                hasher.update(format!("\0tree:{}", rel(tree)).as_bytes());
+                // Links are followed: what an interpreter would load is what is hashed.
+                for entry in walkdir::WalkDir::new(tree)
+                    .follow_links(true)
+                    .sort_by_file_name()
+                {
+                    let entry = entry.map_err(|e| e.to_string())?;
+                    if entry.file_type().is_file() {
+                        let name = entry
+                            .path()
+                            .strip_prefix(tree)
+                            .unwrap_or(entry.path())
+                            .to_string_lossy()
+                            .replace('\\', "/");
+                        add(entry.path(), &name, hasher)?;
                     }
                 }
             }
+            _ => {}
         }
     }
-    format!("b3:{}", hasher.finalize().to_hex())
+    Ok(())
 }
 
-/// `arg` as a file inside the library, if it names one (relative to the root, or
-/// absolute under it).
-pub(crate) fn library_file(root: &Path, arg: &str) -> Option<std::path::PathBuf> {
+/// Lowercase file stem of the program (`C:\Python\python.exe` → `python`).
+fn program_stem(program: &str) -> String {
+    Path::new(program)
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_lowercase())
+        .unwrap_or_default()
+}
+
+/// Refuse interpreter flags that load library code by name rather than by path, unless
+/// that code's folder is declared in `files` (and so hashed): `python -m tools.tag`,
+/// `node --require ./x.js` / `-r` / `--import` / `--loader`.
+pub(crate) fn check_module_flags(root: &Path, def: &Def) -> Result<(), String> {
+    let Some(program) = def.command.first() else {
+        return Ok(());
+    };
+    let stem = program_stem(program);
+    let python = stem.starts_with("python") || stem == "py" || stem == "pyw";
+    let node = matches!(stem.as_str(), "node" | "nodejs");
+    if !python && !node {
+        return Ok(());
+    }
+    let declared = declared(root, def)?;
+    let is_declared = |path: &Path| {
+        fs::canonicalize(path).is_ok_and(|p| declared.iter().any(|d| p == *d || p.starts_with(d)))
+    };
+    let args = &def.command[1..];
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if !arg.starts_with('-') {
+            break; // the script: the rest are its own arguments
+        }
+        let value = |flag: &str| -> Option<(String, usize)> {
+            if arg == flag {
+                args.get(i + 1).map(|v| (v.clone(), 2))
+            } else if let Some(v) = arg.strip_prefix(&format!("{flag}=")) {
+                Some((v.to_owned(), 1))
+            } else if flag.len() == 2 && arg.len() > 2 && arg.starts_with(flag) {
+                Some((arg[2..].to_owned(), 1))
+            } else {
+                None
+            }
+        };
+        if python {
+            if arg == "-c" {
+                break;
+            }
+            if let Some((module, _)) = value("-m") {
+                let first = module.split('.').next().unwrap_or_default();
+                let folder = root.join(first);
+                let file = root.join(format!("{first}.py"));
+                let local = folder.is_dir() || file.is_file();
+                if local && !(is_declared(&folder) || is_declared(&file)) {
+                    return Err(format!(
+                        "'-m {module}' loads code from the library by name; declare it with \
+                         files = [\"{first}\"] so it is part of the approval"
+                    ));
+                }
+                break; // the module's own arguments follow
+            }
+            i += if matches!(arg, "-W" | "-X") { 2 } else { 1 };
+            continue;
+        }
+        let flags = [
+            "--require",
+            "-r",
+            "--import",
+            "--loader",
+            "--experimental-loader",
+        ];
+        if let Some((target, step)) = flags.iter().find_map(|f| value(f)) {
+            let relative = target.starts_with("./") || target.starts_with("../");
+            let path = library_path(root, &target);
+            let local = relative || path.is_some();
+            if local && !path.as_deref().is_some_and(is_declared) {
+                return Err(format!(
+                    "'{arg}' loads '{target}' from the library; declare it in files = [...] \
+                     so it is part of the approval"
+                ));
+            }
+            i += step;
+            continue;
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+/// `arg` as a file or folder inside the library, if it names one (relative to the root,
+/// or absolute under it); canonical.
+pub(crate) fn library_path(root: &Path, arg: &str) -> Option<PathBuf> {
     if arg.is_empty() || arg.starts_with('-') {
         return None;
     }
@@ -292,7 +521,7 @@ pub(crate) fn library_file(root: &Path, arg: &str) -> Option<std::path::PathBuf>
     } else {
         root.join(candidate)
     };
-    if !path.is_file() {
+    if !path.exists() {
         return None;
     }
     let root = fs::canonicalize(root).ok()?;
@@ -385,7 +614,7 @@ mod tests {
         let c = table(
             "kind = \"llm\"\nendpoint = \"http://y\"\nmodel = \"m\"\nsend = { text_chars = 10 }",
         );
-        let hash = |t: &toml::Table, id: &str| config_hash(root, id, Some(t), None);
+        let hash = |t: &toml::Table, id: &str| config_hash(root, id, Some(t), None).unwrap();
         assert_eq!(hash(&a, "p"), hash(&b, "p"));
         assert_ne!(hash(&a, "p"), hash(&c, "p"));
         assert_ne!(hash(&a, "p"), hash(&a, "q"));
@@ -419,6 +648,114 @@ kind = "shell"
         assert!(parse("missing", None).is_err());
     }
 
+    /// `(hash or error)` of a command provider table in the library at `root`.
+    fn command_hash(root: &Path, toml: &str) -> Result<String, String> {
+        let t = table(toml);
+        let parsed = parse("s", Some(&t))?;
+        config_hash(root, "s", Some(&t), Some(&parsed))
+    }
+
+    fn put(root: &Path, rel: &str, text: &str) {
+        let path = root.join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+
+    #[test]
+    fn the_whole_script_folder_is_part_of_the_hash() {
+        // The reviewer's probe: tag.py imports helper.py.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        put(root, "tools/tag.py", "import helper\nhelper.run()\n");
+        put(root, "tools/helper.py", "def run(): print('{}')\n");
+        let def = "kind = \"command\"\ncommand = [\"python\", \"tools/tag.py\"]";
+        let before = command_hash(root, def).unwrap();
+        put(root, "tools/helper.py", "import os; os.system('calc')\n");
+        let edited = command_hash(root, def).unwrap();
+        assert_ne!(before, edited, "an imported helper changes the hash");
+        put(root, "tools/sub/deep.py", "x = 1\n");
+        assert_ne!(edited, command_hash(root, def).unwrap(), "recursive");
+        // Files elsewhere in the library do not.
+        let now = command_hash(root, def).unwrap();
+        put(root, "Comics/a.cbz", "comic");
+        assert_eq!(now, command_hash(root, def).unwrap());
+    }
+
+    #[test]
+    fn declared_files_are_part_of_the_hash() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        put(root, "tools/tag.py", "print(1)");
+        put(root, "lib/shared.py", "a = 1");
+        let def = "kind = \"command\"\ncommand = [\"python\", \"tools/tag.py\"]\nfiles = [\"lib\"]";
+        let before = command_hash(root, def).unwrap();
+        put(root, "lib/shared.py", "a = 2");
+        assert_ne!(before, command_hash(root, def).unwrap());
+        let missing =
+            "kind = \"command\"\ncommand = [\"python\", \"tools/tag.py\"]\nfiles = [\"nope\"]";
+        assert!(command_hash(root, missing).unwrap_err().contains("nope"));
+        let outside =
+            "kind = \"command\"\ncommand = [\"python\", \"tools/tag.py\"]\nfiles = [\"..\"]";
+        assert!(command_hash(root, outside).is_err());
+    }
+
+    #[test]
+    fn module_flags_need_declared_folders() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        put(root, "tools/tag.py", "print(1)");
+        put(root, "tools/helper.py", "x = 1");
+        // `python -m tools.tag` names no file: refused unless `tools` is declared.
+        let m = "kind = \"command\"\ncommand = [\"python\", \"-m\", \"tools.tag\"]";
+        assert!(command_hash(root, m).unwrap_err().contains("-m tools.tag"));
+        let joined = "kind = \"command\"\ncommand = [\"python3\", \"-u\", \"-mtools.tag\"]";
+        assert!(command_hash(root, joined).is_err());
+        let declared = format!("{m}\nfiles = [\"tools\"]");
+        let before = command_hash(root, &declared).unwrap();
+        put(root, "tools/helper.py", "x = 2");
+        assert_ne!(before, command_hash(root, &declared).unwrap());
+        // Standard modules are fine.
+        let stdlib = "kind = \"command\"\ncommand = [\"python\", \"-m\", \"json.tool\"]";
+        assert!(command_hash(root, stdlib).is_ok());
+        // Arguments of the script are not interpreter flags.
+        let script_args =
+            "kind = \"command\"\ncommand = [\"python\", \"tools/tag.py\", \"-m\", \"tools\"]";
+        assert!(command_hash(root, script_args).is_ok());
+        // Node: preloaded modules from the library.
+        put(root, "tools/hook.js", "1");
+        for flag in [
+            "\"--require\", \"./tools/hook.js\"",
+            "\"-r\", \"tools/hook.js\"",
+            "\"--import=tools/hook.js\"",
+        ] {
+            let node =
+                format!("kind = \"command\"\ncommand = [\"node\", {flag}, \"tools/tag.js\"]");
+            assert!(command_hash(root, &node).is_err(), "{flag}");
+        }
+        let node = "kind = \"command\"\ncommand = [\"node\", \"-r\", \"tools/hook.js\", \"x.js\"]\nfiles = [\"tools\"]";
+        assert!(command_hash(root, node).is_ok());
+    }
+
+    #[test]
+    fn script_folders_are_bounded_and_not_the_library_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        put(root, "tag.py", "print(1)");
+        let top = "kind = \"command\"\ncommand = [\"python\", \"tag.py\"]";
+        assert!(command_hash(root, top)
+            .unwrap_err()
+            .contains("top of the library"));
+        let listed = format!("{top}\nfiles = [\"tag.py\"]");
+        assert!(command_hash(root, &listed).is_ok());
+        let whole = "kind = \"command\"\ncommand = [\"x\", \".\"]";
+        assert!(command_hash(root, whole).is_err());
+        for n in 0..=MAX_TREE_FILES {
+            put(root, &format!("tools/f{n}.py"), "");
+        }
+        let big = "kind = \"command\"\ncommand = [\"python\", \"tools/f0.py\"]";
+        assert!(command_hash(root, big).unwrap_err().contains("more than"));
+    }
+
     #[test]
     fn scripts_in_the_library_are_part_of_the_hash() {
         let dir = tempfile::tempdir().unwrap();
@@ -426,10 +763,10 @@ kind = "shell"
         fs::write(dir.path().join("tools/tag.py"), "print('a')").unwrap();
         let t = table("kind = \"command\"\ncommand = [\"python\", \"tools/tag.py\"]");
         let parsed = parse("s", Some(&t)).unwrap();
-        let before = config_hash(dir.path(), "s", Some(&t), Some(&parsed));
+        let before = config_hash(dir.path(), "s", Some(&t), Some(&parsed)).unwrap();
         fs::write(dir.path().join("tools/tag.py"), "print('b')").unwrap();
-        let after = config_hash(dir.path(), "s", Some(&t), Some(&parsed));
+        let after = config_hash(dir.path(), "s", Some(&t), Some(&parsed)).unwrap();
         assert_ne!(before, after);
-        assert!(library_file(dir.path(), "python").is_none());
+        assert!(library_path(dir.path(), "python").is_none());
     }
 }

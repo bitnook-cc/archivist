@@ -288,6 +288,8 @@ pub(crate) struct Entry {
     pub parsed: Result<config::Parsed, String>,
     pub config_hash: String,
     pub enabled: bool,
+    /// The `[providers.<id>]` table (`None` for a built-in listed only in `enabled`).
+    pub table: Option<toml::Table>,
 }
 
 /// Every provider of the library's `library.toml`: enabled ones in order, then the
@@ -306,13 +308,20 @@ pub(crate) fn entries(root: &Path) -> Result<(config::Section, Vec<Entry>)> {
         .into_iter()
         .map(|id| {
             let table = section.tables.get(&id);
-            let parsed = match &section.error {
+            let mut parsed = match &section.error {
                 Some(error) => Err(error.clone()),
                 None => config::parse(&id, table),
             };
-            let config_hash = config::config_hash(root, &id, table, parsed.as_ref().ok());
+            let config_hash = match config::config_hash(root, &id, table, parsed.as_ref().ok()) {
+                Ok(hash) => hash,
+                Err(error) => {
+                    parsed = Err(error);
+                    config::table_hash(&id, table)
+                }
+            };
             Entry {
                 enabled: section.enabled.contains(&id),
+                table: table.cloned(),
                 id,
                 parsed,
                 config_hash,
@@ -523,7 +532,12 @@ pub(crate) fn build(
     let version = parsed.def.version.clone().unwrap_or_else(|| "1".into());
     Ok(match parsed.kind {
         ProviderKind::Command => Box::new(command::CommandProvider::new(
-            &entry.id, version, root, parsed,
+            &entry.id,
+            version,
+            root,
+            parsed,
+            entry.table.clone(),
+            &entry.config_hash,
         )),
         ProviderKind::Llm => {
             let endpoint = parsed.endpoint().unwrap_or_default();

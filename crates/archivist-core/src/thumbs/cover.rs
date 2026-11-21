@@ -5,7 +5,7 @@
 //! PDFs larger than the extraction cap are not opened, and decoding stops at
 //! [`MAX_DECODE_BYTES`] of pixels.
 
-use crate::extract::xml;
+use crate::extract::{xml, ByteBudget, Permit, ReadError};
 use image::{DynamicImage, ImageFormat, ImageReader, Limits};
 use std::{
     fs::File,
@@ -56,18 +56,23 @@ pub(crate) fn kind(path: &Path, media_type: &str) -> Kind {
 /// The cover of the file at `path`, decoded. `Ok(None)`: the file has no cover we can
 /// read (no images, an unsupported format, an encrypted PDF). `Err`: the file could
 /// not be read or decoded.
-pub(crate) fn cover(path: &Path, media_type: &str) -> Result<Option<DynamicImage>, String> {
+pub(crate) fn cover(
+    path: &Path,
+    media_type: &str,
+    budget: Option<&ByteBudget>,
+) -> Result<Option<DynamicImage>, ReadError> {
     match kind(path, media_type) {
-        Kind::ImageZip => zip_cover(path),
-        Kind::Epub => epub_cover(path),
+        Kind::ImageZip => zip_cover(path, budget),
+        Kind::Epub => epub_cover(path, budget),
         Kind::Pdf => pdf::cover(path),
         Kind::Image => {
-            let size = std::fs::metadata(path).map_err(|e| e.to_string())?.len();
+            let size = std::fs::metadata(path)?.len();
             if size > MAX_ENTRY_BYTES {
-                return Err(format!("image larger than {MAX_ENTRY_BYTES} bytes"));
+                return Err(format!("image larger than {MAX_ENTRY_BYTES} bytes").into());
             }
-            let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
-            decode(&bytes, None).map(Some)
+            let _permit = budget.map(|b| b.acquire(size));
+            let bytes = std::fs::read(path)?;
+            Ok(Some(decode(&bytes, None)?))
         }
         Kind::Unsupported => Ok(None),
     }
@@ -106,27 +111,26 @@ fn is_junk_entry(name: &str) -> bool {
             .any(|part| part.eq_ignore_ascii_case("__MACOSX") || part.starts_with('.'))
 }
 
-fn open_zip(path: &Path) -> Result<zip::ZipArchive<File>, String> {
-    let file = File::open(path).map_err(|e| e.to_string())?;
-    zip::ZipArchive::new(file).map_err(|e| e.to_string())
+fn open_zip(path: &Path) -> Result<zip::ZipArchive<File>, ReadError> {
+    crate::extract::open_zip(path)
 }
 
-/// Bytes of the entry `name` (at most `max`).
-fn read_entry(
+/// Bytes of the entry `name` (at most `max`), with the share of `budget` they take
+/// (held by the caller until the bytes are decoded).
+fn read_entry<'b>(
     archive: &mut zip::ZipArchive<File>,
     name: &str,
     max: u64,
-) -> Result<Vec<u8>, String> {
-    let entry = archive.by_name(name).map_err(|e| e.to_string())?;
+    budget: Option<&'b ByteBudget>,
+) -> Result<(Vec<u8>, Option<Permit<'b>>), ReadError> {
+    let entry = archive.by_name(name)?;
     if entry.size() > max {
-        return Err(format!("{name} is larger than {max} bytes"));
+        return Err(format!("{name} is larger than {max} bytes").into());
     }
+    let permit = budget.map(|b| b.acquire(entry.size()));
     let mut bytes = Vec::with_capacity(usize::try_from(entry.size()).unwrap_or(0));
-    entry
-        .take(max)
-        .read_to_end(&mut bytes)
-        .map_err(|e| e.to_string())?;
-    Ok(bytes)
+    entry.take(max).read_to_end(&mut bytes)?;
+    Ok((bytes, permit))
 }
 
 /// The page used as a CBZ cover: an image named `cover*` if there is one, else the
@@ -153,13 +157,13 @@ pub(crate) fn pick_zip_cover<'a>(names: impl IntoIterator<Item = &'a str>) -> Op
     }
 }
 
-fn zip_cover(path: &Path) -> Result<Option<DynamicImage>, String> {
+fn zip_cover(path: &Path, budget: Option<&ByteBudget>) -> Result<Option<DynamicImage>, ReadError> {
     let mut archive = open_zip(path)?;
     let Some(name) = pick_zip_cover(archive.file_names()).map(str::to_owned) else {
         return Ok(None);
     };
-    let bytes = read_entry(&mut archive, &name, MAX_ENTRY_BYTES)?;
-    decode(&bytes, None).map(Some)
+    let (bytes, _permit) = read_entry(&mut archive, &name, MAX_ENTRY_BYTES, budget)?;
+    Ok(Some(decode(&bytes, None)?))
 }
 
 /// `href` (relative to the archive entry `base`, URL-encoded, maybe with a fragment)
@@ -213,11 +217,14 @@ fn find_name(archive: &zip::ZipArchive<File>, name: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
-fn entry_text(archive: &mut zip::ZipArchive<File>, name: &str) -> Result<Option<String>, String> {
+fn entry_text(
+    archive: &mut zip::ZipArchive<File>,
+    name: &str,
+) -> Result<Option<String>, ReadError> {
     let Some(name) = find_name(archive, name) else {
         return Ok(None);
     };
-    let bytes = read_entry(archive, &name, MAX_TEXT_BYTES)?;
+    let (bytes, _) = read_entry(archive, &name, MAX_TEXT_BYTES, None)?;
     Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
 }
 
@@ -318,7 +325,7 @@ pub(crate) fn first_image_in(doc_path: &str, text: &str) -> Option<String> {
     })
 }
 
-fn epub_cover(path: &Path) -> Result<Option<DynamicImage>, String> {
+fn epub_cover(path: &Path, budget: Option<&ByteBudget>) -> Result<Option<DynamicImage>, ReadError> {
     let mut archive = open_zip(path)?;
     let container = entry_text(&mut archive, "META-INF/container.xml")?;
     let opf_path = container
@@ -354,7 +361,7 @@ fn epub_cover(path: &Path) -> Result<Option<DynamicImage>, String> {
         let Some(name) = find_name(&archive, &candidate) else {
             continue;
         };
-        let bytes = read_entry(&mut archive, &name, MAX_ENTRY_BYTES)?;
+        let (bytes, _permit) = read_entry(&mut archive, &name, MAX_ENTRY_BYTES, budget)?;
         // SVG covers and other formats we cannot decode: try the next candidate.
         if let Ok(image) = decode(&bytes, None) {
             return Ok(Some(image));
@@ -373,6 +380,7 @@ pub(crate) mod pdf {
     //! from the file directly, at the object's offset from the cross-reference table.
 
     use super::{decode, MAX_DECODE_BYTES, MAX_ENTRY_BYTES, MAX_SIDE};
+    use crate::extract::{pdfsafe, ReadError};
     use image::{DynamicImage, GrayImage, ImageFormat, RgbImage};
     use lopdf::{Dictionary, Document, Object, ObjectId};
     use std::{
@@ -392,6 +400,7 @@ pub(crate) mod pdf {
     /// Replace every stream other than object and xref streams by its dictionary:
     /// nothing but the dictionaries is kept in memory.
     fn keep_dicts(id: ObjectId, object: &mut Object) -> Option<(ObjectId, Object)> {
+        pdfsafe::guard_object_stream(object);
         if let Object::Stream(stream) = object {
             if !stream.dict.has_type(b"ObjStm") && !stream.dict.has_type(b"XRef") {
                 *object = Object::Dictionary(std::mem::take(&mut stream.dict));
@@ -407,15 +416,21 @@ pub(crate) mod pdf {
         area: u64,
     }
 
-    pub(crate) fn cover(path: &Path) -> Result<Option<DynamicImage>, String> {
-        let size = std::fs::metadata(path).map_err(|e| e.to_string())?.len();
+    pub(crate) fn cover(path: &Path) -> Result<Option<DynamicImage>, ReadError> {
+        let size = std::fs::metadata(path)?.len();
         if size > crate::extract::MAX_PDF_BYTES {
             return Err(format!(
                 "skipped: larger than {} bytes",
                 crate::extract::MAX_PDF_BYTES
-            ));
+            )
+            .into());
         }
-        let doc = Document::load_filtered(path, keep_dicts).map_err(|e| e.to_string())?;
+        // Nesting pre-scan, then lopdf (and the page walk) on a big stack.
+        pdfsafe::on_big_stack(|| cover_of(path))?
+    }
+
+    fn cover_of(path: &Path) -> Result<Option<DynamicImage>, ReadError> {
+        let doc = pdfsafe::load_filtered(path, keep_dicts)?;
         if doc.trailer.get(b"Encrypt").is_ok() {
             return Ok(None);
         }
@@ -430,7 +445,7 @@ pub(crate) mod pdf {
             collect_images(&doc, res, 0, &mut candidates);
         }
         candidates.sort_by_key(|c| std::cmp::Reverse(c.area));
-        let header = header_offset(path).map_err(|e| e.to_string())?;
+        let header = header_offset(path)?;
         for candidate in candidates {
             match decode_image(&doc, path, header, candidate.id, &candidate.dict) {
                 Ok(Some(image)) => return Ok(Some(image)),

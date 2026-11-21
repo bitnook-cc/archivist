@@ -186,6 +186,16 @@ pub fn print_scan_report(report: &ScanReport, elapsed: Duration) {
             report.skipped_empty
         );
     }
+    if !report.parked.is_empty() {
+        println!(
+            "  parked     {} (left at a temporary name by an interrupted Organize; \
+             resume or roll it back)",
+            report.parked.len()
+        );
+        for path in &report.parked {
+            println!("    {path}");
+        }
+    }
     if report.suspicious_vanish {
         println!(
             "  {} known files were not found, which usually means a drive is not mounted; \

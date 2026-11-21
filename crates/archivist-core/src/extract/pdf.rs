@@ -2,7 +2,8 @@
 //!
 //! lopdf parses the whole file, so very large PDFs are skipped and page content
 //! streams are dropped while loading to keep memory and time bounded. Any parser
-//! error or panic yields no signals.
+//! error or panic yields no signals. Deeply nested files are refused before lopdf sees
+//! them, and lopdf runs on a big stack ([`super::pdfsafe`]).
 
 use super::{Signal, SOURCE_PDFINFO};
 use lopdf::{Document, Object};
@@ -25,6 +26,7 @@ const FIELDS: &[(&[u8], &str, f64)] = &[
 /// Drop stream objects other than object streams while loading: page contents,
 /// images and fonts are not needed for the info dictionary and page tree.
 fn drop_streams(id: (u32, u16), object: &mut Object) -> Option<((u32, u16), Object)> {
+    super::pdfsafe::guard_object_stream(object);
     if let Object::Stream(stream) = object {
         if !stream.dict.has_type(b"ObjStm") && !stream.dict.has_type(b"XRef") {
             *object = Object::Null;
@@ -40,8 +42,11 @@ pub(crate) fn extract(path: &Path) -> Result<Vec<Signal>, String> {
     if size > MAX_PDF_BYTES {
         return Err(format!("skipped: larger than {MAX_PDF_BYTES} bytes"));
     }
-    let doc = Document::load_filtered(path, drop_streams).map_err(|e| e.to_string())?;
-    Ok(signals_from(&doc))
+    // Nesting pre-scan, then lopdf on a big stack (see `pdfsafe`).
+    super::pdfsafe::on_big_stack(|| {
+        let doc = super::pdfsafe::load_filtered(path, drop_streams).map_err(|e| e.to_string())?;
+        Ok(signals_from(&doc))
+    })?
 }
 
 pub(crate) fn signals_from(doc: &Document) -> Vec<Signal> {

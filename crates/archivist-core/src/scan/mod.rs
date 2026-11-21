@@ -104,6 +104,10 @@ pub struct ScanReport {
     pub excluded: usize,
     /// Zero-length files found and left out of the catalog.
     pub skipped_empty: usize,
+    /// Files sitting at a filing temporary name (`.archivist-<id>-<n>.tmp`), left by an
+    /// interrupted Organize: not cataloged (they are dotfiles) but listed here so the
+    /// user can resume or roll back the plan, or move them by hand.
+    pub parked: Vec<String>,
 }
 
 /// A vanished location: path, content and file key.
@@ -221,6 +225,7 @@ pub fn scan(
         errors: walked.errors,
         cancelled: walked.cancelled,
         skipped_empty: walked.skipped_empty,
+        parked: walked.parked,
         ..ScanReport::default()
     };
     if report.cancelled {

@@ -63,6 +63,9 @@ pub(crate) struct WalkOutcome {
     pub root_error: Option<String>,
     /// Zero-length files left out (they all share one hash; review C14).
     pub skipped_empty: usize,
+    /// Files at a filing temporary name (`.archivist-<id>-<n>.tmp`): left behind by an
+    /// interrupted Organize. Not part of the library (dotfiles), but reported.
+    pub parked: Vec<String>,
 }
 
 /// Compiled filter rules from `library.toml` `[scan]`.
@@ -202,6 +205,12 @@ pub(crate) fn walk(
             }
         };
         if entry.depth() > 0 && !keep(&entry) {
+            if entry.file_type().is_file() {
+                let rel = display_rel(root, entry.path());
+                if crate::filing::is_temp_name(&rel) {
+                    out.parked.push(rel.nfc().collect());
+                }
+            }
             if entry.file_type().is_dir() {
                 walker.skip_current_dir();
             }
