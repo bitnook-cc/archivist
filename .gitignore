@@ -10,3 +10,6 @@ app/dist/
 
 # Tauri generated
 app/src-tauri/gen/
+
+# Local Python virtualenvs
+.venv/
