@@ -9,6 +9,18 @@ item = "volume"
 template = "{publisher}/{series}/{series} v{volume:02}.{ext}"
 fallback = "_Unsorted/{original_path}"
 
+# Online look-ups listed for new comics libraries. Listing is not permission: each one
+# does nothing until this computer allows it (Settings › Look-ups) and its login or API
+# key is saved.
+[providers]
+enabled = ["metron", "comicvine"]
+
+[providers.metron]
+kind = "metron"
+
+[providers.comicvine]
+kind = "comicvine"
+
 # Seed vocabulary: known publishers and their aliases. Used only to recognize names
 # during analysis; a publisher shows up in the ontology once an item is suggested
 # under it.

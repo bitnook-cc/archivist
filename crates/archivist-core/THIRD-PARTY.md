@@ -1,0 +1,36 @@
+# Third-party code with licence conditions
+
+Most dependencies of `archivist-core` are MIT / Apache-2.0 (see `Cargo.lock`). These
+need a note:
+
+## unRAR (via the `unrar` / `unrar_sys` crates)
+
+CBR comics are read with the official unRAR source by Alexander Roshal, compiled into
+the app by `unrar_sys` (the Rust bindings themselves are MIT OR Apache-2.0). Archivist
+only *reads* RAR archives: it lists entries and extracts a cover image and
+`ComicInfo.xml`, never creates or modifies RAR files. The unRAR licence requires this
+paragraph to be included:
+
+> UnRAR source code may be used in any software to handle RAR archives without
+> limitations free of charge, but cannot be used to develop RAR (WinRAR) compatible
+> archiver and to re-create RAR compression algorithm, which is proprietary.
+> Distribution of modified UnRAR source code in separate form or as a part of other
+> software is permitted, provided that full text of this paragraph, starting from
+> "UnRAR source code" words, is included in license, or in documentation if license is
+> not available, and in source code comments of resulting package.
+
+The full licence ships with the crate (`unrar_sys/vendor/unrar/license.txt`). The unRAR
+licence is not an OSI licence: distributors of Archivist binaries must keep this notice.
+
+## 7-Zip reading (`sevenz-rust2`, `lzma-rust2`, `ppmd-rust`, `bzip2` / `libbz2-rs-sys`)
+
+Pure Rust. `sevenz-rust2` and `lzma-rust2`: Apache-2.0; `ppmd-rust`: CC0-1.0 OR MIT-0;
+`bzip2`: MIT OR Apache-2.0; `libbz2-rs-sys`: the bzip2 licence (BSD-style, `bzip2-1.0.6`).
+Archivist reads 7z archives only (no AES: encrypted archives are refused).
+
+## Online look-ups
+
+Metron (<https://metron.cloud>) and ComicVine (<https://comicvine.gamespot.com>) are
+services, not code. ComicVine's API terms allow non-commercial use with attribution:
+answers are labelled with their source in review (`provider:comicvine`), and the app
+should credit ComicVine wherever it shows them.

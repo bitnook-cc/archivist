@@ -106,7 +106,11 @@ mod tests {
         let lib = Library::create(dir.path(), "Comics", "comics").unwrap();
         drop(lib);
         let mut text = fs::read_to_string(&path).unwrap();
-        text.push_str("\n# keep me\n[providers]\nenabled = [\"metron\"]\n");
+        // The comics preset writes `[providers]` itself; a hand edit of it is kept.
+        text = text.replace(
+            "enabled = [\"metron\", \"comicvine\"]",
+            "# keep me\nenabled = [\"metron\"]",
+        );
         fs::write(&path, text).unwrap();
         let mut lib = Library::open(dir.path()).unwrap();
 

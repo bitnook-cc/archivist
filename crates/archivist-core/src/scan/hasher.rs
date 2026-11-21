@@ -84,6 +84,17 @@ fn read_up_to(file: &mut File, buf: &mut [u8]) -> io::Result<usize> {
 /// generic container (a CBZ is a ZIP), and from the extension alone when the content
 /// is not recognized.
 pub(crate) fn media_type(head: &[u8], ext: &str) -> String {
+    // A comic archive is typed by the container it really is (a `.cbr` that is a ZIP
+    // is a CBZ), whatever its extension says.
+    if matches!(ext.to_ascii_lowercase().as_str(), "cbz" | "cbr" | "cb7") {
+        use crate::extract::archive::{container_of, Container};
+        match container_of(head) {
+            Some(Container::Zip) => return crate::extract::COMIC_ZIP.to_owned(),
+            Some(Container::Rar) => return crate::extract::COMIC_RAR.to_owned(),
+            Some(Container::SevenZ) => return crate::extract::COMIC_7Z.to_owned(),
+            None => {}
+        }
+    }
     let by_ext = media_type_for_extension(ext);
     match infer::get(head) {
         Some(kind) => match by_ext {
@@ -138,6 +149,18 @@ mod tests {
         assert_eq!(media_type(b"%PDF-1.7\n", "bin"), "application/pdf");
         assert_eq!(media_type(b"hello", "txt"), "text/plain");
         assert_eq!(media_type(b"hello", "weird"), "application/octet-stream");
+        // Comic archives by their real container, whatever the extension says.
+        let rar4 = b"Rar!\x1a\x07\x00\xcf\x90";
+        let rar5 = b"Rar!\x1a\x07\x01\x00\x33";
+        let sz = b"7z\xbc\xaf\x27\x1c\x00\x04";
+        assert_eq!(media_type(zip, "cbr"), "application/vnd.comicbook+zip");
+        assert_eq!(media_type(zip, "CB7"), "application/vnd.comicbook+zip");
+        assert_eq!(media_type(rar4, "cbr"), "application/vnd.comicbook-rar");
+        assert_eq!(media_type(rar5, "cbz"), "application/vnd.comicbook-rar");
+        assert_eq!(media_type(sz, "cbr"), "application/x-cb7");
+        assert_eq!(media_type(sz, "cb7"), "application/x-cb7");
+        assert_eq!(media_type(rar5, "rar"), "application/vnd.rar");
+        assert_eq!(media_type(b"junk", "cbr"), "application/vnd.comicbook-rar");
     }
 
     #[test]

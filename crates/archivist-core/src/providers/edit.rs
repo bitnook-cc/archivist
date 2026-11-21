@@ -20,6 +20,11 @@ use toml_edit::{value, Array, DocumentMut, InlineTable, Item, Table};
 pub enum ProviderDraft {
     /// The built-in Open Library provider (id `openlibrary`).
     OpenLibrary,
+    /// The built-in Metron look-up (id `metron`; needs a login, [`super::set_login`]).
+    Metron,
+    /// The built-in ComicVine look-up (id `comicvine`; needs an API key,
+    /// [`super::set_key`]).
+    ComicVine,
     /// An OpenAI-compatible model (id `ai-model`, `ai-model-2`, …).
     Llm {
         /// Usually ends in `/v1`.
@@ -31,7 +36,7 @@ pub enum ProviderDraft {
 }
 
 /// Add a provider to `[providers]` and to `enabled` (not approved). Returns its id.
-/// Adding Open Library again returns the existing one.
+/// Adding a built-in (Open Library, Metron, ComicVine) again returns the existing one.
 pub fn add(root: &Path, draft: &ProviderDraft) -> Result<String> {
     if let ProviderDraft::Llm {
         endpoint, model, ..
@@ -43,11 +48,15 @@ pub fn add(root: &Path, draft: &ProviderDraft) -> Result<String> {
         }
     }
     edit(root, |section| match draft {
-        ProviderDraft::OpenLibrary => {
-            let id = "openlibrary";
+        ProviderDraft::OpenLibrary | ProviderDraft::Metron | ProviderDraft::ComicVine => {
+            let id = match draft {
+                ProviderDraft::Metron => "metron",
+                ProviderDraft::ComicVine => "comicvine",
+                _ => "openlibrary",
+            };
             if !section.contains_key(id) {
                 let mut table = Table::new();
-                table["kind"] = value("openlibrary");
+                table["kind"] = value(id);
                 section.insert(id, Item::Table(table));
             }
             enable(section, id)?;
@@ -227,6 +236,11 @@ mod tests {
             add(root, &llm("https://api.example.com/v1", "big", 0)).unwrap(),
             "ai-model-2"
         );
+        assert_eq!(add(root, &ProviderDraft::Metron).unwrap(), "metron");
+        assert_eq!(add(root, &ProviderDraft::ComicVine).unwrap(), "comicvine");
+        assert_eq!(add(root, &ProviderDraft::Metron).unwrap(), "metron");
+        set_enabled(root, "metron", false).unwrap();
+        set_enabled(root, "comicvine", false).unwrap();
         set_auto(root, true).unwrap();
         set_enabled(root, "mine", true).unwrap();
         set_enabled(root, "openlibrary", false).unwrap();
@@ -249,7 +263,11 @@ mod tests {
         );
         let infos = configured_at(root, &lib.config().id, &env).unwrap();
         assert!(infos.iter().all(|i| i.error.is_none()), "{infos:?}");
-        assert_eq!(infos.len(), 4);
+        assert_eq!(infos.len(), 6);
+        let metron = infos.iter().find(|i| i.id == "metron").unwrap();
+        assert_eq!(metron.kind, "metron");
+        assert_eq!(metron.credential, crate::providers::Credential::Login);
+        assert!(metron.credential_required && !metron.has_key);
         let ai = infos.iter().find(|i| i.id == "ai-model").unwrap();
         assert!(ai
             .sends

@@ -176,3 +176,63 @@ fn items_have_cover_hashes() {
         all
     );
 }
+
+/// The committed CBR / CB7 fixtures (`tests/fixtures/`, written by the ignored test
+/// `extract::archive::tests::write_committed_fixtures`): each holds a blue
+/// `page01.png`, a red 40×60 `cover.png` and a ComicInfo.xml for Image › Saga.
+#[test]
+fn cbr_and_cb7_covers_and_comicinfo_by_their_real_container() {
+    archivist_core::home::isolate_for_tests();
+    let dir = tempfile::tempdir().unwrap();
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let cases = [
+        ("rar4.cbr", "a/One 001.cbr", "application/vnd.comicbook-rar"),
+        (
+            "rar5-solid.cbr",
+            "b/Two 001.cbr",
+            "application/vnd.comicbook-rar",
+        ),
+        ("comic.cb7", "c/Three 001.cb7", "application/x-cb7"),
+        // A ".cbr" that is really a ZIP goes through the ZIP path.
+        (
+            "zip-named.cbr",
+            "d/Four 001.cbr",
+            "application/vnd.comicbook+zip",
+        ),
+    ];
+    let hashes: Vec<ContentHash> = cases
+        .iter()
+        .map(|(fixture, rel, _)| write(dir.path(), rel, &fs::read(fixtures.join(fixture)).unwrap()))
+        .collect();
+    let mut library = Library::create(dir.path(), "T", "comics").unwrap();
+    library.scan(&NoProgress, &AtomicBool::new(false)).unwrap();
+    let sources = library.thumb_sources(&hashes).unwrap();
+    for ((fixture, _, media_type), hash) in cases.iter().zip(&hashes) {
+        let source = sources.iter().find(|s| s.hash == *hash).unwrap();
+        assert_eq!(source.media_type, *media_type, "{fixture}");
+        let path = library
+            .thumbnail(hash, ThumbSize::Small)
+            .unwrap()
+            .unwrap_or_else(|| panic!("{fixture} has a cover"));
+        let thumb = image::open(&path).unwrap().to_rgb8();
+        assert_eq!(thumb.dimensions(), (40, 60), "{fixture}: not enlarged");
+        let px = thumb.get_pixel(20, 30);
+        assert!(
+            px[0] > 150 && px[2] < 80,
+            "{fixture}: the cover page, not page01: {px:?}"
+        );
+    }
+
+    library
+        .analyze(&NoProgress, &AtomicBool::new(false))
+        .unwrap();
+    let page = library
+        .catalog()
+        .suggestions_list(&Default::default(), None, 10)
+        .unwrap();
+    assert_eq!(page.suggestions.len(), 4, "{:?}", page.suggestions);
+    for suggestion in &page.suggestions {
+        let names: Vec<&str> = suggestion.path.iter().map(|n| n.name.as_str()).collect();
+        assert_eq!(names, ["Image", "Saga"], "{:#?}", suggestion.reasons);
+    }
+}

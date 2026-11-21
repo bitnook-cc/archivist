@@ -350,12 +350,26 @@ impl Mock {
 /// An HTTP server on 127.0.0.1 answering with `replies` in order (the last one
 /// repeats), recording every request.
 fn mock(replies: Vec<(u16, String)>) -> Mock {
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    serve(move |_| {
+        let n = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let (status, body) = replies[n.min(replies.len() - 1)].clone();
+        (status, Vec::new(), body)
+    })
+}
+
+/// A reply: status, extra headers, body.
+type MockReply = (u16, Vec<(&'static str, String)>, String);
+
+/// An HTTP server on 127.0.0.1 answering every request with `handler`'s reply,
+/// recording every request.
+fn serve(handler: impl Fn(&Recorded) -> MockReply + Send + 'static) -> Mock {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
     let requests = Arc::new(Mutex::new(Vec::new()));
     let log = requests.clone();
     std::thread::spawn(move || {
-        for (n, stream) in listener.incoming().enumerate() {
+        for stream in listener.incoming() {
             let Ok(mut stream) = stream else { continue };
             let mut reader = BufReader::new(stream.try_clone().unwrap());
             let mut line = String::new();
@@ -384,15 +398,30 @@ fn mock(replies: Vec<(u16, String)>) -> Mock {
                 .unwrap_or(0);
             let mut body = vec![0; length];
             reader.read_exact(&mut body).unwrap();
-            log.lock().unwrap().push(Recorded {
+            let recorded = Recorded {
                 target,
                 headers,
                 body: String::from_utf8_lossy(&body).into_owned(),
-            });
-            let (status, reply) = &replies[n.min(replies.len() - 1)];
+            };
+            let (status, extra, reply) = handler(&recorded);
+            log.lock().unwrap().push(recorded);
+            let extra: String = extra
+                .iter()
+                .map(|(name, value)| {
+                    format!(
+                        "{name}: {value}
+"
+                    )
+                })
+                .collect();
             let _ = write!(
                 stream,
-                "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                "HTTP/1.1 {status} X
+Content-Type: application/json
+{extra}Content-Length: {}
+Connection: close
+
+{reply}",
                 reply.len()
             );
         }
@@ -695,4 +724,457 @@ fn a_timeout_kills_what_the_command_started_too() {
     std::thread::sleep(std::time::Duration::from_millis(600));
     let after = fs::read_to_string(&beat).unwrap_or_default();
     assert_eq!(before, after, "the grandchild is still running");
+}
+
+// --- Comic databases: Metron and ComicVine against mock servers ---------------------
+
+/// Comics named like `Batman 001 (2016).cbz` (file name signals: series, issue, year).
+fn comics(names: &[&str]) -> Vec<(String, Vec<u8>)> {
+    names
+        .iter()
+        .map(|name| (name.to_string(), name.as_bytes().to_vec()))
+        .collect()
+}
+
+fn comics_fixture(names: &[&str]) -> Fixture {
+    let files = comics(names);
+    let refs: Vec<(&str, Vec<u8>)> = files.iter().map(|(n, b)| (n.as_str(), b.clone())).collect();
+    fixture("comics", &refs)
+}
+
+/// The query parameter `key` of a request target.
+fn param(target: &str, key: &str) -> Option<String> {
+    let query = target.split_once('?')?.1;
+    query.split('&').find_map(|pair| {
+        let (k, v) = pair.split_once('=')?;
+        (k == key).then(|| {
+            v.replace("%20", " ")
+                .replace("%3A", ":")
+                .replace("%2C", ",")
+        })
+    })
+}
+
+fn path_of(target: &str) -> &str {
+    target.split('?').next().unwrap_or(target)
+}
+
+fn json(value: serde_json::Value) -> String {
+    value.to_string()
+}
+
+/// Metron: `Batman (2016)` (DC Comics) and `Batman Beyond`; two `Robin`s with nothing
+/// to tell them apart; issues 1–3 of Batman (2016), covers dated 2016.
+fn metron_server() -> Mock {
+    serve(|req| {
+        let path = path_of(&req.target);
+        let reply = match path {
+            "/api/series/" => {
+                let name = param(&req.target, "name").unwrap_or_default();
+                let results = match name.as_str() {
+                    "Batman" => serde_json::json!([
+                        {"id": 1, "series": "Batman (2016)", "year_began": 2016, "year_end": null,
+                         "volume": 3, "publisher": {"id": 2, "name": "DC Comics"},
+                         "series_type": {"id": 1, "name": "Ongoing Series"}},
+                        {"id": 7, "series": "Batman Beyond (1999)", "year_began": 1999, "year_end": 2001,
+                         "publisher": {"id": 2, "name": "DC Comics"}}
+                    ]),
+                    "Robin" => serde_json::json!([
+                        {"id": 20, "series": "Robin (1993)", "year_began": 1993, "year_end": 2009,
+                         "publisher": {"id": 2, "name": "DC Comics"}},
+                        {"id": 21, "series": "Robin (2021)", "year_began": 2021, "year_end": 2022,
+                         "publisher": {"id": 2, "name": "DC Comics"}}
+                    ]),
+                    _ => serde_json::json!([]),
+                };
+                json(
+                    serde_json::json!({"count": 2, "next": null, "previous": null, "results": results}),
+                )
+            }
+            "/api/issue/" => {
+                let number = param(&req.target, "number").unwrap_or_default();
+                let results = if param(&req.target, "series_id").as_deref() == Some("1")
+                    && ["1", "2", "3"].contains(&number.as_str())
+                {
+                    serde_json::json!([{"id": 100 + number.parse::<i32>().unwrap(), "number": number,
+                        "issue": format!("Batman (2016) #{number}"), "cover_date": "2016-08-01",
+                        "series": {"id": 1, "name": "Batman", "volume": 3, "year_began": 2016}}])
+                } else {
+                    serde_json::json!([])
+                };
+                json(serde_json::json!({"count": 1, "next": null, "results": results}))
+            }
+            detail if detail.starts_with("/api/issue/") => {
+                let id: i32 = detail
+                    .trim_start_matches("/api/issue/")
+                    .trim_end_matches('/')
+                    .parse()
+                    .unwrap();
+                json(
+                    serde_json::json!({"id": id, "number": (id - 100).to_string(),
+                    "name": [format!("I Am Gotham, Part {}", id - 100)], "cover_date": "2016-08-01",
+                    "publisher": {"id": 2, "name": "DC Comics"},
+                    "credits": [{"id": 1, "creator": "Tom King", "role": [{"id": 1, "name": "Writer"}]}]}),
+                )
+            }
+            _ => return (404, Vec::new(), "{}".to_owned()),
+        };
+        (200, Vec::new(), reply)
+    })
+}
+
+fn metron_provider(f: &Fixture, origin: &str) {
+    f.set_providers(&format!(
+        "enabled = [\"metron\"]\n\n[providers.metron]\nkind = \"metron\"\nendpoint = \"{origin}\"\n"
+    ));
+}
+
+#[test]
+fn metron_matches_exactly_memoizes_series_and_caches() {
+    archivist_core::home::isolate_for_tests();
+    let server = metron_server();
+    let mut f = comics_fixture(&[
+        "Batman 001 (2016).cbz",
+        "Batman 002 (2016).cbz",
+        "Batman 003 (2016).cbz",
+    ]);
+    metron_provider(&f, &server.origin);
+    providers::set_login_in(f.secrets.as_ref(), &server.origin, "reader", "pa:ss").unwrap();
+    let info = f.info("metron");
+    assert_eq!(info.kind, "metron");
+    assert_eq!(info.credential, providers::Credential::Login);
+    assert!(info.credential_required && info.has_key);
+    assert_eq!(info.account.as_deref(), Some("reader"));
+    assert_eq!(
+        info.sends,
+        ["series name, issue number, year and publisher"]
+    );
+    assert!(
+        info.summary.contains("with your Metron login"),
+        "{}",
+        info.summary
+    );
+    f.approve("metron");
+
+    let report = f.run();
+    assert!(report.missing_credential.is_empty(), "{report:?}");
+    let stats = &report.providers[0];
+    assert_eq!((stats.asked, stats.failed), (3, 0), "{report:?}");
+    let requests = server.requests();
+    let series: Vec<_> = requests
+        .iter()
+        .filter(|r| path_of(&r.target) == "/api/series/")
+        .collect();
+    assert_eq!(
+        series.len(),
+        1,
+        "three issues of one series: one series query"
+    );
+    assert_eq!(series[0].target, "/api/series/?name=Batman");
+    assert_eq!(
+        requests.len(),
+        1 + 3 + 3,
+        "series, then issue list + detail per issue"
+    );
+    let basic = "Basic cmVhZGVyOnBhOnNz"; // reader:pa:ss
+    assert!(requests
+        .iter()
+        .all(|r| r.header("authorization") == Some(basic)));
+    assert!(requests.iter().all(|r| r
+        .header("user-agent")
+        .is_some_and(|ua| ua.starts_with("Archivist/")
+            && ua.ends_with("(+https://github.com/bitnook-cc/archivist)"))));
+    // Only series, number and year: no file names or paths.
+    assert!(requests.iter().all(|r| !r.target.contains("cbz")));
+
+    let page = f
+        .library
+        .catalog()
+        .suggestions_list(&Default::default(), None, 10)
+        .unwrap();
+    assert_eq!(page.suggestions.len(), 3);
+    for s in &page.suggestions {
+        let names: Vec<&str> = s.path.iter().map(|n| n.name.as_str()).collect();
+        assert_eq!(names, ["DC", "Batman"], "{:#?}", s.reasons);
+        assert!(s.reasons.iter().any(|r| r.source == "provider:metron"));
+        assert_eq!(s.fields["writer"], "Tom King");
+    }
+
+    // Cached: a second run asks nothing.
+    let again = f.run();
+    assert_eq!(
+        (again.providers[0].asked, again.providers[0].cached),
+        (0, 3)
+    );
+    assert_eq!(server.requests().len(), 7);
+}
+
+#[test]
+fn metron_ambiguous_and_unknown_series_make_no_issue_requests() {
+    archivist_core::home::isolate_for_tests();
+    let server = metron_server();
+    let mut f = comics_fixture(&["Robin 001.cbz", "Nobody Knows 001.cbz"]);
+    metron_provider(&f, &server.origin);
+    providers::set_key_in(f.secrets.as_ref(), &server.origin, "token-123").unwrap();
+    f.approve("metron");
+    let report = f.run();
+    assert_eq!(report.providers[0].failed, 0, "{report:?}");
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2, "{requests:?}");
+    assert!(requests
+        .iter()
+        .all(|r| path_of(&r.target) == "/api/series/"));
+    // A saved token (no ':') is sent as a bearer token.
+    assert_eq!(
+        requests[0].header("authorization"),
+        Some("Bearer token-123")
+    );
+    // Robin: two series and no year: named, but no guess at the volume or issue.
+    let page = f
+        .library
+        .catalog()
+        .suggestions_list(&Default::default(), None, 10)
+        .unwrap();
+    let robin = page.suggestions.iter().find(|s| {
+        s.reasons
+            .iter()
+            .any(|r| r.source == "provider:metron" && r.value == "Robin")
+    });
+    let robin = robin.unwrap_or_else(|| panic!("{:#?}", page.suggestions));
+    assert!(robin.confidence < HIGH_CONFIDENCE);
+    assert_eq!(report.answered, 1, "the unknown series has no answer");
+}
+
+#[test]
+fn metron_waits_out_429_retry_after() {
+    archivist_core::home::isolate_for_tests();
+    let inner = metron_server();
+    let target = inner.origin.clone();
+    let first = std::sync::atomic::AtomicBool::new(true);
+    // A proxy-like mock: the first request is throttled, the rest are answered by
+    // forwarding to the Metron mock.
+    let server = serve(move |req| {
+        if first.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            return (
+                429,
+                vec![("Retry-After", "1".to_owned())],
+                r#"{"detail":"Request was throttled. Expected available in 1 second."}"#.to_owned(),
+            );
+        }
+        let agent = ureq::Agent::new_with_defaults();
+        let body = agent
+            .get(format!("{target}{}", req.target))
+            .call()
+            .unwrap()
+            .body_mut()
+            .read_to_string()
+            .unwrap();
+        (200, Vec::new(), body)
+    });
+    let mut f = comics_fixture(&["Batman 001 (2016).cbz"]);
+    metron_provider(&f, &server.origin);
+    providers::set_login_in(f.secrets.as_ref(), &server.origin, "reader", "pw").unwrap();
+    f.approve("metron");
+    let start = std::time::Instant::now();
+    let report = f.run();
+    assert_eq!(report.providers[0].failed, 0, "{report:?}");
+    assert!(
+        start.elapsed() >= std::time::Duration::from_secs(1),
+        "{:?}",
+        start.elapsed()
+    );
+    let requests = server.requests();
+    assert_eq!(
+        requests[0].target, requests[1].target,
+        "the throttled request is retried"
+    );
+    assert_eq!(requests.len(), 4);
+}
+
+#[test]
+fn logins_are_bound_to_their_origin_and_missing_ones_skip_the_look_up() {
+    archivist_core::home::isolate_for_tests();
+    let server = metron_server();
+    let mut f = comics_fixture(&["Batman 001 (2016).cbz"]);
+    // A login saved for the real Metron is not sent to another endpoint.
+    providers::set_login_in(
+        f.secrets.as_ref(),
+        providers::METRON_ENDPOINT,
+        "reader",
+        "pw",
+    )
+    .unwrap();
+    metron_provider(&f, &server.origin);
+    let info = f.info("metron");
+    assert!(!info.has_key, "the login belongs to https://metron.cloud");
+    assert!(
+        info.summary.contains("needs your Metron login"),
+        "{}",
+        info.summary
+    );
+    f.approve("metron");
+    let report = f.run();
+    assert_eq!(
+        report.missing_credential,
+        [("metron".to_owned(), "needs your Metron login".to_owned())]
+    );
+    assert!(
+        report.providers.is_empty() && report.failures.is_empty(),
+        "{report:?}"
+    );
+    assert!(
+        server.requests().is_empty(),
+        "nothing is sent without its own login"
+    );
+
+    assert!(providers::set_login_in(f.secrets.as_ref(), &server.origin, "a:b", "pw").is_err());
+    assert!(providers::set_login_in(f.secrets.as_ref(), &server.origin, "a", "").is_err());
+}
+
+#[test]
+fn new_comics_libraries_list_both_look_ups_that_do_nothing_until_allowed() {
+    archivist_core::home::isolate_for_tests();
+    let mut f = comics_fixture(&["Batman 001 (2016).cbz"]);
+    let infos = providers::configured_in(&f.library, &f.env).unwrap();
+    let ids: Vec<&str> = infos.iter().map(|i| i.id.as_str()).collect();
+    assert_eq!(ids, ["metron", "comicvine"]);
+    for info in &infos {
+        assert!(
+            info.enabled && !info.approved && info.error.is_none(),
+            "{info:?}"
+        );
+        assert!(info.credential_required && !info.has_key);
+    }
+    let metron = &infos[0];
+    assert_eq!(metron.origin.as_deref(), Some("https://metron.cloud"));
+    assert_eq!(
+        metron.summary,
+        "Sends series name, issue number, year and publisher to metron.cloud (needs your Metron login)."
+    );
+    let cv = &infos[1];
+    assert_eq!(cv.credential, providers::Credential::ApiKey);
+    assert_eq!(
+        cv.summary,
+        "Sends series name, issue number, year and publisher to comicvine.gamespot.com (needs your ComicVine API key)."
+    );
+    let report = f.run();
+    assert_eq!(report.not_approved, ["metron", "comicvine"]);
+    assert!(report.providers.is_empty());
+
+    // Allowed but without a login or key: skipped with a reason, never sent anywhere.
+    f.approve("metron");
+    f.approve("comicvine");
+    let report = f.run();
+    assert!(report.not_approved.is_empty());
+    assert_eq!(
+        report.missing_credential,
+        [
+            ("metron".to_owned(), "needs your Metron login".to_owned()),
+            (
+                "comicvine".to_owned(),
+                "needs your ComicVine API key".to_owned()
+            )
+        ]
+    );
+    assert!(report.providers.is_empty() && report.failures.is_empty());
+}
+
+const CV_KEY: &str = "cv-secret-key-0123";
+
+/// ComicVine: volume `Batman` (2016, DC Comics) with issues 1 and 2; any other
+/// request fails with an error page that echoes the URL (and so the key).
+fn comicvine_server() -> Mock {
+    serve(|req| {
+        let path = path_of(&req.target);
+        let filter = param(&req.target, "filter").unwrap_or_default();
+        let body = match path {
+            "/api/volumes/" if filter == "name:Batman" => serde_json::json!({
+            "error": "OK", "status_code": 1, "number_of_total_results": 2,
+            "results": [
+                {"id": 91273, "name": "Batman", "start_year": "2016", "count_of_issues": 150,
+                 "publisher": {"id": 10, "name": "DC Comics"}},
+                {"id": 5000, "name": "Batman and Robin", "start_year": "2011",
+                 "publisher": {"id": 10, "name": "DC Comics"}}
+            ]}),
+            "/api/issues/" if filter.starts_with("volume:91273,issue_number:") => {
+                let n = filter.rsplit(':').next().unwrap().to_owned();
+                serde_json::json!({"error": "OK", "status_code": 1, "results": [
+                    {"id": 1, "name": format!("Part {n}"), "issue_number": n, "cover_date": "2016-08-01"}
+                ]})
+            }
+            _ => {
+                return (
+                    500,
+                    Vec::new(),
+                    format!("<html>Server error for {}</html>", req.target),
+                )
+            }
+        };
+        (200, Vec::new(), body.to_string())
+    })
+}
+
+fn comicvine_provider(f: &Fixture, origin: &str) {
+    f.set_providers(&format!(
+        "enabled = [\"comicvine\"]\n\n[providers.comicvine]\nkind = \"comicvine\"\nendpoint = \"{origin}\"\n"
+    ));
+}
+
+#[test]
+fn comicvine_matches_with_its_key_and_memoizes_volumes() {
+    archivist_core::home::isolate_for_tests();
+    let server = comicvine_server();
+    let mut f = comics_fixture(&["Batman 001 (2016).cbz", "Batman 002 (2016).cbz"]);
+    comicvine_provider(&f, &server.origin);
+    providers::set_key_in(f.secrets.as_ref(), &server.origin, CV_KEY).unwrap();
+    let info = f.info("comicvine");
+    assert!(info.has_key && info.summary.contains("with your ComicVine API key"));
+    f.approve("comicvine");
+    let report = f.run();
+    assert_eq!(
+        (report.providers[0].asked, report.providers[0].failed),
+        (2, 0),
+        "{report:?}"
+    );
+    let requests = server.requests();
+    assert_eq!(
+        requests.len(),
+        3,
+        "one volume query, one issue query per file"
+    );
+    for r in &requests {
+        assert_eq!(param(&r.target, "api_key").as_deref(), Some(CV_KEY));
+        assert_eq!(param(&r.target, "format").as_deref(), Some("json"));
+        assert!(param(&r.target, "field_list").is_some());
+        assert!(r.header("authorization").is_none());
+    }
+    let page = f
+        .library
+        .catalog()
+        .suggestions_list(&Default::default(), None, 10)
+        .unwrap();
+    for s in &page.suggestions {
+        let names: Vec<&str> = s.path.iter().map(|n| n.name.as_str()).collect();
+        assert_eq!(names, ["DC", "Batman"], "{:#?}", s.reasons);
+    }
+}
+
+#[test]
+fn comicvine_keys_never_appear_in_errors() {
+    archivist_core::home::isolate_for_tests();
+    let server = comicvine_server();
+    let mut f = comics_fixture(&["Superman 001 (2018).cbz"]);
+    comicvine_provider(&f, &server.origin);
+    providers::set_key_in(f.secrets.as_ref(), &server.origin, CV_KEY).unwrap();
+    f.approve("comicvine");
+    let report = f.run();
+    assert_eq!(report.providers[0].failed, 1, "{report:?}");
+    let message = &report.failures[0].message;
+    assert!(message.contains("HTTP 500"), "{message}");
+    assert!(
+        message.contains("[redacted]"),
+        "the echoed URL is redacted: {message}"
+    );
+    assert!(!message.contains(CV_KEY), "{message}");
+    assert!(!format!("{report:?}").contains(CV_KEY));
 }

@@ -40,6 +40,10 @@ walkdir = "2.5.0"
 zip = { version = "4.2.0", default-features = false, features = ["deflate"] }
 ureq = "3.5.2"
 keyring = "4.2.0"
+# CBR: bindings to the official unRAR source (extraction only; see THIRD-PARTY.md).
+unrar = "0.5.8"
+# CB7: pure Rust.
+sevenz-rust2 = { version = "0.20.2", default-features = false, features = ["bzip2", "ppmd"] }
 
 # macOS: no-replace renames; Unix: killing a provider's process group on timeout.
 [target.'cfg(unix)'.dependencies]
@@ -50,6 +54,7 @@ windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Secur
 winapi-util = "0.1.11"
 
 [dev-dependencies]
+sevenz-rust2 = { version = "0.20.2", default-features = false, features = ["bzip2", "ppmd", "compress", "util"] }
 lopdf = { version = "0.36.0", default-features = false }
 tempfile.workspace = true
 zip = { version = "4.2.0", default-features = false, features = ["deflate"] }

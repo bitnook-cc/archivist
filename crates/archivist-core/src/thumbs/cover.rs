@@ -1,11 +1,15 @@
-//! Finding and decoding the cover image of a file: the first page of a CBZ, the OPF
-//! cover of an EPUB, the largest image on the first page of a PDF.
+//! Finding and decoding the cover image of a file: the first page of a comic archive
+//! (CBZ, CBR or CB7, by the container it really is), the OPF cover of an EPUB, the
+//! largest image on the first page of a PDF.
 //!
 //! Every reader is bounded: archive entries larger than [`MAX_ENTRY_BYTES`] are not read,
 //! PDFs larger than the extraction cap are not opened, and decoding stops at
 //! [`MAX_DECODE_BYTES`] of pixels.
 
-use crate::extract::{xml, ByteBudget, Permit, ReadError};
+use crate::extract::{
+    archive::{self, Container},
+    xml, ByteBudget, Permit, ReadError, COMIC_7Z, COMIC_RAR, COMIC_ZIP, RAR, SEVEN_Z,
+};
 use image::{DynamicImage, ImageFormat, ImageReader, Limits};
 use std::{
     fs::File,
@@ -28,13 +32,14 @@ const IMAGE_EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "gif", "webp"];
 /// The kind of file a cover is read from, by media type and extension.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Kind {
-    /// CBZ or another ZIP of images.
-    ImageZip,
+    /// A comic archive or another archive of images (ZIP, RAR or 7z; the container is
+    /// sniffed when it is read).
+    ImageArchive,
     Epub,
     Pdf,
     /// A plain image file (TTRPG maps, scans).
     Image,
-    /// CBR, CB7 and everything else: no cover.
+    /// Everything else: no cover.
     Unsupported,
 }
 
@@ -46,7 +51,9 @@ pub(crate) fn kind(path: &Path, media_type: &str) -> Kind {
         .to_ascii_lowercase();
     match (media_type, ext.as_str()) {
         ("application/epub+zip", _) | ("application/zip", "epub") => Kind::Epub,
-        ("application/vnd.comicbook+zip", _) | ("application/zip", _) => Kind::ImageZip,
+        (COMIC_ZIP | COMIC_RAR | COMIC_7Z | RAR | SEVEN_Z, _) | ("application/zip", _) => {
+            Kind::ImageArchive
+        }
         ("application/pdf", _) => Kind::Pdf,
         ("image/jpeg" | "image/png" | "image/gif" | "image/webp", _) => Kind::Image,
         _ => Kind::Unsupported,
@@ -62,7 +69,7 @@ pub(crate) fn cover(
     budget: Option<&ByteBudget>,
 ) -> Result<Option<DynamicImage>, ReadError> {
     match kind(path, media_type) {
-        Kind::ImageZip => zip_cover(path, budget),
+        Kind::ImageArchive => archive_cover(path, budget),
         Kind::Epub => epub_cover(path, budget),
         Kind::Pdf => pdf::cover(path),
         Kind::Image => {
@@ -155,6 +162,26 @@ pub(crate) fn pick_zip_cover<'a>(names: impl IntoIterator<Item = &'a str>) -> Op
     } else {
         first(covers)
     }
+}
+
+/// The cover of a comic archive of any container: a ZIP is read here, RAR and 7z
+/// through [`crate::extract::archive`] (same page choice, limits and budget).
+fn archive_cover(
+    path: &Path,
+    budget: Option<&ByteBudget>,
+) -> Result<Option<DynamicImage>, ReadError> {
+    let container = match archive::sniff(path)? {
+        // Unknown magic: a ZIP with data in front still has its directory at the end.
+        None | Some(Container::Zip) => return zip_cover(path, budget),
+        Some(container) => container,
+    };
+    let entries = archive::list(path, container)?;
+    let Some(name) = pick_zip_cover(entries.iter().map(|e| e.name.as_str())).map(str::to_owned)
+    else {
+        return Ok(None);
+    };
+    let (bytes, _permit) = archive::read(path, container, &name, MAX_ENTRY_BYTES, budget)?;
+    Ok(Some(decode(&bytes, None)?))
 }
 
 fn zip_cover(path: &Path, budget: Option<&ByteBudget>) -> Result<Option<DynamicImage>, ReadError> {

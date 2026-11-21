@@ -271,7 +271,13 @@ impl Library {
         };
         fs::create_dir_all(&meta)?;
         let lock = LibraryLock::acquire(&meta)?;
-        let text = toml::to_string_pretty(&config).expect("config serializes");
+        let mut text = toml::to_string_pretty(&config).expect("config serializes");
+        if let Some(providers) = preset.providers {
+            let mut section = toml::Table::new();
+            section.insert("providers".into(), toml::Value::Table(providers));
+            text.push('\n');
+            text.push_str(&toml::to_string(&section).expect("providers serialize"));
+        }
         write_atomic(&meta.join(CONFIG_FILE), text.as_bytes())?;
         Self::finish_open(root, config, lock, OpenOptions::default())
     }
@@ -977,8 +983,17 @@ fallback = "_Unsorted/{original_path}"
         let mut library = Library::create(dir.path(), "A", "comics").unwrap();
         let path = dir.path().join(META_DIR).join(CONFIG_FILE);
         let text = fs::read_to_string(&path).unwrap();
-        let text = text.replace("[schema]", "# my schema notes\n[schema]")
-            + "\n[providers]\nenabled = [\"metron\"]\n";
+        // The comics preset lists its look-ups; a hand edit of that list is kept.
+        assert!(
+            text.contains("enabled = [\"metron\", \"comicvine\"]"),
+            "{text}"
+        );
+        let text = text
+            .replace("[schema]", "# my schema notes\n[schema]")
+            .replace(
+                "enabled = [\"metron\", \"comicvine\"]",
+                "enabled = [\"metron\"]",
+            );
         fs::write(&path, text).unwrap();
 
         let mut config = library.config().clone();

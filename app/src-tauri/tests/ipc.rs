@@ -1338,7 +1338,19 @@ fn lookups_need_consent_and_run_in_the_background() {
     );
     h.create(&root, "comics");
     let list = h.ok("providers_list", json!({}));
-    assert_eq!(list, json!({ "lookups": [], "auto": false, "busy": false }));
+    // New comics libraries list Metron and ComicVine; neither is allowed yet.
+    let ids: Vec<&Value> = list["lookups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| &l["id"])
+        .collect();
+    assert_eq!(ids, [&json!("metron"), &json!("comicvine")], "{list}");
+    assert!(list["lookups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|l| l["status"] == "not-allowed"));
     assert_eq!(
         h.call("providers_run", json!({ "scope": { "kind": "inbox" } }))
             .unwrap_err(),

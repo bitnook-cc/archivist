@@ -62,7 +62,10 @@ This keeps the core testable without a window and leaves the door open for nativ
 ### Key crates
 
 `rusqlite` (bundled, FTS5), `serde` + `toml`, `walkdir`/`ignore`, `blake3` (hashing),
-`zip` (CBZ/EPUB), `quick-xml` (OPF, ComicInfo), `lopdf` (PDF info, first-page images;
+`zip` (CBZ/EPUB), `unrar` (CBR: bindings to the official unRAR C++ source, built by `cc`
+with the platform's default compiler; its licence allows extraction only, see
+`crates/archivist-core/THIRD-PARTY.md`), `sevenz-rust2` (CB7, pure Rust, no AES),
+`quick-xml` (OPF, ComicInfo), `lopdf` (PDF info, first-page images;
 no renderer), `image` (decode, resize, JPEG encode), `flate2` (PDF image streams), `thiserror`, `tracing`, `uuid`, `rayon` (parallel hashing),
 `notify` (inbox watcher), `ureq` (providers: blocking, rustls, no async runtime), `keyring` (provider secrets).
 
@@ -166,8 +169,11 @@ extensions = ["cbz", "cbr", "cb7", "pdf", "epub"]
 ignore     = ["**/Scans in progress/**"]
 
 [providers]                  # tag providers (§7): definitions only. A provider runs only
-enabled = ["openlibrary", "llm-local"]   # after *this machine* approved it (§7.3)
+enabled = ["metron", "llm-local"]        # after *this machine* approved it (§7.3)
 auto    = false              # true: the app runs approved providers after a scan
+
+[providers.metron]           # built-in comic look-up; needs a Metron login saved
+kind = "metron"              # on this computer (§7.3)
 
 [providers.llm-local]
 kind     = "llm"
@@ -232,12 +238,17 @@ not synced: the folder is disposable (`Thumbs::clear`, CLI `archivist thumbs --c
   JPEG, raw or `FlateDecode` 8-bit Gray/RGB/CMYK/ICC (with PNG predictors) as pixels.
   No page renderer: a page of text and vector art, JPX/CCITT/JBIG2 images and encrypted
   files have no cover (the UI draws a generated one). Plain JPEG/PNG/GIF/WebP files are
-  their own cover. CBR/CB7: none yet.
+  their own cover. CBR / CB7 (and plain RAR / 7z): the same page choice as CBZ, by the
+  container sniffed from the file (a `.cbr` that is a ZIP is read as a ZIP), the chosen
+  entry extracted into memory (§6.5). `THUMB_VERSION` is 2, so earlier "no cover" CBRs
+  are retried.
 - **Bounds.** PDFs over the extraction cap (200 MB) are not opened and batches keep PDF
   loads within the 256 MB extraction budget; archive entries and PDF image streams over
   64 MB are not read; archives whose central directory lists more than 100 000 entries
   or exceeds 32 MB are refused before the zip crate reads it, and archive entries are
-  read within the same 256 MB byte budget; decoding is limited to 20 000 px a side and 256 MB of pixels;
+  read within the same 256 MB byte budget; RAR / 7z: the same entry and count limits,
+  encrypted entries refused, at most 256 MB of earlier entries decompressed in a solid
+  archive; decoding is limited to 20 000 px a side and 256 MB of pixels;
   inflated output is capped at the expected pixel size. Batches render on at most 4
   threads. Reader panics become "no cover". PDFs are guarded against deep nesting
   (§6.5).
@@ -437,7 +448,11 @@ extensions and a seed ontology (known publishers, game systems with editions). P
 ship in `presets/`. On creation the schema (levels, item, template, fallback) and the
 extensions are copied into `library.toml`, so those never depend on the app version.
 The seed is not copied: it is read from the built-in preset named by `type` at analysis
-time (§6.5). Analysis heuristics are also keyed on the level names `publisher`,
+time (§6.5). A preset's `[providers]` section is copied too: the comics preset lists the
+built-in Metron and ComicVine look-ups (`enabled = ["metron", "comicvine"]` with their
+tables), so a new comics library shows them in Settings › Look-ups as "not allowed on
+this computer" and "needs login / key". Listing is never permission (§7.3): they send
+nothing until this computer approves them and their login or key is saved. Analysis heuristics are also keyed on the level names `publisher`,
 `author`, `series`, `edition` and `category`, so a custom schema with other level names
 gets no seed and none of those heuristics, only generic folder and filename matching.
 
@@ -474,7 +489,7 @@ scan → extract signals → resolve to nodes → propose ontology → user revi
 |---------------|-------|
 | Folder path   | existing hierarchy (each folder level mapped to schema levels by depth or by match) |
 | Filename      | volume/issue (`v03`, `#12`, `Vol. 3`), year `(2019)`, edition markers (`5e`, `2nd Ed`), scan-group noise to strip |
-| ComicInfo.xml (CBZ/CB7) | series, volume, number, publisher, year, writer |
+| ComicInfo.xml (CBZ/CBR/CB7) | series, volume, number, publisher, year, writer |
 | EPUB OPF      | title, author, series (calibre:series / belongs-to-collection), ISBN, publisher |
 | PDF info      | title, author, subject, keywords, page count, producer |
 | Content hash  | identity, duplicates, cache key for all derived data (§4.1) |
@@ -528,7 +543,19 @@ What `archivist analyze` / `Library::analyze` actually does (modules `extract`,
   hash and `CONTENT_VERSION`, in parallel, best-effort (errors and panics → no signals +
   a `tracing::debug!` line, listed in the report). PDFs go through `lopdf` with page
   content streams dropped while loading; files > 200 MB are skipped; encrypted files
-  without an empty password yield nothing. CBR/CB7 are not read yet. Path signals (`dir`)
+  without an empty password yield nothing. Comic archives are read by the container they
+really are, sniffed from the magic bytes whatever the extension (`PK\x03\x04` ZIP,
+`Rar!\x1a\x07\x00` RAR 4, `Rar!\x1a\x07\x01\x00` RAR 5, `7z\xbc\xaf\x27\x1c` 7z;
+unknown bytes are tried as a ZIP), and the scan records that container: a `.cbr` that is
+a ZIP becomes `application/vnd.comicbook+zip`, a RAR `application/vnd.comicbook-rar`, a
+7z `application/x-cb7` (module `extract::archive`). ZIPs keep the directory limits
+below; RAR goes through `unrar` (list, then extract the one entry into memory), 7z
+through `sevenz-rust2` (the 32-byte start header is checked first: the header it names
+must lie inside the file and be ≤ 32 MB). Both: at most 100 000 entries, `ComicInfo.xml`
+≤ 4 MB, encrypted entries and archives with encrypted headers refused, entries split
+across volumes refused, and in solid archives at most 256 MB of earlier entries are
+decompressed (and dropped) to reach one, else the entry is refused. `CONTENT_VERSION` is
+2 (re-extracts files read before CBR/CB7 support). Path signals (`dir`)
   and filename signals (`cleaned`, `series`, `volume`, `issue`, `year`, `edition`,
   `edition_prefix`, `category`, `product_code`, `tag`) are recomputed when the blob's
   first present path (or `PATH_VERSION`) changes.
@@ -710,7 +737,42 @@ still adds up.
 | **command** | `command = [argv…]`, no shell, in a fresh empty folder outside the library (a relative program path with a separator is taken from the library; relative arguments naming library files or folders are passed absolute; `ARCHIVIST_LIBRARY` names the library; `PYTHONSAFEPATH=1`, `PYTHONDONTWRITEBYTECODE=1`, `NODE_PATH` unset). Optional `files = [...]`: more library files or folders it loads (part of the approval, see §7.3). `TagRequest` JSON on stdin, `TagResponse` JSON on stdout. Timeout (default 60 s, then the command and everything it started are killed: a Windows Job Object with kill-on-close, a Unix process group; leftovers are also killed when the command exits), stdout ≤ 4 MiB, a non-zero exit is an error with an excerpt of stderr. No console window on Windows. | done |
 | **llm** | OpenAI-compatible `POST {endpoint}/chat/completions` (`endpoint` usually ends in `/v1`), `model`, temperature 0, `response_format: json_object` (dropped automatically when the server answers 400; `json_mode = false` turns it off). System prompt: a built-in one per library type (comics, ttrpg, books, generic) or `prompt = "…"` (`{type}`, `{levels}` expand); the user message is the `TagRequest` JSON. The answer's JSON object is taken out of code fences/chatter and validated; an invalid one is retried once with the validation error, then reported. Default timeout 120 s, concurrency 1. | done |
 | **openlibrary** (built-in, books) | ISBN (10/13) from the signals → `GET {endpoint}/api/books?bibkeys=ISBN:…&format=json&jscmd=details` (default endpoint `https://openlibrary.org`, injectable for tests) → author, series (+ index), title, year, publisher. No key; files without an ISBN make no request. Can be enabled by id alone (`enabled = ["openlibrary"]`). | done |
-| Metron / ComicVine (comics), Google Books | need accounts/keys | TODO |
+| **metron** (built-in, comics) | Login (§7.3). `GET {endpoint}/api/series/?name=<series>` (≤ 3 pages, `next` followed only on the same origin) → `GET /api/issue/?series_id=<id>&number=<n>` → `GET /api/issue/<id>/` (title, writer). Default endpoint `https://metron.cloud`. | done (mock-tested; not run against the live service) |
+| **comicvine** (built-in, comics) | API key (§7.3), sent as `api_key=` with `format=json` and a `field_list`: `GET {endpoint}/api/volumes/?filter=name:<series>` → `GET /api/issues/?filter=volume:<id>,issue_number:<n>`; publisher from the volume. Default endpoint `https://comicvine.gamespot.com`. | done (mock-tested; not run against the live service) |
+| Google Books | needs a key | TODO |
+
+**Comic look-ups (metron, comicvine; `providers/comics.rs`).** Both take only the series
+name, issue number (else a file name's volume number, for collected editions; never
+ComicInfo's `<Volume>`, which is the series volume), year and publisher from the
+signals (user, then ComicInfo, then file name) and send nothing else; an item without a
+series makes no request. Only series whose normalized name equals the query's are
+candidates (no fuzzy guesses); several are narrowed by series type (Metron: collected
+editions for volume numbers), publisher, then year (the series ran in it; then the
+latest started by then). Answer: `publisher` and `series` tags (series `parent` =
+publisher), fields `issue` (or `volume`), `year` (cover year), `title` (issues only),
+`writer` (Metron), `series_year`. Series are named without a year (`Batman`), like file
+names and ComicInfo, unless the library already knows `Batman (2016)`. Confidence: exact
+name, one candidate, issue found, cover year within ±1 of the file's: 0.9 (0.85 without
+a year); chosen among several: 0.8 (0.7 without a year); series without the issue: 0.6;
+a contradicting cover year: 0.5 and no issue fields; several and nothing to tell them
+apart: 0.5, the name and a shared publisher only. Resolution caps these at 0.7 unless
+they name known nodes (§7.1). Series look-ups are memoized per run (fifty issues of one
+series cost one series request); answers are cached per content hash like every
+provider's (a renamed file keeps its cached answer). Concurrency is always 1. User-Agent
+`Archivist/<version> (+https://github.com/bitnook-cc/archivist)` (all HTTP providers).
+
+**Rate limits** (`providers/limit.rs`, per run, not persisted, shared by the worker
+threads): a sliding-window log per limit plus a minimum gap. Metron: 20 / minute and
+5,000 / day (Metron's own documentation, `api/RATELIMIT.md`; the brief said 30 / 10,000,
+the lower published defaults are used), 250 ms apart, and its `X-RateLimit-*-Remaining:
+0` / `-Reset` headers are followed. ComicVine: 200 / hour per resource (`volumes`,
+`issues`) and at least 1 s between requests. A `429` (or ComicVine's `420`) holds every
+limiter for `Retry-After` (default 60 s) and retries up to 3 times; a wait over 2 minutes
+(a used-up hourly or daily allowance) fails that file at once with "…'s request limit is
+used up for now; try again in 37 min" instead of blocking the run. Endpoints on this
+machine (tests, mirrors) are not throttled. ComicVine's `status_code` 100 (bad key) and
+107 (limit) become plain errors. The ComicVine key travels in the URL, so it is redacted
+(`[redacted]`, also URL-encoded) from every error text.
 
 Text excerpts (`send.text_chars`, default 0, max 20000): the first 3 pages of a PDF
 via lopdf `extract_text` (PDFs ≤ 200 MB), the start of a plain-text file; other formats
@@ -753,13 +815,20 @@ text_chars, known }` (`known` = include the library's names, default true).
   permission; `[providers]` is read straight from the file each time, so what is
   checked is what runs. Opening a library someone else made never runs its commands or
   sends its data anywhere by itself.
-- **Secrets.** API keys live in the OS keychain (`keyring`: macOS Keychain, Windows
-  Credential Manager), service `archivist`, account = the endpoint's **origin**
+- **Secrets.** API keys and logins live in the OS keychain (`keyring`: macOS Keychain,
+  Windows Credential Manager), service `archivist`, account = the endpoint's **origin**
   (`https://api.openai.com`; scheme + host + non-default port; URLs with user info are
   refused). A provider looks up only the key of its own endpoint's origin and sends
   requests only there, so a `library.toml` that points it elsewhere finds no key.
   Never in `library.toml`. Behind a `SecretStore` trait (`KeychainSecrets`,
-  `MemorySecrets` for tests).
+  `MemorySecrets` for tests). What a look-up needs is `ProviderInfo.credential`:
+  `none` (command, Open Library), `api-key` (`set_key`: ComicVine, required; LLM,
+  optional) or `login` (`set_login(endpoint, user, password)`: Metron, required; stored
+  as one secret `user:password` and sent only to its origin as HTTP Basic auth; a
+  Metron API token saved with `set_key` is sent as `Bearer`). An approved look-up whose
+  required credential is not saved is skipped with a reason
+  (`ProviderReport.missing_credential`: `("metron", "needs your Metron login")`), never
+  run and never an error per file.
 - **Paths (D1).** `TagRequest.path` is absolute only for command providers; HTTP
   providers get the library-relative path.
 - **When.** Never implicitly: analysis does not call providers. The app asks
@@ -793,7 +862,8 @@ CREATE TABLE provider_cache (
 
 ```rust
 providers::configured(&Library) -> Result<Vec<ProviderInfo>>      // id, kind, enabled, approved,
-    // changed, config_hash, runs, endpoint, origin, sends, summary, has_key, error
+    // changed, config_hash, runs, endpoint, origin, sends, summary, has_key, credential
+    // (None | ApiKey | Login), credential_required, account (Login: the user name), error
 providers::approve(&Library, id, config_hash) -> Result<()>
 providers::revoke(&Library, id) -> Result<bool>
 providers::auto(&Library) -> bool
@@ -803,12 +873,17 @@ providers::auto(&Library) -> bool
 providers::configured_at(root, library_id, &ProviderEnv) / approve_at(root, library_id, &env, id, hash)
 providers::revoke_at(library_id, &env, id) / auto_at(root)
 // [providers] writer (toml_edit: comments, formatting and unknown keys kept; atomic):
-providers::add(root, &ProviderDraft::{OpenLibrary | Llm { endpoint, model, text_chars }}) -> id
+providers::add(root, &ProviderDraft::{OpenLibrary | Metron | ComicVine
+    | Llm { endpoint, model, text_chars }}) -> id   // built-ins: id = kind, added once
 providers::remove(root, id) -> bool / set_enabled(root, id, bool) / set_auto(root, bool)
 providers::set_key(endpoint, key) / clear_key(endpoint) / has_key(endpoint)
+providers::set_login(endpoint, user, password)   // Metron; clear_key removes it too
+// endpoints: providers::{METRON_ENDPOINT, COMICVINE_ENDPOINT, OPENLIBRARY_ENDPOINT}, or
+// ProviderInfo.endpoint (an `endpoint` key in the table overrides them, for tests)
 Library::providers_run(&mut self, &ProviderScope, &dyn ProviderSink, &AtomicBool)
     -> Result<ProviderReport>    // items, answered, providers[{id, asked, cached, failed, skipped, tags}],
-                                 // not_approved, invalid, touched, failures, analysis, cancelled
+                                 // not_approved, invalid, missing_credential, touched,
+                                 // failures, analysis, cancelled
 // providers_run_with takes a ProviderEnv
 ```
 
@@ -823,7 +898,8 @@ current_path }`.
 
 CLI: `archivist providers [dir]` (list: status, what runs / where data goes, key),
 `providers [dir] approve <id> [--yes]` (shows the summary, asks), `revoke <id>`,
-`set-key <id>` (reads the key without echo, or from piped stdin), `clear-key <id>`,
+`set-key <id>` (reads the key without echo, or from piped stdin), `set-login <id>
+<user>` (reads the password the same way), `clear-key <id>`,
 `run [uid…] [--all]`.
 
 Tests (`crates/archivist-core/tests/providers.rs`, with a fake command provider binary
@@ -833,6 +909,21 @@ new approval; failures, garbage and timeouts are counted; command providers get 
 absolute path, HTTP providers the relative one; the LLM retry path; a key is not sent
 to a different endpoint; Open Library against a mock; a cache hit avoids a second call;
 provider tags end up as reviewable suggestions, capped unless they name confirmed nodes.
+Metron and ComicVine against mocks: an exact match (DC › Batman with issue, year, title,
+writer), Basic auth on every Metron request and a token as Bearer, three issues of one
+series → one series request, a cached second run → no request, ambiguous and unknown
+series → no issue request, a `429` with `Retry-After: 1` waited out and retried, a login
+saved for metron.cloud not sent to another endpoint (skipped: missing credential), the
+ComicVine key in every request's query and never in an error that echoes the URL, and a
+new comics library listing both look-ups that do nothing until allowed and given their
+credentials. CBR/CB7 (`extract::archive` unit tests, `tests/thumbs.rs`): RAR 4 and RAR 5
+archives of stored files are built byte by byte in a test helper (the RAR tool cannot be
+shipped) and committed as tiny fixtures in `crates/archivist-core/tests/fixtures/`
+(`rar4.cbr`, `rar5-solid.cbr`, `comic.cb7` written by sevenz-rust2, `zip-named.cbr`; an
+ignored test rewrites them); covered: listing, reading, the byte budget, encrypted
+entries, the solid cap, truncated and lying headers (errors, no panics), covers and
+ComicInfo through a scanned library, media types by real container. Compressed RAR data
+is not covered by a fixture (only unRAR's own code decompresses it).
 
 ## 8. Filing: plan → preview → apply → undo
 
@@ -1042,7 +1133,7 @@ Platform polish: native menus and shortcuts, drag files in from Finder/Explorer,
 | M4 | App: library browser | open library, browse ontology tree, virtualized grid, inspector, search | done |
 | M5 | App: analyze + review + plan | full create → analyze → review → file → undo flow in the UI | done |
 | M6 | Polish + release | thumbnails, signed builds, updater | done: covers, stamp handle, `history_at`, release workflow and updater (§10); Windows signing not set up |
-| M7 | Tag providers | `TagProvider` trait, command + LLM (OpenAI-compatible) providers, Open Library, cache | done (§7.4): trait, command/LLM/Open Library, per-machine consent, keychain keys, cache, `[providers]` writer, CLI, app Look-ups; Metron/ComicVine later |
+| M7 | Tag providers | `TagProvider` trait, command + LLM (OpenAI-compatible) providers, Open Library, cache | done (§7.4): trait, command/LLM/Open Library, per-machine consent, keychain keys, cache, `[providers]` writer, CLI, app Look-ups; Metron and ComicVine in core (app UI for logins pending) |
 
 ## 12. Open questions
 
@@ -1051,6 +1142,7 @@ Platform polish: native menus and shortcuts, drag files in from Finder/Explorer,
    is a native Anthropic/Gemini adapter wanted too?
 3. ~~Sync folders~~ — decided: libraries may live in sync folders and are opened from
    one machine at a time (machine stamp, warnings, snapshots; §3). No sidecars.
-4. **CBR/RAR support:** RAR extraction needs `unrar` (license constraints); read-only
-   support only, or convert-to-CBZ as an explicit action?
+4. ~~CBR/RAR support~~ — decided: read-only (covers and ComicInfo) through `unrar`,
+   whose licence permits extraction only (`crates/archivist-core/THIRD-PARTY.md`);
+   converting to CBZ is not offered.
 5. **Item granularity for comics:** volume (TPB) only, or also single issues?

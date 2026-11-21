@@ -12,7 +12,7 @@
 //! a provider runs only after *this machine* approved it ([`consent`]): approvals are
 //! keyed by library id, provider id and [`ProviderInfo::config_hash`], so a changed
 //! config is unapproved again. `[providers] enabled` is an order and an intent, never
-//! permission. API keys live in the OS keychain bound to an endpoint origin
+//! permission. API keys and logins live in the OS keychain bound to an endpoint origin
 //! ([`secrets`]) and are never sent anywhere else. Command providers get the absolute
 //! path of the file; HTTP providers get the library-relative path.
 //!
@@ -20,18 +20,25 @@
 //! (e.g. "Ask llm-local about 34 unsorted items"), or after a scan when the library
 //! opted in with `[providers] auto = true` ([`auto`]).
 
+mod comics;
+mod comicvine;
 mod command;
 mod config;
 pub mod consent;
 mod edit;
 mod http;
+mod limit;
 mod llm;
+mod metron;
 mod openlibrary;
 mod run;
 pub mod secrets;
 mod text;
 
-pub use config::{Kind as ProviderKind, SendOptions, MAX_TEXT_CHARS, OPENLIBRARY_ENDPOINT};
+pub use config::{
+    Kind as ProviderKind, SendOptions, COMICVINE_ENDPOINT, MAX_TEXT_CHARS, METRON_ENDPOINT,
+    OPENLIBRARY_ENDPOINT,
+};
 pub use consent::{Approval, Approvals};
 pub use edit::{add, remove, set_auto, set_enabled, ProviderDraft};
 pub(crate) use run::run as run_providers;
@@ -252,6 +259,19 @@ impl ProviderEnv {
     }
 }
 
+/// What a look-up needs saved in the keychain (for its endpoint's origin).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Credential {
+    /// Nothing (commands, Open Library).
+    None,
+    /// An API key ([`set_key`]): ComicVine; optional for LLM endpoints.
+    ApiKey,
+    /// A user name and password ([`set_login`]): Metron. A Metron API token saved with
+    /// [`set_key`] works too.
+    Login,
+}
+
 /// A provider defined in `library.toml`, with this machine's consent status and what it
 /// does: show this before approving.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -278,8 +298,15 @@ pub struct ProviderInfo {
     pub sends: Vec<String>,
     /// One sentence: what runs or where data goes, and what is sent.
     pub summary: String,
-    /// An API key for [`ProviderInfo::origin`] is in the keychain.
+    /// An API key (or login) for [`ProviderInfo::origin`] is in the keychain.
     pub has_key: bool,
+    /// What it uses from the keychain.
+    pub credential: Credential,
+    /// It runs only with that credential saved ([`ProviderInfo::has_key`]); without, a
+    /// run skips it (`ProviderReport::missing_credential`).
+    pub credential_required: bool,
+    /// [`Credential::Login`]: the user name saved (never the password).
+    pub account: Option<String>,
     /// The definition is invalid (it can be neither approved nor run).
     pub error: Option<String>,
 }
@@ -351,6 +378,9 @@ fn describe(library_id: &str, env: &ProviderEnv, entry: &Entry) -> Result<Provid
         sends: Vec::new(),
         summary: String::new(),
         has_key: false,
+        credential: Credential::None,
+        credential_required: false,
+        account: None,
         error: None,
     };
     let parsed = match &entry.parsed {
@@ -362,6 +392,7 @@ fn describe(library_id: &str, env: &ProviderEnv, entry: &Entry) -> Result<Provid
         }
     };
     info.kind = parsed.kind.as_str().into();
+    (info.credential, info.credential_required) = parsed.kind.credential();
     let text = parsed.text_chars();
     let mut sends = Vec::new();
     match parsed.kind {
@@ -379,6 +410,9 @@ fn describe(library_id: &str, env: &ProviderEnv, entry: &Entry) -> Result<Provid
         ProviderKind::OpenLibrary => {
             sends.push("the ISBN of books that have one".to_owned());
         }
+        ProviderKind::Metron | ProviderKind::ComicVine => {
+            sends.push("series name, issue number, year and publisher".to_owned());
+        }
     }
     if text > 0 {
         sends.push(format!(
@@ -386,7 +420,13 @@ fn describe(library_id: &str, env: &ProviderEnv, entry: &Entry) -> Result<Provid
             thousands(text)
         ));
     }
-    if parsed.kind != ProviderKind::OpenLibrary && parsed.def.send.known {
+    // Built-ins that look up an ISBN or a series never send known names (they only
+    // pick the spelling of an answer on this computer).
+    let sends_known = !matches!(
+        parsed.kind,
+        ProviderKind::OpenLibrary | ProviderKind::Metron | ProviderKind::ComicVine
+    );
+    if sends_known && parsed.def.send.known {
         sends.push("names already in this library (for consistent answers)".to_owned());
     }
     if parsed.def.send.page_image {
@@ -418,6 +458,36 @@ fn describe(library_id: &str, env: &ProviderEnv, entry: &Entry) -> Result<Provid
                 ""
             };
             let summary = format!("Sends {} to {origin}{model}{key}.", sends.join(", "));
+            info.endpoint = Some(endpoint);
+            info.origin = Some(origin);
+            summary
+        }
+        ProviderKind::Metron | ProviderKind::ComicVine => {
+            let endpoint = parsed.endpoint().unwrap_or_default();
+            let origin = secrets::origin(&endpoint)?;
+            let secret = env.secrets.get(&origin)?;
+            info.has_key = secret.is_some();
+            let metron = parsed.kind == ProviderKind::Metron;
+            if metron {
+                info.account = secret
+                    .as_deref()
+                    .and_then(|s| s.split_once(':'))
+                    .map(|(user, _)| user.to_owned());
+            }
+            let (needs, with) = if metron {
+                ("needs your Metron login", "with your Metron login")
+            } else {
+                (
+                    "needs your ComicVine API key",
+                    "with your ComicVine API key",
+                )
+            };
+            let host = origin.split_once("://").map_or(origin.as_str(), |(_, h)| h);
+            let summary = format!(
+                "Sends {} to {host} ({}).",
+                sends.join(", "),
+                if info.has_key { with } else { needs }
+            );
             info.endpoint = Some(endpoint);
             info.origin = Some(origin);
             summary
@@ -538,9 +608,37 @@ pub(crate) fn thousands(n: usize) -> String {
 }
 
 /// Save the API key for `endpoint` in the OS keychain. It is bound to the endpoint's
-/// origin and only ever sent there.
+/// origin and only ever sent there. (ComicVine: `set_key(COMICVINE_ENDPOINT, key)`;
+/// a Metron API token: `set_key(METRON_ENDPOINT, token)`.)
 pub fn set_key(endpoint: &str, key: &str) -> Result<()> {
     set_key_in(&KeychainSecrets, endpoint, key)
+}
+
+/// Save a user name and password for `endpoint` in the OS keychain (one secret,
+/// `user:password`, bound to the endpoint's origin and sent only there, as HTTP Basic
+/// auth): Metron, `set_login(METRON_ENDPOINT, user, password)`. Removed with
+/// [`clear_key`].
+pub fn set_login(endpoint: &str, user: &str, password: &str) -> Result<()> {
+    set_login_in(&KeychainSecrets, endpoint, user, password)
+}
+
+pub fn set_login_in(
+    store: &dyn SecretStore,
+    endpoint: &str,
+    user: &str,
+    password: &str,
+) -> Result<()> {
+    let user = user.trim();
+    if user.is_empty() {
+        return Err(Error::Provider("the user name is empty".into()));
+    }
+    if user.contains(':') {
+        return Err(Error::Provider("a user name cannot contain ':'".into()));
+    }
+    if password.is_empty() {
+        return Err(Error::Provider("the password is empty".into()));
+    }
+    store.set(&origin(endpoint)?, &format!("{user}:{password}"))
 }
 
 /// Remove the API key of `endpoint`'s origin from the OS keychain.
@@ -604,7 +702,43 @@ pub(crate) fn build(
         ProviderKind::OpenLibrary => {
             Box::new(openlibrary::OpenLibrary::new(&entry.id, version, parsed)?)
         }
+        ProviderKind::Metron | ProviderKind::ComicVine => {
+            let endpoint = parsed.endpoint().unwrap_or_default();
+            let secret = env.secrets.get(&origin(&endpoint)?)?;
+            if parsed.kind == ProviderKind::Metron {
+                Box::new(metron::Metron::new(&entry.id, version, parsed, secret)?)
+            } else {
+                Box::new(comicvine::ComicVine::new(
+                    &entry.id, version, parsed, secret,
+                )?)
+            }
+        }
     })
+}
+
+/// Why `parsed` cannot run on this computer now, when it needs a credential that is
+/// not saved (`None`: it can run).
+pub(crate) fn missing_credential(
+    env: &ProviderEnv,
+    parsed: &config::Parsed,
+) -> Result<Option<String>> {
+    let (credential, required) = parsed.kind.credential();
+    if !required {
+        return Ok(None);
+    }
+    let endpoint = parsed.endpoint().unwrap_or_default();
+    if env.secrets.get(&origin(&endpoint)?)?.is_some() {
+        return Ok(None);
+    }
+    let service = match parsed.kind {
+        ProviderKind::Metron => "Metron",
+        ProviderKind::ComicVine => "ComicVine",
+        other => other.as_str(),
+    };
+    Ok(Some(match credential {
+        Credential::Login => format!("needs your {service} login"),
+        _ => format!("needs your {service} API key"),
+    }))
 }
 
 #[cfg(test)]

@@ -6,6 +6,7 @@
 //! recomputed whenever the blob's location changes. Every extractor is best-effort:
 //! failures produce no signals and a debug log line, never an analysis error.
 
+pub(crate) mod archive;
 mod comicinfo;
 mod epub;
 pub mod filename;
@@ -34,7 +35,7 @@ use std::{
 };
 
 /// Bump when content extractors change so cached content signals are re-extracted.
-pub const CONTENT_VERSION: i64 = 1;
+pub const CONTENT_VERSION: i64 = 2;
 /// Bump when path/filename parsing changes so those signals are recomputed.
 pub const PATH_VERSION: i64 = 2;
 
@@ -124,6 +125,16 @@ pub fn content_signals(path: &Path, media_type: &str) -> Result<Vec<Signal>, Str
     }
 }
 
+/// Media type of a comic archive that is a ZIP (CBZ).
+pub(crate) const COMIC_ZIP: &str = "application/vnd.comicbook+zip";
+/// Media type of a comic archive that is a RAR (CBR).
+pub(crate) const COMIC_RAR: &str = "application/vnd.comicbook-rar";
+/// Media type of a comic archive that is a 7z (CB7).
+pub(crate) const COMIC_7Z: &str = "application/x-cb7";
+/// Generic RAR and 7z containers.
+pub(crate) const RAR: &str = "application/vnd.rar";
+pub(crate) const SEVEN_Z: &str = "application/x-7z-compressed";
+
 type Extractor = fn(&Path) -> Result<Vec<Signal>, String>;
 
 fn extractor_for(path: &Path, media_type: &str) -> Option<Extractor> {
@@ -133,9 +144,12 @@ fn extractor_for(path: &Path, media_type: &str) -> Option<Extractor> {
         .unwrap_or_default()
         .to_ascii_lowercase();
     match (media_type, ext.as_str()) {
-        ("application/vnd.comicbook+zip", _) | ("application/zip", "cbz") => {
-            Some(comicinfo::extract)
-        }
+        // Comic archives of any container (sniffed when read), also as recorded by
+        // an older scan that only knew the generic container.
+        (COMIC_ZIP | COMIC_RAR | COMIC_7Z, _)
+        | ("application/zip", "cbz" | "cbr" | "cb7")
+        | (RAR, "cbr" | "cbz" | "cb7")
+        | (SEVEN_Z, "cb7" | "cbz" | "cbr") => Some(comicinfo::extract),
         ("application/epub+zip", _) | ("application/zip", "epub") => Some(epub::extract),
         ("application/pdf", _) => Some(pdf::extract),
         _ => None,
@@ -482,6 +496,7 @@ pub(crate) fn run(
 }
 
 /// Limits the bytes of files being loaded at once (see [`PDF_BUDGET_BYTES`]).
+#[derive(Debug)]
 pub(crate) struct ByteBudget {
     limit: u64,
     used: std::sync::Mutex<u64>,
@@ -489,6 +504,7 @@ pub(crate) struct ByteBudget {
 }
 
 /// Bytes taken from a [`ByteBudget`], given back on drop.
+#[derive(Debug)]
 pub(crate) struct Permit<'a> {
     budget: &'a ByteBudget,
     bytes: u64,

@@ -26,6 +26,11 @@ pub struct Preset {
     /// an item is actually suggested under them (see `analyze`).
     #[serde(default)]
     pub seed: BTreeMap<String, Vec<SeedNode>>,
+    /// `[providers]` written into a new library's `library.toml` (look-ups listed for
+    /// it, e.g. Metron and ComicVine for comics). Listing is never permission: each
+    /// still needs this computer's approval (and its login or key) before it runs.
+    #[serde(default)]
+    pub providers: Option<toml::Table>,
 }
 
 /// A known name with its aliases and known children by node type. Top-level seed

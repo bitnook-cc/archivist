@@ -119,6 +119,9 @@ pub struct ProviderReport {
     pub not_approved: Vec<String>,
     /// Enabled providers with an invalid definition: `(id, error)`.
     pub invalid: Vec<(String, String)>,
+    /// Approved providers that need a login or API key this computer has not saved:
+    /// `(id, reason)` ("needs your Metron login"). They did not run.
+    pub missing_credential: Vec<(String, String)>,
     /// Items whose provider signals changed.
     pub touched: usize,
     /// Items some provider had an answer for (tags or fields), asked now or taken from
@@ -201,6 +204,10 @@ pub(crate) fn run(
             .is_approved(&library_id, &entry.id, &entry.config_hash)?
         {
             report.not_approved.push(entry.id.clone());
+            continue;
+        }
+        if let Some(reason) = super::missing_credential(env, parsed)? {
+            report.missing_credential.push((entry.id.clone(), reason));
             continue;
         }
         providers.push((

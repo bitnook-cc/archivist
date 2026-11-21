@@ -468,7 +468,22 @@ pub fn print_providers(list: &[archivist_core::ProviderInfo], auto: bool) {
         } else {
             println!("  {}", p.summary);
         }
-        if p.origin.is_some() && p.kind == "llm" {
+        if p.credential_required {
+            let what = match p.credential {
+                archivist_core::providers::Credential::Login => "login",
+                _ => "API key",
+            };
+            let saved = match (&p.account, p.has_key) {
+                (Some(user), true) => format!("saved ({user})"),
+                (None, true) => "saved".to_owned(),
+                _ => format!(
+                    "none: `archivist providers set-{} {}`",
+                    if what == "login" { "login" } else { "key" },
+                    p.id
+                ),
+            };
+            println!("  {what}: {saved}");
+        } else if p.origin.is_some() && p.kind == "llm" {
             println!(
                 "  API key: {}",
                 if p.has_key {
@@ -515,6 +530,9 @@ pub fn print_provider_report(report: &archivist_core::ProviderReport) {
     }
     for (id, error) in &report.invalid {
         println!("  {id:<12} invalid: {error}");
+    }
+    for (id, reason) in &report.missing_credential {
+        println!("  {id:<12} {reason} (skipped)");
     }
     for failure in &report.failures {
         println!(

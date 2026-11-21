@@ -237,7 +237,8 @@ enum Command {
     /// what runs or where data goes, and whether this computer approved them;
     /// `providers [dir] approve <id>` / `revoke <id>` grant or withdraw this computer's
     /// consent; `set-key <id>` / `clear-key <id>` keep an API key in the OS keychain
-    /// (read from stdin); `run [uid…]` asks the approved providers about the inbox (or
+    /// (read from stdin), `set-login <id> <user>` a user name and password (Metron);
+    /// `run [uid…]` asks the approved providers about the inbox (or
     /// the given items, or `--all`).
     Providers {
         /// Optional library folder, then an action and its arguments.
@@ -860,11 +861,19 @@ fn node_command(library: &mut Library, args: &[String]) -> Result<()> {
     Ok(())
 }
 
-const PROVIDER_ACTIONS: &[&str] = &["list", "approve", "revoke", "set-key", "clear-key", "run"];
+const PROVIDER_ACTIONS: &[&str] = &[
+    "list",
+    "approve",
+    "revoke",
+    "set-key",
+    "set-login",
+    "clear-key",
+    "run",
+];
 
 fn providers_command(mut args: Vec<String>, yes: bool, all: bool, json: bool) -> Result<()> {
     let usage = "usage: archivist providers [dir] [list | approve <id> | revoke <id> | \
-                 set-key <id> | clear-key <id> | run [uid…] [--all]]";
+                 set-key <id> | set-login <id> <user> | clear-key <id> | run [uid…] [--all]]";
     let is_action = |a: &String| PROVIDER_ACTIONS.contains(&a.as_str());
     let dir = match args.first() {
         Some(first) if !is_action(first) => Some(PathBuf::from(args.remove(0))),
@@ -928,6 +937,17 @@ fn providers_command(mut args: Vec<String>, yes: bool, all: bool, json: bool) ->
             let key = read_secret(&format!("API key for {origin} (only ever sent there): "))?;
             providers::set_key(endpoint, &key)?;
             println!("Saved the API key for {origin} in the system keychain.");
+        }
+        ("set-login", [id, user]) => {
+            let info = find(&library, id)?;
+            let (Some(endpoint), Some(origin)) = (&info.endpoint, &info.origin) else {
+                anyhow::bail!("provider '{id}' does not use an HTTP endpoint");
+            };
+            let password = read_secret(&format!(
+                "Password of {user} at {origin} (only ever sent there): "
+            ))?;
+            providers::set_login(endpoint, user, &password)?;
+            println!("Saved the login for {origin} in the system keychain.");
         }
         ("run", uids) => {
             let scope = if all {

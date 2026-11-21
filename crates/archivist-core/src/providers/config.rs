@@ -21,8 +21,13 @@ use std::{
 
 /// Default endpoint of the built-in Open Library provider.
 pub const OPENLIBRARY_ENDPOINT: &str = "https://openlibrary.org";
+/// Default endpoint of the built-in Metron look-up (its login is saved for this origin).
+pub const METRON_ENDPOINT: &str = "https://metron.cloud";
+/// Default endpoint of the built-in ComicVine look-up (its API key is saved for this
+/// origin).
+pub const COMICVINE_ENDPOINT: &str = "https://comicvine.gamespot.com";
 /// Ids that name a built-in provider, usable in `enabled` without a table.
-pub(crate) const BUILT_IN: &[&str] = &["openlibrary"];
+pub(crate) const BUILT_IN: &[&str] = &["openlibrary", "metron", "comicvine"];
 
 /// `[providers]`: definitions, the enabled order and the auto flag.
 #[derive(Debug, Clone, Default)]
@@ -97,6 +102,8 @@ pub enum Kind {
     Command,
     Llm,
     OpenLibrary,
+    Metron,
+    ComicVine,
 }
 
 impl Kind {
@@ -105,7 +112,46 @@ impl Kind {
             Kind::Command => "command",
             Kind::Llm => "llm",
             Kind::OpenLibrary => "openlibrary",
+            Kind::Metron => "metron",
+            Kind::ComicVine => "comicvine",
         }
+    }
+
+    /// The built-in kind a provider id stands for when its table names no kind.
+    fn built_in(id: &str) -> Option<Kind> {
+        match id {
+            "openlibrary" => Some(Kind::OpenLibrary),
+            "metron" => Some(Kind::Metron),
+            "comicvine" => Some(Kind::ComicVine),
+            _ => None,
+        }
+    }
+
+    /// The built-in endpoint of an online look-up.
+    fn default_endpoint(self) -> Option<&'static str> {
+        match self {
+            Kind::OpenLibrary => Some(OPENLIBRARY_ENDPOINT),
+            Kind::Metron => Some(METRON_ENDPOINT),
+            Kind::ComicVine => Some(COMICVINE_ENDPOINT),
+            Kind::Command | Kind::Llm => None,
+        }
+    }
+
+    /// What it needs saved in the keychain (for its endpoint's origin), and whether it
+    /// runs without.
+    pub fn credential(self) -> (super::Credential, bool) {
+        use super::Credential;
+        match self {
+            Kind::Command | Kind::OpenLibrary => (Credential::None, false),
+            Kind::Llm => (Credential::ApiKey, false),
+            Kind::Metron => (Credential::Login, true),
+            Kind::ComicVine => (Credential::ApiKey, true),
+        }
+    }
+
+    /// The built-ins that only send the item's metadata to a fixed service.
+    pub fn is_comic_db(self) -> bool {
+        matches!(self, Kind::Metron | Kind::ComicVine)
     }
 }
 
@@ -121,11 +167,11 @@ impl Parsed {
         match self.kind {
             Kind::Command => None,
             Kind::Llm => self.def.endpoint.clone(),
-            Kind::OpenLibrary => Some(
+            kind => Some(
                 self.def
                     .endpoint
                     .clone()
-                    .unwrap_or_else(|| OPENLIBRARY_ENDPOINT.to_owned()),
+                    .unwrap_or_else(|| kind.default_endpoint().unwrap_or_default().to_owned()),
             ),
         }
     }
@@ -135,6 +181,7 @@ impl Parsed {
             Kind::Command => 60,
             Kind::Llm => 120,
             Kind::OpenLibrary => 20,
+            Kind::Metron | Kind::ComicVine => 30,
         };
         self.def.timeout.unwrap_or(default).clamp(1, 3600)
     }
@@ -143,13 +190,15 @@ impl Parsed {
         let default = match self.kind {
             Kind::Command | Kind::OpenLibrary => 2,
             Kind::Llm => 1,
+            // Rate-limited services: one request at a time (more would only queue).
+            Kind::Metron | Kind::ComicVine => return 1,
         };
         self.def.concurrency.unwrap_or(default).clamp(1, 8)
     }
 
     pub fn text_chars(&self) -> usize {
         match self.kind {
-            Kind::OpenLibrary => 0,
+            Kind::OpenLibrary | Kind::Metron | Kind::ComicVine => 0,
             _ => self.def.send.text_chars.min(MAX_TEXT_CHARS),
         }
     }
@@ -220,9 +269,11 @@ pub(crate) fn parse(id: &str, table: Option<&toml::Table>) -> Result<Parsed, Str
         Some("command") => Kind::Command,
         Some("llm") => Kind::Llm,
         Some("openlibrary") => Kind::OpenLibrary,
-        None if id == "openlibrary" => Kind::OpenLibrary,
-        None => return Err("missing kind (command, llm or openlibrary)".into()),
-        // TODO(M7+): Metron and ComicVine (comics) need accounts; add them as built-ins.
+        Some("metron") => Kind::Metron,
+        Some("comicvine") => Kind::ComicVine,
+        None => Kind::built_in(id).ok_or_else(|| {
+            "missing kind (command, llm, openlibrary, metron or comicvine)".to_owned()
+        })?,
         Some(other) => return Err(format!("unknown kind '{other}'")),
     };
     match kind {
@@ -241,7 +292,7 @@ pub(crate) fn parse(id: &str, table: Option<&toml::Table>) -> Result<Parsed, Str
                 return Err("llm providers need a model".into());
             }
         }
-        Kind::OpenLibrary => {
+        Kind::OpenLibrary | Kind::Metron | Kind::ComicVine => {
             if let Some(endpoint) = &def.endpoint {
                 secrets::origin(endpoint).map_err(|e| e.to_string())?;
             }
@@ -644,6 +695,21 @@ kind = "shell"
         assert_eq!(local.text_chars(), 4000);
         assert!(local.def.send.known);
         assert_eq!(parse("openlibrary", None).unwrap().kind, Kind::OpenLibrary);
+        assert_eq!(parse("metron", None).unwrap().kind, Kind::Metron);
+        let cv = parse("comicvine", Some(&table("kind = \"comicvine\""))).unwrap();
+        assert_eq!(cv.kind, Kind::ComicVine);
+        assert_eq!(cv.endpoint().as_deref(), Some(COMICVINE_ENDPOINT));
+        assert_eq!(cv.concurrency(), 1);
+        let other = parse(
+            "cv2",
+            Some(&table(
+                "kind = \"comicvine\"
+endpoint = \"http://localhost:9\"",
+            )),
+        )
+        .unwrap();
+        assert_eq!(other.endpoint().as_deref(), Some("http://localhost:9"));
+        assert!(parse("cv3", None).is_err());
         assert!(parse("bad", section.tables.get("bad")).is_err());
         assert!(parse("missing", None).is_err());
     }

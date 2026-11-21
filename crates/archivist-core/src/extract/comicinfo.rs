@@ -1,8 +1,10 @@
-//! ComicInfo.xml inside CBZ archives (the de-facto comic metadata standard).
-//! CBR (RAR) and CB7 (7-Zip) are not read yet.
-// TODO: CBR/CB7 support needs RAR/7z readers (design §12, open question 4).
+//! ComicInfo.xml inside comic archives (the de-facto comic metadata standard): CBZ
+//! (ZIP), CBR (RAR) and CB7 (7z), by the container the file really is.
 
-use super::{xml, zip_entry_text, Signal, SOURCE_COMICINFO};
+use super::{
+    archive::{self, Container},
+    xml, zip_entry_text, Signal, MAX_ENTRY_BYTES, SOURCE_COMICINFO,
+};
 use std::path::Path;
 
 /// ComicInfo fields we read: (element, signal key).
@@ -19,18 +21,35 @@ const FIELDS: &[(&str, &str)] = &[
     ("seriesgroup", "series_group"),
 ];
 
-/// Signals from the `ComicInfo.xml` of the CBZ at `path` (none if it has no such file).
+fn is_comicinfo(name: &str) -> bool {
+    name.rsplit('/')
+        .next()
+        .unwrap_or(name)
+        .eq_ignore_ascii_case("comicinfo.xml")
+}
+
+/// Signals from the `ComicInfo.xml` of the comic archive at `path` (none if it has no
+/// such file).
 pub(crate) fn extract(path: &Path) -> Result<Vec<Signal>, String> {
-    let Some(text) = zip_entry_text(path, |name| {
-        name.rsplit('/')
-            .next()
-            .unwrap_or(name)
-            .eq_ignore_ascii_case("comicinfo.xml")
-    })?
-    else {
-        return Ok(Vec::new());
+    let container = archive::sniff(path).map_err(|e| e.to_string())?;
+    let text = match container {
+        // Unknown magic: try it as a ZIP (data before the archive, e.g. self-extracting
+        // files, still has a readable directory at the end).
+        None | Some(Container::Zip) => zip_entry_text(path, is_comicinfo)?,
+        Some(container) => {
+            let entries = archive::list(path, container).map_err(|e| e.to_string())?;
+            match entries.iter().find(|e| is_comicinfo(&e.name)) {
+                None => None,
+                Some(entry) => {
+                    let (bytes, _) =
+                        archive::read(path, container, &entry.name, MAX_ENTRY_BYTES, None)
+                            .map_err(|e| e.to_string())?;
+                    Some(String::from_utf8_lossy(&bytes).into_owned())
+                }
+            }
+        }
     };
-    Ok(parse(&text))
+    Ok(text.map(|text| parse(&text)).unwrap_or_default())
 }
 
 pub(crate) fn parse(text: &str) -> Vec<Signal> {

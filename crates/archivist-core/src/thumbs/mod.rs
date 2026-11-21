@@ -8,11 +8,12 @@
 //! version retries them. The folder is disposable: deleting it only means thumbnails
 //! are generated again.
 //!
-//! Sources ([`cover`]): CBZ / ZIP — an image named `cover*`, else the first image in
-//! natural order (`__MACOSX/` and hidden entries skipped); EPUB — the OPF cover
+//! Sources ([`cover`]): CBZ / CBR / CB7 and plain ZIP / RAR / 7z (the container is
+//! sniffed, not taken from the extension) — an image named `cover*`, else the first
+//! image in natural order (`__MACOSX/` and hidden entries skipped); EPUB — the OPF cover
 //! (`properties="cover-image"`, `<meta name="cover">`), else the first image of the
 //! first spine document; PDF — the largest JPEG or 8-bit raw/Flate image on page 1
-//! (no page rendering); plain JPEG/PNG/GIF/WebP files. CBR/CB7 have none yet.
+//! (no page rendering); plain JPEG/PNG/GIF/WebP files.
 //!
 //! Generating never needs the library lock: [`Thumbs`] is a cheap, cloneable handle
 //! (`Send + Sync`) and [`ThumbSource`]s are looked up once with
@@ -41,7 +42,7 @@ use std::{
 pub const THUMB_DIR: &str = "thumbs";
 /// Bump when cover selection or rendering changes: "no cover" markers of older
 /// versions are retried. (Existing thumbnails are kept; delete the folder to redo them.)
-pub const THUMB_VERSION: u32 = 1;
+pub const THUMB_VERSION: u32 = 2;
 /// JPEG quality of the cached files.
 const QUALITY: u8 = 85;
 /// Files rendered at the same time by [`Thumbs::generate_all`] (each may hold up to
