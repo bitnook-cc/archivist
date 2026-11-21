@@ -15,7 +15,7 @@
 use crate::dto::{FileEntry, Item, ItemPage, ItemQuery, ItemSummary, LibraryStats};
 use archivist_core::{
     catalog::{query::MAX_PAGE, ItemDetail, ItemSummary as CoreSummary},
-    Catalog, ItemCursor, ItemFilter,
+    Catalog, ItemCursor, ItemFilter, SortKey,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -76,6 +76,7 @@ fn base_filter(query: &ItemQuery) -> ItemFilter {
             .map(str::to_owned),
         status: list_status(query.list.as_deref().unwrap_or("all")).map(str::to_owned),
         node: query.node_id,
+        ..ItemFilter::default()
     }
 }
 
@@ -229,7 +230,13 @@ pub fn items_query(catalog: &Catalog, query: &ItemQuery) -> Res<ItemPage> {
     if !shell_filtered && sort == "title" {
         // Fast path: core keyset pagination.
         let (after, total) = match cursor {
-            Some(Cursor::Key { title, id, total }) => (Some(ItemCursor { title, id }), total),
+            Some(Cursor::Key { title, id, total }) => (
+                Some(ItemCursor {
+                    key: SortKey::Text(title),
+                    id,
+                }),
+                total,
+            ),
             None => (None, count(catalog, &filter)?),
             Some(Cursor::Offset { .. }) => {
                 return Err("This list is out of date. Please refresh.".into())
@@ -245,7 +252,10 @@ pub fn items_query(catalog: &Catalog, query: &ItemQuery) -> Res<ItemPage> {
             .collect::<Res<Vec<_>>>()?;
         let next_cursor = page.next.map(|c| {
             Cursor::Key {
-                title: c.title,
+                title: match c.key {
+                    SortKey::Text(key) => key,
+                    SortKey::Int(n) => n.to_string(),
+                },
                 id: c.id,
                 total,
             }

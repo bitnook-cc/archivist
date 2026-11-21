@@ -2,8 +2,9 @@
 
 use archivist_core::{
     catalog::{DuplicateGroup, ItemSummary, Stats},
-    AnalysisPhase, AnalysisProgress, AnalysisSink, AnalyzeReport, ProgressSink, ScanPhase,
-    ScanProgress, ScanReport, Suggestion, TreeNode, HIGH_CONFIDENCE,
+    AnalysisPhase, AnalysisProgress, AnalysisSink, AnalyzeReport, FilingProgress, FilingReport,
+    FilingSink, HistoryEntry, Plan, ProgressSink, ScanPhase, ScanProgress, ScanReport, Suggestion,
+    TreeNode, HIGH_CONFIDENCE,
 };
 use std::{
     io::{IsTerminal, Write},
@@ -80,6 +81,14 @@ impl AnalysisSink for StderrProgress {
             AnalysisPhase::Writing => "writing".to_owned(),
         };
         let finished = update.total > 0 && update.done == update.total;
+        self.show(&counts, update.current_path.as_deref(), finished);
+    }
+}
+
+impl FilingSink for StderrProgress {
+    fn progress(&self, update: FilingProgress) {
+        let counts = format!("moving    {}/{}", update.done, update.total);
+        let finished = update.done == update.total;
         self.show(&counts, update.current_path.as_deref(), finished);
     }
 }
@@ -272,6 +281,95 @@ pub fn print_suggestions(suggestions: &[Suggestion]) {
             .and_then(|t| t.as_str())
             .unwrap_or(&s.title);
         println!("{uid}  {:.2}  {path} › {title}", s.confidence);
+    }
+}
+
+/// Before → after, grouped by target folder.
+pub fn print_plan(plan: &Plan) {
+    let mut folder = None;
+    for mv in &plan.moves {
+        let (dir, name) = match mv.to.rsplit_once('/') {
+            Some((dir, name)) => (dir, name),
+            None => ("", mv.to.as_str()),
+        };
+        if folder != Some(dir) {
+            let new = if plan.new_folders.iter().any(|f| f == dir) {
+                "  (new)"
+            } else {
+                ""
+            };
+            println!("{}/{new}", if dir.is_empty() { "." } else { dir });
+            folder = Some(dir);
+        }
+        println!("  {name}  ← {}", mv.from);
+    }
+    if !plan.collisions.is_empty() {
+        println!("Blocked ({}):", plan.collisions.len());
+        for c in &plan.collisions {
+            println!("  {}: {} ({} items)", c.to, c.reason, c.items.len());
+        }
+    }
+    if !plan.duplicates.is_empty() {
+        println!("Duplicates left in place: {}", plan.duplicates.len());
+        for d in &plan.duplicates {
+            println!("  {}", d.path);
+        }
+    }
+    if !plan.skipped.is_empty() {
+        println!("Skipped: {}", plan.skipped.len());
+        for s in &plan.skipped {
+            println!(
+                "  {}: {}",
+                s.path.as_deref().unwrap_or(&s.item_uid),
+                s.reason
+            );
+        }
+    }
+    let fallback = plan.items.iter().filter(|i| i.fallback).count();
+    if fallback > 0 {
+        println!("{fallback} items lack levels and go to the fallback folder.");
+    }
+    println!(
+        "{} ({} already in place, plan {})",
+        plan.summary(),
+        plan.unchanged.len(),
+        plan.id
+    );
+}
+
+pub fn print_filing_report(verb: &str, report: &FilingReport) {
+    let moved = if report.restored > 0 {
+        format!("moved back {} files", report.restored)
+    } else {
+        format!("moved {} files", report.moved)
+    };
+    println!(
+        "{verb} plan {}: {moved}, {} items filed, {} items restored, {} folders removed",
+        report.journal_id,
+        report.items_filed,
+        report.items_restored,
+        report.folders_removed.len()
+    );
+    if report.cancelled {
+        println!("Cancelled; run `archivist resume` to finish.");
+    }
+    for (path, message) in &report.failed {
+        println!("  failed {path}: {message}");
+    }
+}
+
+pub fn print_history(history: &[HistoryEntry]) {
+    if history.is_empty() {
+        println!("No plans applied yet.");
+    }
+    for entry in history {
+        let state = match entry.state {
+            archivist_core::JournalState::Applying => "interrupted",
+            archivist_core::JournalState::Undoing => "undo interrupted",
+            archivist_core::JournalState::Complete => "applied",
+            archivist_core::JournalState::Undone => "undone",
+        };
+        println!("{}  {:<16}  {}", entry.id, state, entry.summary);
     }
 }
 

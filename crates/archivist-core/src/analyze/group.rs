@@ -263,7 +263,11 @@ impl DirIndex {
         None
     }
 
-    /// The deepest product folder containing `path`, with its main file name.
+    /// The deepest product folder containing `path`, with its main file name. A
+    /// product only gathers files directly inside it and in subfolders that are extras
+    /// of it (`Maps/`, `Handouts/`, … or plain folders without documents of their own):
+    /// a subfolder holding its own documents (`Adventures/Dead Planet.pdf`) or named
+    /// like a classifier is a separate shelf, not part of the product.
     pub fn product_dir_of(
         &self,
         path: &str,
@@ -274,11 +278,24 @@ impl DirIndex {
             if let Some(main) = self.product_main(dir, is_classifier) {
                 return Some((dir.to_owned(), main));
             }
-            if dir.is_empty() {
+            if dir.is_empty() || !self.gatherable(dir, is_classifier) {
                 return None;
             }
             dir = split_path(dir).0;
         }
+    }
+
+    /// Whether a product folder above `dir` may gather the files in `dir`.
+    fn gatherable(&self, dir: &str, is_classifier: &dyn Fn(&str) -> bool) -> bool {
+        let (_, name) = split_path(dir);
+        if EXTRA_DIRS.contains(&normalize_text(name).as_str()) {
+            return true;
+        }
+        let has_documents = self
+            .files
+            .get(dir)
+            .is_some_and(|files| files.iter().any(|f| is_main_type(f)));
+        !has_documents && !is_classifier(name)
     }
 }
 
@@ -483,6 +500,27 @@ mod tests {
         ]));
         // A quickstart is its own product, and a classifier folder is not a product.
         assert_eq!(got.len(), 3, "{got:#?}");
+    }
+
+    #[test]
+    fn products_do_not_swallow_subfolders_with_documents() {
+        let f = files(&[
+            "Frobnitz RPG/Frobnitz RPG.pdf",
+            "Frobnitz RPG/Maps/World.png",
+            "Frobnitz RPG/Adventures/Dead Planet.pdf",
+            "Frobnitz RPG/Adventures/Gradient Descent.pdf",
+            "Frobnitz RPG/Adventures/Art/cover.png",
+        ]);
+        let dirs = DirIndex::new(f.iter().map(|f| f.path.as_str()));
+        let got = names(&f, &plan(&f, &dirs, true, &no_classifier));
+        assert_eq!(
+            got,
+            vec![vec![
+                ("Frobnitz RPG/Frobnitz RPG.pdf".into(), "main"),
+                ("Frobnitz RPG/Maps/World.png".into(), "extra"),
+            ]],
+            "{got:#?}"
+        );
     }
 
     #[test]

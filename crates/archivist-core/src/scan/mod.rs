@@ -5,12 +5,12 @@
 //! Scans are incremental and resumable: results are committed in batches, so a
 //! cancelled scan keeps everything hashed so far and the next scan picks up from there.
 
-mod hasher;
-mod platform;
+pub(crate) mod hasher;
+pub(crate) mod platform;
 mod record;
-mod walk;
+pub(crate) mod walk;
 
-use crate::{catalog::Catalog, library::ScanConfig, Result};
+use crate::{catalog::Catalog, library::ScanConfig, Error, Result};
 use rayon::prelude::*;
 pub(crate) use record::title_from_path;
 use record::Recorder;
@@ -90,6 +90,24 @@ pub struct ScanReport {
     pub errors: Vec<(String, String)>,
     /// The scan was cancelled; results so far are saved and missing files not marked.
     pub cancelled: bool,
+    /// Items whose decisions were restored from sidecars (first scan of a catalog).
+    pub restored: usize,
+    /// More than half of the known files (and at least [`MASS_VANISH_MIN`]) vanished at
+    /// once, which usually means a drive or share is not mounted: they were *not*
+    /// marked missing. Ask the user, then rescan with
+    /// [`crate::Library::scan_confirm_missing`] if they really are gone.
+    pub suspicious_vanish: bool,
+    /// Known files not found in this scan (whether marked missing or not).
+    pub vanished: usize,
+}
+
+/// Smallest number of vanished files that can trigger
+/// [`ScanReport::suspicious_vanish`].
+pub const MASS_VANISH_MIN: usize = 20;
+
+/// Check that the `[scan]` rules compile (valid ignore globs).
+pub fn validate_config(config: &ScanConfig) -> Result<()> {
+    Filter::new(config).map(|_| ())
 }
 
 /// Scan `root` into `catalog` using the `[scan]` rules from `library.toml`.
@@ -102,9 +120,19 @@ pub fn scan(
     config: &ScanConfig,
     progress: &dyn ProgressSink,
     cancel: &AtomicBool,
+    allow_vanish: bool,
 ) -> Result<ScanReport> {
     let filter = Filter::new(config)?;
+    if !root.is_dir() {
+        return Err(Error::NotDirectory(root.to_owned()));
+    }
     let walked = walk::walk(root, &filter, progress, cancel);
+    if let Some(message) = walked.root_error {
+        return Err(Error::Io(std::io::Error::other(format!(
+            "the library folder {} cannot be read: {message}",
+            root.display()
+        ))));
+    }
     let mut report = ScanReport {
         errors: walked.errors,
         cancelled: walked.cancelled,
@@ -116,7 +144,7 @@ pub fn scan(
 
     let on_disk: HashSet<String> = walked.files.iter().map(|f| f.rel.clone()).collect();
     let cache = record::load_locations(catalog.conn())?;
-    let mut recorder = Recorder::new(cache, &on_disk, &mut report);
+    let mut recorder = Recorder::new(cache, &on_disk, &walked.unreadable_dirs, &mut report);
 
     // Split into stat-cache hits, placeholders and files that need hashing.
     let mut to_hash: Vec<&FileEntry> = Vec::new();
@@ -125,10 +153,12 @@ pub fn scan(
         for file in &walked.files {
             let cached = recorder.cache.get(&file.rel);
             let hit = cached.is_some_and(|c| c.hash.is_some() && c.stat_matches(file));
-            if hit {
-                recorder.record_unchanged(&tx, file)?;
-            } else if file.placeholder {
+            // Placeholders first: a dehydrated file keeps its stat but has no content
+            // on disk, so it must not count as present.
+            if file.placeholder {
                 recorder.record_pending(&tx, file)?;
+            } else if hit {
+                recorder.record_unchanged(&tx, file)?;
             } else {
                 to_hash.push(file);
             }
@@ -189,7 +219,7 @@ pub fn scan(
         current_path: None,
     });
     let tx = catalog.conn_mut().transaction()?;
-    recorder.mark_missing(&tx, &walked.unreadable_dirs)?;
+    recorder.mark_missing(&tx, allow_vanish)?;
     recorder.flush_fts(&tx)?;
     tx.commit()?;
     Ok(report)

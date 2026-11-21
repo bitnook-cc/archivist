@@ -37,6 +37,9 @@ pub(crate) struct FileEntry {
     pub abs: PathBuf,
     /// Catalog path: relative, `/`-separated, NFC.
     pub rel: String,
+    /// Relative, `/`-separated path as spelled on disk (differs from `rel` only in
+    /// Unicode normalization).
+    pub disk_rel: String,
     pub size: u64,
     /// Nanoseconds since the Unix epoch.
     pub mtime: i64,
@@ -56,6 +59,8 @@ pub(crate) struct WalkOutcome {
     /// marked missing.
     pub unreadable_dirs: Vec<String>,
     pub cancelled: bool,
+    /// The root itself could not be listed.
+    pub root_error: Option<String>,
 }
 
 /// Compiled filter rules from `library.toml` `[scan]`.
@@ -115,7 +120,7 @@ impl Filter {
     }
 }
 
-fn is_junk(name: &str) -> bool {
+pub(crate) fn is_junk(name: &str) -> bool {
     JUNK_NAMES
         .iter()
         .any(|junk| name.eq_ignore_ascii_case(junk))
@@ -127,7 +132,8 @@ fn icloud_target(name: &str) -> Option<&str> {
     (!inner.is_empty()).then_some(inner)
 }
 
-/// Relative catalog path of `path` under `root`; `None` if a component is not UTF-8.
+/// Relative path of `path` under `root` as spelled on disk, `/`-separated; `None` if a
+/// component is not UTF-8. The catalog path is its NFC form.
 fn relative_path(root: &Path, path: &Path) -> Option<String> {
     let rel = path.strip_prefix(root).ok()?;
     let mut parts = Vec::new();
@@ -137,7 +143,7 @@ fn relative_path(root: &Path, path: &Path) -> Option<String> {
             _ => return None,
         }
     }
-    Some(parts.join("/").nfc().collect())
+    Some(parts.join("/"))
 }
 
 fn display_rel(root: &Path, path: &Path) -> String {
@@ -148,7 +154,7 @@ fn display_rel(root: &Path, path: &Path) -> String {
 }
 
 /// Modification time as nanoseconds since the Unix epoch (negative before 1970).
-fn mtime_nanos(metadata: &Metadata) -> i64 {
+pub(crate) fn mtime_nanos(metadata: &Metadata) -> i64 {
     let Ok(modified) = metadata.modified() else {
         return 0;
     };
@@ -178,9 +184,16 @@ pub(crate) fn walk(
             Ok(entry) => entry,
             Err(e) => {
                 let path = e.path().map(|p| display_rel(root, p)).unwrap_or_default();
-                if e.depth() > 0 && e.io_error().is_some() && !path.is_empty() {
+                if e.depth() == 0 {
+                    // The library folder itself cannot be read (drive unplugged, share
+                    // dropped): nothing may be concluded about its contents.
+                    out.root_error = Some(e.to_string());
+                    break;
+                }
+                if e.io_error().is_some() && !path.is_empty() {
                     // A folder we could not list (or an entry we could not stat).
-                    out.unreadable_dirs.push(path.clone());
+                    // Catalog paths are NFC, so compare in NFC.
+                    out.unreadable_dirs.push(path.nfc().collect());
                 }
                 out.errors.push((path, e.to_string()));
                 continue;
@@ -208,11 +221,29 @@ pub(crate) fn walk(
         }
     }
 
-    // Sort and drop placeholder stubs whose real file is also present.
+    // Sort and drop placeholder stubs whose real file is also present. Two real files
+    // whose names differ only in Unicode normalization (possible on NTFS) share one
+    // catalog path: the second is reported, never silently dropped.
     out.files
         .sort_by(|a, b| a.rel.cmp(&b.rel).then(a.placeholder.cmp(&b.placeholder)));
-    out.files
-        .dedup_by(|later, earlier| later.rel == earlier.rel);
+    let mut kept: Vec<FileEntry> = Vec::with_capacity(out.files.len());
+    for file in std::mem::take(&mut out.files) {
+        match kept.last() {
+            Some(prev) if prev.rel == file.rel => {
+                if !prev.placeholder && !file.placeholder && prev.disk_rel != file.disk_rel {
+                    out.errors.push((
+                        file.disk_rel.clone(),
+                        format!(
+                            "skipped: its name differs from {} only in Unicode normalization",
+                            prev.disk_rel
+                        ),
+                    ));
+                }
+            }
+            _ => kept.push(file),
+        }
+    }
+    out.files = kept;
     out
 }
 
@@ -243,7 +274,7 @@ fn file_entry(
     entry: &DirEntry,
     errors: &mut Vec<(String, String)>,
 ) -> Option<FileEntry> {
-    let Some(mut rel) = relative_path(root, entry.path()) else {
+    let Some(mut disk_rel) = relative_path(root, entry.path()) else {
         errors.push((
             display_rel(root, entry.path()),
             "file name is not valid Unicode".into(),
@@ -253,10 +284,11 @@ fn file_entry(
     let disk_name = entry.file_name().to_string_lossy();
     let stub_target = icloud_target(&disk_name).map(str::to_owned);
     if let Some(target) = &stub_target {
-        let parent_len = rel.rfind('/').map_or(0, |i| i + 1);
-        rel.truncate(parent_len);
-        rel.extend(target.nfc());
+        let parent_len = disk_rel.rfind('/').map_or(0, |i| i + 1);
+        disk_rel.truncate(parent_len);
+        disk_rel.push_str(target);
     }
+    let rel: String = disk_rel.nfc().collect();
     let name = rel.rsplit('/').next().unwrap_or(&rel).to_owned();
     if !filter.extension_allowed(&name) || filter.ignored(&rel, &name) {
         return None;
@@ -275,6 +307,7 @@ fn file_entry(
         file_key: platform::file_key(&metadata),
         placeholder: stub_target.is_some() || platform::is_placeholder(&metadata),
         rel,
+        disk_rel,
     })
 }
 

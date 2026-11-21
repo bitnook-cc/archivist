@@ -1009,7 +1009,7 @@ fn rename_merge_reject() {
 }
 
 #[test]
-fn reject_suggestion_lowers_confidence() {
+fn rejected_suggestion_is_not_proposed_again() {
     let (_dir, mut library) = ttrpg_library();
     analyze(&mut library);
     let uid = uid_of(&library, "Downloads/Lancer - Core Book.pdf");
@@ -1029,9 +1029,19 @@ fn reject_suggestion_lowers_confidence() {
     library
         .analyze(&NoProgress, &AtomicBool::new(false))
         .unwrap();
-    let after = library.catalog().suggestion_get(&uid).unwrap().unwrap();
-    assert_eq!(path_of(&after), path_of(&before));
-    assert!(after.confidence < before.confidence * 0.5);
+    // The same evidence leads to the same path: no suggestion, still in the inbox.
+    assert!(!path_of(&before).is_empty());
+    assert!(library.catalog().suggestion_get(&uid).unwrap().is_none());
+    assert_eq!(
+        library
+            .catalog()
+            .item_get(&uid)
+            .unwrap()
+            .unwrap()
+            .item
+            .status,
+        "inbox"
+    );
 }
 
 #[test]
@@ -1217,4 +1227,71 @@ fn books_use_embedded_metadata() {
     let s = library.catalog().suggestion_get(&uid).unwrap().unwrap();
     assert_eq!(path_of(&s), "Ursula K. Le Guin");
     assert_eq!(s.fields["title"], "A Wizard of Earthsea");
+}
+
+#[test]
+fn fuzzy_matches_are_never_bulk_accepted() {
+    let dir = tempfile::tempdir().unwrap();
+    write(
+        dir.path(),
+        "Marvel/Daredevil/Daredevil v01.cbz",
+        &cbz(None, "dd1"),
+    );
+    write(
+        dir.path(),
+        "Image/Black Hunter 939/Black Hunter 939 v01.cbz",
+        &cbz(None, "bh"),
+    );
+    let mut library = Library::create(dir.path(), "Test", "comics").unwrap();
+    analyze(&mut library);
+    library.catalog_mut().accept_all(0.0).unwrap();
+
+    write(dir.path(), "Marvel/Daredevl v02.cbz", &cbz(None, "dd2"));
+    write(
+        dir.path(),
+        "Inbox/Black Hunter 439 v01.cbz",
+        &cbz(None, "bh2"),
+    );
+    analyze(&mut library);
+    let typo = library
+        .catalog()
+        .suggestion_get(&uid_of(&library, "Marvel/Daredevl v02.cbz"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(path_of(&typo), "Marvel/Daredevil");
+    assert!(typo.confidence < HIGH_CONFIDENCE, "{}", typo.confidence);
+    // A different number is a different series, not a typo.
+    let other = library
+        .catalog()
+        .suggestion_get(&uid_of(&library, "Inbox/Black Hunter 439 v01.cbz"))
+        .unwrap();
+    assert!(
+        other
+            .as_ref()
+            .map_or(true, |s| !path_of(s).ends_with("Black Hunter 939")),
+        "{other:?}"
+    );
+}
+
+#[test]
+fn unreadable_files_are_extracted_again_later() {
+    let dir = tempfile::tempdir().unwrap();
+    let bytes = cbz(Some(&comicinfo("Saga", "Image", "1")), "saga");
+    write(dir.path(), "In/saga.cbz", &bytes);
+    let mut library = Library::create(dir.path(), "Test", "comics").unwrap();
+    let cancel = AtomicBool::new(false);
+    library.scan(&NoProgress, &cancel).unwrap();
+    // Gone (unplugged, locked) between scan and analysis: not cached as "no metadata".
+    fs::remove_file(dir.path().join("In/saga.cbz")).unwrap();
+    let report = library.analyze(&NoProgress, &cancel).unwrap();
+    assert!(!report.extract.errors.is_empty());
+    write(dir.path(), "In/saga.cbz", &bytes);
+    library.analyze(&NoProgress, &cancel).unwrap();
+    let uid = uid_of(&library, "In/saga.cbz");
+    let detail = library.catalog().item_get(&uid).unwrap().unwrap();
+    assert!(
+        detail.signals.iter().any(|s| s.source == "comicinfo"),
+        "{:?}",
+        detail.signals
+    );
 }

@@ -22,6 +22,7 @@ pub(crate) struct Cached {
     pub mtime: i64,
     pub file_key: Option<String>,
     pub state: String,
+    pub disk_path: Option<String>,
 }
 
 impl Cached {
@@ -30,7 +31,7 @@ impl Cached {
         self.size == file.size
             && self.mtime == file.mtime
             && match (&self.file_key, &file.file_key) {
-                (Some(a), Some(b)) => a == b,
+                (Some(a), Some(b)) => super::platform::same_file_key(a, b),
                 _ => true,
             }
     }
@@ -39,7 +40,7 @@ impl Cached {
 /// Load every location, keyed by path.
 pub(crate) fn load_locations(conn: &Connection) -> Result<HashMap<String, Cached>> {
     let mut stmt =
-        conn.prepare("SELECT path, hash, size, mtime, file_key, state FROM locations")?;
+        conn.prepare("SELECT path, hash, size, mtime, file_key, state, disk_path FROM locations")?;
     let rows = stmt.query_map([], |r| {
         Ok((
             r.get::<_, String>(0)?,
@@ -49,6 +50,7 @@ pub(crate) fn load_locations(conn: &Connection) -> Result<HashMap<String, Cached
                 mtime: r.get(3)?,
                 file_key: r.get(4)?,
                 state: r.get(5)?,
+                disk_path: r.get(6)?,
             },
         ))
     })?;
@@ -61,6 +63,8 @@ pub(crate) struct Recorder<'a> {
     pub cache: HashMap<String, Cached>,
     /// Every path found on disk in this scan.
     pub on_disk: &'a HashSet<String>,
+    /// Folders (NFC, relative) that could not be listed: their contents are unknown.
+    unreadable: &'a [String],
     pub report: &'a mut ScanReport,
     /// Items whose search text must be rebuilt.
     touched: HashSet<i64>,
@@ -96,11 +100,13 @@ impl<'a> Recorder<'a> {
     pub fn new(
         cache: HashMap<String, Cached>,
         on_disk: &'a HashSet<String>,
+        unreadable: &'a [String],
         report: &'a mut ScanReport,
     ) -> Self {
         Recorder {
             cache,
             on_disk,
+            unreadable,
             report,
             touched: HashSet::new(),
             now: unix_now(),
@@ -113,6 +119,10 @@ impl<'a> Recorder<'a> {
         let Some(cached) = self.cache.get(&file.rel) else {
             return Ok(());
         };
+        if cached.disk_path.as_deref().unwrap_or(&file.rel) != file.disk_rel {
+            conn.prepare_cached("UPDATE locations SET disk_path = ?2 WHERE path = ?1")?
+                .execute(params![file.rel, disk_path(file)])?;
+        }
         if cached.state != PRESENT {
             conn.prepare_cached("UPDATE locations SET state = ?2 WHERE path = ?1")?
                 .execute(params![file.rel, PRESENT])?;
@@ -123,18 +133,24 @@ impl<'a> Recorder<'a> {
         Ok(())
     }
 
-    /// A cloud placeholder: record the path as pending, without content.
+    /// A cloud placeholder: record the path as pending (its content is not on disk).
+    /// A known hash is kept while the stat still matches it (a file that was
+    /// dehydrated by the cloud client is still the same content).
     pub fn record_pending(&mut self, conn: &Connection, file: &FileEntry) -> Result<()> {
         self.report.pending += 1;
+        let mut hash = None;
         if let Some(cached) = self.cache.get(&file.rel) {
             if cached.state == PENDING && cached.size == file.size && cached.mtime == file.mtime {
                 return Ok(());
+            }
+            if cached.stat_matches(file) {
+                hash = cached.hash;
             }
             if let Some(hash) = cached.hash {
                 self.touch_blob(conn, hash)?;
             }
         }
-        upsert_location(conn, file, None, file.size, PENDING)?;
+        upsert_location(conn, file, hash, file.size, PENDING)?;
         Ok(())
     }
 
@@ -152,10 +168,24 @@ impl<'a> Recorder<'a> {
                 self.report.unchanged += 1;
             }
             Some(old) => {
-                // Known path, new content: the new blob supersedes the old one.
-                self.report.changed += 1;
                 self.touch_blob(conn, old)?;
-                self.ensure_blob(conn, file, hashed, Some(old))?;
+                // The old content still lives at another path (copy, then edit the
+                // original): that copy keeps the identity, the edit is new content.
+                let elsewhere: Vec<String> = conn
+                    .prepare_cached(
+                        "SELECT path FROM locations
+                         WHERE hash = ?1 AND path != ?2 AND state = 'present'",
+                    )?
+                    .query_map(params![old, file.rel], |r| r.get(0))?
+                    .collect::<rusqlite::Result<_>>()?;
+                if elsewhere.iter().any(|p| self.on_disk.contains(p)) {
+                    self.report.added += 1;
+                    self.ensure_blob(conn, file, hashed, None)?;
+                } else {
+                    // Known path, new content: the new blob supersedes the old one.
+                    self.report.changed += 1;
+                    self.ensure_blob(conn, file, hashed, Some(old))?;
+                }
             }
             None => self.record_new_path(conn, file, hashed)?,
         }
@@ -185,7 +215,10 @@ impl<'a> Recorder<'a> {
                 Ok((r.get(0)?, r.get(1)?))
             })?
             .collect::<rusqlite::Result<_>>()?;
-        if let Some((old_path, _)) = others.iter().find(|(p, _)| !self.on_disk.contains(p)) {
+        if let Some((old_path, _)) = others
+            .iter()
+            .find(|(p, _)| !self.on_disk.contains(p) && !self.under_unreadable(p))
+        {
             // Same content, old path gone: a rename/move. Identity is the hash, so only
             // the location changes.
             self.report.renamed += 1;
@@ -223,21 +256,29 @@ impl<'a> Recorder<'a> {
                     .execute(params![hashed.hash, item])?;
             }
             None => {
-                let inherited: Option<(Option<i64>, String)> = match supersedes {
+                let inherited: Option<(Option<i64>, String, bool)> = match supersedes {
                     Some(old) => conn
-                        .prepare_cached("SELECT item_id, role FROM blobs WHERE hash = ?1")?
-                        .query_row([old], |r| Ok((r.get(0)?, r.get(1)?)))
+                        .prepare_cached(
+                            "SELECT item_id, role, preferred FROM blobs WHERE hash = ?1",
+                        )?
+                        .query_row([old], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
                         .optional()?,
                     None => None,
                 };
-                let (item, role) = match inherited {
-                    Some((Some(item), role)) => (item, role),
-                    Some((None, role)) => (self.create_item(conn, file)?, role),
-                    None => (self.create_item(conn, file)?, "main".to_owned()),
+                let (item, role, preferred) = match inherited {
+                    Some((Some(item), role, preferred)) => (item, role, preferred),
+                    Some((None, role, _)) => (self.create_item(conn, file)?, role, false),
+                    None => (self.create_item(conn, file)?, "main".to_owned(), false),
                 };
+                if preferred {
+                    // The new content takes over as the item's preferred file.
+                    conn.prepare_cached("UPDATE blobs SET preferred = 0 WHERE hash = ?1")?
+                        .execute([supersedes])?;
+                }
                 conn.prepare_cached(
-                    "INSERT INTO blobs(hash, size, media_type, item_id, role, supersedes, first_seen)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    "INSERT INTO blobs(hash, size, media_type, item_id, role, supersedes,
+                       first_seen, preferred)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                 )?
                 .execute(params![
                     hashed.hash,
@@ -246,7 +287,8 @@ impl<'a> Recorder<'a> {
                     item,
                     role,
                     supersedes,
-                    self.now
+                    self.now,
+                    preferred
                 ])?;
             }
         }
@@ -276,21 +318,33 @@ impl<'a> Recorder<'a> {
         Ok(())
     }
 
+    /// Whether `path` lies under a folder that could not be listed.
+    fn under_unreadable(&self, path: &str) -> bool {
+        self.unreadable
+            .iter()
+            .any(|dir| path.starts_with(dir.as_str()) && path[dir.len()..].starts_with('/'))
+    }
+
     /// Mark known locations that are no longer on disk as missing. Paths under folders
-    /// that could not be listed are left alone.
-    pub fn mark_missing(&mut self, conn: &Connection, unreadable_dirs: &[String]) -> Result<()> {
+    /// that could not be listed are left alone, and so is everything when most of the
+    /// library vanished at once (unless `allow_mass` is set).
+    pub fn mark_missing(&mut self, conn: &Connection, allow_mass: bool) -> Result<()> {
         let gone: Vec<(String, Option<ContentHash>)> = self
             .cache
             .iter()
             .filter(|(path, cached)| {
                 cached.state != MISSING
                     && !self.on_disk.contains(*path)
-                    && !unreadable_dirs.iter().any(|dir| {
-                        path.starts_with(dir.as_str()) && path[dir.len()..].starts_with('/')
-                    })
+                    && !self.under_unreadable(path)
             })
             .map(|(path, cached)| (path.clone(), cached.hash))
             .collect();
+        self.report.vanished = gone.len();
+        let known = self.cache.values().filter(|c| c.state == PRESENT).count();
+        if !allow_mass && gone.len() >= super::MASS_VANISH_MIN && gone.len() * 2 > known {
+            self.report.suspicious_vanish = true;
+            return Ok(());
+        }
         let mut update = conn.prepare_cached("UPDATE locations SET state = ?2 WHERE path = ?1")?;
         for (path, hash) in gone {
             update.execute(params![path, MISSING])?;
@@ -308,6 +362,11 @@ impl<'a> Recorder<'a> {
     }
 }
 
+/// `locations.disk_path` for a file: `None` when it equals the catalog path.
+fn disk_path(file: &FileEntry) -> Option<&str> {
+    (file.disk_rel != file.rel).then_some(file.disk_rel.as_str())
+}
+
 fn upsert_location(
     conn: &Connection,
     file: &FileEntry,
@@ -316,10 +375,11 @@ fn upsert_location(
     state: &str,
 ) -> Result<()> {
     conn.prepare_cached(
-        "INSERT INTO locations(path, hash, size, mtime, file_key, state)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+        "INSERT INTO locations(path, hash, size, mtime, file_key, state, disk_path)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
          ON CONFLICT(path) DO UPDATE SET hash = excluded.hash, size = excluded.size,
-           mtime = excluded.mtime, file_key = excluded.file_key, state = excluded.state",
+           mtime = excluded.mtime, file_key = excluded.file_key, state = excluded.state,
+           disk_path = excluded.disk_path",
     )?
     .execute(params![
         file.rel,
@@ -327,7 +387,8 @@ fn upsert_location(
         size,
         file.mtime,
         file.file_key,
-        state
+        state,
+        disk_path(file)
     ])?;
     Ok(())
 }

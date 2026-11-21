@@ -5,8 +5,8 @@ pub mod query;
 mod schema;
 
 pub use query::{
-    BlobInfo, DuplicateGroup, ItemCursor, ItemDetail, ItemFilter, ItemPage, ItemSummary,
-    LocationInfo, Stats,
+    BlobInfo, DuplicateGroup, ItemCursor, ItemDetail, ItemFilter, ItemList, ItemPage, ItemSort,
+    ItemSummary, LocationInfo, SignalInfo, SortKey, Stats,
 };
 pub use schema::MIGRATIONS;
 
@@ -30,13 +30,49 @@ impl Catalog {
     /// Open (creating if needed) the catalog at `path` and bring its schema up to date.
     pub fn open(path: &Path) -> Result<Catalog> {
         let conn = Connection::open(path)?;
-        // WAL keeps readers (the UI) unblocked while a scan writes.
+        // WAL keeps readers (the UI) unblocked while a scan writes. It needs shared
+        // memory, which network shares do not provide reliably: use the rollback
+        // journal there.
+        if is_network_path(path) {
+            conn.pragma_update(None, "journal_mode", "DELETE")?;
+            return Self::init(conn);
+        }
         let mode: String = conn.query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))?;
         if !mode.eq_ignore_ascii_case("wal") {
             // Some filesystems (network shares) refuse WAL; the default journal works too.
             conn.pragma_update(None, "journal_mode", "DELETE")?;
         }
         Self::init(conn)
+    }
+
+    /// The SQLite journal mode in use (`wal`, or `delete` on network shares).
+    pub fn journal_mode(&self) -> Result<String> {
+        Ok(self
+            .conn
+            .query_row("PRAGMA journal_mode", [], |r| r.get(0))?)
+    }
+
+    /// Open an existing catalog read-only (no migrations), e.g. for a UI's query
+    /// connection next to the [`crate::Library`]'s writer. Fails unless the catalog is
+    /// at this build's schema version.
+    pub fn open_readonly(path: &Path) -> Result<Catalog> {
+        use rusqlite::OpenFlags;
+        let conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX
+                | OpenFlags::SQLITE_OPEN_URI,
+        )?;
+        conn.busy_timeout(BUSY_TIMEOUT)?;
+        let catalog = Catalog { conn };
+        let version = catalog.schema_version()?;
+        if version != MIGRATIONS.len() {
+            return Err(Error::UnsupportedCatalog {
+                found: version,
+                supported: MIGRATIONS.len(),
+            });
+        }
+        Ok(catalog)
     }
 
     /// An in-memory catalog with the full schema, for tests and tools.
@@ -66,6 +102,34 @@ impl Catalog {
         for (index, sql) in MIGRATIONS.iter().enumerate().skip(current) {
             let tx = self.conn.transaction()?;
             tx.execute_batch(sql)?;
+            if index + 1 == 3 {
+                // v3 recreated the search table and added `sort_title`: derive both.
+                let ids: Vec<i64> = tx
+                    .prepare("SELECT id FROM items")?
+                    .query_map([], |r| r.get(0))?
+                    .collect::<rusqlite::Result<_>>()?;
+                refresh_fts(&tx, ids)?;
+                // UNIQUE(type_id, parent_id, name) does not cover top-level nodes
+                // (NULL parents are distinct in SQL): add a partial index, unless old
+                // data already has such duplicates (they stay until merged by hand).
+                let duplicates: i64 = tx.query_row(
+                    "SELECT count(*) FROM (SELECT 1 FROM nodes WHERE parent_id IS NULL
+                       GROUP BY type_id, name HAVING count(*) > 1)",
+                    [],
+                    |r| r.get(0),
+                )?;
+                if duplicates == 0 {
+                    tx.execute_batch(
+                        "CREATE UNIQUE INDEX nodes_top_unique ON nodes(type_id, name)
+                         WHERE parent_id IS NULL",
+                    )?;
+                } else {
+                    tracing::warn!(
+                        duplicates,
+                        "duplicate top-level nodes; not adding the unique index"
+                    );
+                }
+            }
             tx.pragma_update(None, "user_version", index + 1)?;
             tx.commit()?;
         }
@@ -130,6 +194,16 @@ impl Catalog {
     }
 }
 
+/// Whether `path` is on a network share as far as the path shows: Windows UNC paths
+/// (`\\server\share\…`, `\\?\UNC\…`). Mapped drive letters and macOS network mounts
+/// are not detected yet.
+pub fn is_network_path(path: &Path) -> bool {
+    let text = path.to_string_lossy().replace('/', "\\");
+    let upper = text.to_ascii_uppercase();
+    upper.starts_with(r"\\?\UNC\")
+        || (text.starts_with(r"\\") && !text.starts_with(r"\\?\") && !text.starts_with(r"\\.\"))
+}
+
 /// "publisher" → "Publisher", "series_index" → "Series index".
 fn label_for(id: &str) -> String {
     let spaced = id.replace(['_', '-'], " ");
@@ -140,32 +214,146 @@ fn label_for(id: &str) -> String {
     }
 }
 
-/// Rebuild the full-text rows of the given items (title + paths of their present
-/// and pending locations).
+/// Rebuild the derived text of the given items: their full-text rows (title, squashed
+/// title words, paths of present and pending locations, free tag names) and the natural
+/// sort key `items.sort_title`. Called after every change to an item's title, files or
+/// tags.
 pub(crate) fn refresh_fts(
     conn: &Connection,
     item_ids: impl IntoIterator<Item = i64>,
 ) -> Result<()> {
+    let mut title = conn.prepare_cached("SELECT title FROM items WHERE id = ?1")?;
+    let mut sort = conn.prepare_cached("UPDATE items SET sort_title = ?2 WHERE id = ?1")?;
     let mut delete = conn.prepare_cached("DELETE FROM items_fts WHERE rowid = ?1")?;
     let mut insert = conn.prepare_cached(
-        "INSERT INTO items_fts(rowid, title, path_text, tags_text)
-         SELECT i.id, i.title,
+        "INSERT INTO items_fts(rowid, title, title_alt, path_text, tags_text)
+         SELECT i.id, i.title, ?2,
                 COALESCE((SELECT group_concat(l.path, ' ')
                           FROM blobs b JOIN locations l ON l.hash = b.hash
                           WHERE b.item_id = i.id AND l.state != 'missing'), ''),
-                ''
+                COALESCE((SELECT group_concat(n.name, ' ')
+                          FROM item_tags t JOIN nodes n ON n.id = t.node_id
+                          WHERE t.item_id = i.id), '')
          FROM items i WHERE i.id = ?1",
     )?;
     for id in item_ids {
         delete.execute([id])?;
-        insert.execute([id])?;
+        let Some(text) = title
+            .query_row([id], |r| r.get::<_, String>(0))
+            .optional()?
+        else {
+            continue;
+        };
+        sort.execute(params![id, natural_sort_key(&text)])?;
+        insert.execute(params![id, squashed_words(&text)])?;
     }
     Ok(())
+}
+
+/// Digits per number in [`natural_sort_key`]; longer numbers keep all their digits.
+const SORT_DIGITS: usize = 10;
+
+/// Sort key for natural title order: case and accents folded, numbers zero-padded so
+/// "v2" sorts before "v10", runs of spaces and punctuation collapsed to one space.
+pub fn natural_sort_key(title: &str) -> String {
+    use unicode_normalization::{char::is_combining_mark, UnicodeNormalization};
+    let folded: String = title
+        .nfkd()
+        .filter(|c| !is_combining_mark(*c))
+        .flat_map(char::to_lowercase)
+        .collect();
+    let mut key = String::with_capacity(folded.len() + 8);
+    let mut chars = folded.chars().peekable();
+    let mut pending_space = false;
+    while let Some(c) = chars.next() {
+        if c.is_ascii_digit() {
+            let mut digits = String::from(c);
+            while let Some(d) = chars.peek().copied().filter(char::is_ascii_digit) {
+                digits.push(d);
+                chars.next();
+            }
+            let trimmed = digits.trim_start_matches('0');
+            let trimmed = if trimmed.is_empty() { "0" } else { trimmed };
+            if pending_space && !key.is_empty() {
+                key.push(' ');
+            }
+            pending_space = false;
+            for _ in trimmed.len()..SORT_DIGITS {
+                key.push('0');
+            }
+            key.push_str(trimmed);
+        } else if c.is_alphanumeric() {
+            if pending_space && !key.is_empty() {
+                key.push(' ');
+            }
+            pending_space = false;
+            key.push(c);
+        } else {
+            pending_space = true;
+        }
+    }
+    key
+}
+
+/// Words of `title` that contain punctuation, with only their letters and digits
+/// ("X-Men: Blue" → "xmen"), so a search for "xmen" finds "X-Men".
+pub(crate) fn squashed_words(title: &str) -> String {
+    let mut out: Vec<String> = Vec::new();
+    for word in title.split_whitespace() {
+        let squashed: String = word
+            .chars()
+            .filter(|c| c.is_alphanumeric())
+            .flat_map(char::to_lowercase)
+            .collect();
+        let pieces = word
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|p| !p.is_empty())
+            .count();
+        if pieces > 1 && !out.contains(&squashed) {
+            out.push(squashed);
+        }
+    }
+    out.join(" ")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn natural_sort_keys() {
+        let mut titles = vec![
+            "Saga v10",
+            "saga v2",
+            "Saga v1",
+            "Ságb",
+            "Saga  v02.5",
+            "10 Bullets",
+            "9 lives",
+        ];
+        titles.sort_by_key(|t| natural_sort_key(t));
+        assert_eq!(
+            titles,
+            [
+                "9 lives",
+                "10 Bullets",
+                "Saga v1",
+                "saga v2",
+                "Saga  v02.5",
+                "Saga v10",
+                "Ságb"
+            ]
+        );
+        assert_eq!(natural_sort_key("X-Men: Blue"), "x men blue");
+        assert_eq!(natural_sort_key("v007"), "v0000000007");
+    }
+
+    #[test]
+    fn squashed_words_join_punctuated_words() {
+        assert_eq!(squashed_words("X-Men: Blue"), "xmen");
+        assert_eq!(squashed_words("Spider-Man / Deadpool D&D"), "spiderman dd");
+        assert_eq!(squashed_words("Plain title"), "");
+    }
 
     #[test]
     fn fresh_catalog_is_at_latest_version() {
@@ -184,6 +372,43 @@ mod tests {
         let catalog = Catalog::open(&path).unwrap();
         assert_eq!(catalog.meta_get("probe").unwrap().as_deref(), Some("1"));
         assert_eq!(catalog.schema_version().unwrap(), MIGRATIONS.len());
+    }
+
+    #[test]
+    fn network_paths() {
+        assert!(is_network_path(Path::new(
+            r"\\nas\books\.archivist\catalog.sqlite3"
+        )));
+        assert!(is_network_path(Path::new(r"\\?\UNC\nas\books\x")));
+        assert!(!is_network_path(Path::new(r"\\?\C:\books\x")));
+        assert!(!is_network_path(Path::new("C:/books/x")));
+        assert!(!is_network_path(Path::new("/Users/me/books")));
+    }
+
+    #[test]
+    fn readonly_catalog_reads_but_never_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(CATALOG_FILE);
+        Catalog::open(&path).unwrap().meta_set("k", "v").unwrap();
+        let reader = Catalog::open_readonly(&path).unwrap();
+        assert_eq!(reader.meta_get("k").unwrap().as_deref(), Some("v"));
+        assert!(reader.meta_set("k", "w").is_err());
+        assert!(Catalog::open_readonly(&dir.path().join("missing.sqlite3")).is_err());
+    }
+
+    #[test]
+    fn top_level_node_names_are_unique() {
+        let catalog = Catalog::open_in_memory().unwrap();
+        let conn = catalog.conn();
+        conn.execute(
+            "INSERT INTO node_types(id, label, hierarchical) VALUES ('publisher', 'P', 1)",
+            [],
+        )
+        .unwrap();
+        let insert = "INSERT INTO nodes(type_id, parent_id, name, sort_name)
+                      VALUES ('publisher', NULL, 'Marvel', 'marvel')";
+        conn.execute(insert, []).unwrap();
+        assert!(conn.execute(insert, []).is_err());
     }
 
     #[test]

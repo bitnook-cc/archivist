@@ -191,9 +191,22 @@ Implementation notes (M1), deviations from the sketch below:
   `meta(key, value)` table. Migrations are tracked with `PRAGMA user_version`.
 - Ignore globs that contain `/` match the whole relative path. Globs without `/` match
   any file or folder name, as in `.gitignore`. Matching is case-insensitive.
-- If a placeholder's stat still matches its cached hash, it stays `present` with that
-  hash, because its identity is already known. Only placeholders the catalog has never
-  hashed are recorded as `pending`.
+- A placeholder is always recorded as `pending` (checked before the stat cache, since a
+  dehydrated file keeps its stat); if its stat still matches the cached hash, the hash
+  is kept, because its identity is already known. (Changed in M3: pending files are
+  never moved by filing.)
+- Locations keep the NFC `path` as their key and, in `disk_path`, the on-disk spelling
+  when it differs (NTFS does not equate NFC and NFD names). Every file access (extract,
+  filing) uses the disk spelling; two NFC-equal names in one folder are reported.
+- A scan whose root cannot be read fails instead of marking everything missing; when
+  more than half of the known files (and at least 20) vanish at once, none is marked
+  missing and the report sets `suspicious_vanish` (`Library::scan_confirm_missing`
+  marks them after the user confirms). File keys are compared by inode only (device
+  numbers change on remount). Files are hashed by streaming (no mmap) and discarded
+  if their size or mtime changed while reading. A changed file whose old content is
+  still present elsewhere (copy, then edit) becomes a new item instead of superseding;
+  a superseding blob takes over the `preferred` flag. Hard links (same file key) are
+  not duplicates.
 - A cancelled scan keeps the batches it already committed and skips marking files as
   missing.
 
@@ -400,7 +413,14 @@ What `archivist analyze` / `Library::analyze` actually does (modules `extract`,
   edition aliases (`PF2e`, `SR5`, `Cyberpunk RED`) imply their system. Unmatched values
   are matched fuzzily (normalized Levenshtein, word order ignored; ≥ 0.88, categories
   ≥ 0.86, editions exact only) and otherwise become new proposed nodes, so later items
-  cluster onto them.
+  cluster onto them. Since M3, names whose number tokens differ, whose word counts
+  differ, or with a differing word that is not itself a near match (≥ 0.75) are never
+  fuzzy matches ("Black Hunter 939" ≠ "439", "Spider-Woman" ≠ "Spider-Man"), and a level
+  matched only fuzzily is capped at 0.7, so such items are never bulk-accepted. File
+  names whose last ` - ` segment ends with an issue number take the whole name before
+  it as the series ("Wolverine - Origins 001"); a series that is only a first segment
+  is reported at confidence 0.5. TTRPG product folders gather only files directly in
+  them and in subfolders without documents of their own (or named like `Maps/`).
 - **Folders.** Each folder name is spotted against the vocabulary; a folder right below
   a recognized one is taken as the next level (`Marvel/Daredevil`); a folder matching
   the item's series is the series. Library-wide statistics map folder depth → level when
@@ -423,8 +443,9 @@ What `archivist analyze` / `Library::analyze` actually does (modules `extract`,
   nothing is split automatically.
 - **Review API** (`Catalog`): `suggestions_list(filter, cursor, limit)` (keyset by
   confidence desc), `suggestion_get`, `suggestion_accept`, `accept_all(min)`,
-  `suggestion_reject` (stores a `user` signal `rejected_path`; the same path is then
-  suggested at ×0.3), `item_assign(uid, leaf, fields)` / `Library::item_assign_path`
+  `suggestion_reject` (stores a `user` signal `rejected_path`; since M3 that exact path
+  is never suggested again — the item stays in the inbox until new evidence leads
+  elsewhere), `item_assign(uid, leaf, fields)` / `Library::item_assign_path`
   (user correction: `user` signals plus the extracted raw values as aliases of the
   chosen nodes unless a confirmed node owns them; confirmed nodes win alias ties),
   `item_join`, `item_split`. Ontology: `node_create/rename/merge/move/confirm/reject`,
@@ -547,6 +568,108 @@ the app (a "virtual view").
 Windows specifics: use `\\?\` long paths internally; handle files locked by other
 processes (retry, then skip with a clear error). macOS: respect iCloud placeholders
 (`.icloud` files are never moved until downloaded).
+
+### 8.1 Implementation notes (M3)
+
+Modules `schema` (templates, sanitizer), `plan`, `journal`, `filing` (apply, undo,
+resume, rollback; `filing::fsops` for the platform file operations) and `sidecar` in
+`archivist-core`; `Library::{plan, apply, undo, last_undoable, pending_journals,
+journal_resume, journal_rollback, history_list, rebuild_from_sidecars, save_config}`.
+
+- **Templates.** `{field}`, `{field:02}`, `{field?}`, `{field:02?}`, `{{`/`}}`. Values:
+  node names by level type id, then item fields (strings, numbers, arrays joined with
+  `, `), then the item title for `title` and the product level. An empty optional field
+  drops itself, the literal characters glued to it (`v` in ` v{volume?}`, the brackets
+  of `({year?})`) and one adjacent separator run (preferably the one before it); a
+  folder that renders empty disappears. A missing required field sends the whole item
+  to the fallback template. `{file}` is the path relative to the item's common folder
+  (so TTRPG `Maps/` subfolders survive) or the file name for single-file items;
+  `{original_path}` drops the fallback's own literal prefix so `_Unsorted/…` stays put.
+  The books preset template is now `{author}/{series?}/{series_index?} - {title}.{ext}`.
+- **Sanitizer** (per component): NFC; control chars removed; `:` → ` -`; `<>"/\|?*` →
+  `_`; whitespace collapsed; leading dots/spaces removed (a leading dot would hide the
+  file and the scanner skips dotfiles); trailing dots/spaces removed; Windows device
+  names (`CON`, `NUL`, `COM1`–`9`, `LPT1`–`9`, also `COM¹²³`, with any extension) get a
+  `_` after the base name; at most 200 bytes, cut on a char boundary keeping an
+  extension of ≤ 16 bytes; never empty (`_`).
+- **Plan.** Scope: all `accepted` and `filed` items (filed ones so a changed template
+  re-files them; in-place files are `unchanged`), or given uids. Per blob one present
+  location: one already at its target, else the first path; other copies are
+  `duplicates` (left in place). Pending (cloud) and missing files are `skipped` and the
+  item is not `complete` (it is not marked filed). Collisions compare paths
+  case-insensitively after NFC (`schema::path_key`): two moves to one target, a target
+  that stays occupied by an unchanged/duplicate file, or a target that exists on disk
+  and is not moved away block the items involved (iterated to a fixed point); the rest
+  proceeds. `new_folders` lists folders to create. Moves are sorted by target; plans
+  are deterministic apart from `id` (`YYYYMMDD-HHMMSS-<random>`) and `created`.
+  `Plan::without_items` removes items the user excluded in the preview.
+- **Apply.** Steps are ordered so a move never targets a path another move still has
+  to vacate; case-only renames and cycles go through a temporary name
+  (`.archivist-<id>-<n>.tmp` in the source folder). The journal
+  (`.archivist/journal/<id>.json`: entries `pending|done|failed|undone`, items with
+  their previous status, removed folders, `seq` for ordering) is written via temp file
+  + fsync + rename + directory fsync before the first move, and flushed every 32
+  entries and at the end. Per entry: the source must exist and match the catalog stat
+  (else a rehash must equal the expected hash), the target must not exist; the rename
+  is no-replace (`renamex_np(RENAME_EXCL)` on macOS with a checked-rename fallback on
+  filesystems without it, `MoveFileExW` without `MOVEFILE_REPLACE_EXISTING` on Windows,
+  `link`+`unlink` elsewhere); `EXDEV`/`ERROR_NOT_SAME_DEVICE` → copy to `<to>.archivist-part`,
+  fsync, BLAKE3-verify, rename into place, delete the source. Windows sharing/lock
+  violations are retried 3× (100/250/500 ms), then the entry fails with a plain message.
+  The catalog row (path, stat, `disk_path`) and the item's search text are updated in
+  the same step. A failed second half of a temp move puts the file back. Items whose
+  entries all succeeded (and that were complete) become `filed`. Then sidecars are
+  rewritten for touched folders, and folders left empty are removed (never the root or
+  `.archivist/`; `.DS_Store`, `Thumbs.db`, `desktop.ini`… do not keep a folder alive and
+  are deleted with it). Cancel stops after the current move (never between the halves
+  of a temp move); the journal stays `applying`. Apply refuses while another journal
+  is pending. Long paths use `\\?\` / `\\?\UNC\` for the Win32 calls.
+- **Undo** reverses `done` entries newest first with the same checks; items whose
+  entries were all reversed get their previous status back. If some entry cannot be
+  reversed (its original path is taken, the file changed), the journal stays `complete`
+  so undo can be retried; otherwise it becomes `undone`.
+- **Resume / rollback.** `Library::open` logs pending journals; `pending_journals()`
+  lists them. Both first *reconcile*: an entry whose file is already at its destination
+  (and verifies) is recorded as done, which covers a crash between the rename and the
+  journal flush. `journal_resume` finishes the interrupted operation; `journal_rollback`
+  reverses it (an interrupted undo is rolled back by re-applying). Crash-injection tests
+  (`filing::tests`, a `cfg(test)` hook aborting right after the N-th rename, before the
+  catalog and journal record it) check that both leave disk and catalog consistent.
+- **History:** `history_list()` reads the journals: id, created, finished, state,
+  moved/failed counts, undone flag and a summary ("Moved 132 files into 14 folders",
+  "Filed 12 items (catalog only)").
+- **Catalog-only mode** renders the same plan (for the virtual view) but the journal
+  has no entries: apply only marks items filed, undo restores their status.
+- **Sidecars.** When `filing.sidecars` is `on`, or `auto` and a path component of the
+  root is `Dropbox`, `OneDrive`(` - …`), `iCloud Drive` or `Mobile Documents`, a
+  `.archivist.json` (`{format, items: [{uid, title, hashes, path: [{type, name}],
+  fields, reading, tags}]}`) is kept in each folder holding filed items' main files
+  (removed when none is left). The first completed scan of a catalog runs
+  `rebuild_from_sidecars`: content is matched by hash, split items are joined, the uid,
+  title, fields, reading status, path (nodes created confirmed) and tags restored, and
+  the item marked `filed` (`ScanReport::restored`). Items already decided are untouched.
+- **Config.** `[filing]` (`mode`, `inbox`, `sidecars`; serde defaults, so old files
+  parse). `Library::save_config` validates templates and globs, keeps id/format, merges
+  the values into the existing TOML with `toml_edit` (unchanged values keep their
+  formatting; comments and unknown tables such as `[providers]` survive), writes
+  atomically and re-syncs node types.
+- **Browser queries (for the app).** `items_query` returns per-row file count, size,
+  `added`, `has_duplicates`, `has_missing`, the breadcrumb (assigned path, else the
+  suggested one, `path_suggested`), fields and suggestion confidence, computed set-wise
+  in one statement plus one recursive query for all breadcrumbs of the page. Filter:
+  `list` = `all | inbox (inbox+proposed) | unsorted (no leaf) | duplicates | missing`,
+  combined with `text`, `status` and `node` (descendants and tags). Sorts: `title`
+  (natural key in `items.sort_title`: case/accents folded, numbers zero-padded to 10
+  digits), `added` (newest first), `size` (largest first); all keyset-paginated with
+  `ItemCursor { key, id }`; `items_count(filter)`. `item_get` adds signals, free tags
+  and the suggestion with reasons; `location_get(path)`. The FTS table gained a
+  `title_alt` column with squashed punctuated words (`X-Men` → `xmen`). Catalog v3 adds
+  `sort_title`, `locations.disk_path`, `item_redirects` (uids of items joined into
+  others resolve to the survivor) and a partial unique index on top-level node names.
+  `Catalog::open_readonly` opens a query connection without migrations; catalogs on
+  UNC paths use the rollback journal instead of WAL (`Library::location_warning`).
+- **Unsafe code:** the workspace lint is `deny` (was `forbid`) so the two FFI calls in
+  `filing/fsops.rs` can be allowed locally.
 
 ## 9. UI (React + TypeScript)
 

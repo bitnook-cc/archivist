@@ -34,7 +34,7 @@ use std::{
 /// Bump when content extractors change so cached content signals are re-extracted.
 pub const CONTENT_VERSION: i64 = 1;
 /// Bump when path/filename parsing changes so those signals are recomputed.
-pub const PATH_VERSION: i64 = 1;
+pub const PATH_VERSION: i64 = 2;
 
 pub const SOURCE_PATH: &str = "path";
 pub const SOURCE_FILENAME: &str = "filename";
@@ -89,7 +89,8 @@ pub fn path_signals(rel: &str) -> Vec<Signal> {
         }
     };
     push("cleaned", Some(p.cleaned), 1.0);
-    push("series", p.series, 0.75);
+    let series_confidence = if p.series_guessed { 0.5 } else { 0.75 };
+    push("series", p.series, series_confidence);
     push("title", p.title, 0.6);
     push("volume", p.volume.map(|v| v.to_string()), 0.9);
     push("issue", p.issue, 0.9);
@@ -166,6 +167,7 @@ struct Pending {
     path: String,
     content_ver: Option<i64>,
     path_key: Option<String>,
+    disk_path: Option<String>,
 }
 
 fn path_key(path: &str) -> String {
@@ -182,7 +184,8 @@ pub(crate) fn run(
     let mut report = ExtractReport::default();
     let pending: Vec<Pending> = {
         let mut stmt = catalog.conn().prepare(
-            "SELECT b.hash, b.media_type, min(l.path), e.content_ver, e.path_key
+            "SELECT b.hash, b.media_type, min(l.path), e.content_ver, e.path_key,
+                    l.disk_path
              FROM blobs b
              JOIN locations l ON l.hash = b.hash AND l.state = 'present'
              LEFT JOIN extract_state e ON e.hash = b.hash
@@ -195,6 +198,7 @@ pub(crate) fn run(
                 path: r.get(2)?,
                 content_ver: r.get(3)?,
                 path_key: r.get(4)?,
+                disk_path: r.get(5)?,
             })
         })?;
         rows.collect::<rusqlite::Result<_>>()?
@@ -238,18 +242,31 @@ pub(crate) fn run(
         let results: Vec<_> = batch
             .par_iter()
             .map(|blob| {
-                let result = content_signals(&root.join(&blob.path), &blob.media_type);
+                let abs = crate::filing::fsops::abs_path(
+                    root,
+                    blob.disk_path.as_deref().unwrap_or(&blob.path),
+                );
+                let result = content_signals(&abs, &blob.media_type);
+                // A file that cannot even be opened failed for a transient reason
+                // (gone, locked, offline): retry next time instead of caching nothing.
+                let transient = result.is_err() && File::open(&abs).is_err();
                 progress.progress(AnalysisProgress {
                     phase: AnalysisPhase::Extracting,
                     done: done.fetch_add(1, Ordering::Relaxed) + 1,
                     total,
                     current_path: Some(blob.path.clone()),
                 });
-                (*blob, result)
+                (*blob, result, transient)
             })
             .collect();
         let tx = catalog.conn_mut().transaction()?;
-        for (blob, result) in results {
+        for (blob, result, transient) in results {
+            if transient {
+                let message = result.err().unwrap_or_default();
+                tracing::debug!(path = %blob.path, %message, "extraction will be retried");
+                report.errors.push((blob.path.clone(), message));
+                continue;
+            }
             let signals = match result {
                 Ok(signals) => signals,
                 Err(message) => {

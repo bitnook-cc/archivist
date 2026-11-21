@@ -4,7 +4,7 @@
 //! Never edit a released migration: append a new one instead.
 
 /// All migrations, oldest first. `MIGRATIONS.len()` is the current schema version.
-pub const MIGRATIONS: &[&str] = &[V1, V2];
+pub const MIGRATIONS: &[&str] = &[V1, V2, V3];
 
 /// v1: the full data model from design §4 plus `provider_cache` (§7.3) and `meta`.
 const V1: &str = r#"
@@ -149,4 +149,27 @@ ALTER TABLE items ADD COLUMN grouping TEXT NOT NULL DEFAULT 'auto';
 -- NULL (not assigned) | 'accept' (suggestion accepted) | 'user' (assigned by hand).
 ALTER TABLE items ADD COLUMN assigned_by TEXT;
 CREATE INDEX signals_hash_source ON signals(hash, source);
+"#;
+
+/// v3 (M3, filing + browser queries): a natural sort key for titles and a search column
+/// holding squashed title words ("X-Men" → "xmen"). Both are derived in Rust by
+/// `catalog::refresh_fts`, which `Catalog::migrate` runs over every item after this.
+const V3: &str = r#"
+ALTER TABLE items ADD COLUMN sort_title TEXT NOT NULL DEFAULT '';
+-- The path as found on disk when it differs from the NFC `path` (NTFS does not equate
+-- NFC and NFD names, so files must be opened by their on-disk spelling).
+ALTER TABLE locations ADD COLUMN disk_path TEXT;
+CREATE INDEX items_sort_title ON items(sort_title, id);
+
+-- Items deleted by joining them into another: stale uids (UI state, sidecars) resolve.
+CREATE TABLE item_redirects (
+  old_uid TEXT PRIMARY KEY,
+  new_uid TEXT NOT NULL
+) WITHOUT ROWID;
+CREATE INDEX item_redirects_new ON item_redirects(new_uid);
+
+DROP TABLE items_fts;
+-- rowid = items.id
+CREATE VIRTUAL TABLE items_fts USING fts5(title, title_alt, path_text, tags_text,
+  tokenize = 'unicode61 remove_diacritics 2');
 "#;

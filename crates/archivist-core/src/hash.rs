@@ -1,7 +1,7 @@
 //! Content hashes (design §4.1): BLAKE3, 32 raw bytes in SQLite, shown as `b3:` + hex.
 
 use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ToSql, ToSqlOutput, ValueRef};
-use serde::{Serialize, Serializer};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::fmt;
 
 /// Prefix used whenever a hash is shown to people or written to text formats.
@@ -95,6 +95,14 @@ impl fmt::Debug for ContentHash {
 impl Serialize for ContentHash {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.collect_str(self)
+    }
+}
+
+impl<'de> Deserialize<'de> for ContentHash {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        ContentHash::parse(&text)
+            .ok_or_else(|| serde::de::Error::custom(format!("invalid content hash {text:?}")))
     }
 }
 

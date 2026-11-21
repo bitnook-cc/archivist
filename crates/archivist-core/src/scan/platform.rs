@@ -19,6 +19,20 @@ pub(crate) fn file_key(_metadata: &Metadata) -> Option<String> {
     None
 }
 
+/// Whether two file keys name the same file. Only the inode part counts: the device
+/// number of a volume changes when it is remounted, which must not force a rehash.
+pub(crate) fn same_file_key(a: &str, b: &str) -> bool {
+    let inode = |key: &str| key.rsplit(':').next().unwrap_or(key).to_owned();
+    inode(a) == inode(b)
+}
+
+#[cfg(test)]
+#[test]
+fn file_keys_ignore_the_device() {
+    assert!(same_file_key("16777220:123", "16777234:123"));
+    assert!(!same_file_key("1:123", "1:124"));
+}
+
 /// Whether reading the file would trigger a cloud download (OneDrive / Files On-Demand
 /// and other cloud-filter placeholders). Uses only the attributes from the directory
 /// listing, so checking never hydrates the file.

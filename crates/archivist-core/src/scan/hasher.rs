@@ -7,8 +7,9 @@ use std::{
     path::Path,
 };
 
-/// Files at least this big are memory-mapped and hashed on all cores.
-const MMAP_THRESHOLD: u64 = 16 * 1024 * 1024;
+/// Read buffer; chunks this big are hashed on all cores. Files are streamed, never
+/// memory-mapped: a file truncated while mapped would crash the process (SIGBUS).
+const CHUNK: usize = 16 * 1024 * 1024;
 /// Bytes read from the start of a file for content sniffing.
 const SNIFF_LEN: usize = 8192;
 
@@ -22,22 +23,39 @@ pub(crate) struct Hashed {
 }
 
 /// Hash the file at `path` and sniff its media type (falling back to the extension).
+/// Fails if the file changed while it was read (size or modification time differ
+/// afterwards), so a half-written file is never recorded; the next scan retries.
 pub(crate) fn hash_file(path: &Path) -> io::Result<Hashed> {
     let mut file = File::open(path)?;
+    let before = file.metadata()?;
     let mut head = vec![0u8; SNIFF_LEN];
     let head_len = read_up_to(&mut file, &mut head)?;
     head.truncate(head_len);
 
     let mut hasher = blake3::Hasher::new();
-    let size = if file.metadata()?.len() >= MMAP_THRESHOLD {
-        drop(file);
-        hasher.update_mmap_rayon(path)?;
-        hasher.count()
+    hasher.update(&head);
+    if before.len() >= CHUNK as u64 {
+        let mut buffer = vec![0u8; CHUNK];
+        loop {
+            let n = read_up_to(&mut file, &mut buffer)?;
+            if n == 0 {
+                break;
+            }
+            hasher.update_rayon(&buffer[..n]);
+        }
     } else {
-        hasher.update(&head);
         io::copy(&mut file, &mut hasher)?;
-        hasher.count()
-    };
+    }
+    let size = hasher.count();
+    let after = std::fs::metadata(path)?;
+    if after.len() != before.len()
+        || after.len() != size
+        || after.modified().ok() != before.modified().ok()
+    {
+        return Err(io::Error::other(
+            "the file was changing while it was read; it will be retried",
+        ));
+    }
     let ext = path
         .extension()
         .and_then(|e| e.to_str())

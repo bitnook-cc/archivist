@@ -163,6 +163,18 @@ pub(crate) fn join_items(
         }
         conn.prepare_cached("DELETE FROM items_fts WHERE rowid = ?1")?
             .execute([source])?;
+        // Remember where the item went (and re-point older redirects to it).
+        conn.prepare_cached(
+            "INSERT INTO item_redirects(old_uid, new_uid)
+             SELECT s.uid, t.uid FROM items s, items t WHERE s.id = ?1 AND t.id = ?2
+             ON CONFLICT(old_uid) DO UPDATE SET new_uid = excluded.new_uid",
+        )?
+        .execute(params![source, target])?;
+        conn.prepare_cached(
+            "UPDATE item_redirects SET new_uid = (SELECT uid FROM items WHERE id = ?2)
+             WHERE new_uid = (SELECT uid FROM items WHERE id = ?1)",
+        )?
+        .execute(params![source, target])?;
         conn.prepare_cached("DELETE FROM items WHERE id = ?1")?
             .execute([source])?;
     }
@@ -200,12 +212,26 @@ impl Catalog {
             .collect::<rusqlite::Result<_>>()?;
         match found.as_slice() {
             [uid] => Ok(uid.clone()),
-            [] => Err(Error::ItemNotFound(prefix.to_owned())),
+            [] => self
+                .item_redirect(prefix)?
+                .ok_or_else(|| Error::ItemNotFound(prefix.to_owned())),
             _ => Err(Error::Conflict(format!(
                 "item prefix {prefix} is ambiguous"
             ))),
         }
     }
+    /// The item a deleted item was joined into (full uid), if any.
+    pub fn item_redirect(&self, uid: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn()
+            .prepare_cached(
+                "SELECT r.new_uid FROM item_redirects r JOIN items i ON i.uid = r.new_uid
+                 WHERE r.old_uid = ?1",
+            )?
+            .query_row([uid], |r| r.get(0))
+            .optional()?)
+    }
+
     /// Pending suggestions, most confident first. Pass the previous page's `next` as
     /// `after` to continue.
     pub fn suggestions_list(
@@ -498,6 +524,13 @@ impl Catalog {
     /// Split files off an item: each blob in `hashes` becomes its own new inbox item.
     /// Returns the new items' uids.
     pub fn item_split(&mut self, uid: &str, hashes: &[ContentHash]) -> Result<Vec<String>> {
+        let mut unique: Vec<ContentHash> = Vec::with_capacity(hashes.len());
+        for hash in hashes {
+            if !unique.contains(hash) {
+                unique.push(*hash);
+            }
+        }
+        let hashes = unique.as_slice();
         let tx = self.conn_mut().transaction()?;
         let id = item_id(&tx, uid)?;
         let owned = item_hashes(&tx, id)?;

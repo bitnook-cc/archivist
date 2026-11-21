@@ -36,6 +36,9 @@ pub struct ParsedName {
     pub product_code: Option<String>,
     /// Bracketed groups that are neither noise nor a year (`Paizo`).
     pub tags: Vec<String>,
+    /// `series` is only the first ` - ` segment of a name without any number marker:
+    /// a guess ("Wolverine - Origins" could be a series or a series and a title).
+    pub series_guessed: bool,
 }
 
 /// TTRPG categories and the words that indicate them, as normalized phrases.
@@ -531,6 +534,26 @@ fn detect_numbers(parsed: &mut ParsedName) {
                 }
             }
         }
+        // An issue number ending the last segment ("Wolverine - Origins 001",
+        // "Y - The Last Man 001"): the whole name before it is the series.
+        if parsed.issue.is_none() && marker.is_none() && parsed.segments.len() >= 2 {
+            let offset = cleaned.rfind(" - ").map_or(0, |i| i + 3);
+            let last = &cleaned[offset..];
+            if let Some(caps) = re_issue_trailing().captures(last) {
+                let number = caps.get(1).expect("group 1");
+                let digits = number.as_str();
+                let int_part = digits.split('.').next().unwrap_or(digits);
+                let plausible = int_part.len() <= 3 || int_part.starts_with('0');
+                let is_year = re_bare_year().is_match(last) && int_part.len() == 4;
+                if plausible && !is_year && !tidy(&last[..number.start()]).is_empty() {
+                    parsed.issue = Some(trim_zeros(digits));
+                    if let Some(count) = caps.get(2) {
+                        parsed.issue_count = count.as_str().parse().ok();
+                    }
+                    marker = Some((offset + number.start(), offset + number.end()));
+                }
+            }
+        }
     }
     if parsed.issue_count.is_none() {
         if let Some((_, end)) = marker {
@@ -555,6 +578,7 @@ fn detect_numbers(parsed: &mut ParsedName) {
         None if parsed.segments.len() >= 2 => {
             parsed.series = Some(strip_trailing_year(&parsed.segments[0]));
             parsed.title = Some(parsed.segments[1..].join(" - "));
+            parsed.series_guessed = true;
         }
         None => {
             let series = strip_trailing_year(&parsed.cleaned);
@@ -701,6 +725,27 @@ mod tests {
         if case.no_category {
             assert_eq!(p.category, None, "no category in {n}");
         }
+    }
+
+    #[test]
+    fn issue_numbers_ending_the_last_segment() {
+        for (name, series, issue) in [
+            ("Wolverine - Origins 001.cbz", "Wolverine - Origins", "1"),
+            (
+                "Batman - Year One 001 (of 004).cbz",
+                "Batman - Year One",
+                "1",
+            ),
+            ("Y - The Last Man 001.cbz", "Y - The Last Man", "1"),
+        ] {
+            let p = parse_filename(name);
+            assert_eq!(p.series.as_deref(), Some(series), "{name}");
+            assert_eq!(p.issue.as_deref(), Some(issue), "{name}");
+            assert!(!p.series_guessed);
+        }
+        let p = parse_filename("Wolverine - Origins.cbz");
+        assert_eq!(p.series.as_deref(), Some("Wolverine"));
+        assert!(p.series_guessed);
     }
 
     #[test]

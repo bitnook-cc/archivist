@@ -275,6 +275,12 @@ pub fn analyze(
     let now = unix_now();
     let tx = catalog.conn_mut().transaction()?;
     for outcome in &outcomes {
+        if outcome.rejected {
+            // Never suggest a rejected path again.
+            tx.prepare_cached("DELETE FROM suggestions WHERE item_id = ?1")?
+                .execute([outcome.item_id])?;
+            continue;
+        }
         let mut leaf = None;
         if let Some(&last) = outcome.path.last() {
             for index in vocab.unsaved_in_order(last) {

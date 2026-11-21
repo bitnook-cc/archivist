@@ -421,6 +421,7 @@ fn filter_by_status_and_text() {
                     text: text.map(Into::into),
                     status: status.map(Into::into),
                     node: None,
+                    ..ItemFilter::default()
                 },
                 None,
                 50,
@@ -566,5 +567,164 @@ fn perf_scan_20k_files() {
         "search:       {:?} ({} hits)",
         start.elapsed(),
         page.items.len()
+    );
+}
+
+// Regression tests from the M1/M2 review ----------------------------------------------
+
+#[test]
+fn unreadable_root_is_an_error_not_a_mass_deletion() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut catalog = archivist_core::Catalog::open_in_memory().unwrap();
+    let gone = dir.path().join("unplugged drive");
+    let result = archivist_core::scan::scan(
+        &mut catalog,
+        &gone,
+        &ScanConfig::default(),
+        &NoProgress,
+        &AtomicBool::new(false),
+        false,
+    );
+    assert!(result.is_err());
+}
+
+#[test]
+fn mass_vanish_is_not_marked_missing_without_confirmation() {
+    let files: Vec<(String, Vec<u8>)> = (0..30)
+        .map(|i| (format!("A/{i}.cbz"), format!("comic {i}").into_bytes()))
+        .collect();
+    let refs: Vec<(&str, &[u8])> = files
+        .iter()
+        .map(|(p, c)| (p.as_str(), c.as_slice()))
+        .collect();
+    let (dir, mut lib) = library(&refs);
+    scan(&mut lib);
+    for i in 0..25 {
+        fs::remove_file(dir.path().join(format!("A/{i}.cbz"))).unwrap();
+    }
+    let report = scan(&mut lib);
+    assert!(report.suspicious_vanish);
+    assert_eq!((report.vanished, report.removed), (25, 0));
+    assert_eq!(lib.catalog().stats().unwrap().locations_missing, 0);
+    let confirmed = lib
+        .scan_confirm_missing(&NoProgress, &AtomicBool::new(false))
+        .unwrap();
+    assert!(!confirmed.suspicious_vanish);
+    assert_eq!(confirmed.removed, 25);
+    // A few vanishing files are fine.
+    fs::remove_file(dir.path().join("A/29.cbz")).unwrap();
+    let report = scan(&mut lib);
+    assert_eq!(report.removed, 1);
+}
+
+#[test]
+fn nfd_names_keep_their_disk_spelling() {
+    let nfd = "Mo\u{308}rk Borg.epub";
+    let (dir, mut lib) = library(&[(nfd, b"not really an epub")]);
+    scan(&mut lib);
+    let loc = lib
+        .catalog()
+        .location_get("Mörk Borg.epub")
+        .unwrap()
+        .unwrap();
+    assert_eq!(loc.state, "present");
+    // Opening by the catalog (NFC) path may fail on NTFS; the disk spelling works.
+    assert!(dir.path().join(nfd).is_file());
+    // Two files whose names differ only in normalization (possible on NTFS): one is
+    // catalogued, the other reported, never silently dropped.
+    write(dir.path(), "M\u{f6}rk Borg.epub", b"another file");
+    let names = fs::read_dir(dir.path())
+        .unwrap()
+        .filter(|e| {
+            e.as_ref()
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .ends_with(".epub")
+        })
+        .count();
+    let report = lib.scan(&NoProgress, &AtomicBool::new(false)).unwrap();
+    if names == 2 {
+        assert_eq!(report.errors.len(), 1, "{:?}", report.errors);
+        assert!(report.errors[0].1.contains("normalization"));
+    }
+}
+
+#[test]
+fn edited_file_takes_over_the_preferred_flag() {
+    let (dir, mut lib) = library(&[("S/a.cbz", b"main"), ("S/b.cbz", b"extra")]);
+    scan(&mut lib);
+    let items = all_items(&lib);
+    let (a, b) = (items[0].uid.clone(), items[1].uid.clone());
+    lib.catalog_mut().item_join(&a, &[&b]).unwrap();
+    let b_hash = ContentHash::from(blake3::hash(b"extra"));
+    lib.catalog_mut().item_split(&a, &[b_hash]).unwrap();
+    let detail = lib.catalog().item_get(&a).unwrap().unwrap();
+    assert!(detail.blobs[0].preferred);
+
+    write(dir.path(), "S/a.cbz", b"main, edited");
+    scan(&mut lib);
+    let detail = lib.catalog().item_get(&a).unwrap().unwrap();
+    let preferred: Vec<_> = detail.blobs.iter().filter(|b| b.preferred).collect();
+    assert_eq!(preferred.len(), 1);
+    assert_eq!(
+        preferred[0].hash,
+        ContentHash::from(blake3::hash(b"main, edited"))
+    );
+}
+
+#[test]
+fn copy_then_edit_makes_a_new_item() {
+    let (dir, mut lib) = library(&[("S/A.cbz", b"original")]);
+    scan(&mut lib);
+    let original = all_items(&lib)[0].uid.clone();
+    fs::copy(dir.path().join("S/A.cbz"), dir.path().join("S/A copy.cbz")).unwrap();
+    scan(&mut lib);
+    write(dir.path(), "S/A.cbz", b"original, edited");
+    let report = scan(&mut lib);
+    assert_eq!(report.changed, 0);
+    let copy = lib.catalog().location_get("S/A copy.cbz").unwrap().unwrap();
+    assert_eq!(copy.item_uid.as_deref(), Some(original.as_str()));
+    let edited = lib.catalog().location_get("S/A.cbz").unwrap().unwrap();
+    assert_ne!(edited.item_uid.as_deref(), Some(original.as_str()));
+    let detail = lib.catalog().item_get(&original).unwrap().unwrap();
+    assert!(detail.blobs.iter().all(|b| b.supersedes.is_none()));
+}
+
+#[test]
+fn hard_links_are_not_duplicates() {
+    let (dir, mut lib) = library(&[("S/a.cbz", b"linked")]);
+    if fs::hard_link(dir.path().join("S/a.cbz"), dir.path().join("S/b.cbz")).is_err() {
+        return; // filesystem without hard links
+    }
+    scan(&mut lib);
+    let has_file_keys = lib
+        .catalog()
+        .location_get("S/a.cbz")
+        .unwrap()
+        .is_some_and(|_| cfg!(unix));
+    if has_file_keys {
+        assert!(lib.catalog().duplicates().unwrap().is_empty());
+        assert_eq!(lib.catalog().stats().unwrap().duplicate_groups, 0);
+    }
+}
+
+#[test]
+fn joined_items_redirect_and_split_ignores_repeats() {
+    let (_dir, mut lib) = library(&[("S/a.cbz", b"a"), ("S/b.cbz", b"b"), ("S/c.cbz", b"c")]);
+    scan(&mut lib);
+    let uids: Vec<String> = all_items(&lib).into_iter().map(|i| i.uid).collect();
+    lib.catalog_mut().item_join(&uids[0], &[&uids[1]]).unwrap();
+    lib.catalog_mut().item_join(&uids[2], &[&uids[0]]).unwrap();
+    // Both stale uids lead to the surviving item.
+    assert_eq!(lib.catalog().item_resolve_uid(&uids[1]).unwrap(), uids[2]);
+    assert_eq!(lib.catalog().item_resolve_uid(&uids[0]).unwrap(), uids[2]);
+
+    let b = ContentHash::from(blake3::hash(b"b"));
+    let new = lib.catalog_mut().item_split(&uids[2], &[b, b]).unwrap();
+    assert_eq!(new.len(), 1);
+    assert_eq!(
+        all_items(&lib).iter().filter(|i| i.file_count == 0).count(),
+        0
     );
 }

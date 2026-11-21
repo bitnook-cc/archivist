@@ -6,24 +6,35 @@
 pub mod analyze;
 pub mod catalog;
 pub mod extract;
+pub mod filing;
 pub mod hash;
+pub mod journal;
 pub mod library;
 pub mod lock;
 pub mod ontology;
+pub mod plan;
 pub mod preset;
 pub mod review;
 pub mod scan;
+pub mod schema;
+pub mod sidecar;
 
 pub use analyze::{
     AnalysisPhase, AnalysisProgress, AnalysisSink, AnalyzeReport, Reason, HIGH_CONFIDENCE,
 };
-pub use catalog::{Catalog, ItemCursor, ItemFilter};
+pub use catalog::{Catalog, ItemCursor, ItemFilter, ItemList, ItemSort, SortKey};
+pub use filing::{FilingProgress, FilingReport, FilingSink};
 pub use hash::ContentHash;
-pub use library::{Library, LibraryConfig, ScanConfig, Schema, META_DIR};
+pub use journal::{HistoryEntry, Journal, JournalState};
+pub use library::{
+    FilingConfig, FilingMode, Library, LibraryConfig, ScanConfig, Schema, SidecarMode, META_DIR,
+};
 pub use ontology::{NodeInfo, PathNode, TreeNode};
+pub use plan::{Collision, Move, Plan, PlanScope};
 pub use preset::{Preset, SeedNode};
 pub use review::{Suggestion, SuggestionCursor, SuggestionFilter, SuggestionPage};
 pub use scan::{NoProgress, ProgressSink, ScanPhase, ScanProgress, ScanReport};
+pub use sidecar::SidecarReport;
 
 /// Version of the core library, shown in the app's About box and `archivist --version`.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -65,6 +76,12 @@ pub enum Error {
     InvalidOntology(String),
     #[error("{0}")]
     Conflict(String),
+    #[error("invalid template {0}")]
+    InvalidTemplate(String),
+    #[error("no filing journal {0}")]
+    JournalNotFound(String),
+    #[error("invalid journal {0}")]
+    InvalidJournal(String),
     #[error("catalog error: {0}")]
     Sqlite(#[from] rusqlite::Error),
     #[error(transparent)]

@@ -1,7 +1,7 @@
 mod output;
 
 use anyhow::{Context, Result};
-use archivist_core::{ItemFilter, Library, Preset, SuggestionFilter, HIGH_CONFIDENCE};
+use archivist_core::{ItemFilter, Library, PlanScope, Preset, SuggestionFilter, HIGH_CONFIDENCE};
 use clap::{Parser, Subcommand};
 use std::{
     path::{Path, PathBuf},
@@ -146,6 +146,49 @@ enum Command {
         /// Optional library folder, the action and its arguments.
         args: Vec<String>,
     },
+    /// Show where accepted items would be filed (before → after), without moving.
+    Plan {
+        /// Any folder inside the library (defaults to the current directory).
+        dir: Option<PathBuf>,
+        /// Print the plan as JSON instead of text.
+        #[arg(long)]
+        json: bool,
+    },
+    /// File accepted items: move and rename them to their template paths.
+    Organize {
+        /// Any folder inside the library (defaults to the current directory).
+        dir: Option<PathBuf>,
+        /// Do not ask for confirmation.
+        #[arg(long, short)]
+        yes: bool,
+        /// Print the report as JSON instead of text.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Undo an applied plan: `undo [dir] <plan-id>` or `undo [dir] --last`.
+    Undo {
+        /// Optional library folder, then the plan id (see `history`).
+        args: Vec<String>,
+        /// Undo the most recent plan that can be undone.
+        #[arg(long)]
+        last: bool,
+    },
+    /// List applied plans, newest first.
+    History {
+        /// Any folder inside the library (defaults to the current directory).
+        dir: Option<PathBuf>,
+        /// Print JSON instead of text.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Finish (or with --rollback, reverse) interrupted plans.
+    Resume {
+        /// Any folder inside the library (defaults to the current directory).
+        dir: Option<PathBuf>,
+        /// Reverse the interrupted plans instead of finishing them.
+        #[arg(long)]
+        rollback: bool,
+    },
 }
 
 /// Open the library enclosing `dir` (or the current directory).
@@ -159,7 +202,26 @@ fn open_library(dir: Option<PathBuf>) -> Result<Library> {
     Ok(Library::open(root)?)
 }
 
+/// Exit quietly when stdout is closed early (`archivist tree | head`) instead of
+/// panicking in `println!`.
+fn quiet_broken_pipe() {
+    let default = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let message = info
+            .payload()
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| info.payload().downcast_ref::<&str>().copied())
+            .unwrap_or_default();
+        if message.contains("failed printing to stdout") && message.contains("pipe") {
+            std::process::exit(0);
+        }
+        default(info);
+    }));
+}
+
 fn main() -> Result<()> {
+    quiet_broken_pipe();
     match Cli::parse().command {
         Command::Init { dir, name, kind } => {
             let name = match name {
@@ -223,6 +285,7 @@ fn main() -> Result<()> {
                 text: search,
                 status,
                 node: None,
+                ..ItemFilter::default()
             };
             let mut items = Vec::new();
             let mut cursor = None;
@@ -392,8 +455,112 @@ fn main() -> Result<()> {
             let mut library = open_library(dir)?;
             node_command(&mut library, &rest)?;
         }
+        Command::Plan { dir, json } => {
+            let library = open_library(dir)?;
+            warn_pending(&library)?;
+            let plan = library.plan(&PlanScope::All)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&plan)?);
+            } else {
+                output::print_plan(&plan);
+            }
+        }
+        Command::Organize { dir, yes, json } => {
+            let mut library = open_library(dir)?;
+            let plan = library.plan(&PlanScope::All)?;
+            if plan.moves.is_empty() && plan.items.iter().all(|i| i.blocked || i.status == "filed")
+            {
+                println!("Nothing to organize.");
+                if !plan.collisions.is_empty() {
+                    output::print_plan(&plan);
+                }
+                return Ok(());
+            }
+            if !yes {
+                output::print_plan(&plan);
+                if !confirm(&format!("{}?", plan.summary()))? {
+                    println!("Nothing was changed.");
+                    return Ok(());
+                }
+            }
+            let progress = output::StderrProgress::new();
+            let cancel = AtomicBool::new(false);
+            let report = library.apply(&plan, &progress, &cancel)?;
+            progress.clear();
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                output::print_filing_report("Organized", &report);
+            }
+        }
+        Command::Undo { args, last } => {
+            let (dir, rest) = split_dir(args, usize::from(!last));
+            let mut library = open_library(dir)?;
+            let id = match (last, rest.as_slice()) {
+                (true, []) => library
+                    .last_undoable()?
+                    .context("there is no applied plan to undo")?,
+                (false, [id]) => id.clone(),
+                _ => anyhow::bail!("usage: archivist undo [dir] <plan-id> | --last"),
+            };
+            let progress = output::StderrProgress::new();
+            let report = library.undo(&id, &progress, &AtomicBool::new(false))?;
+            progress.clear();
+            output::print_filing_report("Undid", &report);
+        }
+        Command::History { dir, json } => {
+            let library = open_library(dir)?;
+            let history = library.history_list()?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&history)?);
+            } else {
+                output::print_history(&history);
+            }
+        }
+        Command::Resume { dir, rollback } => {
+            let mut library = open_library(dir)?;
+            let pending = library.pending_journals()?;
+            if pending.is_empty() {
+                println!("No interrupted plans.");
+            }
+            for journal in pending {
+                let progress = output::StderrProgress::new();
+                let cancel = AtomicBool::new(false);
+                let report = if rollback {
+                    library.journal_rollback(&journal.id, &progress, &cancel)?
+                } else {
+                    library.journal_resume(&journal.id, &progress, &cancel)?
+                };
+                progress.clear();
+                output::print_filing_report(
+                    if rollback { "Rolled back" } else { "Resumed" },
+                    &report,
+                );
+            }
+        }
     }
     Ok(())
+}
+
+/// Tell the user about interrupted plans.
+fn warn_pending(library: &Library) -> Result<()> {
+    for journal in library.pending_journals()? {
+        eprintln!(
+            "Plan {} was interrupted ({}). Run `archivist resume` (or `resume --rollback`).",
+            journal.id, journal.summary
+        );
+    }
+    Ok(())
+}
+
+/// Ask a yes/no question on the terminal (default no).
+fn confirm(question: &str) -> Result<bool> {
+    use std::io::{BufRead, Write};
+    print!("{question} [y/N] ");
+    std::io::stdout().flush()?;
+    let mut answer = String::new();
+    std::io::stdin().lock().read_line(&mut answer)?;
+    Ok(matches!(answer.trim().to_lowercase().as_str(), "y" | "yes"))
 }
 
 /// Split an optional leading library folder off positional `args`, when more than

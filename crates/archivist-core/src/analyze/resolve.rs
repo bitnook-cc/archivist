@@ -27,6 +27,8 @@ const MISSING_OPTIONAL: f64 = 0.5;
 const INCOMPLETE_CAP: f64 = 0.3;
 /// Factor applied when the result equals a path the user rejected.
 const REJECTED_FACTOR: f64 = 0.3;
+/// Highest confidence of a level matched only fuzzily (never bulk-acceptable).
+const FUZZY_CAP: f64 = 0.7;
 
 /// One piece of evidence behind a suggestion, shown in review as "why".
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -53,6 +55,9 @@ pub(crate) struct Outcome {
     pub confidence: f64,
     pub reasons: Vec<Reason>,
     pub fields: Map<String, Value>,
+    /// The user rejected exactly this path: write no suggestion (the item stays in
+    /// the inbox until new evidence leads elsewhere).
+    pub rejected: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -242,9 +247,13 @@ pub(crate) fn resolve(vocab: &mut Vocab, ev: &Evidence) -> Outcome {
                 s
             }
         });
-        let conf = score * (1.0 - 0.5 * second * second);
+        let mut conf = score * (1.0 - 0.5 * second * second);
 
         let option = &options[index];
+        if option.quality < 1.0 {
+            // Only similar, never equal, to a known name: let the user confirm it.
+            conf = conf.min(FUZZY_CAP);
+        }
         let node = match &option.key {
             Key::Node(n) => *n,
             Key::Template(t) => vocab.instantiate(*t, parent),
@@ -282,14 +291,18 @@ pub(crate) fn resolve(vocab: &mut Vocab, ev: &Evidence) -> Outcome {
     if !complete {
         confidence = confidence.min(INCOMPLETE_CAP);
     }
-    if let Some(rejected) = &ev.rejected_path {
+    let mut rejected = false;
+    if let Some(rejected_path) = &ev.rejected_path {
         let names: Vec<&str> = path.iter().map(|&n| vocab.nodes[n].name.as_str()).collect();
-        if names.join("/") == *rejected {
+        if names.join("/") == *rejected_path {
             confidence *= REJECTED_FACTOR;
+            rejected = true;
         }
     }
-    for &node in &path {
-        vocab.nodes[node].uses += 1;
+    if !rejected {
+        for &node in &path {
+            vocab.nodes[node].uses += 1;
+        }
     }
 
     let mut fields = ev.fields.clone();
@@ -325,6 +338,7 @@ pub(crate) fn resolve(vocab: &mut Vocab, ev: &Evidence) -> Outcome {
         confidence: (confidence * 1000.0).round() / 1000.0,
         reasons,
         fields,
+        rejected,
     }
 }
 

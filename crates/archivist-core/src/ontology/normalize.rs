@@ -88,6 +88,10 @@ pub fn edition_key(text: &str) -> String {
 /// Similarity of two normalized names in `0..=1`: the better of the normalized
 /// Levenshtein similarity of the strings as given and with their words sorted (so word
 /// order does not matter). Very short names only match exactly.
+///
+/// Names that differ in a number ("Black Hunter 939" / "439") or by a whole word
+/// ("Spider-Woman" / "Spider-Man") are different names, not typos: 0. Words are compared
+/// pairwise (in order or sorted), and each differing pair must itself be a near match.
 pub fn similarity(a: &str, b: &str) -> f64 {
     if a == b {
         return 1.0;
@@ -95,18 +99,70 @@ pub fn similarity(a: &str, b: &str) -> f64 {
     if a.chars().count() <= 4 || b.chars().count() <= 4 {
         return 0.0;
     }
-    let direct = strsim::normalized_levenshtein(a, b);
-    let sorted = |s: &str| {
-        let mut words: Vec<&str> = s.split(' ').collect();
+    let squash = |s: &str| s.replace(' ', "");
+    if squash(a) == squash(b) {
+        return 0.95; // "spiderman" / "spider man"
+    }
+    fn numbers(s: &str) -> Vec<&str> {
+        let mut n: Vec<&str> = s
+            .split(' ')
+            .filter(|w| w.chars().any(|c| c.is_ascii_digit()))
+            .collect();
+        n.sort_unstable();
+        n
+    }
+    if numbers(a) != numbers(b) {
+        return 0.0;
+    }
+    let words_a: Vec<&str> = a.split(' ').collect();
+    let words_b: Vec<&str> = b.split(' ').collect();
+    if words_a.len() != words_b.len() {
+        return 0.0; // a word added or missing
+    }
+    fn sorted<'a>(words: &[&'a str]) -> Vec<&'a str> {
+        let mut words = words.to_vec();
         words.sort_unstable();
-        words.join(" ")
+        words
+    }
+    let word_score = |x: &[&str], y: &[&str]| -> f64 {
+        let near = x.iter().zip(y).all(|(p, q)| {
+            p == q
+                || (p.chars().count() > 3
+                    && strsim::normalized_levenshtein(p, q) >= WORD_SIMILARITY)
+        });
+        if near {
+            strsim::normalized_levenshtein(&x.join(" "), &y.join(" "))
+        } else {
+            0.0
+        }
     };
-    direct.max(strsim::normalized_levenshtein(&sorted(a), &sorted(b)))
+    word_score(&words_a, &words_b).max(word_score(&sorted(&words_a), &sorted(&words_b)))
 }
+
+/// Least similarity of two differing words for a fuzzy name match (one typo in a word
+/// of five or more letters).
+const WORD_SIMILARITY: f64 = 0.75;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn similar_names_that_are_different_names() {
+        let n = |s: &str| normalize_text(s);
+        assert_eq!(
+            similarity(&n("Black Hunter 939"), &n("Black Hunter 439")),
+            0.0
+        );
+        assert_eq!(
+            similarity(&n("Ultimate Spider-Woman"), &n("Ultimate Spider-Man")),
+            0.0
+        );
+        assert_eq!(similarity(&n("Saga Deluxe"), &n("Saga")), 0.0);
+        assert!(similarity(&n("Daredevl"), &n("Daredevil")) >= 0.88);
+        assert!(similarity(&n("Handbook Players"), &n("Players Handbook")) >= 0.88);
+        assert!(similarity(&n("Spiderman"), &n("Spider-Man")) >= 0.88);
+    }
 
     #[test]
     fn text_is_normalized() {
