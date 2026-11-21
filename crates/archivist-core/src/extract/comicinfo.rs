@@ -1,6 +1,6 @@
 //! ComicInfo.xml inside CBZ archives (the de-facto comic metadata standard).
 //! CBR (RAR) and CB7 (7-Zip) are not read yet.
-// TODO: CBR/CB7 support needs RAR/7z readers (design §13, open question 4).
+// TODO: CBR/CB7 support needs RAR/7z readers (design §12, open question 4).
 
 use super::{xml, zip_entry_text, Signal, SOURCE_COMICINFO};
 use std::path::Path;

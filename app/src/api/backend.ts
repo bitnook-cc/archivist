@@ -3,8 +3,6 @@ import type {
   FilingResult,
   OpenOutcome,
   HistoryEntry,
-  ImportProgress,
-  ImportResult,
   Item,
   ItemPage,
   ItemQuery,
@@ -19,7 +17,6 @@ import type {
   Proposals,
   RecentLibrary,
   ScanProgress,
-  LegacyLibrary,
   Lookups,
   LookupDraft,
   LookupProgress,
@@ -49,13 +46,6 @@ export interface Backend {
   libraryRecent(): Promise<RecentLibrary[]>;
   libraryRecentRemove(root: string): Promise<void>;
   libraryStats(): Promise<LibraryStats>;
-
-  /** The Library Desk library in a picked folder, or null (asked before creating a library there). */
-  legacyDetect(root: string): Promise<LegacyLibrary | null>;
-  /** Bring a Library Desk library into Archivist, then open it. Resolves when finished. */
-  libraryImport(root: string): Promise<ImportResult>;
-  libraryImportCancel(): Promise<void>;
-  onImportProgress(cb: (p: ImportProgress) => void): Promise<Unlisten>;
 
   scanStart(): Promise<void>;
   scanCancel(): Promise<void>;

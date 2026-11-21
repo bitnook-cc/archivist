@@ -41,45 +41,7 @@ export type OpenOutcome =
   /** Another computer has it open. Retry with `force` ("Open anyway"). */
   | { kind: "open-elsewhere"; host: string; since: string }
   /** The catalog can't be used; `backup` is the newest snapshot, if any. */
-  | { kind: "catalog-damaged"; wrongLibrary: boolean; backup: BackupRef | null }
-  /** The folder was organized with Library Desk: offer to bring it in (`libraryImport`). */
-  | { kind: "legacy"; legacy: LegacyLibrary };
-
-/** A Library Desk (the earlier prototype) library found in a folder. */
-export interface LegacyLibrary {
-  name: string;
-  /** Library Desk's own kind: "Comics", "TTRPGs" or a custom name. */
-  kind: string;
-  /** The library type it becomes: "comics" | "ttrpg" | "custom". */
-  preset: string;
-  editions: number;
-  files: number;
-  tags: number;
-}
-
-/** `import://progress` */
-export interface ImportProgress {
-  phase: "scanning" | "importing" | "checking" | "done" | "cancelled" | "error";
-  done: number;
-  /** 0 = unknown. */
-  total: number;
-  currentPath: string | null;
-  error?: string;
-}
-
-/** What `libraryImport` brought over, and the library it opened. */
-export interface ImportResult {
-  outcome: OpenOutcome;
-  items: number;
-  /** Already in their place. */
-  filed: number;
-  /** Placed; their files move on the next Organize. */
-  toOrganize: number;
-  /** Without a place. */
-  unsorted: number;
-  /** Library Desk entries whose files are gone (not brought in). */
-  notFound: number;
-}
+  | { kind: "catalog-damaged"; wrongLibrary: boolean; backup: BackupRef | null };
 
 /** `thumbs://ready`: items that have a cover now (URLs the webview can load). */
 export interface ThumbReady {
@@ -376,6 +338,8 @@ export interface ScanProgress {
   excluded?: number;
   /** On "done": empty files that were left out. */
   skippedEmpty?: number;
+  /** On "done": files an interrupted organize left under a temporary name (library paths). */
+  parked?: string[];
 }
 
 export interface LibrarySettings {
@@ -427,7 +391,7 @@ export interface Lookups {
   lookups: Lookup[];
   /** Ask the allowed look-ups after each scan. */
   auto: boolean;
-  /** The library is busy: this is the last list seen, and changes wait until it's done. */
+  /** A look-up run is going on: changes wait until it's done. */
   busy: boolean;
 }
 
@@ -437,6 +401,8 @@ export type LookupScope = { kind: "inbox" } | { kind: "items"; uids: string[] } 
 
 export interface LookupResult {
   items: number;
+  /** Items a look-up had an answer for (now or from an earlier run). */
+  answered: number;
   /** Items with new suggestions. */
   touched: number;
   /** Files that couldn't be checked. */

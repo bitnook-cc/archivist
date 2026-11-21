@@ -30,7 +30,15 @@ export const useToasts = create<ToastStore>((set, get) => ({
   dismiss: (id) => set({ toasts: get().toasts.filter((t) => t.id !== id) }),
 }));
 
-export const toast = (t: Omit<ToastData, "id">) => useToasts.getState().push(t);
+/** Error toasts this returns true for are not shown (something else in the UI answers them). */
+let quiet: (t: Omit<ToastData, "id">) => boolean = () => false;
+
+/** Set the filter for error toasts that another part of the UI already handles. */
+export function setQuietErrors(filter: (t: Omit<ToastData, "id">) => boolean) {
+  quiet = filter;
+}
+
+export const toast = (t: Omit<ToastData, "id">) => (t.tone === "error" && quiet(t) ? 0 : useToasts.getState().push(t));
 
 const ICONS = { info: Info, success: CheckCircle2, error: AlertTriangle };
 

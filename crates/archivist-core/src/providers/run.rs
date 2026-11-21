@@ -121,6 +121,9 @@ pub struct ProviderReport {
     pub invalid: Vec<(String, String)>,
     /// Items whose provider signals changed.
     pub touched: usize,
+    /// Items some provider had an answer for (tags or fields), asked now or taken from
+    /// the cache: a repeat run reports the same number.
+    pub answered: usize,
     /// The first [`MAX_REPORTED_FAILURES`] failures.
     pub failures: Vec<ProviderFailure>,
     /// The analysis run afterwards (when something changed).
@@ -226,6 +229,7 @@ pub(crate) fn run(
     };
 
     let mut touched: HashSet<ContentHash> = HashSet::new();
+    let mut answered: HashSet<ContentHash> = HashSet::new();
     for (provider, config_hash, limit) in &providers {
         if cancel.load(Ordering::Relaxed) {
             report.cancelled = true;
@@ -243,10 +247,15 @@ pub(crate) fn run(
             cancel,
             &mut report.failures,
             &mut touched,
+            &mut answered,
         )?;
         report.providers.push(stats);
     }
     report.touched = touched.len();
+    report.answered = targets
+        .iter()
+        .filter(|t| answered.contains(&t.hash))
+        .count();
     if cancel.load(Ordering::Relaxed) {
         report.cancelled = true;
     }
@@ -254,6 +263,11 @@ pub(crate) fn run(
         report.analysis = Some(library.analyze(&AnalysisAdapter(sink), cancel)?);
     }
     Ok(report)
+}
+
+/// Whether an answer says anything (an empty one is "don't know").
+fn has_answer(response: &TagResponse) -> bool {
+    !response.tags.is_empty() || !response.fields.is_empty()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -269,6 +283,7 @@ fn run_one(
     cancel: &AtomicBool,
     failures: &mut Vec<ProviderFailure>,
     touched: &mut HashSet<ContentHash>,
+    answered: &mut HashSet<ContentHash>,
 ) -> Result<ProviderRunStats> {
     let id = provider.id().to_owned();
     let mut stats = ProviderRunStats {
@@ -291,6 +306,9 @@ fn run_one(
             Some(response) => {
                 stats.cached += 1;
                 stats.tags += response.tags.len();
+                if has_answer(&response) {
+                    answered.insert(target.hash);
+                }
                 if apply(conn, target.hash, &source, &response, levels)? {
                     touched.insert(target.hash);
                 }
@@ -367,6 +385,9 @@ fn run_one(
                 Ok(response) => {
                     stats.asked += 1;
                     stats.tags += response.tags.len();
+                    if has_answer(&response) {
+                        answered.insert(target.hash);
+                    }
                     store(
                         conn,
                         target.hash,

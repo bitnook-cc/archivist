@@ -51,6 +51,8 @@ interface UIState {
   lookup: LookupProgress | null;
   /** How the last look-up run went (shown until dismissed). */
   lookupDone: LookupProgress | null;
+  /** The settings section to show when the settings sheet opens next (then cleared). */
+  settingsSection: string | null;
 
   openLibrary: (lib: LibraryInfo, opts?: { firstRun?: boolean }) => void;
   closeLibrary: () => void;
@@ -61,6 +63,8 @@ interface UIState {
   select: (uid: string | null) => void;
   setSearch: (s: string) => void;
   openSheet: (s: Sheet) => void;
+  /** Open the settings sheet at `section` (e.g. "lookups"). */
+  openSettings: (section: string) => void;
   toggleExpanded: (id: number, value?: boolean) => void;
   setScan: (p: ScanProgress | null) => void;
   setFirstRun: (v: boolean) => void;
@@ -94,6 +98,8 @@ export interface ScanNotice {
   detailsUnreadable: number;
   vanished: number;
   suspiciousVanish: boolean;
+  /** Files an interrupted organize left under a temporary name. */
+  parked: string[];
 }
 
 /** The notice a finished scan deserves, if any. */
@@ -104,8 +110,9 @@ export function noticeFor(p: ScanProgress): ScanNotice | null {
     detailsUnreadable: p.detailsUnreadable ?? 0,
     vanished: p.vanished ?? 0,
     suspiciousVanish: !!p.suspiciousVanish,
+    parked: p.parked ?? [],
   };
-  return n.unreadable || n.suspiciousVanish ? n : null;
+  return n.unreadable || n.suspiciousVanish || n.parked.length ? n : null;
 }
 
 export const useUI = create<UIState>((set, get) => ({
@@ -125,6 +132,7 @@ export const useUI = create<UIState>((set, get) => ({
   lastSkipped: null,
   lookup: null,
   lookupDone: null,
+  settingsSection: null,
 
   openLibrary: (library, opts) =>
     set({
@@ -160,6 +168,10 @@ export const useUI = create<UIState>((set, get) => ({
     // A locked sheet (files being moved) stays until it unlocks itself (F5).
     if (get().sheetLocked && sheet !== get().sheet) return;
     set({ sheet });
+  },
+  openSettings: (settingsSection) => {
+    if (get().sheetLocked) return;
+    set({ sheet: "settings", settingsSection });
   },
   toggleExpanded: (id, value) => set({ expanded: { ...get().expanded, [id]: value ?? !get().expanded[id] } }),
   setScan: (scan) => set({ scan }),

@@ -10,7 +10,7 @@ pub mod catalog;
 pub mod extract;
 pub mod filing;
 pub mod hash;
-pub mod import;
+pub mod home;
 pub mod journal;
 pub mod library;
 pub mod lock;
@@ -18,6 +18,7 @@ pub mod ontology;
 pub mod plan;
 pub mod preset;
 pub mod providers;
+pub mod recent;
 pub mod review;
 pub mod scan;
 pub mod schema;
@@ -31,7 +32,7 @@ pub use backup::BackupInfo;
 pub use catalog::{Catalog, ItemCursor, ItemFilter, ItemList, ItemSort, SortKey};
 pub use filing::{FilingProgress, FilingReport, FilingSink};
 pub use hash::ContentHash;
-pub use journal::{history_at, HistoryEntry, Journal, JournalState};
+pub use journal::{history_at, iso_utc, HistoryEntry, Journal, JournalState};
 pub use library::{
     BackupConfig, FilingConfig, FilingMode, Library, LibraryConfig, LibraryWarning,
     LocationWarning, OpenOptions, ScanConfig, Schema, META_DIR,
@@ -43,6 +44,7 @@ pub use providers::{
     ProviderEnv, ProviderInfo, ProviderPhase, ProviderProgress, ProviderReport, ProviderScope,
     ProviderSink, TagProvider, TagRequest, TagResponse,
 };
+pub use recent::{RecentLibrary, RecentList};
 pub use review::{
     teach_candidates, AssignOptions, Suggestion, SuggestionCursor, SuggestionFilter,
     SuggestionPage, TeachCandidate,
@@ -127,12 +129,6 @@ pub enum Error {
     JournalNotFound(String),
     #[error("invalid journal {0}")]
     InvalidJournal(String),
-    /// No Library Desk catalog (`library.sqlite3`) at this folder's root.
-    #[error("{0} is not a Library Desk library (no library.sqlite3)")]
-    NotLegacy(std::path::PathBuf),
-    /// The Library Desk catalog cannot be imported.
-    #[error("cannot import the Library Desk catalog: {0}")]
-    Legacy(String),
     /// A tag provider failed, or its configuration, approval or key is unusable.
     #[error("{0}")]
     Provider(String),

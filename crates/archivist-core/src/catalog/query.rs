@@ -77,7 +77,7 @@ pub enum SortKey {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ItemSummary {
     pub id: i64,
-    /// Stable id, also used by sidecars.
+    /// Stable id (UI state, journals).
     pub uid: String,
     pub title: String,
     /// `inbox` | `proposed` | `accepted` | `filed`.

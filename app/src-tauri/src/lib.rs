@@ -7,7 +7,6 @@ mod detail;
 mod dto;
 mod files;
 mod items;
-mod legacy;
 mod lookups;
 mod menu;
 mod organize;
@@ -20,9 +19,9 @@ mod updates;
 
 use archivist_core::{Library, PlanScope, Preset};
 use dto::{
-    BackupRef, FilingResult, HistoryEntry, ImportResult, Item, ItemPage, ItemQuery, LegacyLibrary,
-    LibraryInfo, LibrarySettings, LookupAdded, LookupDraft, LookupProgress, Lookups, OntologyNode,
-    OntologyTree, OpenOutcome, PlanPreview, PresetInfo, Proposals, ScanProgress, StatsOut,
+    BackupRef, FilingResult, HistoryEntry, Item, ItemPage, ItemQuery, LibraryInfo, LibrarySettings,
+    LookupAdded, LookupDraft, LookupProgress, Lookups, OntologyNode, OntologyTree, OpenOutcome,
+    PlanPreview, PresetInfo, Proposals, ScanProgress, StatsOut,
 };
 use organize::Progress;
 use recent::{RecentLibrary, RecentStore};
@@ -109,12 +108,6 @@ fn library_create<R: Runtime>(
     if !state.picked(&root) {
         return Err(NOT_PICKED.into());
     }
-    if legacy::detect(&root).is_some() {
-        return Err(
-            "This folder was organized with Library Desk. Open it to bring it into Archivist."
-                .into(),
-        );
-    }
     if let Some(outer) = Library::find(&root).filter(|outer| *outer != root) {
         return Err(format!(
             "This folder is inside the library at {}. Open that library instead, or pick another folder.",
@@ -127,11 +120,7 @@ fn library_create<R: Runtime>(
     let info = state.install(new);
     opened(&app, &info, Some(0));
     // The first scan starts right away; this is the only place that starts it.
-    state.with(|open| {
-        // The look-ups are listed once now: the scan holds the library for a while.
-        let _ = open.lookups_list(&app);
-        open.start_first_scan(&app)
-    })?;
+    state.with(|open| open.start_first_scan(&app))?;
     Ok(info)
 }
 
@@ -168,10 +157,6 @@ fn open_root<R: Runtime>(
     if !root.is_dir() {
         return Err(state::NOT_FOUND.into());
     }
-    // A Library Desk library: offer to bring it in (the UI asks first).
-    if let Some(legacy) = legacy::detect(&root) {
-        return Ok(OpenOutcome::Legacy { legacy });
-    }
     use archivist_core::Error as E;
     // Open the new library first; the old one stays open if this fails (S1).
     let library = match Library::open_with(&root, archivist_core::OpenOptions { force }) {
@@ -196,10 +181,7 @@ fn open_root<R: Runtime>(
     opened(app, &info, count);
     // Pick up changes made while the library was closed (fast with a warm stat
     // cache), and sort anything new. Held back while an organize was interrupted.
-    state.with(|open| {
-        let _ = open.lookups_list(app);
-        open.start_first_scan(app)
-    })?;
+    state.with(|open| open.start_first_scan(app))?;
     Ok(OpenOutcome::Opened { info })
 }
 
@@ -210,12 +192,7 @@ fn allowed_root<R: Runtime>(
     root: PathBuf,
 ) -> CmdResult<PathBuf> {
     let picked = state.picked(&root);
-    // A Library Desk folder is the library itself, even inside another one.
-    let root = if legacy::detect(&root).is_some() {
-        root
-    } else {
-        Library::find(&root).unwrap_or(root)
-    };
+    let root = Library::find(&root).unwrap_or(root);
     if !picked && !app.state::<RecentStore>().contains(&root) {
         return Err(NOT_PICKED.into());
     }
@@ -876,84 +853,10 @@ fn providers_status(state: State<'_, AppState>) -> Option<LookupProgress> {
         .flatten()
 }
 
-// ---- Library Desk import ----------------------------------------------------------
-
-/// The Library Desk library in a picked folder, if it is one (`null` otherwise): the
-/// create flow asks before making a new library there.
-#[tauri::command(async)]
-fn legacy_detect<R: Runtime>(
-    app: AppHandle<R>,
-    state: State<'_, AppState>,
-    root: PathBuf,
-) -> CmdResult<Option<LegacyLibrary>> {
-    let root = allowed_root(&app, &state, root)?;
-    Ok(legacy::detect(&root))
-}
-
-/// Bring the Library Desk library at `root` into Archivist (with `import://progress`
-/// events), then open it. Resolves when finished.
-#[tauri::command(async)]
-fn library_import<R: Runtime>(
-    app: AppHandle<R>,
-    state: State<'_, AppState>,
-    imports: State<'_, legacy::ImportState>,
-    root: PathBuf,
-) -> CmdResult<ImportResult> {
-    let root = allowed_root(&app, &state, root)?;
-    if legacy::detect(&root).is_none() {
-        return Err(legacy::NOT_LEGACY.into());
-    }
-    state.ensure_replaceable()?;
-    let run = imports.begin()?;
-    let progress = legacy::Progress::new(&app);
-    let sink = |p: archivist_core::import::ImportProgress| progress.update(p);
-    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        archivist_core::import::run(&root, &sink, &imports.cancel)
-    }));
-    drop(run);
-    let report = match outcome {
-        Ok(Ok(report)) if report.cancelled => {
-            progress.finish("cancelled", None);
-            return Err("Stopped. Nothing was changed.".into());
-        }
-        Ok(Ok(report)) => report,
-        Ok(Err(e)) => {
-            let message = legacy::import_error(e);
-            progress.finish("error", Some(message.clone()));
-            return Err(message);
-        }
-        Err(_) => {
-            let message =
-                "Something went wrong while bringing the library in. Please try again.".to_owned();
-            progress.finish("error", Some(message.clone()));
-            return Err(message);
-        }
-    };
-    progress.finish("done", None);
-    let outcome = open_root(&app, &state, root, false)?;
-    Ok(ImportResult {
-        outcome,
-        items: report.items as u64,
-        filed: report.filed as u64,
-        to_organize: report.accepted as u64,
-        unsorted: report.unplaced as u64,
-        not_found: report.editions_without_files as u64,
-    })
-}
-
-/// Stop the running import; nothing is kept.
-#[tauri::command(async)]
-fn library_import_cancel(imports: State<'_, legacy::ImportState>) {
-    imports
-        .cancel
-        .store(true, std::sync::atomic::Ordering::Release);
-}
-
 /// Commands and state, shared by the app and the IPC tests.
 fn with_commands<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
     builder
         .manage(AppState::default())
-        .manage(legacy::ImportState::default())
         .invoke_handler(tauri::generate_handler![
             core_version,
             presets,
@@ -997,9 +900,6 @@ fn with_commands<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
             backup_restore,
             open_path,
             reveal_path,
-            legacy_detect,
-            library_import,
-            library_import_cancel,
             providers_list,
             provider_allow,
             provider_revoke,
@@ -1023,12 +923,7 @@ pub fn run() {
         .plugin(tauri_plugin_window_state::Builder::default().build())
         .setup(|app| {
             updates::init(app)?;
-            let recent_file = app
-                .path()
-                .app_config_dir()
-                .ok()
-                .map(|d| d.join("recent.json"));
-            app.manage(RecentStore::new(recent_file));
+            app.manage(RecentStore::user());
             let menu = menu::build(app.handle())?;
             app.set_menu(menu)?;
             app.on_menu_event(menu::on_event);
@@ -1051,7 +946,6 @@ pub fn run() {
 /// Hooks for the IPC integration tests (`tests/ipc.rs`); not an API.
 #[doc(hidden)]
 pub mod testing {
-    pub use crate::legacy::IMPORT_EVENT;
     pub use crate::lookups::PROGRESS_EVENT as PROVIDERS_EVENT;
     pub use crate::organize::PLAN_EVENT;
     pub use crate::recent::RecentStore;

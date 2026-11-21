@@ -1,5 +1,7 @@
 # Review findings — design and implementation
 
+> **Resolved; Library Desk import later removed (no backwards compatibility for 1.0).**
+
 Reviewed 2026-11-21 on branch `tauri-rewrite`. Every finding below was checked against
 commit **`bca5821`**; line numbers refer to that commit, and function names are given so
 references survive edits.

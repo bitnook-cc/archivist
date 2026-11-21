@@ -4,7 +4,7 @@ import { api, type LibraryWarning, type ScanProgress } from "../../api";
 import { plural, relativeTime } from "../../lib/format";
 import { useUI } from "../../state/store";
 import { Button, IconButton, ProgressBar, Spinner, toast } from "../../ui";
-import { LookupBanner } from "./LookupBanner";
+import { LookupBanner, LookupHint } from "./LookupBanner";
 
 const of = (p: ScanProgress) => (p.total ? ` ${p.done.toLocaleString()} of ${p.total.toLocaleString()}` : "");
 
@@ -44,6 +44,7 @@ export function ScanBanner() {
       {scan ? <ScanProgressBanner scan={scan} /> : <ScanNoticeBanner />}
       {!scan && <LookupBanner />}
       <WarningsBanner />
+      <LookupHint />
     </>
   );
 }
@@ -95,26 +96,50 @@ function ScanNoticeBanner() {
     );
   }
   return (
-    <div className="notice" role="status">
-      <FileWarning size={16} className="notice__icon" aria-hidden />
-      <div className="notice__body">
-        <strong>{plural(notice.unreadable, "file")} couldn’t be read</strong>
-        <p>They were skipped; everything else is up to date. They may be open in another app, or still downloading.</p>
-        {notice.unreadablePaths.length > 0 && (
-          <details className="notice__details">
-            <summary>Show {notice.unreadablePaths.length === notice.unreadable ? "them" : "some of them"}</summary>
-            <ul role="list">
-              {notice.unreadablePaths.map((p) => (
-                <li key={p} className="mono">
-                  {p}
-                </li>
-              ))}
-            </ul>
-          </details>
-        )}
-      </div>
-      <IconButton label="Dismiss" icon={<X size={14} />} size="sm" onClick={dismiss} />
-    </div>
+    <>
+      {notice.unreadable > 0 && (
+        <div className="notice" role="status">
+          <FileWarning size={16} className="notice__icon" aria-hidden />
+          <div className="notice__body">
+            <strong>{plural(notice.unreadable, "file")} couldn’t be read</strong>
+            <p>They were skipped; everything else is up to date. They may be open in another app, or still downloading.</p>
+            {notice.unreadablePaths.length > 0 && <PathList paths={notice.unreadablePaths} all={notice.unreadablePaths.length === notice.unreadable} />}
+          </div>
+          <IconButton label="Dismiss" icon={<X size={14} />} size="sm" onClick={dismiss} />
+        </div>
+      )}
+      {notice.parked.length > 0 && (
+        <div className="notice" role="status">
+          <FileWarning size={16} className="notice__icon" aria-hidden />
+          <div className="notice__body">
+            <strong>
+              {plural(notice.parked.length, "file")} {notice.parked.length === 1 ? "is" : "are"} waiting under a temporary name
+            </strong>
+            <p>
+              An organize that didn’t finish left {notice.parked.length === 1 ? "it" : "them"} there. Nothing was lost: finish that organize or put everything back from
+              History, or rename {notice.parked.length === 1 ? "the file" : "the files"} yourself.
+            </p>
+            <PathList paths={notice.parked} all />
+          </div>
+          <IconButton label="Dismiss" icon={<X size={14} />} size="sm" onClick={dismiss} />
+        </div>
+      )}
+    </>
+  );
+}
+
+function PathList({ paths, all }: { paths: string[]; all: boolean }) {
+  return (
+    <details className="notice__details">
+      <summary>Show {all ? "them" : "some of them"}</summary>
+      <ul role="list">
+        {paths.map((p) => (
+          <li key={p} className="mono">
+            {p}
+          </li>
+        ))}
+      </ul>
+    </details>
   );
 }
 

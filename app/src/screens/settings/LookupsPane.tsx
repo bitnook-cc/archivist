@@ -52,7 +52,7 @@ export function LookupsPane() {
         </p>
       </header>
 
-      {busy && <p className="lookups__busy">Archivist is busy with your files right now. You can change look-ups as soon as it’s done.</p>}
+      {busy && <p className="lookups__busy">Archivist is asking a look-up right now. You can change look-ups as soon as it’s done.</p>}
 
       {providers.isLoading ? (
         <Loading />

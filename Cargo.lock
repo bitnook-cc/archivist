@@ -146,7 +146,6 @@ dependencies = [
  "archivist-core",
  "globset",
  "image",
- "rusqlite",
  "serde",
  "serde_json",
  "tauri",

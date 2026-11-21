@@ -4,16 +4,14 @@ import { formatDate, relativeTime } from "../../lib/format";
 import { handleOutcome, openLibraryAt } from "../../state/openFlow";
 import { useUI } from "../../state/store";
 import { Button, Dialog, toast } from "../../ui";
-import { ImportDialog } from "./ImportDialog";
 
-/** Another computer has the library open (D2), its catalog can't be read (D3), or it is a Library Desk library (import). */
+/** Another computer has the library open (D2), or its catalog can't be read (D3). */
 export function OpenProblemDialog() {
   const problem = useUI((s) => s.openProblem);
   const setProblem = useUI((s) => s.setOpenProblem);
   const [working, setWorking] = useState(false);
   if (!problem) return null;
   const { root, outcome } = problem;
-  if (outcome.kind === "legacy") return <ImportDialog key={root} root={root} legacy={outcome.legacy} />;
   const close = () => !working && setProblem(null);
 
   const run = async (fn: () => Promise<unknown>) => {

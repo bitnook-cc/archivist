@@ -2,7 +2,7 @@
 // so no event is missed while screens change, and synced with `scan_status` whenever a library
 // opens (or the page reloads).
 import { useEffect } from "react";
-import { api, type ScanProgress } from "../api";
+import { api, isInterrupted, reportIfInterrupted, type ScanProgress } from "../api";
 import { invalidateLibrary } from "../api/queries";
 import { plural } from "../lib/format";
 import { toast } from "../ui";
@@ -36,6 +36,8 @@ export function handleScanEvent(p: ScanProgress, lastRefresh: { at: number }) {
     return;
   }
   if (p.phase === "error") {
+    // An interrupted organize: offer to finish it or put it back instead of an error.
+    if (isInterrupted(p.error)) return reportIfInterrupted(p.error);
     toast({ tone: "error", title: "The scan didn't finish", description: p.error, duration: 0 });
     return;
   }

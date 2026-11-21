@@ -2,9 +2,9 @@
 //!
 //! A library describes its providers in `library.toml`, but that file travels with the
 //! library folder (shared, synced, downloaded). So a provider only runs after *this
-//! machine* approved it. Approvals live outside every library, in
-//! `<user data dir>/archivist/provider-approvals.json` (next to the machine id, see
-//! [`crate::stamp::user_data_dir`]), keyed by library id, provider id and the hash of
+//! machine* approved it. Approvals live outside every library, as
+//! `provider-approvals.json` in the per-user settings folder ([`crate::home`], next to
+//! the machine id), keyed by library id, provider id and the hash of
 //! that provider's config table ([`super::ProviderInfo::config_hash`]). A changed
 //! config no longer matches its approval and must be approved again.
 
@@ -16,7 +16,7 @@ use std::{
     sync::Mutex,
 };
 
-/// File name of the approval store inside the user data dir.
+/// File name of the approval store inside the settings folder.
 pub const APPROVALS_FILE: &str = "provider-approvals.json";
 
 /// One approval: this machine may run `provider` of `library` while its config hash is
@@ -48,10 +48,10 @@ pub struct Approvals {
 }
 
 impl Approvals {
-    /// The store of this user account (`<data dir>/archivist/provider-approvals.json`).
+    /// The store of this user account (`provider-approvals.json` in [`crate::home::dir`]).
     pub fn system() -> Result<Approvals> {
-        let dir = crate::stamp::user_data_dir().ok_or_else(|| {
-            Error::Provider("no user data directory to keep provider approvals in".into())
+        let dir = crate::home::dir().ok_or_else(|| {
+            Error::Provider("no settings folder to keep provider approvals in".into())
         })?;
         Ok(Approvals::at(dir.join(APPROVALS_FILE)))
     }

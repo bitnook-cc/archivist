@@ -8,8 +8,6 @@ import type {
   FilingResult,
   OpenOutcome,
   HistoryEntry,
-  ImportProgress,
-  ImportResult,
   Item,
   ItemPage,
   LibraryInfo,
@@ -23,7 +21,6 @@ import type {
   Proposals,
   RecentLibrary,
   ScanProgress,
-  LegacyLibrary,
   Lookups,
   LookupProgress,
   ThumbReady,
@@ -61,10 +58,6 @@ export const tauriBackend: Backend = {
   scanStatus: () => invoke<ScanProgress | null>("scan_status"),
   onScanProgress: (cb) => listen<ScanProgress>("scan://progress", (e) => cb(e.payload)),
 
-  legacyDetect: (root) => invoke<LegacyLibrary | null>("legacy_detect", { root }),
-  libraryImport: (root) => invoke<ImportResult>("library_import", { root }),
-  libraryImportCancel: () => invoke<void>("library_import_cancel"),
-  onImportProgress: (cb) => listen<ImportProgress>("import://progress", (e) => cb(e.payload)),
 
   itemsQuery: async (query) => {
     const page = await invoke<ItemPage>("items_query", { query });

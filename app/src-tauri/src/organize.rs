@@ -39,6 +39,7 @@ pub fn is_pending(h: &archivist_core::HistoryEntry) -> bool {
 pub fn filing_err(e: archivist_core::Error) -> String {
     use archivist_core::Error as E;
     match e {
+        E::OrganizePending { .. } => INTERRUPTED.into(),
         E::Conflict(msg) if msg.contains("interrupted") => INTERRUPTED.into(),
         E::Conflict(msg) if msg.contains("cannot be undone") => {
             "This organize can't be undone any more.".into()

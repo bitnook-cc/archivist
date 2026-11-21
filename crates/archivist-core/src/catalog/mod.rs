@@ -105,51 +105,6 @@ impl Catalog {
         for (index, sql) in MIGRATIONS.iter().enumerate().skip(current) {
             let tx = self.conn.transaction()?;
             tx.execute_batch(sql)?;
-            if index + 1 == 3 {
-                // v3 recreated the search table and added `sort_title`; both are
-                // derived after v4, which recreates the search table again.
-                // UNIQUE(type_id, parent_id, name) does not cover top-level nodes
-                // (NULL parents are distinct in SQL): add a partial index, unless old
-                // data already has such duplicates (they stay until merged by hand).
-                let duplicates: i64 = tx.query_row(
-                    "SELECT count(*) FROM (SELECT 1 FROM nodes WHERE parent_id IS NULL
-                       GROUP BY type_id, name HAVING count(*) > 1)",
-                    [],
-                    |r| r.get(0),
-                )?;
-                if duplicates == 0 {
-                    tx.execute_batch(
-                        "CREATE UNIQUE INDEX nodes_top_unique ON nodes(type_id, name)
-                         WHERE parent_id IS NULL",
-                    )?;
-                } else {
-                    tracing::warn!(
-                        duplicates,
-                        "duplicate top-level nodes; not adding the unique index"
-                    );
-                }
-            }
-            if index + 1 == 4 {
-                // Node names are normalized differently since v4 (C7): store the new
-                // key of every name (old keys stay as aliases), then rebuild the
-                // search rows, which now include the hierarchy names (C8).
-                let nodes: Vec<(i64, String)> = tx
-                    .prepare("SELECT id, name FROM nodes")?
-                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-                    .collect::<rusqlite::Result<_>>()?;
-                for (id, name) in nodes {
-                    tx.execute(
-                        "UPDATE nodes SET sort_name = ?2 WHERE id = ?1",
-                        params![id, crate::ontology::normalize::normalize_name(&name)],
-                    )?;
-                    crate::ontology::add_alias(&tx, id, &name)?;
-                }
-                let ids: Vec<i64> = tx
-                    .prepare("SELECT id FROM items")?
-                    .query_map([], |r| r.get(0))?
-                    .collect::<rusqlite::Result<_>>()?;
-                refresh_fts(&tx, ids)?;
-            }
             tx.pragma_update(None, "user_version", index + 1)?;
             tx.commit()?;
         }
@@ -470,33 +425,86 @@ mod tests {
     }
 
     #[test]
-    fn v5_keys_the_provider_cache_by_config_hash() {
-        let mut conn = Connection::open_in_memory().unwrap();
-        let tx = conn.transaction().unwrap();
-        for sql in &MIGRATIONS[..4] {
-            tx.execute_batch(sql).unwrap();
-        }
-        tx.execute(
-            "INSERT INTO provider_cache(hash, provider, version, response, created)
-             VALUES (x'00', 'p', '1', '{}', 1)",
-            [],
-        )
-        .unwrap();
-        tx.execute_batch(MIGRATIONS[4]).unwrap();
-        let (config, rows): (String, i64) = tx
-            .query_row(
-                "SELECT max(config), count(*) FROM provider_cache",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .unwrap();
-        assert_eq!((config.as_str(), rows), ("", 1));
-        tx.execute(
-            "INSERT INTO provider_cache(hash, provider, version, config, response, created)
-             VALUES (x'00', 'p', '1', 'b3:x', '{}', 1)",
-            [],
-        )
-        .unwrap();
+    fn fresh_catalog_has_the_full_schema() {
+        let catalog = Catalog::open_in_memory().unwrap();
+        let names = |kind: &str| -> Vec<String> {
+            catalog
+                .conn()
+                .prepare(
+                    "SELECT name FROM sqlite_schema WHERE type = ?1 AND name NOT LIKE 'sqlite_%'
+                       AND name NOT LIKE 'items_fts_%' ORDER BY name",
+                )
+                .unwrap()
+                .query_map([kind], |r| r.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        };
+        assert_eq!(
+            names("table"),
+            [
+                "blobs",
+                "extract_state",
+                "item_redirects",
+                "item_tags",
+                "items",
+                "items_fts",
+                "locations",
+                "meta",
+                "node_aliases",
+                "node_rejections",
+                "node_types",
+                "nodes",
+                "provider_cache",
+                "signals",
+                "suggestions",
+            ]
+        );
+        assert_eq!(
+            names("index"),
+            [
+                "blobs_item",
+                "blobs_one_preferred",
+                "blobs_supersedes",
+                "item_redirects_new",
+                "item_tags_node",
+                "items_leaf_node",
+                "items_sort_title",
+                "items_status_title",
+                "items_title",
+                "locations_hash",
+                "locations_state",
+                "node_aliases_node",
+                "node_types_parent",
+                "nodes_parent",
+                "nodes_top_unique",
+                "signals_hash",
+                "signals_hash_source",
+                "suggestions_confidence",
+                "suggestions_leaf",
+            ]
+        );
+        let columns = |table: &str| -> Vec<String> {
+            catalog
+                .conn()
+                .prepare(&format!("SELECT name FROM pragma_table_info('{table}')"))
+                .unwrap()
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        };
+        assert_eq!(
+            columns("node_rejections"),
+            ["type_id", "parent_id", "alias"]
+        );
+        assert!(columns("provider_cache").contains(&"config".to_owned()));
+        assert!(columns("items").contains(&"sort_title".to_owned()));
+        assert!(columns("locations").contains(&"disk_path".to_owned()));
+        assert_eq!(
+            columns("items_fts"),
+            ["title", "title_alt", "path_text", "tags_text", "nodes_text"]
+        );
     }
 
     #[test]

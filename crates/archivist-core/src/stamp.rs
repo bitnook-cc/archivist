@@ -16,9 +16,8 @@
 //! - A clean close (dropping the `Library`) removes the stamp. Our own stamp found on
 //!   open means the previous session on this machine did not close cleanly.
 //!
-//! The machine id is generated once per user account and kept outside the library, in
-//! `<data dir>/archivist/machine-id` (`%LOCALAPPDATA%` on Windows,
-//! `~/Library/Application Support` on macOS).
+//! The machine id is generated once per user account and kept outside the library, as
+//! `machine-id` in the per-user settings folder ([`crate::home`]).
 
 use crate::{library::write_atomic, Result};
 use serde::{Deserialize, Serialize};
@@ -29,6 +28,8 @@ use std::{
     time::Duration,
 };
 
+/// File name of the machine id inside the settings folder ([`crate::home`]).
+pub const MACHINE_ID_FILE: &str = "machine-id";
 /// Name of the stamp file inside the library's meta directory.
 pub const STAMP_FILE: &str = "open-on.json";
 /// A stamp whose heartbeat is older than this is stale (that machine is gone).
@@ -85,13 +86,7 @@ pub fn machine_id() -> &'static str {
 }
 
 fn machine_id_path() -> Option<PathBuf> {
-    Some(user_data_dir()?.join("machine-id"))
-}
-
-/// This user's Archivist data directory outside any library (`<data dir>/archivist`):
-/// the machine id, and the per-machine tag provider approvals (`crate::providers`).
-pub fn user_data_dir() -> Option<PathBuf> {
-    Some(dirs::data_local_dir()?.join("archivist"))
+    Some(crate::home::dir()?.join(MACHINE_ID_FILE))
 }
 
 /// This machine's host name (for display), or `"this computer"` if unknown.

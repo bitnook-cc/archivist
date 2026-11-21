@@ -208,8 +208,8 @@ pub(crate) fn rejection_parent(parent: Option<i64>) -> i64 {
     parent.unwrap_or(0)
 }
 
-/// Forget a rejected name under `parent` (and a legacy rejection of it under any
-/// parent): an explicit user action on that name overrides the rejection.
+/// Forget a rejected name under `parent`: an explicit user action on that name
+/// overrides the rejection.
 pub(crate) fn clear_rejection(
     conn: &Connection,
     type_id: &str,
@@ -217,8 +217,7 @@ pub(crate) fn clear_rejection(
     name: &str,
 ) -> Result<()> {
     conn.prepare_cached(
-        "DELETE FROM node_rejections WHERE type_id = ?1 AND alias = ?3
-           AND (parent_id = ?2 OR parent_id = -1)",
+        "DELETE FROM node_rejections WHERE type_id = ?1 AND parent_id = ?2 AND alias = ?3",
     )?
     .execute(params![
         type_id,

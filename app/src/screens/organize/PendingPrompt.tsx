@@ -1,5 +1,5 @@
-import { useState } from "react";
-import type { HistoryEntry } from "../../api";
+import { useEffect, useState } from "react";
+import { onInterrupted, type HistoryEntry } from "../../api";
 import { usePendingJournals, useResume, useRollback } from "../../api/queries";
 import { plural } from "../../lib/format";
 import { useBusy, useUI } from "../../state/store";
@@ -22,7 +22,10 @@ export function pendingText(h: HistoryEntry) {
   };
 }
 
-/** Offered once when a library opens with an interrupted organize (design §8, step 5). */
+/**
+ * Offered when a library opens with an interrupted organize (design §8, step 5), and again
+ * whenever a scan, assignment or organize is refused because of it.
+ */
 export function PendingPrompt() {
   const pending = usePendingJournals();
   const resume = useResume();
@@ -30,6 +33,15 @@ export function PendingPrompt() {
   const scanning = useBusy();
   const sheet = useUI((s) => s.sheet);
   const [dismissed, setDismissed] = useState(false);
+  const { refetch } = pending;
+  useEffect(
+    () =>
+      onInterrupted(() => {
+        setDismissed(false);
+        void refetch();
+      }),
+    [refetch],
+  );
   const entry = pending.data?.[0];
   const working = resume.isPending || rollback.isPending;
   const open = !!entry && !dismissed && (!sheet || working);

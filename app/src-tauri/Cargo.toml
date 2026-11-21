@@ -27,7 +27,6 @@ tauri-plugin-window-state = "2"
 
 [dev-dependencies]
 image = { version = "0.25.10", default-features = false, features = ["png"] }
-rusqlite = { version = "0.40.2", features = ["bundled"] }
 tauri = { version = "2", features = ["test"] }
 tempfile.workspace = true
 zip = { version = "4.2.0", default-features = false, features = ["deflate"] }

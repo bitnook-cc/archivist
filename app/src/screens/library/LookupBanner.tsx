@@ -1,5 +1,8 @@
 import { Sparkles, X } from "lucide-react";
+import { useState } from "react";
 import { api, type LookupProgress } from "../../api";
+import { useProviders } from "../../api/queries";
+import { plural } from "../../lib/format";
 import { inSentence, resultText } from "../../lib/lookups";
 import { useUI } from "../../state/store";
 import { Button, IconButton, ProgressBar, Spinner } from "../../ui";
@@ -70,6 +73,55 @@ function LookupResultBanner() {
         )}
       </div>
       <IconButton label="Dismiss" icon={<X size={14} />} size="sm" onClick={() => setDone(null)} />
+    </div>
+  );
+}
+
+const hintKey = (root: string) => `archivist.lookupHint.${root}`;
+
+function hintDismissed(root: string) {
+  try {
+    return localStorage.getItem(hintKey(root)) === "1";
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * A calm, one-time note when the library defines look-ups this computer hasn't allowed yet
+ * (they never run until allowed, review D1). Dismissed per library.
+ */
+export function LookupHint() {
+  const root = useUI((s) => s.library?.root ?? "");
+  const openSettings = useUI((s) => s.openSettings);
+  const providers = useProviders(!!root);
+  const [dismissed, setDismissed] = useState<string | null>(null);
+  if (!root || dismissed === root || hintDismissed(root)) return null;
+  const waiting = (providers.data?.lookups ?? []).filter((l) => l.status === "not-allowed" || l.status === "changed");
+  if (!waiting.length) return null;
+  const dismiss = () => {
+    try {
+      localStorage.setItem(hintKey(root), "1");
+    } catch {
+      /* ignore */
+    }
+    setDismissed(root);
+  };
+  return (
+    <div className="notice" role="note">
+      <Sparkles size={16} className="notice__icon" aria-hidden />
+      <div className="notice__body">
+        <strong>
+          This library suggests {waiting.length === 1 ? "a look-up" : plural(waiting.length, "look-up")}. Review {waiting.length === 1 ? "it" : "them"} in Settings.
+        </strong>
+        <p>Look-ups ask a book catalog, an AI model or a script about your files. They only run once you allow them on this computer.</p>
+        <div className="notice__actions">
+          <Button size="sm" variant="secondary" onClick={() => (dismiss(), openSettings("lookups"))}>
+            Review look-ups
+          </Button>
+        </div>
+      </div>
+      <IconButton label="Dismiss" icon={<X size={14} />} size="sm" onClick={dismiss} />
     </div>
   );
 }

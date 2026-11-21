@@ -127,8 +127,6 @@ pub struct FilingConfig {
     pub mode: FilingMode,
     /// Drop folder for new files, relative to the root.
     pub inbox: String,
-    // `sidecars` (removed, review C16) is an unknown key now: old files still load,
-    // and `save_config` drops it.
 }
 
 impl Default for FilingConfig {
@@ -490,6 +488,7 @@ impl Library {
         crate::scan::validate_config(&config.scan)?;
 
         let path = self.meta_dir().join(CONFIG_FILE);
+        let _guard = config_write_lock();
         let current = fs::read_to_string(&path).unwrap_or_default();
         let text = merge_toml(&current, &config)?;
         // Never write what we could not read back.
@@ -806,6 +805,13 @@ impl Library {
 
 /// Write `bytes` to `path` via a synced temp file and a rename, so a crash never leaves
 /// a half-written file.
+/// Serializes read-modify-write of `library.toml` within this process
+/// ([`Library::save_config`] and the `[providers]` writer).
+pub(crate) fn config_write_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     use std::io::Write;
     let mut tmp_name = path.file_name().unwrap_or_default().to_owned();
@@ -888,7 +894,7 @@ fn is_modelled(table: &str, key: &str) -> bool {
         (table, key),
         ("schema", "levels" | "item" | "template" | "fallback")
             | ("scan", "extensions" | "ignore")
-            | ("filing", "mode" | "inbox" | "sidecars")
+            | ("filing", "mode" | "inbox")
             | ("backups", "keep")
     )
 }
@@ -1008,23 +1014,6 @@ fallback = "_Unsorted/{original_path}"
             "/Users/me/Library/Mobile Documents/com~apple~CloudDocs/RPG"
         )));
         assert!(!is_sync_folder(Path::new("/Users/me/Documents/Comics")));
-    }
-
-    #[test]
-    fn old_config_with_sidecars_still_loads_and_save_drops_it() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut library = Library::create(dir.path(), "A", "comics").unwrap();
-        let path = dir.path().join(META_DIR).join(CONFIG_FILE);
-        let text = fs::read_to_string(&path)
-            .unwrap()
-            .replace("[filing]", "[filing]\nsidecars = \"on\"");
-        assert!(text.contains("sidecars"));
-        fs::write(&path, text).unwrap();
-        drop(library);
-        library = Library::open(dir.path()).unwrap();
-        let config = library.config().clone();
-        library.save_config(config).unwrap();
-        assert!(!fs::read_to_string(&path).unwrap().contains("sidecars"));
     }
 
     #[test]

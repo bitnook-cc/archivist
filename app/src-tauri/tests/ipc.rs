@@ -2,8 +2,8 @@
 //! arguments, JSON shapes and `scan://progress` events, as the webview sees them.
 
 use archivist_app_lib::testing::{
-    allow, hold_scans, open_error, provider_env, with_commands, OpenLog, RecentStore, IMPORT_EVENT,
-    PLAN_EVENT, PROVIDERS_EVENT, SCAN_EVENT, THUMBS_PROGRESS, THUMBS_READY,
+    allow, hold_scans, open_error, provider_env, with_commands, OpenLog, RecentStore, PLAN_EVENT,
+    PROVIDERS_EVENT, SCAN_EVENT, THUMBS_PROGRESS, THUMBS_READY,
 };
 use serde_json::{json, Value};
 use std::{
@@ -25,7 +25,6 @@ struct Harness {
     plan_events: mpsc::Receiver<Value>,
     thumb_events: mpsc::Receiver<Value>,
     thumb_progress: mpsc::Receiver<Value>,
-    import_events: mpsc::Receiver<Value>,
     provider_events: mpsc::Receiver<Value>,
 }
 
@@ -52,7 +51,8 @@ impl Harness {
         let app = with_commands(mock_builder())
             .build(mock_context(noop_assets()))
             .unwrap();
-        app.manage(RecentStore::new(Some(config_dir.join("recent.json"))));
+        archivist_core::home::isolate_for_tests();
+        app.manage(RecentStore::in_dir(config_dir));
         app.manage(OpenLog::default());
         let listen = |name: &str| {
             let (tx, rx) = mpsc::channel();
@@ -69,7 +69,6 @@ impl Harness {
         let plan_events = listen(PLAN_EVENT);
         let thumb_events = listen(THUMBS_READY);
         let thumb_progress = listen(THUMBS_PROGRESS);
-        let import_events = listen(IMPORT_EVENT);
         let provider_events = listen(PROVIDERS_EVENT);
         let webview = WebviewWindowBuilder::new(&app, "main", Default::default())
             .build()
@@ -81,7 +80,6 @@ impl Harness {
             plan_events,
             thumb_events,
             thumb_progress,
-            import_events,
             provider_events,
         }
     }
@@ -929,6 +927,20 @@ fn organize_preview_apply_undo_and_history() {
     assert_eq!(pending[0]["interrupted"], "organize");
     let err = h.call("plan_build", json!({})).unwrap_err();
     assert!(err.as_str().unwrap().contains("interrupted"), "{err}");
+    // Scans and assignments wait too, with the message the UI turns into the prompt.
+    let interrupted = json!(
+        "An earlier organize was interrupted. Finish it or put everything back first (you'll find it in History)."
+    );
+    assert_eq!(h.call("scan_start", json!({})).unwrap_err(), interrupted);
+    let uid = h.ok("items_query", json!({ "query": {} }))["items"][0]["uid"].clone();
+    assert_eq!(
+        h.call(
+            "item_assign_path",
+            json!({ "uid": uid, "names": ["Somewhere", "Else"] })
+        )
+        .unwrap_err(),
+        interrupted
+    );
     let back = h.ok("journal_rollback", json!({ "id": pending[0]["id"] }));
     assert_eq!(h.wait_plan().last().unwrap()["phase"], "done");
     assert_eq!(back["entry"]["status"], "undone", "{back}");
@@ -1273,158 +1285,6 @@ fn covers_are_generated_in_the_background_and_listed_as_paths() {
     assert!(h.thumb_events.try_recv().is_err());
 }
 
-// ---- Library Desk import (M6) ------------------------------------------------------
-
-const LEGACY_SCHEMA: &str = include_str!("../../../legacy/library_desk/schema.sql");
-
-/// A Library Desk library: two comics with tags and one file each, one entry whose
-/// file is gone.
-fn legacy_fixture(root: &std::path::Path) {
-    use rusqlite::params;
-    for (rel, body) in [
-        ("Marvel/Daredevil/Daredevil v01.cbz", &b"daredevil one"[..]),
-        ("Downloads/saga3.cbz", &b"saga three"[..]),
-    ] {
-        let path = root.join(rel);
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(path, body).unwrap();
-    }
-    let db = rusqlite::Connection::open(root.join("library.sqlite3")).unwrap();
-    db.execute_batch(LEGACY_SCHEMA).unwrap();
-    let settings = json!({
-        "hierarchy": [{ "type": "publisher", "required": true }, { "type": "series", "required": false }],
-        "filename": "{title}", "inbox": "Inbox",
-    });
-    db.execute(
-        "INSERT INTO library VALUES ('legacy-1', 'Old Desk', 'Comics', ?1)",
-        params![settings.to_string()],
-    )
-    .unwrap();
-    for (id, label) in [("publisher", "Publisher"), ("series", "Series")] {
-        db.execute("INSERT INTO tag_types VALUES (?1, ?2)", params![id, label])
-            .unwrap();
-    }
-    for (id, ty, name) in [
-        ("t1", "publisher", "Marvel"),
-        ("t2", "series", "Daredevil"),
-        ("t3", "publisher", "Image"),
-        ("t4", "series", "Saga"),
-    ] {
-        db.execute(
-            "INSERT INTO tags VALUES (?1, ?2, ?3)",
-            params![id, ty, name],
-        )
-        .unwrap();
-    }
-    let editions: [(&str, &str, &[&str], &str); 3] = [
-        (
-            "Daredevil",
-            "1",
-            &["t1", "t2"],
-            "Marvel/Daredevil/Daredevil v01.cbz",
-        ),
-        ("Saga", "3", &["t3", "t4"], "Downloads/saga3.cbz"),
-        ("Ghost", "", &["t1"], "Marvel/ghost.cbz"),
-    ];
-    for (title, volume, tags, file) in editions {
-        db.execute(
-            "INSERT INTO editions(title, volume, reading) VALUES (?1, ?2, 'Unread')",
-            params![title, volume],
-        )
-        .unwrap();
-        let id = db.last_insert_rowid();
-        for tag in tags {
-            db.execute(
-                "INSERT INTO edition_tags VALUES (?1, ?2, 0)",
-                params![id, tag],
-            )
-            .unwrap();
-        }
-        db.execute(
-            "INSERT INTO files(edition_id, path, size, mtime, device, inode, preferred)
-             VALUES (?1, ?2, 1, 1, '1', '1', 1)",
-            params![id, file],
-        )
-        .unwrap();
-    }
-}
-
-#[test]
-fn library_desk_folder_is_detected_and_imported() {
-    let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path().join("Old Desk");
-    fs::create_dir_all(&root).unwrap();
-    legacy_fixture(&root);
-    let before = fs::read(root.join("library.sqlite3")).unwrap();
-    let h = Harness::new(&tmp.path().join("config"));
-    let root_s = root.to_string_lossy().to_string();
-    // Only picked folders.
-    assert_eq!(
-        h.call("legacy_detect", json!({ "root": root_s }))
-            .unwrap_err(),
-        json!("Please choose the folder again.")
-    );
-    let root_s = h.pick(&root);
-
-    // Picked for a new library: the create flow asks first; create itself refuses.
-    let legacy = h.ok("legacy_detect", json!({ "root": root_s }));
-    assert_eq!(legacy["name"], "Old Desk");
-    assert_eq!(legacy["preset"], "comics");
-    assert_eq!(
-        (legacy["editions"].as_u64(), legacy["files"].as_u64()),
-        (Some(3), Some(3))
-    );
-    assert!(h
-        .call(
-            "library_create",
-            json!({ "root": root_s, "name": "X", "kind": "comics" })
-        )
-        .unwrap_err()
-        .as_str()
-        .unwrap()
-        .contains("Library Desk"));
-    // Opened: an outcome the UI turns into "Bring it into Archivist?".
-    let outcome = h.ok("library_open", json!({ "root": root_s }));
-    assert_eq!(outcome["kind"], "legacy", "{outcome}");
-    assert_eq!(outcome["legacy"]["tags"], 4);
-    assert!(!root.join(".archivist").exists(), "nothing changed yet");
-
-    let result = h.ok("library_import", json!({ "root": root_s }));
-    assert_eq!(result["outcome"]["kind"], "opened", "{result}");
-    assert_eq!(result["outcome"]["info"]["kind"], "comics");
-    assert_eq!(result["items"], 2, "{result}");
-    assert_eq!(result["filed"], 1);
-    assert_eq!(result["toOrganize"], 1);
-    assert_eq!(result["unsorted"], 0);
-    assert_eq!(result["notFound"], 1);
-    let mut phases = Vec::new();
-    while let Ok(e) = h.import_events.try_recv() {
-        phases.push(e["phase"].as_str().unwrap().to_owned());
-    }
-    assert!(phases.contains(&"scanning".to_owned()), "{phases:?}");
-    assert_eq!(phases.last().map(String::as_str), Some("done"));
-
-    // The library is open (its first scan runs) and Library Desk's file is untouched.
-    assert_eq!(h.wait_scan().last().unwrap()["phase"], "done");
-    assert_eq!(fs::read(root.join("library.sqlite3")).unwrap(), before);
-    assert_eq!(
-        h.ok("legacy_detect", json!({ "root": root_s })),
-        json!(null)
-    );
-    let titles: Vec<Value> = h.ok("items_query", json!({ "query": {} }))["items"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|i| i["title"].clone())
-        .collect();
-    assert_eq!(titles, [json!("Daredevil"), json!("Saga")]);
-    assert_eq!(
-        h.call("library_import", json!({ "root": root_s }))
-            .unwrap_err(),
-        json!("This folder wasn't organized with Library Desk.")
-    );
-}
-
 #[test]
 fn updater_is_off_without_a_public_key() {
     let tmp = tempfile::tempdir().unwrap();
@@ -1554,6 +1414,11 @@ fn lookups_need_consent_and_run_in_the_background() {
     let result = &done["result"];
     assert!(result["asked"].as_u64().unwrap() > 0, "{result}");
     assert!(result["touched"].as_u64().unwrap() > 0, "{result}");
+    let answered = result["answered"].as_u64().unwrap();
+    assert!(
+        answered > 0 && answered <= result["items"].as_u64().unwrap(),
+        "{result}"
+    );
     assert_eq!(result["failed"], 0);
     assert_eq!(result["askedLookups"], json!(["Your script “fake”"]));
     assert!(events
@@ -1577,7 +1442,27 @@ fn lookups_need_consent_and_run_in_the_background() {
     assert_eq!(done["phase"], "done", "{auto:?}");
     assert_eq!(done["automatic"], true);
     assert!(done["result"]["reused"].as_u64().unwrap() > 0, "{done}");
+    // Cached answers still count as answered, though nothing changed.
+    assert_eq!(done["result"]["answered"], answered, "{done}");
+    assert_eq!(done["result"]["touched"], 0, "{done}");
     h.ok("providers_set_auto", json!({ "auto": false }));
+
+    // While a scan holds the library, look-ups are still listed live and can be
+    // allowed or stopped (that needs no library lock).
+    {
+        let _held = hold();
+        h.ok("scan_start", json!({}));
+        let list = h.ok("provider_revoke", json!({ "id": "fake" }));
+        assert_eq!(list["busy"], false, "{list}");
+        assert_eq!(lookup(&list, "fake")["status"], "not-allowed");
+        let hash = lookup(&list, "fake")["configHash"].clone();
+        let list = h.ok(
+            "provider_allow",
+            json!({ "id": "fake", "configHash": hash }),
+        );
+        assert_eq!(lookup(&list, "fake")["status"], "allowed");
+    }
+    assert_eq!(h.wait_scan().last().unwrap()["phase"], "done");
 
     // Stop allowing: it doesn't run any more.
     let list = h.ok("provider_revoke", json!({ "id": "fake" }));

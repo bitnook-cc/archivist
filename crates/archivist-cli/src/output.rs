@@ -2,7 +2,6 @@
 
 use archivist_core::{
     catalog::{DuplicateGroup, ItemSummary, Stats},
-    import::{ImportPhase, ImportProgress, ImportReport, ImportSink},
     thumbs::ThumbProgress,
     AnalysisPhase, AnalysisProgress, AnalysisSink, AnalyzeReport, FilingProgress, FilingReport,
     FilingSink, HistoryEntry, Plan, ProgressSink, ScanPhase, ScanProgress, ScanReport, Suggestion,
@@ -81,19 +80,6 @@ impl AnalysisSink for StderrProgress {
             AnalysisPhase::Grouping => "grouping".to_owned(),
             AnalysisPhase::Resolving => format!("resolving {}/{}", update.done, update.total),
             AnalysisPhase::Writing => "writing".to_owned(),
-        };
-        let finished = update.total > 0 && update.done == update.total;
-        self.show(&counts, update.current_path.as_deref(), finished);
-    }
-}
-
-impl ImportSink for StderrProgress {
-    fn progress(&self, update: ImportProgress) {
-        let counts = match update.phase {
-            ImportPhase::Scanning if update.total == 0 => format!("listing   {}", update.done),
-            ImportPhase::Scanning => format!("hashing   {}/{}", update.done, update.total),
-            ImportPhase::Importing => format!("importing {}/{}", update.done, update.total),
-            ImportPhase::Checking => "checking".to_owned(),
         };
         let finished = update.total > 0 && update.done == update.total;
         self.show(&counts, update.current_path.as_deref(), finished);
@@ -457,47 +443,6 @@ pub fn print_history(history: &[HistoryEntry]) {
     }
 }
 
-pub fn print_import_report(report: &ImportReport) {
-    println!(
-        "Imported {} items into a {} library (levels: {})",
-        report.items,
-        report.preset,
-        report.levels.join(" › ")
-    );
-    println!(
-        "  {} already in place (filed), {} to organize (accepted), {} without a place (inbox)",
-        report.filed, report.accepted, report.unplaced
-    );
-    println!(
-        "  {} files attached, {} nodes created, {} files found by the scan",
-        report.files_attached,
-        report.nodes,
-        report.scan.added + report.scan.renamed + report.scan.unchanged
-    );
-    if !report.free_types.is_empty() {
-        println!("  free tag types: {}", report.free_types.join(", "));
-    }
-    if report.editions_without_files > 0 {
-        println!(
-            "  {} editions skipped: none of their files is on disk",
-            report.editions_without_files
-        );
-    }
-    if report.tags_dropped > 0 {
-        println!(
-            "  {} tags could not be kept (a second value of a level, or no parent)",
-            report.tags_dropped
-        );
-    }
-    for path in &report.files_missing {
-        println!("  missing: {path}");
-    }
-    for path in &report.files_shared {
-        println!("  same content as another edition's file: {path}");
-    }
-    println!("Run `archivist plan` to see where the accepted items would go.");
-}
-
 pub fn print_providers(list: &[archivist_core::ProviderInfo], auto: bool) {
     if list.is_empty() {
         println!("No tag providers in library.toml ([providers.<id>]).");
@@ -555,7 +500,10 @@ pub fn print_provider_report(report: &archivist_core::ProviderReport) {
     } else {
         "done"
     };
-    println!("Tag providers {status}: {} items", report.items);
+    println!(
+        "Tag providers {status}: answers for {} of {} items",
+        report.answered, report.items
+    );
     for p in &report.providers {
         println!(
             "  {:<12} {} asked, {} cached, {} failed, {} tags",
@@ -578,6 +526,20 @@ pub fn print_provider_report(report: &archivist_core::ProviderReport) {
         println!(
             "Re-analyzed: {} suggestions ({} confident). Review with `archivist suggestions`.",
             analysis.suggestions, analysis.confident
+        );
+    }
+}
+
+/// Recently opened libraries, newest first.
+pub fn print_recent(list: &[archivist_core::RecentLibrary]) {
+    for r in list {
+        let date = r.opened_at.get(..10).unwrap_or(&r.opened_at);
+        let note = if r.available { "" } else { "  (not reachable)" };
+        println!(
+            "{date}  {:<24}  {:<8}  {}{note}",
+            r.name,
+            r.kind,
+            r.root.display()
         );
     }
 }

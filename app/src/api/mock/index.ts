@@ -3,8 +3,6 @@ import type { Backend, Unlisten } from "../backend";
 import type {
   FilingResult,
   HistoryEntry,
-  ImportProgress,
-  ImportResult,
   Item,
   ItemProposal,
   ItemSummary,
@@ -57,10 +55,10 @@ const TYPE_LABELS: Record<string, string> = {
  * - interrupted: opening a library finds an organize that didn't finish
  * - vanish: the next rescan finds most files gone (a drive not connected)
  * - unreadable: the next rescan can't read a few files
+ * - parked: the next rescan finds a file an interrupted organize left under a temporary name
  * - sync: libraries are in a sync folder (location warning)
  * - elsewhere: opening a library finds it open on another computer ("Open anyway")
  * - damaged: opening a library finds its catalog damaged ("Restore the latest backup")
- * - legacy: the folder picker returns a Library Desk library ("Bring it into Archivist?")
  * - update: a newer version is available ("Restart to update"; the daily check runs 8 s after start)
  * - lookups: the library defines look-ups (Open Library not allowed yet, a local AI model allowed,
  *   a script changed since it was allowed), so "Ask …" and Settings › Look-ups can be tried
@@ -114,7 +112,6 @@ let filing = false;
 const scanListeners = new Set<(p: ScanProgress) => void>();
 const planListeners = new Set<(p: PlanProgress) => void>();
 const thumbListeners = new Set<(items: ThumbReady[]) => void>();
-const importListeners = new Set<(p: ImportProgress) => void>();
 
 // ---------------------------------------------------------------- covers
 // Like the app: covers already rendered are part of the item rows; the rest are rendered in the
@@ -155,13 +152,6 @@ function generateThumbs() {
   }, 260);
 }
 
-// ---------------------------------------------------------------- Library Desk
-const LEGACY_ROOT = "D:\\Libraries\\Old Library Desk";
-let legacyImported = false;
-let importCancel = false;
-const isLegacy = (root: string) => DEMO.has("legacy") && !legacyImported && root === LEGACY_ROOT;
-const LEGACY = { name: "Comics (Library Desk)", kind: "Comics", preset: "comics", editions: 612, files: 655, tags: 148 };
-
 function need(): Session {
   if (!session) throw new Error("No library is open");
   return session;
@@ -179,6 +169,13 @@ function needIdle(): Session {
 // ---- Look-ups (tag providers) ----------------------------------------------------------
 
 const LOOKING_UP = "Archivist is checking your items with a look-up. You can do this as soon as it's done.";
+
+/** Like the app: look-up settings need no library lock, only no look-up run going on. */
+function needNoLookupRun(): Session {
+  const s = need();
+  if (lookupTimer) throw new Error(LOOKING_UP);
+  return s;
+}
 let lookups: Lookup[] = [];
 let lookupAuto = false;
 let lookupTimer: ReturnType<typeof setInterval> | null = null;
@@ -235,7 +232,7 @@ function seedLookups() {
 }
 
 function lookupList(): Lookups {
-  return { lookups: named(lookups).map((l) => ({ ...l })), auto: lookupAuto, busy: !!scanTimer || filing || !!lookupTimer };
+  return { lookups: named(lookups).map((l) => ({ ...l })), auto: lookupAuto, busy: !!lookupTimer };
 }
 
 function findLookup(id: string): Lookup {
@@ -265,8 +262,10 @@ function startLookups(scope: LookupScope, automatic: boolean) {
   let step = 0;
   const per = Math.max(1, Math.ceil(total / 30));
   const ticks = ready.length * Math.ceil(total / per);
-  const result: LookupResult = { items: total, touched: 0, failed: 0, reused: 0, asked: 0, askedLookups: ready.map((l) => l.name), notAllowed: named(lookups).filter((l) => l.enabled && !l.ready).map((l) => l.name), failures: [] };
+  const result: LookupResult = { items: total, answered: 0, touched: 0, failed: 0, reused: 0, asked: 0, askedLookups: ready.map((l) => l.name), notAllowed: named(lookups).filter((l) => l.enabled && !l.ready).map((l) => l.name), failures: [] };
+  const answered = new Set<string>();
   const finish = (phase: "done" | "cancelled") => {
+    result.answered = answered.size;
     clearInterval(lookupTimer!);
     lookupTimer = null;
     lookupCancel = null;
@@ -287,6 +286,12 @@ function startLookups(scope: LookupScope, automatic: boolean) {
           result.failures.push({ lookup: lookup.name, path: it.files[0]?.path ?? it.title, message: "No answer within 120 seconds" });
           continue;
         }
+        // Asked before: the answer comes from the cache and changes nothing.
+        if (it.signals.some((x) => x.source === `provider:${lookup.id}`)) {
+          result.reused++;
+          answered.add(it.uid);
+          continue;
+        }
         if (!r.chance(0.65) || !leaves.length) continue;
         const leaf = it.proposal?.leaf ?? r.pick(leaves);
         const crumbs = ancestors(s.lib, leaf);
@@ -298,6 +303,7 @@ function startLookups(scope: LookupScope, automatic: boolean) {
           it.proposal = { id: s.lib.nextProposalId++, leaf, confidence: 0.62 + r.next() * 0.15 };
         }
         result.touched++;
+        answered.add(it.uid);
       }
       emitLookup({ phase: "asking", lookup: lookup.name, done: Math.min(total, from + per), total, currentPath: batch[batch.length - 1]?.files[0]?.path ?? null, automatic });
     } else if (step < ticks + 6) {
@@ -443,11 +449,18 @@ function acceptOne(lib: MLibrary, it: MItem, leaf: number) {
 }
 
 /** A simulated scan (+ sorting). `confirm`: the user confirmed that vanished files are gone. */
+/** Like the core: scans, assignments and new plans wait while an organize is interrupted. */
+function refuseWhileInterrupted(s: Session) {
+  if (s.journals.some((j) => j.entry.status === "interrupted"))
+    throw new Error("An earlier organize was interrupted. Finish it or put everything back first (you'll find it in History).");
+}
+
 async function runScan(confirm: boolean) {
   const s = need();
   if (scanTimer) return;
   if (lookupTimer) throw new Error(LOOKING_UP);
   if (filing) throw new Error("Archivist is organizing your files right now. Please wait until it's finished.");
+  refuseWhileInterrupted(s);
 
     const fresh = s.lib.items.length === 0;
     const total = fresh ? (s.info.kind === "ttrpg" ? 240 : 2400) : 5000;
@@ -503,6 +516,9 @@ async function runScan(confirm: boolean) {
         } else if (!fresh && DEMO.has("unreadable")) {
           DEMO.delete("unreadable");
           Object.assign(extra, { unreadable: 3, unreadablePaths: ["Downloads/broken.cbz", "Marvel/X-Men/X-Men 042.cbz", "Image/Saga/Saga v03.cbz"] });
+        } else if (!fresh && DEMO.has("parked")) {
+          DEMO.delete("parked");
+          extra.parked = ["Image/Saga/.archivist-20261121-101500-ab12-3.tmp"];
         }
         if (s.settings.ignore.length > 2) extra.excluded = 12;
         if (!fresh) extra.skippedEmpty = 3;
@@ -580,7 +596,6 @@ export const mockBackend: Backend = {
   },
   async pickFolder(title) {
     await delay(200);
-    if (DEMO.has("legacy") && !legacyImported) return LEGACY_ROOT;
     return title.toLowerCase().includes("open") ? recent[0].root : "D:\\Libraries\\Graphic Novels";
   },
 
@@ -597,7 +612,6 @@ export const mockBackend: Backend = {
     await delay(250);
     if (DEMO.has("elsewhere") && !force) return { kind: "open-elsewhere", host: "STUDIO-PC", since: new Date(Date.now() - 6e5).toISOString() };
     if (DEMO.has("damaged")) return { kind: "catalog-damaged", wrongLibrary: false, backup: backupsFor()[0] };
-    if (isLegacy(root)) return { kind: "legacy", legacy: LEGACY };
     if (force) DEMO.add("took-over");
     const known = recent.find((r) => r.root === root);
     const kind = known?.kind ?? (/rpg|tabletop/i.test(root) ? "ttrpg" : "comics");
@@ -674,41 +688,6 @@ export const mockBackend: Backend = {
   async onScanProgress(cb): Promise<Unlisten> {
     scanListeners.add(cb);
     return () => scanListeners.delete(cb);
-  },
-  async legacyDetect(root) {
-    await delay(120);
-    return isLegacy(root) ? LEGACY : null;
-  },
-  async libraryImport(root): Promise<ImportResult> {
-    if (!isLegacy(root)) throw new Error("This folder wasn't organized with Library Desk.");
-    if (filing) throw new Error("Archivist is organizing your files right now. Please wait until it's finished.");
-    importCancel = false;
-    const steps: [ImportProgress["phase"], number][] = [["scanning", LEGACY.files], ["importing", LEGACY.editions], ["checking", 0]];
-    for (const [phase, total] of steps) {
-      for (let done = 0; done <= Math.max(total, 1); done += Math.ceil(Math.max(total, 1) / 14)) {
-        if (importCancel) {
-          emit(importListeners, { phase: "cancelled", done: 0, total: 0, currentPath: null });
-          throw new Error("Stopped. Nothing was changed.");
-        }
-        emit(importListeners, { phase, done: Math.min(done, total), total, currentPath: phase === "scanning" ? `Marvel/Daredevil/Daredevil v0${(done % 9) + 1}.cbz` : null });
-        await delay(70);
-      }
-    }
-    emit(importListeners, { phase: "done", done: 0, total: 0, currentPath: null });
-    legacyImported = true;
-    const info: LibraryInfo = { root, name: LEGACY.name, kind: "comics", ...PRESET_SCHEMA.comics, warnings: [] };
-    const lib = buildComics(600, false, 5);
-    openSession(info, lib);
-    covers.clear(); // a fresh library: covers come after its first scan
-    setTimeout(() => mockBackend.scanStart().catch(() => undefined), 300);
-    return { outcome: { kind: "opened", info }, items: 598, filed: 431, toOrganize: 152, unsorted: 15, notFound: 14 };
-  },
-  async libraryImportCancel() {
-    importCancel = true;
-  },
-  async onImportProgress(cb): Promise<Unlisten> {
-    importListeners.add(cb);
-    return () => importListeners.delete(cb);
   },
   async onThumbsReady(cb): Promise<Unlisten> {
     thumbListeners.add(cb);
@@ -914,6 +893,7 @@ export const mockBackend: Backend = {
   async itemAssignPath(uid, names) {
     await delay();
     const s = needIdle();
+    refuseWhileInterrupted(s);
     const { lib } = s;
     const it = lib.items.find((i) => i.uid === uid);
     if (!it) throw new Error("This item no longer exists. Try refreshing.");
@@ -938,8 +918,7 @@ export const mockBackend: Backend = {
     await delay(500);
     const s = need();
     if (scanTimer) throw new Error("Archivist is still looking through your files. You can organize as soon as it's done.");
-    if (s.journals.some((j) => j.entry.status === "interrupted"))
-      throw new Error("An earlier organize was interrupted. Finish it or put everything back first (you'll find it in History).");
+    refuseWhileInterrupted(s);
     const byTarget = new Map<string, { it: MItem; from: string; size: number }[]>();
     const duplicates: PlanLeft[] = [];
     const skipped: PlanLeft[] = [];
@@ -1085,7 +1064,7 @@ export const mockBackend: Backend = {
   },
   async providerAllow(id, configHash) {
     await delay(200);
-    needIdle();
+    needNoLookupRun();
     const l = findLookup(id);
     if (l.configHash !== configHash) throw new Error("This look-up was changed since you looked at it. Please check it again before allowing it.");
     Object.assign(l, { status: "allowed", ready: true, enabled: true });
@@ -1093,13 +1072,13 @@ export const mockBackend: Backend = {
   },
   async providerRevoke(id) {
     await delay(150);
-    needIdle();
+    needNoLookupRun();
     Object.assign(findLookup(id), { status: "not-allowed", ready: false, configHash: hash() });
     return lookupList();
   },
   async providerSetKey(id, origin, key) {
     await delay(200);
-    needIdle();
+    needNoLookupRun();
     const l = findLookup(id);
     if (!key.trim()) throw new Error("Please paste the key first.");
     if (l.origin !== origin) throw new Error("The address of this look-up changed. Please check it again before saving a key.");
@@ -1108,14 +1087,14 @@ export const mockBackend: Backend = {
   },
   async providerClearKey(id, origin) {
     await delay(150);
-    needIdle();
+    needNoLookupRun();
     if (findLookup(id).origin !== origin) throw new Error("The address of this look-up changed. Please check it again before saving a key.");
     savedKeys.delete(origin);
     return lookupList();
   },
   async providerAdd(draft) {
     await delay(250);
-    needIdle();
+    needNoLookupRun();
     if (draft.kind === "openlibrary") {
       if (!lookups.some((l) => l.id === "openlibrary")) lookups.push(makeLookup("openlibrary", "openlibrary", { address: "https://openlibrary.org" }));
       return { id: "openlibrary", list: lookupList() };
@@ -1133,14 +1112,14 @@ export const mockBackend: Backend = {
   },
   async providerRemove(id) {
     await delay(150);
-    needIdle();
+    needNoLookupRun();
     findLookup(id);
     lookups = lookups.filter((l) => l.id !== id);
     return lookupList();
   },
   async providersSetAuto(auto) {
     await delay(120);
-    needIdle();
+    needNoLookupRun();
     lookupAuto = auto;
     return lookupList();
   },

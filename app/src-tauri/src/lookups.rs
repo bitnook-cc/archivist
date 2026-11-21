@@ -7,11 +7,15 @@
 //!
 //! - lists the look-ups with plain-language summaries and status ([`describe`]),
 //! - edits `[providers]` in `library.toml` for the two common cases (an AI model, Open
-//!   Library), the enabled list and the `auto` switch, keeping comments and unknown
-//!   keys (`toml_edit`; the core has no writer for `[providers]`),
+//!   Library), the enabled list and the `auto` switch through the core's writer
+//!   (`archivist_core::providers::{add, remove, set_enabled, set_auto}`, which keeps
+//!   comments and unknown keys),
 //! - runs the allowed look-ups on a background thread with `providers://progress`
 //!   events ([`spawn`]), started by `providers_run` or after a scan when
 //!   `[providers] auto = true`.
+//!
+//! Listing and changing look-ups needs only the library root and id, never the
+//! library lock, so it works while a scan or Organize run holds the library.
 //!
 //! API keys go straight from the command to the system keychain; they are never sent
 //! back to the webview.
@@ -22,7 +26,7 @@ use crate::{
 };
 use archivist_core::{
     library::CONFIG_FILE,
-    providers::{self, MAX_TEXT_CHARS},
+    providers::{self, ProviderDraft, MAX_TEXT_CHARS},
     Library, ProviderEnv, ProviderInfo, ProviderPhase, ProviderProgress, ProviderReport,
     ProviderScope, META_DIR,
 };
@@ -38,7 +42,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tauri::{AppHandle, Emitter, Manager, Runtime};
-use toml_edit::{value, Array, DocumentMut, InlineTable, Item, Table};
+use toml_edit::{DocumentMut, Item};
 
 pub const PROGRESS_EVENT: &str = "providers://progress";
 /// Everything that changes the library waits while a look-up run holds it.
@@ -56,6 +60,7 @@ const ADDRESS_CHANGED: &str =
     "The address of this look-up changed. Please check it again before saving a key.";
 const MALFORMED: &str =
     "The look-up settings in this library's settings file can't be changed here. Please fix them in .archivist/library.toml.";
+const NOT_SAVED: &str = "Couldn't save the library settings";
 const PANIC: &str = "Something went wrong while asking the look-up. Please try again.";
 /// At most ~10 progress events per second.
 const EMIT_EVERY: Duration = Duration::from_millis(100);
@@ -327,75 +332,89 @@ fn core_err(e: archivist_core::Error) -> String {
     }
 }
 
-fn infos(library: &Library, env: &ProviderEnv) -> Res<Vec<ProviderInfo>> {
-    providers::configured_in(library, env).map_err(core_err)
+/// The library a look-up command acts on: its root and id (no library lock needed).
+#[derive(Debug, Clone, Copy)]
+pub struct Lib<'a> {
+    pub root: &'a Path,
+    pub id: &'a str,
+}
+
+impl<'a> Lib<'a> {
+    pub fn of(library: &'a Library) -> Self {
+        Lib {
+            root: library.root(),
+            id: &library.config().id,
+        }
+    }
+}
+
+fn infos(lib: Lib, env: &ProviderEnv) -> Res<Vec<ProviderInfo>> {
+    providers::configured_at(lib.root, lib.id, env).map_err(core_err)
 }
 
 /// The library's look-ups with this computer's status. Touches neither the approval
 /// store nor the keychain when the library defines none.
-pub fn describe<R: Runtime>(app: &AppHandle<R>, library: &Library) -> Res<Vec<Lookup>> {
-    let defs = read_defs(library.root());
+pub fn describe<R: Runtime>(app: &AppHandle<R>, lib: Lib) -> Res<Vec<Lookup>> {
+    let defs = read_defs(lib.root);
     if defs.is_empty() {
         return Ok(Vec::new());
     }
     let env = env(app)?;
     let names = names(&defs);
-    Ok(infos(library, &env)?
+    Ok(infos(lib, &env)?
         .iter()
         .map(|i| lookup_of(i, &defs, &names))
         .collect())
 }
 
 /// How many look-ups would run when asked (allowed here, enabled, valid).
-pub fn ready_count<R: Runtime>(app: &AppHandle<R>, library: &Library) -> Res<usize> {
-    Ok(describe(app, library)?.iter().filter(|l| l.ready).count())
+pub fn ready_count<R: Runtime>(app: &AppHandle<R>, lib: Lib) -> Res<usize> {
+    Ok(describe(app, lib)?.iter().filter(|l| l.ready).count())
 }
 
 /// After a scan: whether the library asks for its allowed look-ups to run.
-pub fn wants_auto<R: Runtime>(app: &AppHandle<R>, library: &Library) -> bool {
-    let defs = read_defs(library.root());
-    defs.auto && !defs.is_empty() && ready_count(app, library).unwrap_or(0) > 0
+pub fn wants_auto<R: Runtime>(app: &AppHandle<R>, lib: Lib) -> bool {
+    let defs = read_defs(lib.root);
+    defs.auto && !defs.is_empty() && ready_count(app, lib).unwrap_or(0) > 0
 }
 
-fn find(library: &Library, env: &ProviderEnv, id: &str) -> Res<ProviderInfo> {
-    infos(library, env)?
+fn find(lib: Lib, env: &ProviderEnv, id: &str) -> Res<ProviderInfo> {
+    infos(lib, env)?
         .into_iter()
         .find(|i| i.id == id)
         .ok_or_else(|| GONE.to_owned())
+}
+
+/// A failed `[providers]` edit in plain words.
+fn edit_err(e: archivist_core::Error) -> String {
+    use archivist_core::Error as E;
+    match e {
+        E::Provider(_) | E::InvalidConfig(_) => MALFORMED.into(),
+        other => format!("{NOT_SAVED} ({other})."),
+    }
 }
 
 // ---- Actions ------------------------------------------------------------------------
 
 /// Allow look-up `id` on this computer for the definition the user was shown
 /// (`config_hash`), and make sure it is enabled.
-pub fn allow<R: Runtime>(
-    app: &AppHandle<R>,
-    library: &Library,
-    id: &str,
-    config_hash: &str,
-) -> Res<()> {
+pub fn allow<R: Runtime>(app: &AppHandle<R>, lib: Lib, id: &str, config_hash: &str) -> Res<()> {
     let env = env(app)?;
-    find(library, &env, id)?;
-    providers::approve_in(library, &env, id, config_hash).map_err(core_err)?;
-    edit_config(library.root(), |section| {
-        let enabled = enabled_mut(section)?;
-        if !enabled.iter().any(|v| v.as_str() == Some(id)) {
-            enabled.push(id);
-        }
-        Ok(())
-    })
+    find(lib, &env, id)?;
+    providers::approve_at(lib.root, lib.id, &env, id, config_hash).map_err(core_err)?;
+    providers::set_enabled(lib.root, id, true).map_err(edit_err)
 }
 
-pub fn revoke<R: Runtime>(app: &AppHandle<R>, library: &Library, id: &str) -> Res<()> {
+pub fn revoke<R: Runtime>(app: &AppHandle<R>, lib: Lib, id: &str) -> Res<()> {
     let env = env(app)?;
-    providers::revoke_in(library, &env, id)
+    providers::revoke_at(lib.id, &env, id)
         .map(drop)
         .map_err(core_err)
 }
 
 /// The address of look-up `id`, checked against the origin the user was shown.
-fn key_endpoint(library: &Library, env: &ProviderEnv, id: &str, origin: &str) -> Res<String> {
-    let info = find(library, env, id)?;
+fn key_endpoint(lib: Lib, env: &ProviderEnv, id: &str, origin: &str) -> Res<String> {
+    let info = find(lib, env, id)?;
     if info.kind != "llm" {
         return Err("This look-up doesn't use a key.".into());
     }
@@ -411,7 +430,7 @@ fn key_err(e: archivist_core::Error) -> String {
 
 pub fn set_key<R: Runtime>(
     app: &AppHandle<R>,
-    library: &Library,
+    lib: Lib,
     id: &str,
     origin: &str,
     key: &str,
@@ -420,38 +439,21 @@ pub fn set_key<R: Runtime>(
         return Err("Please paste the key first.".into());
     }
     let env = env(app)?;
-    let endpoint = key_endpoint(library, &env, id, origin)?;
+    let endpoint = key_endpoint(lib, &env, id, origin)?;
     providers::set_key_in(env.secrets.as_ref(), &endpoint, key).map_err(key_err)
 }
 
-pub fn clear_key<R: Runtime>(
-    app: &AppHandle<R>,
-    library: &Library,
-    id: &str,
-    origin: &str,
-) -> Res<()> {
+pub fn clear_key<R: Runtime>(app: &AppHandle<R>, lib: Lib, id: &str, origin: &str) -> Res<()> {
     let env = env(app)?;
-    let endpoint = key_endpoint(library, &env, id, origin)?;
+    let endpoint = key_endpoint(lib, &env, id, origin)?;
     providers::clear_key_in(env.secrets.as_ref(), &endpoint)
         .map_err(|e| format!("The key couldn't be removed from this computer's keychain ({e})."))
 }
 
 /// Add a look-up to `library.toml` (enabled, not allowed yet). Returns its id.
-pub fn add(library: &Library, draft: &LookupDraft) -> Res<String> {
-    edit_config(library.root(), |section| match draft {
-        LookupDraft::Openlibrary => {
-            let id = "openlibrary";
-            if !section.contains_key(id) {
-                let mut table = Table::new();
-                table["kind"] = value("openlibrary");
-                section.insert(id, Item::Table(table));
-            }
-            let enabled = enabled_mut(section)?;
-            if !enabled.iter().any(|v| v.as_str() == Some(id)) {
-                enabled.push(id);
-            }
-            Ok(id.to_owned())
-        }
+pub fn add(lib: Lib, draft: &LookupDraft) -> Res<String> {
+    let draft = match draft {
+        LookupDraft::Openlibrary => ProviderDraft::OpenLibrary,
         LookupDraft::Llm {
             address,
             model,
@@ -465,126 +467,36 @@ pub fn add(library: &Library, draft: &LookupDraft) -> Res<String> {
             if model.is_empty() {
                 return Err("Please enter the model's name, for example qwen2.5:14b.".into());
             }
-            let id = unique_id(section, "ai-model");
-            let mut table = Table::new();
-            table["kind"] = value("llm");
-            table["endpoint"] = value(address);
-            table["model"] = value(model);
-            let chars = (*text_chars).min(MAX_TEXT_CHARS);
-            if chars > 0 {
-                let mut send = InlineTable::new();
-                send.insert("text_chars", (chars as i64).into());
-                table["send"] = value(send);
+            ProviderDraft::Llm {
+                endpoint: address.to_owned(),
+                model: model.to_owned(),
+                text_chars: (*text_chars).min(MAX_TEXT_CHARS),
             }
-            section.insert(&id, Item::Table(table));
-            enabled_mut(section)?.push(id.as_str());
-            Ok(id)
         }
-    })
+    };
+    providers::add(lib.root, &draft).map_err(edit_err)
 }
 
 /// Remove look-up `id` from `library.toml` and withdraw this computer's permission.
-pub fn remove<R: Runtime>(app: &AppHandle<R>, library: &Library, id: &str) -> Res<()> {
-    edit_config(library.root(), |section| {
-        let had = section.remove(id).is_some();
-        let enabled = enabled_mut(section)?;
-        let listed = enabled.iter().any(|v| v.as_str() == Some(id));
-        enabled.retain(|v| v.as_str() != Some(id));
-        if had || listed {
-            Ok(())
-        } else {
-            Err(GONE.to_owned())
-        }
-    })?;
-    // Only when the library has look-ups left or had this one (it did): never fails
-    // the removal itself.
+pub fn remove<R: Runtime>(app: &AppHandle<R>, lib: Lib, id: &str) -> Res<()> {
+    if !providers::remove(lib.root, id).map_err(edit_err)? {
+        return Err(GONE.to_owned());
+    }
+    // Never fails the removal itself.
     if let Ok(env) = env(app) {
-        let _ = providers::revoke_in(library, &env, id);
+        let _ = providers::revoke_at(lib.id, &env, id);
     }
     Ok(())
 }
 
 /// `[providers] auto`.
-pub fn set_auto(library: &Library, auto: bool) -> Res<()> {
-    edit_config(library.root(), |section| {
-        section.insert("auto", value(auto));
-        Ok(())
-    })
-}
-
-fn unique_id(section: &Table, base: &str) -> String {
-    let taken = |id: &str| {
-        section.contains_key(id)
-            || section
-                .get("enabled")
-                .and_then(Item::as_array)
-                .is_some_and(|a| a.iter().any(|v| v.as_str() == Some(id)))
-    };
-    let mut id = base.to_owned();
-    let mut n = 2;
-    while taken(&id) {
-        id = format!("{base}-{n}");
-        n += 1;
-    }
-    id
-}
-
-fn enabled_mut(section: &mut Table) -> Res<&mut Array> {
-    if !section.contains_key("enabled") {
-        section.insert("enabled", value(Array::new()));
-    }
-    section
-        .get_mut("enabled")
-        .and_then(Item::as_array_mut)
-        .ok_or_else(|| MALFORMED.to_owned())
-}
-
-/// Change `[providers]` of the library's `library.toml` in place, keeping comments,
-/// formatting and keys Archivist doesn't know; written atomically.
-fn edit_config<T>(root: &Path, f: impl FnOnce(&mut Table) -> Res<T>) -> Res<T> {
-    let path = config_path(root);
-    let text = fs::read_to_string(&path)
-        .map_err(|e| format!("Couldn't read the library settings ({e})."))?;
-    let mut doc: DocumentMut = text
-        .parse()
-        .map_err(|e| format!("The library settings file can't be read ({e})."))?;
-    if !doc.contains_key("providers") {
-        doc.insert("providers", Item::Table(Table::new()));
-    }
-    let section = doc
-        .get_mut("providers")
-        .and_then(Item::as_table_mut)
-        .ok_or_else(|| MALFORMED.to_owned())?;
-    let out = f(section)?;
-    let text = doc.to_string();
-    // Never write what can't be read back.
-    text.parse::<DocumentMut>()
-        .map_err(|_| "The library settings couldn't be changed.".to_owned())?;
-    write_atomic(&path, text.as_bytes())
-        .map_err(|e| format!("Couldn't save the library settings ({e})."))?;
-    Ok(out)
-}
-
-fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::io::Write;
-    let tmp = path.with_extension("toml.tmp");
-    let result = (|| {
-        let mut file = fs::File::create(&tmp)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&tmp, path)
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-    result
+pub fn set_auto(lib: Lib, auto: bool) -> Res<()> {
+    providers::set_auto(lib.root, auto).map_err(edit_err)
 }
 
 // ---- Running ------------------------------------------------------------------------
 
-/// The look-up run of an open library (at most one at a time), and the last listing
-/// (shown while the library is busy).
+/// The look-up run of an open library (at most one at a time).
 #[derive(Default)]
 pub struct LookupTask {
     running: AtomicBool,
@@ -592,7 +504,6 @@ pub struct LookupTask {
     /// Set when the library is closed or replaced: no further events.
     detached: AtomicBool,
     last: Mutex<Option<LookupProgress>>,
-    listing: Mutex<Option<Vec<Lookup>>>,
 }
 
 impl LookupTask {
@@ -615,14 +526,6 @@ impl LookupTask {
             return None;
         }
         lock(&self.last).clone()
-    }
-
-    pub fn listing(&self) -> Option<Vec<Lookup>> {
-        lock(&self.listing).clone()
-    }
-
-    pub fn remember(&self, list: &[Lookup]) {
-        *lock(&self.listing) = Some(list.to_vec());
     }
 
     /// Stop quietly (library closed): cancel, and wait up to `wait` for the run to
@@ -683,6 +586,7 @@ fn result_of(report: &ProviderReport, names: &Names) -> LookupResult {
     };
     LookupResult {
         items: report.items as u64,
+        answered: report.answered as u64,
         touched: report.touched as u64,
         failed: sum(|s| s.failed),
         reused: sum(|s| s.cached),
@@ -779,6 +683,7 @@ mod tests {
     use super::*;
 
     fn library() -> (tempfile::TempDir, Library) {
+        archivist_core::home::isolate_for_tests();
         let dir = tempfile::tempdir().unwrap();
         let lib = Library::create(dir.path(), "Books", "books").unwrap();
         (dir, lib)
@@ -795,7 +700,7 @@ mod tests {
         fs::write(&path, text).unwrap();
 
         let id = add(
-            &lib,
+            Lib::of(&lib),
             &LookupDraft::Llm {
                 address: " http://localhost:11434/v1 ".into(),
                 model: "qwen2.5:14b".into(),
@@ -804,10 +709,12 @@ mod tests {
         )
         .unwrap();
         assert_eq!(id, "ai-model");
-        assert_eq!(add(&lib, &LookupDraft::Openlibrary).unwrap(), "openlibrary");
-        assert_eq!(add(&lib, &LookupDraft::Openlibrary).unwrap(), "openlibrary");
+        assert_eq!(
+            add(Lib::of(&lib), &LookupDraft::Openlibrary).unwrap(),
+            "openlibrary"
+        );
         let again = add(
-            &lib,
+            Lib::of(&lib),
             &LookupDraft::Llm {
                 address: "https://api.example.com/v1".into(),
                 model: "big".into(),
@@ -816,7 +723,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(again, "ai-model-2");
-        set_auto(&lib, true).unwrap();
+        set_auto(Lib::of(&lib), true).unwrap();
 
         let text = fs::read_to_string(&path).unwrap();
         assert!(text.contains("# my look-ups"), "{text}");
@@ -838,15 +745,26 @@ mod tests {
         // The core reads what was written.
         let section = text.parse::<DocumentMut>().unwrap();
         assert!(section["providers"]["ai-model"]["send"]["text_chars"].is_integer());
-        drop(lib);
-        let lib = Library::open(dir.path()).unwrap();
         let env = ProviderEnv::new(
             providers::Approvals::at(dir.path().join("approvals.json")),
             Arc::new(providers::MemorySecrets::new()),
         );
-        let infos = providers::configured_in(&lib, &env).unwrap();
+        let infos = infos(Lib::of(&lib), &env).unwrap();
         assert!(infos.iter().all(|i| i.error.is_none()), "{infos:?}");
         assert_eq!(infos.len(), 4);
+        let ai = lookup_of(
+            infos.iter().find(|i| i.id == "ai-model").unwrap(),
+            &defs,
+            &names,
+        );
+        assert_eq!(
+            ai.summary,
+            "Sends file names and the first 4,000 characters of text to http://localhost:11434 (on this computer)."
+        );
+        assert!(ai
+            .sends
+            .iter()
+            .any(|s| s == "Up to 4,000 characters of the file's text"));
     }
 
     #[test]
@@ -858,7 +776,7 @@ mod tests {
                 model: model.into(),
                 text_chars: 0,
             };
-            assert!(add(&lib, &draft).is_err());
+            assert!(add(Lib::of(&lib), &draft).is_err());
         }
         assert!(read_defs(lib.root()).is_empty());
     }

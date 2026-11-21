@@ -94,6 +94,7 @@ fn three_comics() -> (TempDir, Library) {
 
 #[test]
 fn first_scan_catalogs_matching_files() {
+    archivist_core::home::isolate_for_tests();
     let (_dir, mut lib) = three_comics();
     let report = scan(&mut lib);
     assert_eq!(report.added, 3);
@@ -125,6 +126,7 @@ fn first_scan_catalogs_matching_files() {
 
 #[test]
 fn rescan_uses_stat_cache() {
+    archivist_core::home::isolate_for_tests();
     let (_dir, mut lib) = three_comics();
     scan(&mut lib);
     let report = scan(&mut lib);
@@ -135,6 +137,7 @@ fn rescan_uses_stat_cache() {
 
 #[test]
 fn rename_outside_the_app_keeps_identity() {
+    archivist_core::home::isolate_for_tests();
     let (dir, mut lib) = three_comics();
     scan(&mut lib);
     let before = all_items(&lib);
@@ -181,6 +184,7 @@ fn rename_outside_the_app_keeps_identity() {
 
 #[test]
 fn duplicate_copy_is_one_blob_two_locations() {
+    archivist_core::home::isolate_for_tests();
     let (dir, mut lib) = three_comics();
     scan(&mut lib);
     fs::copy(
@@ -209,6 +213,7 @@ fn duplicate_copy_is_one_blob_two_locations() {
 
 #[test]
 fn duplicates_in_first_scan() {
+    archivist_core::home::isolate_for_tests();
     let (_dir, mut lib) = library(&[("a.pdf", SAGA), ("b/a.pdf", SAGA)]);
     let report = scan(&mut lib);
     assert_eq!((report.added, report.duplicates), (1, 1));
@@ -221,6 +226,7 @@ fn duplicates_in_first_scan() {
 
 #[test]
 fn modified_content_supersedes_and_keeps_item() {
+    archivist_core::home::isolate_for_tests();
     let (dir, mut lib) = three_comics();
     scan(&mut lib);
     let saga_uid = all_items(&lib)[1].uid.clone();
@@ -257,6 +263,7 @@ fn modified_content_supersedes_and_keeps_item() {
 
 #[test]
 fn deleted_file_becomes_missing_and_can_come_back() {
+    archivist_core::home::isolate_for_tests();
     let (dir, mut lib) = three_comics();
     scan(&mut lib);
     let watchmen = dir.path().join("DC/Watchmen.cbz");
@@ -288,6 +295,7 @@ fn deleted_file_becomes_missing_and_can_come_back() {
 
 #[test]
 fn nested_library_is_skipped() {
+    archivist_core::home::isolate_for_tests();
     let (dir, mut lib) = three_comics();
     let nested = dir.path().join("Other");
     write(
@@ -304,6 +312,7 @@ fn nested_library_is_skipped() {
 
 #[test]
 fn ignore_globs_skip_files_and_folders() {
+    archivist_core::home::isolate_for_tests();
     let (dir, lib) = three_comics();
     write(dir.path(), "DC/Scans in progress/wip.cbz", b"wip");
     write(dir.path(), "Image/Saga/Saga_v02.part.pdf", b"partial");
@@ -325,6 +334,7 @@ fn ignore_globs_skip_files_and_folders() {
 
 #[test]
 fn extension_filter() {
+    archivist_core::home::isolate_for_tests();
     let (dir, lib) = three_comics();
     write(dir.path(), "UPPER.PDF", b"upper case extension");
     let mut lib = with_scan_config(
@@ -358,6 +368,7 @@ fn extension_filter() {
 
 #[test]
 fn paths_are_nfc_normalized() {
+    archivist_core::home::isolate_for_tests();
     // "é" written decomposed (e + combining acute).
     let (_dir, mut lib) = library(&[("Cafe\u{301}/Ame\u{301}lie.pdf", SAGA)]);
     scan(&mut lib);
@@ -368,6 +379,7 @@ fn paths_are_nfc_normalized() {
 
 #[test]
 fn pagination_returns_stable_pages() {
+    archivist_core::home::isolate_for_tests();
     let files: Vec<(String, Vec<u8>)> = (0..25)
         .map(|i| {
             // Two files share each title to exercise the id tie-breaker.
@@ -412,6 +424,7 @@ fn pagination_returns_stable_pages() {
 
 #[test]
 fn filter_by_status_and_text() {
+    archivist_core::home::isolate_for_tests();
     let (_dir, mut lib) = three_comics();
     scan(&mut lib);
     let query = |text: Option<&str>, status: Option<&str>| {
@@ -444,6 +457,7 @@ fn filter_by_status_and_text() {
 
 #[test]
 fn hash_prefix_resolution() {
+    archivist_core::home::isolate_for_tests();
     let (_dir, mut lib) = three_comics();
     scan(&mut lib);
     let saga = ContentHash::from(blake3::hash(SAGA));
@@ -456,6 +470,7 @@ fn hash_prefix_resolution() {
 
 #[test]
 fn cancelled_scan_records_nothing_and_resumes() {
+    archivist_core::home::isolate_for_tests();
     let (_dir, mut lib) = three_comics();
     let cancel = AtomicBool::new(true);
     let report = lib.scan(&NoProgress, &cancel).unwrap();
@@ -470,6 +485,7 @@ fn cancelled_scan_records_nothing_and_resumes() {
 
 #[test]
 fn progress_is_reported() {
+    archivist_core::home::isolate_for_tests();
     let (_dir, mut lib) = three_comics();
     let seen = Mutex::new(Vec::<ScanProgress>::new());
     let sink = |update: ScanProgress| seen.lock().unwrap().push(update);
@@ -489,6 +505,7 @@ fn progress_is_reported() {
 
 #[test]
 fn icloud_stub_is_pending() {
+    archivist_core::home::isolate_for_tests();
     let (_dir, mut lib) = library(&[("Saga/.Saga v02.pdf.icloud", b"stub plist")]);
     let report = scan(&mut lib);
     assert_eq!((report.pending, report.hashed, report.added), (1, 0, 0));
@@ -502,6 +519,7 @@ fn icloud_stub_is_pending() {
 #[cfg(windows)]
 #[test]
 fn unreadable_file_is_reported_not_fatal() {
+    archivist_core::home::isolate_for_tests();
     use std::os::windows::fs::OpenOptionsExt;
     let (dir, mut lib) = three_comics();
     // Hold the file open with no sharing so nobody else can read it.
@@ -520,6 +538,7 @@ fn unreadable_file_is_reported_not_fatal() {
 #[test]
 #[ignore = "slow: creates 20k files"]
 fn perf_scan_20k_files() {
+    archivist_core::home::isolate_for_tests();
     let dir = tempfile::tempdir().unwrap();
     let start = Instant::now();
     for i in 0..20_000 {
@@ -574,6 +593,7 @@ fn perf_scan_20k_files() {
 
 #[test]
 fn unreadable_root_is_an_error_not_a_mass_deletion() {
+    archivist_core::home::isolate_for_tests();
     let dir = tempfile::tempdir().unwrap();
     let mut catalog = archivist_core::Catalog::open_in_memory().unwrap();
     let gone = dir.path().join("unplugged drive");
@@ -590,6 +610,7 @@ fn unreadable_root_is_an_error_not_a_mass_deletion() {
 
 #[test]
 fn mass_vanish_is_not_marked_missing_without_confirmation() {
+    archivist_core::home::isolate_for_tests();
     let files: Vec<(String, Vec<u8>)> = (0..30)
         .map(|i| (format!("A/{i}.cbz"), format!("comic {i}").into_bytes()))
         .collect();
@@ -619,6 +640,7 @@ fn mass_vanish_is_not_marked_missing_without_confirmation() {
 
 #[test]
 fn nfd_names_keep_their_disk_spelling() {
+    archivist_core::home::isolate_for_tests();
     let nfd = "Mo\u{308}rk Borg.epub";
     let (dir, mut lib) = library(&[(nfd, b"not really an epub")]);
     scan(&mut lib);
@@ -652,6 +674,7 @@ fn nfd_names_keep_their_disk_spelling() {
 
 #[test]
 fn edited_file_takes_over_the_preferred_flag() {
+    archivist_core::home::isolate_for_tests();
     let (dir, mut lib) = library(&[("S/a.cbz", b"main"), ("S/b.cbz", b"extra")]);
     scan(&mut lib);
     let items = all_items(&lib);
@@ -675,6 +698,7 @@ fn edited_file_takes_over_the_preferred_flag() {
 
 #[test]
 fn copy_then_edit_makes_a_new_item() {
+    archivist_core::home::isolate_for_tests();
     let (dir, mut lib) = library(&[("S/A.cbz", b"original")]);
     scan(&mut lib);
     let original = all_items(&lib)[0].uid.clone();
@@ -693,6 +717,7 @@ fn copy_then_edit_makes_a_new_item() {
 
 #[test]
 fn hard_links_are_not_duplicates() {
+    archivist_core::home::isolate_for_tests();
     let (dir, mut lib) = library(&[("S/a.cbz", b"linked")]);
     if fs::hard_link(dir.path().join("S/a.cbz"), dir.path().join("S/b.cbz")).is_err() {
         return; // filesystem without hard links
@@ -711,6 +736,7 @@ fn hard_links_are_not_duplicates() {
 
 #[test]
 fn joined_items_redirect_and_split_ignores_repeats() {
+    archivist_core::home::isolate_for_tests();
     let (_dir, mut lib) = library(&[("S/a.cbz", b"a"), ("S/b.cbz", b"b"), ("S/c.cbz", b"c")]);
     scan(&mut lib);
     let uids: Vec<String> = all_items(&lib).into_iter().map(|i| i.uid).collect();

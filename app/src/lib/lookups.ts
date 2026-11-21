@@ -17,13 +17,13 @@ export function askLabel(ready: Pick<Lookup, "name">[], count: number, single = 
   return `Ask ${whoIsAsked(ready)} about ${single ? "this item" : plural(count, "item")}`;
 }
 
-/** "Found suggestions for 21 of 34 items. 3 couldn’t be checked." */
+/** "Found suggestions for 21 of 34 items. 3 couldn’t be checked." (answers from earlier runs count too) */
 export function resultText(r: LookupResult, cancelled = false): string {
   const parts: string[] = [];
   if (cancelled) parts.push("Stopped.");
   if (!r.items) parts.push("There was nothing to ask about.");
-  else if (r.touched) parts.push(`Found suggestions for ${r.touched.toLocaleString()} of ${plural(r.items, "item")}.`);
-  else parts.push(`Nothing new for ${r.items === 1 ? "this item" : `these ${plural(r.items, "item")}`}.`);
+  else if (r.answered) parts.push(`Found suggestions for ${r.answered.toLocaleString()} of ${plural(r.items, "item")}.`);
+  else parts.push(`Nothing found for ${r.items === 1 ? "this item" : `these ${plural(r.items, "item")}`}.`);
   if (r.failed) parts.push(`${r.failed.toLocaleString()} couldn’t be checked.`);
   return parts.join(" ");
 }

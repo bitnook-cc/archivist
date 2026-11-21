@@ -143,6 +143,20 @@ pub(crate) fn utc_parts(secs: i64) -> (String, String) {
     )
 }
 
+/// `"2026-11-21T15:30:12Z"` for a Unix time (UTC, ISO 8601).
+pub fn iso_utc(secs: i64) -> String {
+    let (date, time) = utc_parts(secs);
+    format!(
+        "{}-{}-{}T{}:{}:{}Z",
+        &date[..4],
+        &date[4..6],
+        &date[6..],
+        &time[..2],
+        &time[2..4],
+        &time[4..]
+    )
+}
+
 impl Journal {
     /// Moves that are done, without the temporary halves.
     fn moved_entries(&self) -> impl Iterator<Item = &Entry> {

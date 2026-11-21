@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { askLabel, resultText, whoIsAsked } from "./lookups";
 
-const r = { items: 34, touched: 21, failed: 3, reused: 0, asked: 34, askedLookups: [], notAllowed: [], failures: [] };
+const r = { items: 34, answered: 21, touched: 21, failed: 3, reused: 0, asked: 34, askedLookups: [], notAllowed: [], failures: [] };
 
 describe("look-up copy", () => {
   it("names who is asked", () => {
@@ -13,7 +13,9 @@ describe("look-up copy", () => {
   });
   it("says how a run went", () => {
     expect(resultText(r)).toBe("Found suggestions for 21 of 34 items. 3 couldn’t be checked.");
-    expect(resultText({ ...r, touched: 0, failed: 0 })).toBe("Nothing new for these 34 items.");
-    expect(resultText({ ...r, items: 0, touched: 0, failed: 0 }, true)).toBe("Stopped. There was nothing to ask about.");
+    // A repeat run: the answers come from earlier runs and change nothing, but still count.
+    expect(resultText({ ...r, touched: 0, failed: 0, reused: 21 })).toBe("Found suggestions for 21 of 34 items.");
+    expect(resultText({ ...r, answered: 0, touched: 0, failed: 0 })).toBe("Nothing found for these 34 items.");
+    expect(resultText({ ...r, items: 0, answered: 0, touched: 0, failed: 0 }, true)).toBe("Stopped. There was nothing to ask about.");
   });
 });

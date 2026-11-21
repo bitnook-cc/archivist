@@ -1,6 +1,6 @@
 # Archivist — Desktop Rewrite Design
 
-Status: draft · Branch: `tauri-rewrite` · Supersedes the Python/FastAPI "Library Desk" prototype
+Status: 1.0 (M0–M7 done) · Branch: `tauri-rewrite`
 
 ## 1. Goals
 
@@ -27,7 +27,7 @@ Platforms: **macOS and Windows** first-class. Linux is "should build", not a tar
 ## 2. Architecture
 
 ```
-library-desk/                  (repo: bitnook-cc/archivist)
+archivist/                     (repo: bitnook-cc/archivist)
 ├─ Cargo.toml                  Rust workspace
 ├─ crates/
 │  ├─ archivist-core/          all domain logic, no UI, no Tauri dependency
@@ -36,8 +36,7 @@ library-desk/                  (repo: bitnook-cc/archivist)
 │  ├─ src/                     React + TypeScript (Vite)
 │  └─ src-tauri/               Tauri 2 shell: commands → core, events → UI
 ├─ presets/                    built-in library types (comics.toml, ttrpg.toml, …)
-├─ docs/
-└─ legacy/                     the Python prototype, kept for reference until parity
+└─ docs/
 ```
 
 **Rule:** `archivist-core` is UI-agnostic. Everything the app can do, the CLI can do.
@@ -56,8 +55,9 @@ This keeps the core testable without a window and leaves the door open for nativ
 | `plan`      | compute a filing plan (list of moves) from assignments + template |
 | `journal`   | apply/undo/resume plans crash-safely |
 | `thumbs`    | cover extraction and cache (§3, Thumbnails) |
-| `import`    | import of a Library Desk prototype library (§11) |
-| `providers` | `TagProvider` trait, built-in/command/LLM providers, result cache (§7) |
+| `providers` | `TagProvider` trait, built-in/command/LLM providers, consent, `[providers]` writer, result cache (§7) |
+| `home`      | the per-user settings folder (§3, Per-user settings) |
+| `recent`    | recently opened libraries, shared by the app and the CLI (§3) |
 
 ### Key crates
 
@@ -119,7 +119,7 @@ Decisions:
   machine: it does not travel through Dropbox, OneDrive or iCloud. So an open library
   also keeps `open-on.json` (a separate file, because sync clients cannot upload an
   exclusively locked file): a stable per-installation machine id (generated once, kept
-  in the user's data directory), the host name and a heartbeat refreshed about once a
+  in the per-user settings folder, below), the host name and a heartbeat refreshed about once a
   minute (the app calls `Library::heartbeat`, or a `StampHandle` from
   `Library::stamp_handle()`, on a timer; there is no background thread). The handle is
   `Send + Sync + Clone` and needs no library lock, so the stamp stays fresh while a long
@@ -181,6 +181,28 @@ command = ["python", "tools/tag.py"]      # TagRequest on stdin, TagResponse on 
 files   = ["lib"]                         # more code it loads (tools/ is covered already)
 timeout = 60
 ```
+
+### Per-user settings
+
+What Archivist keeps about this user account rather than about a library lives in one
+folder owned by the core (`archivist_core::home::dir()`), shared by the app and the CLI:
+
+| Platform | Folder |
+|----------|--------|
+| Windows  | `%APPDATA%\Archivist` |
+| macOS    | `~/Library/Application Support/Archivist` |
+| Linux    | `$XDG_CONFIG_HOME/archivist` (usually `~/.config/archivist`) |
+
+It holds `machine-id` (§3, one machine at a time), `provider-approvals.json` (which tag
+providers this computer allowed, §7.3) and `recent.json` (recently opened libraries:
+`archivist_core::recent::{list, touch, update, remove}`, or a `RecentList` for another
+folder; newest first, at most 10, a folder that is no longer a library is dropped, one
+that cannot be reached is kept with `available: false`). The CLI touches the list
+whenever it opens or creates a library and `archivist recent` lists it (`--forget <dir>`
+removes one). The environment variable `ARCHIVIST_HOME` overrides the folder; the tests
+set it (`home::isolate_for_tests`) so they never touch the real one. Window state and
+webview storage stay with Tauri. API keys are not here: they live in the OS keychain
+(§7.3).
 
 ### Thumbnails (M6)
 
@@ -288,7 +310,10 @@ Implementation notes (M1), deviations from the sketch below:
   without data access; placeholders get none).
 - There are extra indexes (`items(title COLLATE NOCASE, id)` for keyset pagination, and
   `locations(state)`, `blobs(supersedes)`, plus one per remaining foreign key) and a
-  `meta(key, value)` table. Migrations are tracked with `PRAGMA user_version`.
+  `meta(key, value)` table. The schema below plus the later additions (§6.5, §8.1, §7.3)
+  is catalog version 1 (`PRAGMA user_version = 1`); a future change appends a
+  migration, and a catalog with a newer version than the build knows is refused
+  (`Error::UnsupportedCatalog`).
 - Ignore globs that contain `/` match the whole relative path. Globs without `/` match
   any file or folder name, as in `.gitignore`. Matching is case-insensitive.
 - A placeholder is always recorded as `pending` (checked before the stat cache, since a
@@ -402,9 +427,8 @@ CREATE VIRTUAL TABLE items_fts USING fts5(title, path_text, tags_text,
 
 The provider cache table is defined in §7.3.
 
-Lessons carried from the prototype review: index every foreign key, never correlate a
-subquery over `files` per row, paginate every list (keyset pagination), use FTS5 with
-Unicode folding for search.
+Rules: index every foreign key, never correlate a subquery per row, paginate every list
+(keyset pagination), use FTS5 with Unicode folding for search.
 
 ## 5. Schemas and presets
 
@@ -493,11 +517,11 @@ tags are stored as signals and resolved exactly like the built-in ones above.
 What `archivist analyze` / `Library::analyze` actually does (modules `extract`,
 `ontology`, `analyze`, `review` in `archivist-core`):
 
-- **Catalog v2 migration.** `suggestions(item_id PK, leaf_node, fields JSON, confidence,
+- **Analysis tables.** `suggestions(item_id PK, leaf_node, fields JSON, confidence,
   reasons JSON, created)`: one pending suggestion per item; the suggested path is the
   ancestor chain of `leaf_node` (so merging/rejecting nodes re-points or drops
   suggestions with plain SQL). `extract_state(hash, content_ver, path_key)` records which
-  extractors ran. `node_rejections(type_id, alias)` remembers rejected names.
+  extractors ran. `node_rejections(type_id, parent_id, alias)` remembers rejected names.
   `items.grouping` (`auto` | `user`) and `items.assigned_by` (`accept` | `user`). New item
   status `accepted` (placed in the hierarchy, not yet filed; M3 sets `filed`).
 - **Extraction.** Content signals (`comicinfo`, `opf`, `pdfinfo`) are extracted once per
@@ -583,7 +607,7 @@ What `archivist analyze` / `Library::analyze` actually does (modules `extract`,
   suggested items per subtree), `ontology_rev` (bumped on every change). Renaming,
   moving or merging into a node confirms it; the old name stays an alias. Re-analysis
   skips accepted/user-assigned/filed items and prunes proposed nodes nothing uses.
-- **Review fixes (catalog v4).** One analysis runs group → resolve → write rounds in
+- **Review fixes.** One analysis runs group → resolve → write rounds in
   one transaction until nothing joins, no node is created and none is pruned (at most
   4), so nodes proposed in a round are vocabulary for the next exactly as they would
   be for the next analysis: analyzing twice gives identical results. A node analysis
@@ -592,7 +616,7 @@ What `archivist analyze` / `Library::analyze` actually does (modules `extract`,
   Inferred or implied candidates never become aliases. Only a suggestion with a place
   makes an item `proposed`; the others keep their pre-filled fields in the `inbox`.
   Rejections are stored per parent (`node_rejections(type_id, parent_id, alias)`,
-  0 = top level, -1 = any parent for older rows) and only stop analysis from
+  0 = top level) and only stop analysis from
   *creating* that name (a new value, template instance or seed entry) there; existing
   nodes still match, and an explicit `node_create` / `item_assign_path` / rename clears
   the rejection. Node inserts that hit a uniqueness constraint are `Error::Conflict`.
@@ -704,9 +728,9 @@ text_chars, known }` (`known` = include the library's names, default true).
 
 - **Per-machine consent (review D1).** Definitions live in `library.toml`, so a library
   still describes itself, but a provider runs only after *this machine* approved it.
-  Approvals are stored outside every library in
-  `<data dir>/archivist/provider-approvals.json` (next to the machine id; `Approvals`
-  in `providers/consent.rs`), keyed by **library id, provider id and config hash**.
+  Approvals are stored outside every library, as `provider-approvals.json` in the
+  per-user settings folder (§3, next to the machine id; `Approvals` in
+  `providers/consent.rs`), keyed by **library id, provider id and config hash**.
   The config hash is blake3 over the provider id and its `[providers.<id>]` table in a
   canonical form (key order and formatting do not matter) plus, for command providers,
   the code they can load from the library: the whole folder tree (recursive, sorted,
@@ -749,17 +773,16 @@ text_chars, known }` (`known` = include the library's names, default true).
   run, and are not cached. Answers replace the blob's `provider:<id>` signals; if any
   item's provider signals changed, analysis runs again (the normal suggestion path; no
   direct assignment). Cancel stops before the next file.
-- **Caching.** By `(hash, provider id, provider version, config hash)` (v5 migration),
-  so a changed model, prompt or endpoint never reuses old answers. Content addressing
+- **Caching.** By `(hash, provider id, provider version, config hash)`, so a changed model, prompt or endpoint never reuses old answers. Content addressing
   means a moved, renamed or duplicate file never triggers a second call, and a rebuilt
   catalog keeps its cache if `provider_cache` is preserved.
 
 ```sql
-CREATE TABLE provider_cache (               -- v5 (M7): the config hash joins the key
+CREATE TABLE provider_cache (
   hash     BLOB NOT NULL,
   provider TEXT NOT NULL,
   version  TEXT NOT NULL,
-  config   TEXT NOT NULL,                    -- config hash ('' for rows from before v5)
+  config   TEXT NOT NULL,                    -- config hash (§7.3)
   response TEXT NOT NULL,                    -- TagResponse JSON
   created  INTEGER NOT NULL,
   PRIMARY KEY(hash, provider, version, config)
@@ -774,12 +797,26 @@ providers::configured(&Library) -> Result<Vec<ProviderInfo>>      // id, kind, e
 providers::approve(&Library, id, config_hash) -> Result<()>
 providers::revoke(&Library, id) -> Result<bool>
 providers::auto(&Library) -> bool
+// *_in variants take a ProviderEnv { approvals, secrets } (tests, app settings); the
+// *_at variants need no open Library, only what they use, so the app can list and
+// approve while a scan or provider run holds the library:
+providers::configured_at(root, library_id, &ProviderEnv) / approve_at(root, library_id, &env, id, hash)
+providers::revoke_at(library_id, &env, id) / auto_at(root)
+// [providers] writer (toml_edit: comments, formatting and unknown keys kept; atomic):
+providers::add(root, &ProviderDraft::{OpenLibrary | Llm { endpoint, model, text_chars }}) -> id
+providers::remove(root, id) -> bool / set_enabled(root, id, bool) / set_auto(root, bool)
 providers::set_key(endpoint, key) / clear_key(endpoint) / has_key(endpoint)
 Library::providers_run(&mut self, &ProviderScope, &dyn ProviderSink, &AtomicBool)
-    -> Result<ProviderReport>    // items, providers[{id, asked, cached, failed, skipped, tags}],
+    -> Result<ProviderReport>    // items, answered, providers[{id, asked, cached, failed, skipped, tags}],
                                  // not_approved, invalid, touched, failures, analysis, cancelled
-// *_in / providers_run_with variants take a ProviderEnv { approvals, secrets } (tests, app settings)
+// providers_run_with takes a ProviderEnv
 ```
+
+`answered` counts the items some provider had an answer for (tags or fields), asked now
+or taken from the cache, so a repeat run reports the same number; `touched` counts the
+items whose provider signals changed. `sends` are plain phrases with thousands
+separators ("up to 4,000 characters of the file's text"). Writing a definition never
+approves it.
 
 Progress: `ProviderProgress { phase: asking | analyzing, provider, done, total,
 current_path }`.
@@ -917,8 +954,8 @@ journal_resume, journal_rollback, history_list, save_config}`.
 - **Catalog-only mode** renders the same plan (for the virtual view) but the journal
   has no entries: apply only marks items filed, undo restores their status.
 - **Config.** `[filing]` (`mode`, `inbox`) and `[backups]` (`keep`), with serde
-  defaults, so old files parse; a leftover `[filing] sidecars` key (sidecars were
-  removed, review C16) is ignored on load and dropped on the next save. `Library::save_config` validates templates and globs, keeps id/format, merges
+  defaults for missing keys; `format = 1` is the `library.toml` format number (a newer
+  one is refused). `Library::save_config` validates templates and globs, keeps id/format, merges
   the values into the existing TOML with `toml_edit` (unchanged values keep their
   formatting; comments and unknown tables such as `[providers]` survive), writes
   atomically and re-syncs node types.
@@ -932,9 +969,10 @@ journal_resume, journal_rollback, history_list, save_config}`.
   digits), `added` (newest first), `size` (largest first); all keyset-paginated with
   `ItemCursor { key, id }`; `items_count(filter)`. `item_get` adds signals, free tags
   and the suggestion with reasons; `location_get(path)`. The FTS table gained a
-  `title_alt` column with squashed punctuated words (`X-Men` → `xmen`). Catalog v3 adds
-  `sort_title`, `locations.disk_path`, `item_redirects` (uids of items joined into
-  others resolve to the survivor) and a partial unique index on top-level node names.
+  `title_alt` column with squashed punctuated words (`X-Men` → `xmen`). The catalog also
+  has `items.sort_title`, `locations.disk_path`, `item_redirects` (uids of items joined
+  into others resolve to the survivor) and a partial unique index on top-level node
+  names.
   `Catalog::open_readonly` opens a query connection without migrations; catalogs on
   UNC paths use the rollback journal instead of WAL (`Library::location_warning`).
 - **Unsafe code:** the workspace lint is `deny` (was `forbid`) so the two FFI calls in
@@ -954,8 +992,12 @@ Screens:
 3. **Analyze:** progress, then ontology review and item review (§6.4).
 4. **Plan:** before/after tree diff, errors, apply, with progress and cancel.
 5. **History:** applied plans with undo.
-6. **Settings:** schema editor with live template preview, tag providers (enable, order,
-   test on a sample file), ignore rules.
+6. **Settings:** schema editor with live template preview, ignore rules, backups, and
+   Look-ups (tag providers: allow on this computer, keys, add an AI model or Open
+   Library, ask automatically after scans). The provider editor is no longer hidden
+   (review S8 was settled by hiding it until M7; it is real now). When a library defines
+   look-ups this computer has not allowed, the library window shows a one-time hint
+   ("This library suggests 2 look-ups. Review them in Settings."), dismissed per library.
 
 Platform polish: native menus and shortcuts, drag files in from Finder/Explorer,
 "Reveal in Finder/Explorer", open in default app, Quick Look (macOS) on space.
@@ -989,48 +1031,7 @@ Platform polish: native menus and shortcuts, drag files in from Finder/Explorer,
   `cargo fmt --check`, `cargo clippy --workspace --all-targets -D warnings`,
   `cargo test --workspace`.
 
-## 11. Migration from the prototype
-
-A `library-desk` library (`library.sqlite3` at the root, no `.archivist/`) is detected
-(`import::detect(root) -> Option<LegacyInfo>`: name, kind, the preset it will get,
-counts) and imported with `import::run(root, sink, cancel) -> Result<ImportReport>`
-(CLI `archivist import <dir>`). The prototype catalog is opened read-only and never
-changed; if the import fails or is cancelled, the new `.archivist/` folder is removed,
-so it can be retried. Catalogs of prototype schema versions 1 (no `volume`) and 2 are
-read. As built:
-
-- **Preset.** `library.kind` `Comics` → comics, `TTRPGs` → ttrpg, anything else → custom
-  with the prototype's filing hierarchy (`settings.hierarchy`) as levels and template
-  `{first}/{second?}/…/{file}` (the first level required, as in the prototype). The
-  prototype's inbox folder becomes `[filing] inbox`; every file extension the prototype
-  catalogued (e.g. `mobi`, `cbr`) is added to `[scan] extensions`.
-- **Tag types → node types.** Types that are schema levels keep their prototype labels;
-  the TTRPG `book_type` is the `category` level; all other types become free tag types.
-  The level order comes from the schema (the prototype's hierarchy); `edition_tags.position`
-  orders the values of one type on an edition, and the first one is used for the
-  hierarchy chain.
-- **Tags → nodes (confirmed).** Along each edition's chain, plus every top-level and free
-  tag, used or not. Not representable, and counted in `tags_dropped`: a second value of a
-  hierarchy type on one edition (an item has one place), a value whose parent level is
-  missing (a series without a publisher), an unused tag below the top level.
-- **Editions → items.** The folder is scanned first (so files are hashed into blobs and
-  locations); then each edition's files are attached by path (NFC), the `preferred` one
-  as the item's main, preferred blob, the same file name in another format as
-  `alt-format`, others as `extra`; the scan's inbox items for those files are removed.
-  Items are user decisions (`assigned_by = user`, `grouping = user`, `user` signals), so
-  analysis never regroups or moves them: title, `volume` (a number when it is one),
-  TTRPG `product` = title, reading status (`Unread` → `unread` …), free tags as
-  `item_tags`. An item is `filed` when the plan for it uses the regular template and
-  leaves every file in its folder, else `accepted` (the next plan moves it); an edition
-  with no hierarchy tags stays an `inbox` item. Editions with no file on disk are not
-  imported (`editions_without_files`); missing paths and paths whose content already
-  belongs to another edition are listed. Files the prototype never catalogued (its
-  inbox) become ordinary inbox items. `meta.imported_from = library-desk:<id>`.
-
-The Python code stays in `legacy/` until the import has been verified on real libraries,
-then it is deleted.
-
-## 12. Milestones
+## 11. Milestones
 
 | # | Milestone | Done when | Status |
 |---|-----------|-----------|--------|
@@ -1040,10 +1041,10 @@ then it is deleted.
 | M3 | Plan / apply / undo | CLI `archivist plan/apply/undo`; crash-injection tests pass on both OSes | done |
 | M4 | App: library browser | open library, browse ontology tree, virtualized grid, inspector, search | done |
 | M5 | App: analyze + review + plan | full create → analyze → review → file → undo flow in the UI | done |
-| M6 | Polish + release | thumbnails, import from prototype, signed builds, updater | in progress: core done (thumbnails, import, stamp handle, `history_at`); app wiring, signed builds, updater open |
-| M7 | Tag providers | `TagProvider` trait, command + LLM (OpenAI-compatible) providers, Metron/Open Library, cache | core done (§7.4): trait, command/LLM/Open Library, per-machine consent, keychain keys, cache, CLI; app UI and Metron/ComicVine open |
+| M6 | Polish + release | thumbnails, signed builds, updater | done: covers, stamp handle, `history_at`, release workflow and updater (§10); Windows signing not set up |
+| M7 | Tag providers | `TagProvider` trait, command + LLM (OpenAI-compatible) providers, Open Library, cache | done (§7.4): trait, command/LLM/Open Library, per-machine consent, keychain keys, cache, `[providers]` writer, CLI, app Look-ups; Metron/ComicVine later |
 
-## 13. Open questions
+## 12. Open questions
 
 1. **Default filing mode:** physical moves (proposed default) vs catalog-only.
 2. **LLM providers:** is an OpenAI-compatible endpoint plus the command kind enough, or
@@ -1053,4 +1054,3 @@ then it is deleted.
 4. **CBR/RAR support:** RAR extraction needs `unrar` (license constraints); read-only
    support only, or convert-to-CBZ as an explicit action?
 5. **Item granularity for comics:** volume (TPB) only, or also single issues?
-6. **Name:** "Archivist" (repo) vs "Library Desk" (prototype) for the shipped app.

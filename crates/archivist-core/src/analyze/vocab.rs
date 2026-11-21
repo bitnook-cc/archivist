@@ -96,8 +96,6 @@ pub(crate) struct Vocab {
 /// Where a rejected name applies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum RejectScope {
-    /// Rows from before catalog v4, which had no parent.
-    Any,
     Top,
     Under(usize),
 }
@@ -200,7 +198,6 @@ impl Vocab {
                 continue;
             };
             let scope = match parent {
-                -1 => RejectScope::Any,
                 0 => RejectScope::Top,
                 id => match index_of.get(&id) {
                     Some(&index) => RejectScope::Under(index),
@@ -431,9 +428,7 @@ impl Vocab {
             None => RejectScope::Top,
             Some(p) => RejectScope::Under(p),
         };
-        [RejectScope::Any, scope]
-            .iter()
-            .any(|s| self.rejected.contains(&(level, *s, key.to_owned())))
+        self.rejected.contains(&(level, scope, key.to_owned()))
     }
 
     /// Match `text` against the children of `parent` at `level`: exact key, then

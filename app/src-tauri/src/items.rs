@@ -400,6 +400,7 @@ mod tests {
 
     #[test]
     fn cursor_round_trips() {
+        archivist_core::home::isolate_for_tests();
         let c = Cursor::Key {
             title: "Sága \"v1\"".into(),
             id: 7,
@@ -411,6 +412,7 @@ mod tests {
 
     #[test]
     fn pages_through_all_items_with_total() {
+        archivist_core::home::isolate_for_tests();
         let (_dir, lib) = library();
         let cat = lib.catalog();
         let mut q = ItemQuery {
@@ -432,6 +434,7 @@ mod tests {
 
     #[test]
     fn search_lists_and_sorts() {
+        archivist_core::home::isolate_for_tests();
         let (_dir, lib) = library();
         let cat = lib.catalog();
         let q = |list: &str, search: Option<&str>, sort: &str| ItemQuery {

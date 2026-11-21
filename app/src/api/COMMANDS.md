@@ -15,8 +15,8 @@ Conventions
 - **Paths** inside a library are relative to the library root and `/`-separated. Only
   `LibraryInfo.root` / `RecentLibrary.root` are absolute.
 - **Hashes** are `"b3:" + lowercase hex`.
-- All commands except `core_version`, `presets`, `library_create`, `library_open`,
-  `library_close`, `library_recent`, `legacy_detect`, `library_import*`, `updater_enabled` and
+- All commands except `core_version`, `presets`, `folder_pick`, `library_create`, `library_open`,
+  `library_restore_backup`, `library_close`, `library_recent*`, `updater_enabled` and
   `app_restart` act on the currently open library and should fail with
   `"No library is open"` otherwise.
 - Types referenced below are defined in `src/api/types.ts` (source of truth for field lists).
@@ -55,7 +55,6 @@ put back that run.
 { "kind": "open-elsewhere", "host": "STUDIO-PC", "since": "ISO" }   // another computer has it open → offer "Open anyway" (force: true)
 { "kind": "catalog-damaged", "wrongLibrary": false,
   "backup": { "id": "…", "createdAt": "ISO", "size": 123 } | null } // offer "Restore the latest backup" (library_restore_backup)
-{ "kind": "legacy", "legacy": LegacyLibrary }                    // a Library Desk folder → offer to bring it in (library_import)
 
 // LibraryWarning (LibraryInfo.warnings), found when the library was opened
 { "kind": "sync-folder" } | { "kind": "network-share" } | { "kind": "conflict-copy", "file": "…" }
@@ -66,7 +65,10 @@ While a library is open the shell refreshes its machine stamp about once a minut
 `StampHandle` (no library lock, so it keeps going during long scans and Organize runs).
 
 The recent list keeps 10 entries. A folder that is there but no longer a library is dropped; one that
-can't be reached (unplugged drive) stays with `available: false` until removed.
+can't be reached (unplugged drive) stays with `available: false` until removed. The list is the
+core's (`archivist_core::recent`), kept as `recent.json` in the per-user settings folder
+(`%APPDATA%\Archivist`, `~/Library/Application Support/Archivist`; design §3), so the CLI's
+`archivist recent` shows the same libraries.
 
 Smart-list definitions used by `library_stats` and `items_query.list`:
 
@@ -79,35 +81,6 @@ Smart-list definitions used by `library_stats` and `items_query.list`:
   copy (a deleted duplicate copy does not make an item missing)
 - `toOrganize`: `status = "filed"` items whose files are not at their rendered template path (0 in
   catalog-only mode); "ready to organize" in the UI is `accepted + toOrganize`
-
-## Library Desk import
-
-| Command | Args | Returns | |
-|---|---|---|---|
-| `legacy_detect` | `{ root: string }` (picked or recent) | `LegacyLibrary \| null` | ✅ |
-| `library_import` | `{ root: string }` (picked or recent) | `ImportResult` (resolves when finished) | ✅ |
-| `library_import_cancel` | – | `null` — nothing is kept | ✅ |
-
-A folder with Library Desk's `library.sqlite3` and no `.archivist/` is a Library Desk library.
-`library_open` answers `{ kind: "legacy" }` for it, and the create flow calls `legacy_detect` right
-after the folder is picked (`library_create` refuses such a folder). The UI asks "Bring it into
-Archivist?" and runs `library_import`, which imports (`archivist_core::import::run`), then opens the
-library like `library_open` (first scan included). Library Desk's file is only read; a failed or
-cancelled import leaves the folder as it was. One import at a time; refused while organizing.
-
-```jsonc
-// LegacyLibrary
-{ "name": "Old Desk", "kind": "Comics" /* Library Desk's own */, "preset": "comics" | "ttrpg" | "custom",
-  "editions": 612, "files": 655, "tags": 148 }
-
-// ImportResult
-{ "outcome": OpenOutcome, "items": 598, "filed": 431, "toOrganize": 152, "unsorted": 15,
-  "notFound": 14 /* entries whose files are gone: not brought in */ }
-```
-
-Event **`import://progress`** (at most ~10/s; phase changes always go out):
-`{ "phase": "scanning" | "importing" | "checking" | "done" | "cancelled" | "error", "done": 1, "total": 9, "currentPath": "…" | null, "error"?: "…" }`.
-Cancelling makes `library_import` fail with "Stopped. Nothing was changed."
 
 ## Scanning
 
@@ -135,6 +108,8 @@ Event **`scan://progress`**, payload `ScanProgress`:
                                         // the UI asks, then calls scan_confirm_missing
   "excluded": 12,                       // on "done", when > 0: known files the skip rules now leave out
   "skippedEmpty": 3,                    // on "done", when > 0: empty files left out
+  "parked": ["Image/.archivist-…-3.tmp"], // on "done", when any: files an interrupted organize left
+                                        // under a temporary name (shown in the scan notice)
   "error": "…"                          // only on "error"
 }
 ```
@@ -144,6 +119,9 @@ Closing or switching libraries cancels a running scan quietly: no further events
 
 Emit at most ~10 events per second (phase/step changes always go out). Exactly one terminal event
 (`done`, `cancelled` or `error`). `scan_start` while a scan runs is a no-op.
+
+`scan_start` (and `scan_confirm_missing`) is refused while an organize is interrupted, with the
+interrupted message below; the UI then shows the finish / put-everything-back prompt.
 
 Every successful scan is followed by analysis on the same background thread (`Library::analyze`):
 `analyzing` with `step` `finishing` (marking vanished files), then `extracting` (reading embedded
@@ -310,7 +288,12 @@ Event **`plan://progress`**, payload `PlanProgress` (at most ~10/s, one terminal
 ```
 
 Rules: `plan_build` and `plan_apply` are refused while a scan runs ("You can organize as soon as it's
-done") and while a run is interrupted. A plan is used once and goes stale with any change
+done") and while a run is interrupted. **Interrupted.** While a run is interrupted the core refuses
+scans, `item_assign_path`, new plans and undos (`Error::OrganizePending`); the shell answers all of
+them with "An earlier organize was interrupted. Finish it or put everything back first (you'll find it
+in History)." The frontend recognizes that message (`isInterrupted` in `src/api/index.ts`, for
+command errors and `scan://progress` errors alike) and reopens the interrupted-organize prompt
+(finish / put everything back). A plan is used once and goes stale with any change
 (review, settings, scan): `plan_apply` then answers "This preview is out of date. Please review it
 again." While a run is going on, review/ontology writes, scans, settings, close/open/create are
 refused with "Archivist is organizing your files right now…". A cancelled or crashed run stays
@@ -371,7 +354,7 @@ permission.
 ```jsonc
 // Lookups
 { "lookups": Lookup[], "auto": false,
-  "busy": false }   // true while a scan, organize or look-up holds the library: the last list seen, changes refused
+  "busy": false }   // true while a look-up run is going on: changes are refused until it's done
 
 // Lookup
 { "id": "ai-model", "kind": "llm" | "openlibrary" | "command" | "invalid",
@@ -397,11 +380,18 @@ Event **`providers://progress`**, payload `LookupProgress` (at most ~10/s, one t
   "lookup": "Open Library" | null,      // while asking
   "done": 12, "total": 34, "currentPath": "…" | null,
   "automatic": false,                   // started by itself after a scan ([providers] auto)
-  "result": { "items": 34, "touched": 21 /* items with new suggestions */, "failed": 3, "reused": 0, "asked": 34,
+  "result": { "items": 34, "answered": 21 /* items a look-up had an answer for, cached ones included */,
+              "touched": 21 /* items with new suggestions */, "failed": 3, "reused": 0, "asked": 34,
               "askedLookups": ["Open Library"], "notAllowed": ["Your script “tagger”"],
               "failures": [ { "lookup": "…", "path": "…", "message": "…" } ] },   // on done / cancelled (first 20 failures)
   "error": "…" }                        // only on error
 ```
+
+Listing and changing look-ups needs no library lock (the core's `providers::*_at` functions and
+`[providers]` writer take the library root and id), so `providers_list` is always current and
+`provider_allow` / `provider_revoke` / keys / add / remove / auto work during scans and organize runs;
+only a running look-up blocks changes. The result banner says "Found suggestions for `answered` of
+`items` items" (a repeat run whose answers come from the cache still reports them).
 
 Rules: `providers_run` is refused while a scan runs ("You can ask as soon as it's done"), while
 organizing, and when no look-up is allowed ("No look-up is allowed on this computer yet. You can allow
@@ -414,8 +404,10 @@ inbox (`automatic: true`) before the scan counts as finished. Closing or switchi
 run quietly. Look-up answers show in "Why here?" as plain clues ("Open Library says the series is
 “Discworld”", "Your AI model suggested “Pathfinder › 2e”"), `source` `provider:<id>`.
 
-`library.toml` edits use `toml_edit` (comments, formatting and unknown keys are kept; written
-atomically). The approval store and keychain are only touched when the library defines look-ups.
+`library.toml` edits go through the core's `[providers]` writer (`providers::{add, remove,
+set_enabled, set_auto}`: `toml_edit`, comments, formatting and unknown keys are kept; written
+atomically). The approval store (`provider-approvals.json` in the per-user settings folder) and
+keychain are only touched when the library defines look-ups.
 
 ## Files
 

@@ -23,6 +23,7 @@
 mod command;
 mod config;
 pub mod consent;
+mod edit;
 mod http;
 mod llm;
 mod openlibrary;
@@ -32,6 +33,7 @@ mod text;
 
 pub use config::{Kind as ProviderKind, SendOptions, MAX_TEXT_CHARS, OPENLIBRARY_ENDPOINT};
 pub use consent::{Approval, Approvals};
+pub use edit::{add, remove, set_auto, set_enabled, ProviderDraft};
 pub(crate) use run::run as run_providers;
 pub use run::{
     ProviderFailure, ProviderPhase, ProviderProgress, ProviderReport, ProviderRunStats,
@@ -331,8 +333,7 @@ pub(crate) fn entries(root: &Path) -> Result<(config::Section, Vec<Entry>)> {
     Ok((section, entries))
 }
 
-fn describe(library: &Library, env: &ProviderEnv, entry: &Entry) -> Result<ProviderInfo> {
-    let library_id = &library.config().id;
+fn describe(library_id: &str, env: &ProviderEnv, entry: &Entry) -> Result<ProviderInfo> {
     let approval = env.approvals.get(library_id, &entry.id)?;
     let approved = approval
         .as_ref()
@@ -380,7 +381,10 @@ fn describe(library: &Library, env: &ProviderEnv, entry: &Entry) -> Result<Provi
         }
     }
     if text > 0 {
-        sends.push(format!("up to {text} characters of the file's text"));
+        sends.push(format!(
+            "up to {} characters of the file's text",
+            thousands(text)
+        ));
     }
     if parsed.kind != ProviderKind::OpenLibrary && parsed.def.send.known {
         sends.push("names already in this library (for consistent answers)".to_owned());
@@ -431,10 +435,21 @@ pub fn configured(library: &Library) -> Result<Vec<ProviderInfo>> {
 
 /// [`configured`] against the given stores.
 pub fn configured_in(library: &Library, env: &ProviderEnv) -> Result<Vec<ProviderInfo>> {
-    let (_, entries) = entries(library.root())?;
+    configured_at(library.root(), &library.config().id, env)
+}
+
+/// The providers of the library at `root` (id `library_id`, from its `library.toml`)
+/// with this machine's consent status. Needs no open [`Library`], so it works while
+/// another thread holds one (a scan, a provider run).
+pub fn configured_at(
+    root: &Path,
+    library_id: &str,
+    env: &ProviderEnv,
+) -> Result<Vec<ProviderInfo>> {
+    let (_, entries) = entries(root)?;
     entries
         .iter()
-        .map(|entry| describe(library, env, entry))
+        .map(|entry| describe(library_id, env, entry))
         .collect()
 }
 
@@ -447,7 +462,19 @@ pub fn approve(library: &Library, id: &str, config_hash: &str) -> Result<()> {
 
 /// [`approve`] against the given stores.
 pub fn approve_in(library: &Library, env: &ProviderEnv, id: &str, config_hash: &str) -> Result<()> {
-    let info = configured_in(library, env)?
+    approve_at(library.root(), &library.config().id, env, id, config_hash)
+}
+
+/// [`approve`] for the library at `root` with id `library_id` (no open [`Library`]
+/// needed).
+pub fn approve_at(
+    root: &Path,
+    library_id: &str,
+    env: &ProviderEnv,
+    id: &str,
+    config_hash: &str,
+) -> Result<()> {
+    let info = configured_at(root, library_id, env)?
         .into_iter()
         .find(|i| i.id == id)
         .ok_or_else(|| config::unknown(id))?;
@@ -462,7 +489,7 @@ pub fn approve_in(library: &Library, env: &ProviderEnv, id: &str, config_hash: &
         )));
     }
     env.approvals.approve(Approval {
-        library: library.config().id.clone(),
+        library: library_id.to_owned(),
         provider: id.to_owned(),
         config_hash: config_hash.to_owned(),
         approved: crate::journal::unix_now(),
@@ -477,14 +504,37 @@ pub fn revoke(library: &Library, id: &str) -> Result<bool> {
 
 /// [`revoke`] against the given stores.
 pub fn revoke_in(library: &Library, env: &ProviderEnv, id: &str) -> Result<bool> {
-    env.approvals.revoke(&library.config().id, id)
+    revoke_at(&library.config().id, env, id)
+}
+
+/// [`revoke`] for the library with id `library_id` (no open [`Library`] needed).
+pub fn revoke_at(library_id: &str, env: &ProviderEnv, id: &str) -> Result<bool> {
+    env.approvals.revoke(library_id, id)
 }
 
 /// Whether the library asks for approved providers to run after a scan
 /// (`[providers] auto = true`; default false). The app decides; core never runs
 /// providers implicitly.
 pub fn auto(library: &Library) -> bool {
-    config::read_section(library.root()).is_ok_and(|s| s.auto)
+    auto_at(library.root())
+}
+
+/// [`auto`] for the library at `root` (no open [`Library`] needed).
+pub fn auto_at(root: &Path) -> bool {
+    config::read_section(root).is_ok_and(|s| s.auto)
+}
+
+/// `4000` → `"4,000"`.
+pub(crate) fn thousands(n: usize) -> String {
+    let digits = n.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
 }
 
 /// Save the API key for `endpoint` in the OS keychain. It is bound to the endpoint's
@@ -560,6 +610,15 @@ pub(crate) fn build(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn thousands_separators() {
+        assert_eq!(thousands(0), "0");
+        assert_eq!(thousands(999), "999");
+        assert_eq!(thousands(4000), "4,000");
+        assert_eq!(thousands(20000), "20,000");
+        assert_eq!(thousands(1234567), "1,234,567");
+    }
 
     #[test]
     fn responses_are_validated() {

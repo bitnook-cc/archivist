@@ -20,5 +20,7 @@ describe("UI store", () => {
     expect(noticeFor(base)).toBeNull();
     expect(noticeFor({ ...base, unreadable: 2, unreadablePaths: ["a"] })?.unreadable).toBe(2);
     expect(noticeFor({ ...base, vanished: 40, suspiciousVanish: true })?.suspiciousVanish).toBe(true);
+    // Files an interrupted organize left under a temporary name are worth a word too.
+    expect(noticeFor({ ...base, parked: ["Image/.archivist-x-1.tmp"] })?.parked).toEqual(["Image/.archivist-x-1.tmp"]);
   });
 });

@@ -355,6 +355,7 @@ fn comics_library() -> (TempDir, Library) {
 
 #[test]
 fn comics_fixture() {
+    archivist_core::home::isolate_for_tests();
     let (_dir, mut library) = comics_library();
     let report = analyze(&mut library);
     assert!(!report.cancelled);
@@ -419,6 +420,7 @@ fn comics_fixture() {
 
 #[test]
 fn reanalysis_is_stable_and_cached() {
+    archivist_core::home::isolate_for_tests();
     let (_dir, mut library) = comics_library();
     let first = analyze(&mut library);
     assert!(first.extract.content > 0);
@@ -458,6 +460,7 @@ fn reanalysis_is_stable_and_cached() {
 
 #[test]
 fn moved_files_recompute_path_signals_only() {
+    archivist_core::home::isolate_for_tests();
     let (dir, mut library) = comics_library();
     analyze(&mut library);
     fs::rename(
@@ -475,6 +478,7 @@ fn moved_files_recompute_path_signals_only() {
 
 #[test]
 fn accept_confirms_nodes_and_is_not_reanalyzed() {
+    archivist_core::home::isolate_for_tests();
     let (_dir, mut library) = comics_library();
     analyze(&mut library);
     let confident = library
@@ -753,6 +757,7 @@ fn ttrpg_library() -> (TempDir, Library) {
 
 #[test]
 fn ttrpg_fixture() {
+    archivist_core::home::isolate_for_tests();
     let (_dir, mut library) = ttrpg_library();
     let report = analyze(&mut library);
     assert_eq!(report.items, TTRPG.len());
@@ -830,6 +835,7 @@ fn ttrpg_fixture() {
 
 #[test]
 fn user_correction_survives_reanalysis_and_teaches_aliases() {
+    archivist_core::home::isolate_for_tests();
     let (_dir, mut library) = ttrpg_library();
     analyze(&mut library);
     let uid = uid_of(&library, "Starfinder/Starfinder - Alien Archive.pdf");
@@ -889,6 +895,7 @@ fn user_correction_survives_reanalysis_and_teaches_aliases() {
 
 #[test]
 fn correction_alias_converges_similar_items() {
+    archivist_core::home::isolate_for_tests();
     // Review C6: a correction applies to its item only; teaching the extracted value
     // as an alias is an explicit opt-in.
     for teach in [false, true] {
@@ -975,6 +982,7 @@ fn correction_alias_converges_similar_items() {
 
 #[test]
 fn rename_merge_reject() {
+    archivist_core::home::isolate_for_tests();
     let (_dir, mut library) = ttrpg_library();
     analyze(&mut library);
     let catalog = library.catalog_mut();
@@ -1048,6 +1056,7 @@ fn rename_merge_reject() {
 
 #[test]
 fn rejected_suggestion_is_not_proposed_again() {
+    archivist_core::home::isolate_for_tests();
     let (_dir, mut library) = ttrpg_library();
     analyze(&mut library);
     let uid = uid_of(&library, "Downloads/Lancer - Core Book.pdf");
@@ -1084,6 +1093,7 @@ fn rejected_suggestion_is_not_proposed_again() {
 
 #[test]
 fn join_and_split_items() {
+    archivist_core::home::isolate_for_tests();
     let (_dir, mut library) = ttrpg_library();
     analyze(&mut library);
     let a = uid_of(
@@ -1139,6 +1149,7 @@ fn join_and_split_items() {
 
 #[test]
 fn cancelled_analysis_writes_nothing() {
+    archivist_core::home::isolate_for_tests();
     let (_dir, mut library) = comics_library();
     library.scan(&NoProgress, &AtomicBool::new(false)).unwrap();
     let report = library
@@ -1151,6 +1162,7 @@ fn cancelled_analysis_writes_nothing() {
 
 #[test]
 fn progress_reports_phases() {
+    archivist_core::home::isolate_for_tests();
     let (_dir, mut library) = comics_library();
     library.scan(&NoProgress, &AtomicBool::new(false)).unwrap();
     let phases = std::sync::Mutex::new(BTreeMap::new());
@@ -1172,6 +1184,7 @@ fn progress_reports_phases() {
 #[test]
 #[ignore = "performance; run with --ignored --release"]
 fn perf_20k_items() {
+    archivist_core::home::isolate_for_tests();
     let dir = tempfile::tempdir().unwrap();
     let publishers = ["Marvel", "DC", "Image", "Dark Horse", "IDW"];
     for i in 0..20_000 {
@@ -1235,6 +1248,7 @@ fn epub(title: &str, author: &str, series: Option<&str>) -> Vec<u8> {
 
 #[test]
 fn books_use_embedded_metadata() {
+    archivist_core::home::isolate_for_tests();
     let dir = tempfile::tempdir().unwrap();
     write(
         dir.path(),
@@ -1269,6 +1283,7 @@ fn books_use_embedded_metadata() {
 
 #[test]
 fn fuzzy_matches_are_never_bulk_accepted() {
+    archivist_core::home::isolate_for_tests();
     let dir = tempfile::tempdir().unwrap();
     write(
         dir.path(),
@@ -1313,6 +1328,7 @@ fn fuzzy_matches_are_never_bulk_accepted() {
 
 #[test]
 fn unreadable_files_are_extracted_again_later() {
+    archivist_core::home::isolate_for_tests();
     let dir = tempfile::tempdir().unwrap();
     let bytes = cbz(Some(&comicinfo("Saga", "Image", "1")), "saga");
     write(dir.path(), "In/saga.cbz", &bytes);
@@ -1366,6 +1382,7 @@ fn nested_pdf(depth: usize) -> Vec<u8> {
 
 #[test]
 fn deeply_nested_pdf_does_not_crash_analysis() {
+    archivist_core::home::isolate_for_tests();
     let dir = tempfile::tempdir().unwrap();
     write(dir.path(), "evil.pdf", &nested_pdf(100_000));
     write(dir.path(), "good.pdf", &pdf("Fine Book", "x"));
@@ -1390,6 +1407,7 @@ fn deeply_nested_pdf_does_not_crash_analysis() {
 
 #[test]
 fn a_file_that_crashed_extraction_is_skipped_next_time() {
+    archivist_core::home::isolate_for_tests();
     let dir = tempfile::tempdir().unwrap();
     let bytes = pdf("Crashy Title", "x");
     write(dir.path(), "a.pdf", &bytes);

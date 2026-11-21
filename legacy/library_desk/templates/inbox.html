@@ -1,5 +1,0 @@
-{% extends 'base.html' %}{% block title %}Inbox{% endblock %}{% block main %}
-<header class="pagehead"><div><h1>Inbox</h1><p>Place new documents and their optional metadata sidecars here.</p><code>{{ folder }}</code></div></header>
-<details class="upload"><summary>Add a document from this computer</summary><form method="post" action="{{ base }}/inbox/add" enctype="multipart/form-data"><input type="hidden" name="token" value="{{ token }}"><label>Document<input type="file" name="document" accept=".pdf,.epub,.cbz,.cbr,.zip,.mobi" required></label><label>Metadata sidecar <small>optional</small><input type="file" name="sidecar" accept=".json"></label><button>Add to Inbox</button></form></details>
-<div class="listhead">{{ docs|length }} document{{ '' if docs|length==1 else 's' }} to review</div>
-{% for name,side in docs %}<a class="book-row" href="{{ base }}/review?name={{ name|urlencode }}"><div><strong>{{ name }}</strong><small>{{ 'Metadata sidecar available' if side else 'Manual review' }}</small></div><span>Review →</span></a>{% else %}<p class="empty">The Inbox is clear. Documents placed in this folder appear when you refresh.</p>{% endfor %}{% endblock %}

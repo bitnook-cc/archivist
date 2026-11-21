@@ -100,6 +100,7 @@ mod tests {
 
     #[test]
     fn save_round_trips_and_keeps_unknown_sections() {
+        archivist_core::home::isolate_for_tests();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(META_DIR).join(CONFIG_FILE);
         let lib = Library::create(dir.path(), "Comics", "comics").unwrap();
@@ -133,6 +134,7 @@ mod tests {
 
     #[test]
     fn rejects_bad_input() {
+        archivist_core::home::isolate_for_tests();
         let dir = tempfile::tempdir().unwrap();
         let mut lib = Library::create(dir.path(), "Comics", "comics").unwrap();
         let good = get(lib.config());

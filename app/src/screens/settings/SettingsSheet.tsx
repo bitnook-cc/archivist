@@ -35,6 +35,15 @@ export function SettingsSheet() {
   const version = useVersion();
   const [draft, setDraft] = useState<LibrarySettings | null>(null);
   const [section, setSection] = useState<Section>("general");
+  const wanted = useUI((s) => s.settingsSection);
+
+  // Opened at a section ("Review them in Settings"): show it once.
+  useEffect(() => {
+    if (open && wanted && SECTIONS.some((x) => x.id === wanted)) {
+      setSection(wanted as Section);
+      useUI.setState({ settingsSection: null });
+    }
+  }, [open, wanted]);
 
   useEffect(() => {
     // A JSON copy: structuredClone needs Safari 15.4, the build targets Safari 15 (F9).

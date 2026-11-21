@@ -309,7 +309,7 @@ impl OpenLibrary {
         if self.looking_up() {
             return Ok(());
         }
-        if lookups::ready_count(app, &lock(&self.library))? == 0 {
+        if lookups::ready_count(app, self.lib())? == 0 {
             return Err(lookups::NONE_READY.into());
         }
         if !self.lookups.claim() {
@@ -325,38 +325,36 @@ impl OpenLibrary {
         )
     }
 
-    /// The look-ups with this computer's status. While the library is busy (a scan,
-    /// organize or look-up run holds it) the last listing comes back with `busy`.
-    pub fn lookups_list<R: Runtime>(&self, app: &AppHandle<R>) -> Result<Lookups, String> {
-        let auto = lookups::read_defs(&self.root).auto;
-        let busy = || Lookups {
-            lookups: self.lookups.listing().unwrap_or_default(),
-            auto,
-            busy: true,
-        };
-        if self.organizing() || self.scanning() || self.looking_up() {
-            return Ok(busy());
+    /// Root and id of this library, for look-up commands (no library lock).
+    pub fn lib(&self) -> lookups::Lib<'_> {
+        lookups::Lib {
+            root: &self.root,
+            id: &self.config.id,
         }
-        let Ok(library) = self.library.try_lock() else {
-            return Ok(busy());
-        };
-        let list = lookups::describe(app, &library)?;
-        drop(library);
-        self.lookups.remember(&list);
+    }
+
+    /// The look-ups with this computer's status. Needs no library lock, so it answers
+    /// while a scan or Organize run holds the library; `busy` is set while a look-up
+    /// run is going on (changes wait until it's done).
+    pub fn lookups_list<R: Runtime>(&self, app: &AppHandle<R>) -> Result<Lookups, String> {
         Ok(Lookups {
-            lookups: list,
-            auto,
-            busy: false,
+            lookups: lookups::describe(app, self.lib())?,
+            auto: lookups::read_defs(&self.root).auto,
+            busy: self.looking_up(),
         })
     }
 
-    /// Change the look-up settings through `f` (refused while busy), then list them.
+    /// Change the look-up settings through `f` (refused while a look-up run is going
+    /// on), then list them.
     pub fn lookups_change<R: Runtime, T>(
-        &mut self,
+        &self,
         app: &AppHandle<R>,
-        f: impl FnOnce(&Library) -> Result<T, String>,
+        f: impl FnOnce(lookups::Lib) -> Result<T, String>,
     ) -> Result<(T, Lookups), String> {
-        let out = self.with_library(f)?;
+        if self.looking_up() {
+            return Err(lookups::LOOKING_UP.into());
+        }
+        let out = f(self.lib())?;
         Ok((out, self.lookups_list(app)?))
     }
 
@@ -440,6 +438,10 @@ impl OpenLibrary {
         }
         if self.looking_up() {
             return Err(lookups::LOOKING_UP.into());
+        }
+        // The core refuses scans while an organize is interrupted; say so up front.
+        if !self.pending().is_empty() {
+            return Err(organize::INTERRUPTED.into());
         }
         if let Some(mut old) = self.scan.take() {
             old.stop(); // already finished; reap the thread
@@ -640,7 +642,10 @@ impl<R: Runtime> ScanJob<R> {
         } else {
             library.scan(&sink, &self.cancel)
         }
-        .map_err(|e| format!("The scan stopped because of an error ({e})."))?;
+        .map_err(|e| match e {
+            archivist_core::Error::OrganizePending { .. } => organize::INTERRUPTED.to_owned(),
+            e => format!("The scan stopped because of an error ({e})."),
+        })?;
         if report.cancelled {
             return cancelled;
         }
@@ -676,7 +681,7 @@ impl<R: Runtime> ScanJob<R> {
         }
         // Listing the covers is quick; rendering them happens off the library lock.
         let thumbs = ThumbJob::collect(&library).ok();
-        let auto = lookups::wants_auto(&self.app, &library);
+        let auto = lookups::wants_auto(&self.app, lookups::Lib::of(&library));
         let done = ScanProgress {
             done: files,
             total: files,
@@ -694,6 +699,7 @@ impl<R: Runtime> ScanJob<R> {
             suspicious_vanish: report.suspicious_vanish,
             excluded: report.excluded as u64,
             skipped_empty: report.skipped_empty as u64,
+            parked: report.parked.clone(),
             ..ScanProgress::phase("done")
         };
         Ok((done, thumbs, auto))

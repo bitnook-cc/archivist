@@ -2,7 +2,7 @@ mod output;
 
 use anyhow::{Context, Result};
 use archivist_core::{
-    backup, import, providers, teach_candidates, AssignOptions, ItemFilter, Library, OpenOptions,
+    backup, providers, recent, teach_candidates, AssignOptions, ItemFilter, Library, OpenOptions,
     PlanScope, Preset, ProviderScope, SuggestionFilter, HIGH_CONFIDENCE,
 };
 use clap::{Parser, Subcommand};
@@ -40,13 +40,12 @@ enum Command {
         #[arg(long = "type", default_value = "custom")]
         kind: String,
     },
-    /// Import a Library Desk (prototype) library: the folder with its `library.sqlite3`
-    /// becomes an Archivist library with the prototype's tags, editions and files.
-    /// The old catalog is left untouched.
-    Import {
-        /// The prototype library's folder.
-        dir: PathBuf,
-        /// Print the report as JSON instead of text.
+    /// List recently opened libraries (shared with the app), newest first.
+    Recent {
+        /// Remove this library folder from the list instead.
+        #[arg(long, value_name = "DIR")]
+        forget: Option<PathBuf>,
+        /// Print JSON instead of text.
         #[arg(long)]
         json: bool,
     },
@@ -277,7 +276,19 @@ fn open_library(dir: Option<PathBuf>) -> Result<Library> {
     let options = OpenOptions {
         force: FORCE_OPEN.load(Ordering::Relaxed),
     };
-    Ok(Library::open_with(library_root(dir)?, options)?)
+    let library = Library::open_with(library_root(dir)?, options)?;
+    remember(&library);
+    Ok(library)
+}
+
+/// Put `library` at the top of the recent list (shared with the app).
+fn remember(library: &Library) {
+    let root: PathBuf = std::path::absolute(library.root())
+        .unwrap_or_else(|_| library.root().to_owned())
+        .components()
+        .collect();
+    let config = library.config();
+    recent::touch(&root, &config.name, &config.kind, None);
 }
 
 /// Exit quietly when stdout is closed early (`archivist tree | head`) instead of
@@ -314,6 +325,7 @@ fn main() -> Result<()> {
                     .unwrap_or_else(|| "Library".into()),
             };
             let library = Library::create(&dir, &name, &kind)?;
+            remember(&library);
             println!(
                 "Created {} library '{}' in {}",
                 library.config().kind,
@@ -321,28 +333,21 @@ fn main() -> Result<()> {
                 library.root().display()
             );
         }
-        Command::Import { dir, json } => {
-            let Some(info) = import::detect(&dir) else {
-                anyhow::bail!(
-                    "{} is not a Library Desk library (no library.sqlite3, or it already has .archivist/)",
-                    dir.display()
-                );
-            };
-            if !json {
-                println!(
-                    "Importing '{}' ({}, {} editions, {} files) as a {} library",
-                    info.name, info.kind, info.editions, info.files, info.preset
-                );
+        Command::Recent { forget, json } => {
+            if let Some(dir) = forget {
+                let root: PathBuf = std::path::absolute(&dir)?.components().collect();
+                if !recent::remove(&root) {
+                    anyhow::bail!("{} is not on the recent list", root.display());
+                }
+                return Ok(());
             }
-            let progress = output::StderrProgress::new();
-            // TODO: wire Ctrl-C to this flag.
-            let cancel = AtomicBool::new(false);
-            let report = import::run(&dir, &progress, &cancel)?;
-            progress.clear();
+            let list = recent::list();
             if json {
-                println!("{}", serde_json::to_string_pretty(&report)?);
+                println!("{}", serde_json::to_string_pretty(&list)?);
+            } else if list.is_empty() {
+                println!("No libraries opened yet.");
             } else {
-                output::print_import_report(&report);
+                output::print_recent(&list);
             }
         }
         Command::Thumbs { dir, clear, json } => {

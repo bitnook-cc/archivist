@@ -44,6 +44,7 @@ fn assert_send_sync<T: Send + Sync + Clone + 'static>() {}
 
 #[test]
 fn library_thumbnails_are_lazy_cached_and_batchable() {
+    archivist_core::home::isolate_for_tests();
     assert_send_sync::<Thumbs>();
     let dir = tempfile::tempdir().unwrap();
     let page = png(800, 1200);
@@ -98,6 +99,7 @@ fn library_thumbnails_are_lazy_cached_and_batchable() {
 
 #[test]
 fn stamp_handle_beats_while_the_library_is_busy() {
+    archivist_core::home::isolate_for_tests();
     assert_send_sync::<StampHandle>();
     let dir = tempfile::tempdir().unwrap();
     write(dir.path(), "a.cbz", &cbz(&[("1.png", &png(4, 4))]));
@@ -129,6 +131,7 @@ fn stamp_handle_beats_while_the_library_is_busy() {
 
 #[test]
 fn history_is_readable_without_opening_the_library() {
+    archivist_core::home::isolate_for_tests();
     let dir = tempfile::tempdir().unwrap();
     assert!(matches!(history_at(dir.path()), Err(Error::NotLibrary(_))));
     write(dir.path(), "x.cbz", &cbz(&[("1.png", &png(4, 4))]));
@@ -160,6 +163,7 @@ fn history_is_readable_without_opening_the_library() {
 
 #[test]
 fn items_have_cover_hashes() {
+    archivist_core::home::isolate_for_tests();
     let dir = tempfile::tempdir().unwrap();
     let a = write(dir.path(), "a.cbz", &cbz(&[("1.png", &png(4, 4))]));
     let mut library = Library::create(dir.path(), "T", "comics").unwrap();

@@ -99,6 +99,7 @@ fn set_scan(dir: &TempDir, lib: Library, scan: ScanConfig) -> Library {
 
 #[test]
 fn c1_rejected_name_can_be_used_again() {
+    archivist_core::home::isolate_for_tests();
     let (_dir, mut lib) = library("ttrpg", &["a.pdf", "b.pdf"]);
     scan(&mut lib);
     let (a, b) = (uid_of(&lib, "a.pdf"), uid_of(&lib, "b.pdf"));
@@ -133,6 +134,7 @@ fn c1_rejected_name_can_be_used_again() {
 
 #[test]
 fn c1_rejection_is_scoped_by_parent() {
+    archivist_core::home::isolate_for_tests();
     let dir = tempfile::tempdir().unwrap();
     write(dir.path(), "Marvel/Annual/Annual v01.cbz", b"marvel annual");
     write(dir.path(), "DC/Annual/Annual v01.cbz", b"dc annual");
@@ -165,6 +167,7 @@ fn c1_rejection_is_scoped_by_parent() {
 
 #[test]
 fn c2_reanalysis_is_stable() {
+    archivist_core::home::isolate_for_tests();
     let (_dir, mut lib) = library(
         "ttrpg",
         &[
@@ -201,6 +204,7 @@ fn c2_reanalysis_is_stable() {
 
 #[test]
 fn c3_unplaced_items_stay_in_the_inbox() {
+    archivist_core::home::isolate_for_tests();
     let (_dir, mut lib) = library(
         "comics",
         &[
@@ -236,6 +240,7 @@ fn c3_unplaced_items_stay_in_the_inbox() {
 
 #[test]
 fn c4_edition_is_recognized_in_a_short_path() {
+    archivist_core::home::isolate_for_tests();
     let (_dir, mut lib) = library("ttrpg", &["a.pdf", "b.pdf"]);
     scan(&mut lib);
     let a = uid_of(&lib, "a.pdf");
@@ -282,6 +287,7 @@ fn c4_edition_is_recognized_in_a_short_path() {
 
 #[test]
 fn c5_excluded_files_are_not_missing() {
+    archivist_core::home::isolate_for_tests();
     let (dir, mut lib) = library("comics", &["A/one.cbz", "A/two.pdf", "B/three.cbz"]);
     scan(&mut lib);
     let mut lib = set_scan(
@@ -318,6 +324,7 @@ fn c5_excluded_files_are_not_missing() {
 
 #[test]
 fn c6_correction_does_not_reroute_similar_items_without_opt_in() {
+    archivist_core::home::isolate_for_tests();
     for teach in [false, true] {
         let dir = tempfile::tempdir().unwrap();
         for n in 1..=3 {
@@ -355,6 +362,7 @@ fn c6_correction_does_not_reroute_similar_items_without_opt_in() {
 
 #[test]
 fn c8_search_covers_the_hierarchy() {
+    archivist_core::home::isolate_for_tests();
     let (_dir, mut lib) = library("comics", &["Downloads/x1.cbz"]);
     scan(&mut lib);
     let uid = uid_of(&lib, "Downloads/x1.cbz");
@@ -378,6 +386,7 @@ fn c8_search_covers_the_hierarchy() {
 
 #[test]
 fn c9_late_additions_join_an_accepted_product() {
+    archivist_core::home::isolate_for_tests();
     let base = "D&D/5e/Adventures/Curse of Strahd";
     let (dir, mut lib) = library("ttrpg", &[&format!("{base}/Curse of Strahd.pdf")]);
     scan(&mut lib);
@@ -410,6 +419,7 @@ fn c9_late_additions_join_an_accepted_product() {
 
 #[test]
 fn c11_find_accepts_relative_paths() {
+    archivist_core::home::isolate_for_tests();
     let (dir, _lib) = library("comics", &["Marvel/a.cbz"]);
     let cwd = std::env::current_dir().unwrap();
     // Relative to the current directory: resolve through an absolute base.
@@ -447,6 +457,7 @@ fn pathdiff(path: &Path, base: &Path) -> Option<std::path::PathBuf> {
 
 #[test]
 fn c12_renamed_folder_is_not_reread() {
+    archivist_core::home::isolate_for_tests();
     let files: Vec<String> = (1..=5).map(|n| format!("A/file{n}.cbz")).collect();
     let refs: Vec<&str> = files.iter().map(String::as_str).collect();
     let (dir, mut lib) = library("comics", &refs);
@@ -459,6 +470,7 @@ fn c12_renamed_folder_is_not_reread() {
 
 #[test]
 fn c14_empty_files_are_skipped() {
+    archivist_core::home::isolate_for_tests();
     let dir = tempfile::tempdir().unwrap();
     for rel in ["A/one.pdf", "B/two.pdf", "C/three.pdf"] {
         write(dir.path(), rel, b"");
@@ -475,6 +487,7 @@ fn c14_empty_files_are_skipped() {
 
 #[test]
 fn c15_catalog_of_another_library_is_refused() {
+    archivist_core::home::isolate_for_tests();
     let (a, lib_a) = library("comics", &[]);
     let (b, lib_b) = library("comics", &[]);
     drop((lib_a, lib_b));
@@ -491,6 +504,7 @@ fn c15_catalog_of_another_library_is_refused() {
 
 #[test]
 fn d2_machine_stamp() {
+    archivist_core::home::isolate_for_tests();
     let (dir, lib) = library("comics", &[]);
     let meta = dir.path().join(META_DIR);
     let ours = stamp::read(&meta).unwrap();
@@ -548,6 +562,7 @@ fn d2_machine_stamp() {
 
 #[test]
 fn d3_snapshots_restore_a_damaged_catalog() {
+    archivist_core::home::isolate_for_tests();
     let (dir, mut lib) = library("ttrpg", &["a.pdf", "b.pdf"]);
     let root = dir.path().to_owned();
     scan(&mut lib);
@@ -622,6 +637,7 @@ fn d3_snapshots_restore_a_damaged_catalog() {
 
 #[test]
 fn d4_plan_lists_duplicates_left_in_place() {
+    archivist_core::home::isolate_for_tests();
     let dir = tempfile::tempdir().unwrap();
     write(dir.path(), "in/a.cbz", b"same");
     write(dir.path(), "copy/a.cbz", b"same");
@@ -640,6 +656,7 @@ fn d4_plan_lists_duplicates_left_in_place() {
 
 #[test]
 fn c3_review_repro_leaves_all_three_in_the_inbox() {
+    archivist_core::home::isolate_for_tests();
     let (_dir, mut lib) = library(
         "comics",
         &["x1.cbz", "scan0002.cbz", "Downloads/Saga v01.cbz"],
@@ -661,6 +678,7 @@ fn c3_review_repro_leaves_all_three_in_the_inbox() {
 
 #[test]
 fn c10_cancel_takes_effect_within_an_extraction_batch() {
+    archivist_core::home::isolate_for_tests();
     let dir = tempfile::tempdir().unwrap();
     for n in 0..64 {
         write(

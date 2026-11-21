@@ -133,6 +133,7 @@ const SAGA: &str = r#"{"tags":[{"type":"publisher","value":"Image","confidence":
 
 #[test]
 fn unapproved_provider_does_not_run() {
+    archivist_core::home::isolate_for_tests();
     let mut f = fixture("comics", &comic());
     f.fake_provider("tags", "");
     f.fake_response(SAGA);
@@ -161,6 +162,7 @@ fn unapproved_provider_does_not_run() {
 
 #[test]
 fn approved_command_tags_become_capped_suggestions_and_are_cached() {
+    archivist_core::home::isolate_for_tests();
     let mut f = fixture("comics", &comic());
     f.fake_provider("tags", "");
     f.fake_response(SAGA);
@@ -219,6 +221,7 @@ fn approved_command_tags_become_capped_suggestions_and_are_cached() {
 
 #[test]
 fn provider_tags_naming_confirmed_nodes_count_fully() {
+    archivist_core::home::isolate_for_tests();
     let mut f = fixture("comics", &comic());
     // The user already has Image › Saga.
     let other_uid = {
@@ -261,6 +264,7 @@ fn provider_tags_naming_confirmed_nodes_count_fully() {
 
 #[test]
 fn changed_config_needs_a_new_approval() {
+    archivist_core::home::isolate_for_tests();
     let mut f = fixture("comics", &comic());
     f.fake_provider("tags", "");
     f.fake_response(SAGA);
@@ -284,6 +288,7 @@ fn changed_config_needs_a_new_approval() {
 
 #[test]
 fn failing_and_slow_commands_are_counted_not_fatal() {
+    archivist_core::home::isolate_for_tests();
     let mut f = fixture("comics", &comic());
     f.fake_provider("fail", "");
     f.approve("fake");
@@ -411,6 +416,7 @@ fn llm_provider(f: &Fixture, endpoint: &str, extra: &str) {
 
 #[test]
 fn llm_provider_sends_relative_paths_and_parses_answers() {
+    archivist_core::home::isolate_for_tests();
     let server = mock(vec![chat(&format!("```json\n{SAGA}\n```"))]);
     let mut f = fixture("comics", &[("Downloads/scan0001.cbz", b"x".to_vec())]);
     llm_provider(&f, &server.origin, "");
@@ -446,6 +452,7 @@ fn llm_provider_sends_relative_paths_and_parses_answers() {
 
 #[test]
 fn llm_provider_retries_an_invalid_answer_once() {
+    archivist_core::home::isolate_for_tests();
     let server = mock(vec![
         chat("Sure! The publisher is Image."),
         chat(r#"{"tags":[{"type":"series","value":"Saga","confidence":0.8}]}"#),
@@ -479,6 +486,7 @@ fn llm_provider_retries_an_invalid_answer_once() {
 
 #[test]
 fn api_key_is_only_sent_to_the_endpoint_it_was_saved_for() {
+    archivist_core::home::isolate_for_tests();
     let trusted = mock(vec![chat(SAGA)]);
     let other = mock(vec![chat(SAGA)]);
     let mut f = fixture("comics", &comic());
@@ -538,6 +546,7 @@ fn epub_with_isbn(isbn: &str) -> Vec<u8> {
 
 #[test]
 fn openlibrary_looks_up_isbns() {
+    archivist_core::home::isolate_for_tests();
     let isbn = "9780575046252";
     let body = serde_json::json!({
         format!("ISBN:{isbn}"): { "details": {
@@ -590,6 +599,7 @@ fn openlibrary_looks_up_isbns() {
 
 #[test]
 fn enabled_alone_and_invalid_definitions_never_run() {
+    archivist_core::home::isolate_for_tests();
     let mut f = fixture("comics", &comic());
     f.set_providers("enabled = [\"ghost\", \"bad\"]\n\n[providers.bad]\nkind = \"shell\"\n");
     let infos = providers::configured_in(&f.library, &f.env).unwrap();
@@ -607,6 +617,7 @@ fn enabled_alone_and_invalid_definitions_never_run() {
 
 #[test]
 fn command_runs_outside_the_library_and_rechecks_its_files_before_each_start() {
+    archivist_core::home::isolate_for_tests();
     let mut f = fixture(
         "comics",
         &[
@@ -665,6 +676,7 @@ fn command_runs_outside_the_library_and_rechecks_its_files_before_each_start() {
 
 #[test]
 fn a_timeout_kills_what_the_command_started_too() {
+    archivist_core::home::isolate_for_tests();
     let mut f = fixture("comics", &comic());
     f.fake_provider("grandchild", "timeout = 2");
     f.approve("fake");

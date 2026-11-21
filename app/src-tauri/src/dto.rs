@@ -42,11 +42,6 @@ pub enum OpenOutcome {
         /// ISO 8601: that computer's last sign of life.
         since: String,
     },
-    /// The folder is a Library Desk (prototype) library: offer to bring it in
-    /// (`library_import`).
-    Legacy {
-        legacy: LegacyLibrary,
-    },
     /// The catalog can't be used: damaged, or it belongs to another library.
     #[serde(rename_all = "camelCase")]
     CatalogDamaged {
@@ -116,6 +111,10 @@ pub struct ScanProgress {
     /// On `done`: empty (zero-length) files that were left out.
     #[serde(skip_serializing_if = "is_zero")]
     pub skipped_empty: u64,
+    /// On `done`: files an interrupted organize left under a temporary name (library
+    /// paths). Finishing or putting back that organize moves them.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub parked: Vec<String>,
 }
 
 fn is_zero(n: &u64) -> bool {
@@ -140,6 +139,7 @@ impl ScanProgress {
             suspicious_vanish: false,
             excluded: 0,
             skipped_empty: 0,
+            parked: Vec::new(),
         }
     }
 }
@@ -445,50 +445,6 @@ pub struct PlanProgress {
     pub error: Option<String>,
 }
 
-/// A Library Desk library found in a folder (`legacy_detect`, `OpenOutcome::Legacy`).
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct LegacyLibrary {
-    pub name: String,
-    /// Library Desk's own kind (`Comics`, `TTRPGs` or a custom name).
-    pub kind: String,
-    /// The preset the import uses (`comics`, `ttrpg`, `custom`).
-    pub preset: String,
-    pub editions: u64,
-    pub files: u64,
-    pub tags: u64,
-}
-
-/// Payload of the `import://progress` event.
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ImportProgress {
-    /// scanning | importing | checking | done | cancelled | error
-    pub phase: &'static str,
-    pub done: u64,
-    pub total: u64,
-    pub current_path: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
-}
-
-/// `library_import` result: what came over, and the library opened afterwards.
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ImportResult {
-    pub outcome: OpenOutcome,
-    /// Items made from Library Desk editions.
-    pub items: u64,
-    /// … already in their place.
-    pub filed: u64,
-    /// … placed, waiting to be organized (files move on the next Organize).
-    pub to_organize: u64,
-    /// … without a place (Unsorted).
-    pub unsorted: u64,
-    /// Library Desk entries whose files are gone (not brought in).
-    pub not_found: u64,
-}
-
 /// One item whose cover thumbnail was just generated (`thumbs://ready`).
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -563,8 +519,7 @@ pub struct Lookups {
     pub lookups: Vec<Lookup>,
     /// `[providers] auto`: ask the allowed look-ups after each scan.
     pub auto: bool,
-    /// The library is busy (scan, organize or a look-up run): the list is the last one
-    /// seen and changes are refused until it is done.
+    /// A look-up run is going on: changes are refused until it is done.
     pub busy: bool,
 }
 
@@ -606,6 +561,8 @@ pub struct LookupFailure {
 pub struct LookupResult {
     /// Items in scope.
     pub items: u64,
+    /// Items a look-up had an answer for (now or from earlier runs).
+    pub answered: u64,
     /// Items whose look-up answers changed (new suggestions).
     pub touched: u64,
     /// Files that couldn't be checked (all look-ups together).
