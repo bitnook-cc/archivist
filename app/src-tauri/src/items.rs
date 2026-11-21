@@ -191,6 +191,10 @@ pub fn to_summary(d: &ItemDetail) -> ItemSummary {
         duplicate: is_duplicate(d),
         missing: is_missing(d),
         online_only: d.item.online_only,
+        reading: d.item.reading.clone(),
+        // Filled in by `reader::fill_progress`.
+        progress: None,
+        read_kind: crate::reader::read_kind(d),
     }
 }
 

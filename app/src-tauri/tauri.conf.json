@@ -22,7 +22,7 @@
       }
     ],
     "security": {
-      "csp": "default-src 'self'; connect-src ipc: http://ipc.localhost; img-src 'self' asset: http://asset.localhost data:; style-src 'self' 'unsafe-inline'",
+      "csp": "default-src 'self'; script-src 'self'; connect-src ipc: http://ipc.localhost archivist-page: http://archivist-page.localhost; img-src 'self' asset: http://asset.localhost data: blob: archivist-page: http://archivist-page.localhost; style-src 'self' 'unsafe-inline' blob:; font-src 'self' data: blob:; frame-src blob:; child-src blob:; worker-src 'none'; object-src 'none'; base-uri 'self'; form-action 'none'",
       "assetProtocol": {
         "enable": true,
         "scope": ["**/.archivist/thumbs/**"]

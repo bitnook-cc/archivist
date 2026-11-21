@@ -27,6 +27,7 @@ use crate::{
     items,
     lookups::{self, LookupTask},
     organize,
+    reader::Books,
     recent::RecentStore,
     thumbs::{ThumbJob, ThumbWorker},
 };
@@ -102,6 +103,10 @@ pub struct OpenLibrary {
     scan_deferred: bool,
     /// Asking look-ups (tag providers) in the background, and their last listing.
     lookups: Arc<LookupTask>,
+    /// Books open in the reader, by token (they close with the library).
+    pub books: Books,
+    /// Reading changes waiting for the library (busy with a scan, Organize or look-ups).
+    reading_pending: Vec<ReadingOp>,
 }
 
 struct ScanTask {
@@ -153,6 +158,64 @@ impl Drop for OpenLibrary {
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         while Arc::strong_count(&self.library) > 1 && std::time::Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(10));
+        }
+        // Reading progress that waited for the library is written now.
+        if !self.reading_pending.is_empty() {
+            if let Ok(library) = self.library.try_lock() {
+                for op in self.reading_pending.drain(..) {
+                    if let Err(e) = op.apply(library.catalog()) {
+                        eprintln!("archivist: reading progress not saved ({e})");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A change to reading status or progress (they wait while the library is busy).
+#[derive(Debug, Clone)]
+pub enum ReadingOp {
+    /// The reader opened the item.
+    Opened(String),
+    Progress(String, archivist_core::catalog::ReadingUpdate),
+    /// The user chose a status.
+    Set(String, String),
+    /// A reader preference (`None` removes it).
+    Pref(String, Option<String>),
+}
+
+impl ReadingOp {
+    /// Write it; returns the item's reading status (empty for a preference).
+    fn apply(&self, catalog: &Catalog) -> archivist_core::Result<String> {
+        match self {
+            ReadingOp::Opened(uid) => catalog.reading_opened(uid),
+            ReadingOp::Progress(uid, update) => catalog.reading_progress_save(uid, update),
+            ReadingOp::Set(uid, status) => {
+                catalog.reading_set(uid, status).map(|()| status.clone())
+            }
+            ReadingOp::Pref(key, value) => catalog
+                .reading_pref_set(key, value.as_deref())
+                .map(|()| String::new()),
+        }
+    }
+
+    /// The status it would leave, from `current`, without writing.
+    fn predict(&self, current: &str) -> String {
+        use archivist_core::catalog::reading::{advance, READ, READING};
+        match self {
+            ReadingOp::Opened(_) => advance(current, READING),
+            ReadingOp::Progress(_, u) => advance(current, if u.finished { READ } else { READING }),
+            ReadingOp::Set(_, status) => status.clone(),
+            ReadingOp::Pref(..) => current.to_owned(),
+        }
+    }
+
+    fn uid(&self) -> Option<&str> {
+        match self {
+            ReadingOp::Opened(uid) | ReadingOp::Progress(uid, _) | ReadingOp::Set(uid, _) => {
+                Some(uid)
+            }
+            ReadingOp::Pref(..) => None,
         }
     }
 }
@@ -270,7 +333,87 @@ impl OpenLibrary {
             thumbs: Arc::default(),
             scan_deferred: false,
             lookups: Arc::default(),
+            books: Books::default(),
+            reading_pending: Vec::new(),
         })
+    }
+
+    /// Write a reading change now, or keep it until the library is free. Returns the
+    /// item's reading status as it is (or will be) after the change.
+    pub fn reading_write(&mut self, op: ReadingOp) -> String {
+        if self.idle().is_ok() {
+            if let Ok(library) = self.library.try_lock() {
+                for waiting in self.reading_pending.drain(..) {
+                    if let Err(e) = waiting.apply(library.catalog()) {
+                        eprintln!("archivist: reading progress not saved ({e})");
+                    }
+                }
+                match op.apply(library.catalog()) {
+                    Ok(status) => return status,
+                    Err(e) => eprintln!("archivist: reading progress not saved ({e})"),
+                }
+            }
+        }
+        let current = op
+            .uid()
+            .map(|uid| self.reading_status(uid))
+            .unwrap_or_default();
+        let status = op.predict(&current);
+        self.reading_pending.push(op);
+        status
+    }
+
+    /// Write the reading changes that waited, if the library is free now.
+    pub fn reading_flush(&mut self) {
+        if self.reading_pending.is_empty() || self.idle().is_err() {
+            return;
+        }
+        if let Ok(library) = self.library.try_lock() {
+            for op in self.reading_pending.drain(..) {
+                if let Err(e) = op.apply(library.catalog()) {
+                    eprintln!("archivist: reading progress not saved ({e})");
+                }
+            }
+        }
+    }
+
+    /// The reading status of `uid`, counting changes that wait.
+    pub fn reading_status(&self, uid: &str) -> String {
+        let stored = self
+            .reader
+            .reading_status(uid)
+            .unwrap_or_else(|_| archivist_core::catalog::reading::UNMARKED.to_owned());
+        self.reading_pending
+            .iter()
+            .filter(|op| op.uid() == Some(uid))
+            .fold(stored, |status, op| op.predict(&status))
+    }
+
+    /// Where the reader left off in `uid`, counting a position that waits.
+    pub fn reading_progress(&self, uid: &str) -> Option<String> {
+        let waiting = self.reading_pending.iter().rev().find_map(|op| match op {
+            ReadingOp::Progress(u, update) if u == uid => Some(update.position.clone()),
+            _ => None,
+        });
+        waiting.or_else(|| {
+            self.reader
+                .reading_progress(uid)
+                .ok()
+                .flatten()
+                .map(|p| p.position)
+        })
+    }
+
+    /// A reader preference, counting one that waits.
+    pub fn reading_pref(&self, key: &str) -> Option<String> {
+        let waiting = self.reading_pending.iter().rev().find_map(|op| match op {
+            ReadingOp::Pref(k, value) if k == key => Some(value.clone()),
+            _ => None,
+        });
+        match waiting {
+            Some(value) => value,
+            None => self.reader.reading_pref(key).ok().flatten(),
+        }
     }
 
     pub fn info(&self) -> LibraryInfo {

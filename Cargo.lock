@@ -157,6 +157,7 @@ dependencies = [
  "tauri-plugin-window-state",
  "tempfile",
  "toml_edit 0.22.27",
+ "uuid",
  "zip 4.6.1",
 ]
 

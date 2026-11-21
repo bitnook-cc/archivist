@@ -203,6 +203,55 @@ pub struct ItemSummary {
     /// Nothing of it is on this computer: online-only cloud files (never read, or made
     /// online-only by the cloud app). Organize leaves it where it is.
     pub online_only: bool,
+    /// `unmarked` | `reading` | `read`.
+    pub reading: String,
+    /// How far it was read here (0..1), if it was opened in the reader.
+    pub progress: Option<f64>,
+    /// The reader it opens in (`comic`, `image`, `pdf`, `epub`), if any.
+    pub read_kind: Option<String>,
+}
+
+/// `reader_open`: a book open in the reader.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReaderBook {
+    /// Names the book in page URLs (`archivist-page://localhost/<token>/<n>`).
+    pub token: String,
+    pub uid: String,
+    /// `comic` | `image` | `pdf` | `epub`.
+    pub kind: String,
+    pub title: String,
+    /// Page count (0 for an EPUB, which paginates itself).
+    pub pages: u64,
+    /// PDF page sizes in points, `[width, height]`.
+    pub sizes: Vec<[f32; 2]>,
+    /// Where the reader left off: a page index as text, or an EPUB CFI.
+    pub position: Option<String>,
+    /// The reading status now (`reading` after opening an unmarked item).
+    pub reading: String,
+    /// Read right to left (remembered for the series).
+    pub rtl: bool,
+    /// The file being read, library-relative (for "Open in your app").
+    pub path: String,
+}
+
+/// The reading status after a change.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReaderState {
+    pub reading: String,
+}
+
+/// `reader_progress`: where the reader is.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReaderPosition {
+    pub position: String,
+    pub page: Option<u32>,
+    pub pages: Option<u32>,
+    pub fraction: f64,
+    #[serde(default)]
+    pub finished: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]

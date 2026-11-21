@@ -2,8 +2,8 @@
 //! arguments, JSON shapes and `scan://progress` events, as the webview sees them.
 
 use archivist_app_lib::testing::{
-    allow, hold_scans, open_error, provider_env, with_commands, OpenLog, RecentStore, PLAN_EVENT,
-    PROVIDERS_EVENT, SCAN_EVENT, THUMBS_PROGRESS, THUMBS_READY,
+    allow, hold_scans, open_error, provider_env, reader_get, with_commands, OpenLog, RecentStore,
+    PLAN_EVENT, PROVIDERS_EVENT, SCAN_EVENT, THUMBS_PROGRESS, THUMBS_READY,
 };
 use serde_json::{json, Value};
 use std::{
@@ -2106,4 +2106,260 @@ fn tags_are_shown_browsed_edited_and_used_as_folders() {
         err.as_str().unwrap().contains("at least one folder level"),
         "{err}"
     );
+}
+
+// ---- Reader (design §9.1) ------------------------------------------------------------
+
+/// A page URL as the webview builds it (`convertFileSrc` encodes the `/`).
+fn page_url(token: &Value, page: &str) -> String {
+    format!(
+        "http://archivist-page.localhost/{}%2F{page}",
+        token.as_str().unwrap()
+    )
+}
+
+fn uid_of(h: &Harness, title: &str) -> Value {
+    let page = h.ok("items_query", json!({ "query": { "search": title } }));
+    page["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["title"] == title)
+        .unwrap_or_else(|| panic!("no {title} in {page}"))["uid"]
+        .clone()
+}
+
+fn reader_library(tmp: &std::path::Path) -> (std::path::PathBuf, Vec<u8>, Vec<u8>, Vec<u8>) {
+    let root = tmp.join("Reading");
+    fs::create_dir_all(root.join("Image/Saga")).unwrap();
+    fs::create_dir_all(root.join("Image/Paper Girls")).unwrap();
+    fs::create_dir_all(root.join("Books")).unwrap();
+    let (a0, a1, b0) = (png(10, 15), png(12, 18), png(30, 20));
+    fs::write(
+        root.join("Image/Saga/Saga v01.cbz"),
+        cbz(&[
+            ("p10.png", &png(14, 21)),
+            ("p2.png", &a1),
+            ("p1.png", &a0),
+            ("__MACOSX/._p1.png", b"junk"),
+        ]),
+    )
+    .unwrap();
+    fs::write(
+        root.join("Image/Paper Girls/Paper Girls v01.cbz"),
+        cbz(&[("01.png", &b0), ("02.png", &png(5, 5))]),
+    )
+    .unwrap();
+    let epub = cbz(&[
+        ("mimetype", b"application/epub+zip"),
+        ("META-INF/container.xml", b"<container/>"),
+    ]);
+    fs::write(root.join("Books/Tiny Book.epub"), &epub).unwrap();
+    fs::write(root.join("Books/Manual.pdf"), b"%PDF-1.4\n%%EOF\n").unwrap();
+    fs::write(root.join("Books/notes.txt"), b"not readable here").unwrap();
+    fs::write(root.join("Image/Saga/.Saga v02.cbz.icloud"), b"stub").unwrap();
+    (root, a0, a1, b0)
+}
+
+#[test]
+fn the_reader_serves_pages_only_for_the_open_book() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (root, a0, a1, b0) = reader_library(tmp.path());
+    let h = Harness::new(&tmp.path().join("config"));
+    h.create(&root, "comics");
+
+    let saga = uid_of(&h, "Saga v01");
+    let girls = uid_of(&h, "Paper Girls v01");
+    let a = h.ok("reader_open", json!({ "uid": saga }));
+    assert_eq!(a["kind"], "comic");
+    assert_eq!(a["pages"], 3);
+    assert_eq!(a["title"], "Saga v01");
+    assert_eq!(a["reading"], "reading", "opening an unmarked item");
+    assert_eq!(a["position"], json!(null));
+    assert_eq!(a["rtl"], false);
+    assert_eq!(a["path"], "Image/Saga/Saga v01.cbz");
+    let token_a = a["token"].clone();
+    assert_eq!(token_a.as_str().unwrap().len(), 32);
+    let b = h.ok("reader_open", json!({ "uid": girls }));
+    let token_b = b["token"].clone();
+    assert_ne!(token_a, token_b);
+
+    // Pages in natural order, junk skipped.
+    let (status, mime, body) = reader_get(&h.app, &page_url(&token_a, "0"));
+    assert_eq!((status, mime.as_str()), (200, "image/png"));
+    assert_eq!(body, a0);
+    assert_eq!(reader_get(&h.app, &page_url(&token_a, "1")).2, a1);
+    assert_eq!(reader_get(&h.app, &page_url(&token_b, "0")).2, b0);
+    // A token reaches only its own book: no page 2 in B, whatever A has.
+    assert_eq!(reader_get(&h.app, &page_url(&token_a, "2")).0, 200);
+    assert_eq!(reader_get(&h.app, &page_url(&token_b, "2")).0, 404);
+    // Made-up tokens and paths reach nothing.
+    for url in [
+        page_url(&json!("0123456789abcdef0123456789abcdef"), "0"),
+        "http://archivist-page.localhost/..%2F..%2FReading%2FBooks%2Fnotes.txt".to_owned(),
+        format!(
+            "http://archivist-page.localhost/{}",
+            token_a.as_str().unwrap()
+        ),
+        page_url(&token_a, "-1"),
+        page_url(&token_a, "book"),
+    ] {
+        assert_eq!(reader_get(&h.app, &url).0, 404, "{url}");
+    }
+    // Closing kills the token; the other book stays open.
+    h.ok("reader_close", json!({ "token": token_a }));
+    assert_eq!(reader_get(&h.app, &page_url(&token_a, "0")).0, 404);
+    assert_eq!(reader_get(&h.app, &page_url(&token_b, "0")).0, 200);
+    // Closing the library closes every book.
+    h.ok("library_close", json!({}));
+    assert_eq!(reader_get(&h.app, &page_url(&token_b, "0")).0, 404);
+}
+
+#[test]
+fn reading_progress_and_status_are_remembered() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (root, ..) = reader_library(tmp.path());
+    let h = Harness::new(&tmp.path().join("config"));
+    h.create(&root, "comics");
+    let saga = uid_of(&h, "Saga v01");
+    let row = |h: &Harness| {
+        let page = h.ok("items_query", json!({ "query": { "search": "Saga v01" } }));
+        page["items"][0].clone()
+    };
+    assert_eq!(row(&h)["reading"], "unmarked");
+    assert_eq!(row(&h)["progress"], json!(null));
+    assert_eq!(row(&h)["readKind"], "comic");
+
+    let book = h.ok("reader_open", json!({ "uid": saga }));
+    let token = book["token"].clone();
+    let at = |page: u32, finished: bool| {
+        json!({ "token": token, "position": {
+            "position": page.to_string(), "page": page, "pages": 3,
+            "fraction": f64::from(page + 1) / 3.0, "finished": finished,
+        }})
+    };
+    assert_eq!(h.ok("reader_progress", at(1, false))["reading"], "reading");
+    let r = row(&h);
+    assert!(
+        (r["progress"].as_f64().unwrap() - 2.0 / 3.0).abs() < 1e-6,
+        "{r}"
+    );
+    // The last page marks it read; paging back never takes that away.
+    assert_eq!(h.ok("reader_progress", at(2, true))["reading"], "read");
+    assert_eq!(h.ok("reader_progress", at(0, false))["reading"], "read");
+    assert_eq!(row(&h)["reading"], "read");
+    h.ok("reader_set_rtl", json!({ "token": token, "rtl": true }));
+    h.ok("reader_close", json!({ "token": token }));
+    // A closed book takes no more progress.
+    assert!(h.call("reader_progress", at(1, false)).is_err());
+
+    // Reopening: where it was left, still read, right to left for the series.
+    let again = h.ok("reader_open", json!({ "uid": saga }));
+    assert_eq!(again["position"], "0");
+    assert_eq!(again["reading"], "read");
+    assert_eq!(again["rtl"], true);
+    let girls = h.ok(
+        "reader_open",
+        json!({ "uid": uid_of(&h, "Paper Girls v01") }),
+    );
+    assert_eq!(girls["rtl"], false, "another series");
+
+    // The user changes it in Details.
+    let set = h.ok(
+        "item_set_reading",
+        json!({ "uid": saga, "reading": "unmarked" }),
+    );
+    assert_eq!(set["reading"], "unmarked");
+    assert_eq!(row(&h)["reading"], "unmarked");
+    assert!(h
+        .call(
+            "item_set_reading",
+            json!({ "uid": saga, "reading": "skimmed" })
+        )
+        .is_err());
+    assert_eq!(
+        h.ok("reader_open", json!({ "uid": saga }))["reading"],
+        "reading"
+    );
+}
+
+#[test]
+fn progress_waits_while_a_scan_holds_the_library() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (root, ..) = reader_library(tmp.path());
+    let h = Harness::new(&tmp.path().join("config"));
+    h.create(&root, "comics");
+    let saga = uid_of(&h, "Saga v01");
+    let token = h.ok("reader_open", json!({ "uid": saga }))["token"].clone();
+    let held = hold();
+    h.ok("scan_start", json!({}));
+    let out = h.ok(
+        "reader_progress",
+        json!({ "token": token, "position": {
+            "position": "2", "page": 2, "pages": 3, "fraction": 1.0, "finished": true,
+        }}),
+    );
+    assert_eq!(out["reading"], "read", "what it will be");
+    drop(held);
+    h.wait_scan();
+    // Written once the library is free (here: on close).
+    h.ok("reader_close", json!({ "token": token }));
+    let page = h.ok("items_query", json!({ "query": { "search": "Saga v01" } }));
+    assert_eq!(page["items"][0]["reading"], "read");
+    assert_eq!(page["items"][0]["progress"], 1.0);
+}
+
+#[test]
+fn books_that_cannot_be_read_here_say_why() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (root, ..) = reader_library(tmp.path());
+    let h = Harness::new(&tmp.path().join("config"));
+    h.create(&root, "comics");
+    // Online-only.
+    let cloud = uid_of(&h, "Saga v02");
+    let page = h.ok("items_query", json!({ "query": { "search": "Saga v02" } }));
+    assert_eq!(page["items"][0]["readKind"], "comic");
+    assert_eq!(
+        h.call("reader_open", json!({ "uid": cloud })).unwrap_err(),
+        json!("Make it available offline to read it.")
+    );
+    // No PDF renderer in the tests.
+    let pdf = uid_of(&h, "Manual");
+    let err = h.call("reader_open", json!({ "uid": pdf })).unwrap_err();
+    assert!(err.as_str().unwrap().contains("PDF app"), "{err}");
+    // Not a book at all.
+    let page = h.ok("items_query", json!({ "query": { "search": "notes" } }));
+    if let Some(notes) = page["items"].as_array().unwrap().first() {
+        assert_eq!(notes["readKind"], json!(null));
+        assert!(h
+            .call("reader_open", json!({ "uid": notes["uid"] }))
+            .is_err());
+    }
+}
+
+#[test]
+fn an_epub_is_served_whole_to_its_token() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (root, ..) = reader_library(tmp.path());
+    let h = Harness::new(&tmp.path().join("config"));
+    h.create(&root, "comics");
+    let uid = uid_of(&h, "Tiny Book");
+    let book = h.ok("reader_open", json!({ "uid": uid }));
+    assert_eq!(book["kind"], "epub");
+    assert_eq!(book["pages"], 0);
+    let (status, mime, body) = reader_get(&h.app, &page_url(&book["token"], "book"));
+    assert_eq!((status, mime.as_str()), (200, "application/epub+zip"));
+    assert_eq!(body, fs::read(root.join("Books/Tiny Book.epub")).unwrap());
+    assert_eq!(reader_get(&h.app, &page_url(&book["token"], "0")).0, 404);
+    // EPUB positions are CFIs.
+    let out = h.ok(
+        "reader_progress",
+        json!({ "token": book["token"], "position": {
+            "position": "epubcfi(/6/4!/4/2/1:0)", "fraction": 0.25,
+        }}),
+    );
+    assert_eq!(out["reading"], "reading");
+    h.ok("reader_close", json!({ "token": book["token"] }));
+    let again = h.ok("reader_open", json!({ "uid": uid }));
+    assert_eq!(again["position"], "epubcfi(/6/4!/4/2/1:0)");
 }

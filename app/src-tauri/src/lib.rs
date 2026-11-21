@@ -10,6 +10,7 @@ mod items;
 mod lookups;
 mod menu;
 mod organize;
+mod reader;
 mod recent;
 mod review;
 mod settings;
@@ -22,8 +23,8 @@ use archivist_core::{Library, PlanScope, Preset};
 use dto::{
     BackupRef, Facet, FacetCounts, FilingResult, HistoryEntry, Item, ItemPage, ItemQuery, ItemTag,
     LibraryInfo, LibrarySettings, LookupAdded, LookupDraft, LookupProgress, Lookups, OntologyNode,
-    OntologyTree, OpenOutcome, PlanPreview, PresetInfo, Proposals, ScanProgress, StatsOut,
-    TagValue,
+    OntologyTree, OpenOutcome, PlanPreview, PresetInfo, Proposals, ReaderBook, ReaderPosition,
+    ReaderState, ScanProgress, StatsOut, TagValue,
 };
 use organize::Progress;
 use recent::{RecentLibrary, RecentStore};
@@ -349,6 +350,7 @@ fn items_query(state: State<'_, AppState>, query: ItemQuery) -> CmdResult<ItemPa
         let mut page = items::items_query(&open.reader, &query)?;
         detail::fill_paths(&open.reader, &mut page.items)?;
         thumbs::fill(&open.reader, &thumbs::cache(&open.root), &mut page.items);
+        reader::fill_progress(&open.reader, &mut page.items);
         Ok(page)
     })
 }
@@ -363,6 +365,7 @@ fn item_get(state: State<'_, AppState>, uid: String) -> CmdResult<Item> {
             &thumbs::cache(&open.root),
             std::iter::once(&mut item.summary),
         );
+        reader::fill_progress(&open.reader, std::iter::once(&mut item.summary));
         Ok(item)
     })
 }
@@ -449,6 +452,53 @@ fn reveal_path<R: Runtime>(
 ) -> CmdResult<()> {
     let abs = catalogued_path(&state, &path)?;
     open_with(&app, abs, true)
+}
+
+// ---- Reader (design §9.1) -----------------------------------------------------------
+
+/// Open an item in the reader: its pages are then served under the returned token.
+#[tauri::command(async)]
+fn reader_open(state: State<'_, AppState>, uid: String) -> CmdResult<ReaderBook> {
+    reader::open(&state, &uid)
+}
+
+/// Close a book: its token stops working (a PDF's helper stops).
+#[tauri::command(async)]
+fn reader_close(state: State<'_, AppState>, token: String) -> CmdResult<()> {
+    reader::close(&state, &token)
+}
+
+/// Remember where the reader is; reaching the end marks the item read.
+#[tauri::command(async)]
+fn reader_progress(
+    state: State<'_, AppState>,
+    token: String,
+    position: ReaderPosition,
+) -> CmdResult<ReaderState> {
+    let update = archivist_core::catalog::ReadingUpdate {
+        position: position.position,
+        page: position.page,
+        pages: position.pages,
+        fraction: position.fraction,
+        finished: position.finished,
+    };
+    reader::progress(&state, &token, update)
+}
+
+/// Read right to left (manga), remembered for the book's series.
+#[tauri::command(async)]
+fn reader_set_rtl(state: State<'_, AppState>, token: String, rtl: bool) -> CmdResult<()> {
+    reader::set_rtl(&state, &token, rtl)
+}
+
+/// Set an item's reading status (`unmarked`, `reading`, `read`) from Details.
+#[tauri::command(async)]
+fn item_set_reading(
+    state: State<'_, AppState>,
+    uid: String,
+    reading: String,
+) -> CmdResult<ReaderState> {
+    reader::set_reading(&state, &uid, &reading)
 }
 
 // ---- Tags (tag groups = facets) ---------------------------------------------------
@@ -1008,7 +1058,7 @@ fn providers_status(state: State<'_, AppState>) -> Option<LookupProgress> {
 
 /// Commands and state, shared by the app and the IPC tests.
 fn with_commands<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
-    builder
+    reader::register(builder)
         .manage(AppState::default())
         .invoke_handler(tauri::generate_handler![
             core_version,
@@ -1064,6 +1114,11 @@ fn with_commands<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
             backup_restore,
             open_path,
             reveal_path,
+            reader_open,
+            reader_close,
+            reader_progress,
+            reader_set_rtl,
+            item_set_reading,
             providers_list,
             provider_allow,
             provider_revoke,
@@ -1148,6 +1203,23 @@ pub mod testing {
     pub fn provider_env<R: tauri::Runtime>(app: &tauri::App<R>, env: archivist_core::ProviderEnv) {
         use tauri::Manager;
         app.manage(crate::lookups::TestEnv(env));
+    }
+
+    /// Answer a request on the reader's page scheme (`archivist-page`) as the webview
+    /// would make it: `(status, content type, body)`.
+    pub fn reader_get<R: tauri::Runtime>(app: &tauri::App<R>, uri: &str) -> (u16, String, Vec<u8>) {
+        let request = tauri::http::Request::builder()
+            .uri(uri)
+            .body(Vec::new())
+            .unwrap();
+        let response = crate::reader::respond(app.handle(), &request);
+        let mime = response
+            .headers()
+            .get(tauri::http::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_owned();
+        (response.status().as_u16(), mime, response.into_body())
     }
 
     /// While set, scans wait before they start (so tests can act on a running scan).
