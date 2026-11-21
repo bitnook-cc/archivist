@@ -1,0 +1,107 @@
+import type { ItemStatus, ItemSummary } from "../api";
+import type { Tone } from "../ui";
+
+export function formatBytes(n: number) {
+  if (n < 1024) return `${n} B`;
+  const units = ["KB", "MB", "GB", "TB"];
+  let v = n / 1024;
+  let i = 0;
+  while (v >= 1000 && i < units.length - 1) {
+    v /= 1024;
+    i++;
+  }
+  return `${v < 10 ? v.toFixed(1) : Math.round(v)} ${units[i]}`;
+}
+
+export const formatNumber = (n: number) => n.toLocaleString();
+
+export function plural(n: number, one: string, many = `${one}s`) {
+  return `${n.toLocaleString()} ${n === 1 ? one : many}`;
+}
+
+const rtf = new Intl.RelativeTimeFormat(undefined, { numeric: "auto" });
+export function relativeTime(iso: string) {
+  const diff = (new Date(iso).getTime() - Date.now()) / 1000;
+  const abs = Math.abs(diff);
+  if (abs < 60) return "just now";
+  if (abs < 3600) return rtf.format(Math.round(diff / 60), "minute");
+  if (abs < 86400) return rtf.format(Math.round(diff / 3600), "hour");
+  if (abs < 86400 * 30) return rtf.format(Math.round(diff / 86400), "day");
+  return new Date(iso).toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" });
+}
+
+export function formatDate(iso: string) {
+  return new Date(iso).toLocaleString(undefined, { month: "short", day: "numeric", year: "numeric", hour: "numeric", minute: "2-digit" });
+}
+
+export const STATUS: Record<ItemStatus, { label: string; tone: Tone }> = {
+  inbox: { label: "Unsorted", tone: "neutral" },
+  proposed: { label: "Needs review", tone: "accent" },
+  filed: { label: "Organized", tone: "success" },
+};
+
+export function sourceLabel(source: string) {
+  if (source.startsWith("provider:")) return `Tag provider · ${source.slice(9)}`;
+  return (
+    {
+      path: "Folder name",
+      filename: "File name",
+      comicinfo: "Comic metadata",
+      opf: "eBook metadata",
+      pdfinfo: "PDF metadata",
+      user: "Your choice",
+    }[source] ?? source
+  );
+}
+
+export function confidenceLabel(c: number): { label: string; tone: Tone } {
+  if (c >= 0.85) return { label: "High confidence", tone: "success" };
+  if (c >= 0.6) return { label: "Likely", tone: "primary" };
+  return { label: "Unsure", tone: "warning" };
+}
+
+export const HIGH_CONFIDENCE = 0.85;
+
+export function fieldLabel(key: string) {
+  return (
+    {
+      series: "Series", volume: "Volume", year: "Year", publisher: "Publisher", writer: "Writer",
+      system: "Game system", edition: "Edition", category: "Category", product: "Product", pages: "Pages",
+      author: "Author", isbn: "ISBN", issue: "Issue", title: "Title",
+    }[key] ?? key.charAt(0).toUpperCase() + key.slice(1)
+  );
+}
+
+/** "Saga · Vol. 3 · 2014" style secondary line. */
+export function itemSubtitle(item: ItemSummary) {
+  const parts: string[] = [];
+  const parent = item.path.length ? item.path[item.path.length - 1].name : item.fields.series ?? item.fields.system;
+  if (parent && parent !== item.title) parts.push(parent);
+  if (item.fields.volume) parts.push(`Vol. ${item.fields.volume}`);
+  else if (item.fields.edition && !parts.length) parts.push(item.fields.edition);
+  if (item.fields.year) parts.push(item.fields.year);
+  return parts.join(" · ");
+}
+
+/** Color seed so items in the same series share a hue. */
+export function coverSeed(item: ItemSummary) {
+  return item.fields.series ?? item.path[item.path.length - 1]?.name ?? item.title;
+}
+
+export function levelLabel(id: string) {
+  return (
+    {
+      publisher: "Publisher", series: "Series", system: "Game system", edition: "Edition",
+      category: "Category", product: "Product", author: "Author", genre: "Genre",
+    }[id] ?? id.charAt(0).toUpperCase() + id.slice(1)
+  );
+}
+
+export function basename(p: string) {
+  return p.split(/[\\/]/).filter(Boolean).pop() ?? p;
+}
+export function dirname(p: string) {
+  const parts = p.split("/");
+  parts.pop();
+  return parts.join("/");
+}

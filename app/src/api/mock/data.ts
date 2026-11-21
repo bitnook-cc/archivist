@@ -1,0 +1,398 @@
+// Deterministic fake library data for running the UI in a plain browser.
+import type { FileEntry, FileRole, Signal } from "../types";
+
+export function rng(seed: number) {
+  let a = seed >>> 0;
+  const next = () => {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = a;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+  return {
+    next,
+    int: (min: number, max: number) => Math.floor(next() * (max - min + 1)) + min,
+    pick: <T,>(arr: readonly T[]): T => arr[Math.floor(next() * arr.length)],
+    chance: (p: number) => next() < p,
+  };
+}
+export type Rng = ReturnType<typeof rng>;
+
+export function fakeHash(r: Rng) {
+  let s = "b3:";
+  for (let i = 0; i < 64; i++) s += "0123456789abcdef"[r.int(0, 15)];
+  return s;
+}
+
+export interface MNode {
+  id: number;
+  type: string;
+  name: string;
+  parentId: number | null;
+  status: "confirmed" | "proposed";
+}
+
+export interface MItem {
+  uid: string;
+  title: string;
+  status: "inbox" | "proposed" | "filed";
+  leaf: number | null;
+  fields: Record<string, string>;
+  files: FileEntry[];
+  signals: Signal[];
+  tags: number[];
+  duplicate: boolean;
+  missing: boolean;
+  /** Files already sit where the template says. */
+  placed: boolean;
+  proposal: { id: number; leaf: number; confidence: number } | null;
+  added: number;
+}
+
+export interface MLibrary {
+  kind: string;
+  nodes: Map<number, MNode>;
+  items: MItem[];
+  nextNodeId: number;
+  nextProposalId: number;
+}
+
+// ---------------------------------------------------------------- comics
+
+const COMICS: Record<string, string[]> = {
+  Marvel: [
+    "Ms. Marvel", "Daredevil", "Hawkeye", "Immortal Hulk", "Black Panther", "Thor",
+    "Doctor Strange", "Moon Knight", "Squirrel Girl", "Fantastic Four", "Silver Surfer",
+    "Vision", "She-Hulk", "Captain Marvel", "X-Men", "House of X", "Venom", "Loki",
+    "Runaways", "Ultimate Spider-Man", "Iron Man", "Black Widow", "Deadpool", "Wolverine",
+  ],
+  "DC Comics": [
+    "Batman", "Sandman", "Watchmen", "Swamp Thing", "Mister Miracle", "Superman",
+    "Wonder Woman", "Nightwing", "Green Lantern", "The Flash", "Batgirl", "Animal Man",
+    "Doom Patrol", "Hellblazer", "Preacher", "Y: The Last Man", "Fables", "Lucifer",
+    "Aquaman", "Justice League",
+  ],
+  Image: [
+    "Saga", "Paper Girls", "Invincible", "The Walking Dead", "Monstress", "East of West",
+    "Descender", "Chew", "The Wicked + The Divine", "Southern Bastards", "Lazarus",
+    "Black Science", "Sex Criminals", "Deadly Class", "Low", "Outcast", "Rat Queens",
+    "Spawn", "Gideon Falls", "Criminal",
+  ],
+  "Dark Horse": [
+    "Hellboy", "B.P.R.D.", "The Umbrella Academy", "Usagi Yojimbo", "Black Hammer",
+    "Lady Killer", "Harrow County", "Mind MGMT", "Sin City", "Abe Sapien",
+  ],
+  IDW: ["Locke & Key", "Teenage Mutant Ninja Turtles", "Star Trek", "Transformers", "Wynd"],
+  "BOOM! Studios": ["Lumberjanes", "Once & Future", "Giant Days", "Mouse Guard", "Coda"],
+  Fantagraphics: ["Love and Rockets", "Hate", "Eightball", "Optic Nerve"],
+  "Oni Press": ["Scott Pilgrim", "Letter 44", "The Sixth Gun", "Courtney Crumrin"],
+  Vertigo: ["100 Bullets", "Scalped", "Transmetropolitan", "DMZ", "The Invisibles"],
+  "Top Shelf": ["From Hell", "Essex County", "Blankets", "March"],
+};
+const NEW_COMIC_SERIES: [string, string][] = [
+  ["Image", "The Department of Truth"],
+  ["Image", "Ice Cream Man"],
+  ["BOOM! Studios", "Something is Killing the Children"],
+  ["Mad Cave Studios", "Battlecats"],
+  ["Boom Studios", "We Only Find Them When They're Dead"],
+];
+const WRITERS = [
+  "Brian K. Vaughan", "G. Willow Wilson", "Matt Fraction", "Kelly Sue DeConnick", "Neil Gaiman",
+  "Alan Moore", "Robert Kirkman", "Marjorie Liu", "Jonathan Hickman", "Tom King", "Mike Mignola",
+  "Ed Brubaker", "Jeff Lemire", "Rick Remender", "Gail Simone", "Kieron Gillen", "Al Ewing",
+];
+const COMIC_GENRES = ["Superhero", "Sci-Fi", "Fantasy", "Horror", "Crime", "Drama", "Humor"];
+
+// ---------------------------------------------------------------- ttrpg
+
+type Tree = Record<string, Record<string, Record<string, string[]>>>;
+const TTRPG: Tree = {
+  "D&D": {
+    "5e": {
+      "Core Rulebooks": ["Player's Handbook", "Dungeon Master's Guide", "Monster Manual"],
+      Adventures: [
+        "Curse of Strahd", "Tomb of Annihilation", "Storm King's Thunder", "Out of the Abyss",
+        "Waterdeep: Dragon Heist", "Descent into Avernus", "Rime of the Frostmaiden",
+        "Lost Mine of Phandelver", "Princes of the Apocalypse", "Ghosts of Saltmarsh",
+      ],
+      Supplements: [
+        "Xanathar's Guide to Everything", "Tasha's Cauldron of Everything", "Volo's Guide to Monsters",
+        "Mordenkainen's Tome of Foes", "Fizban's Treasury of Dragons", "Sword Coast Adventurer's Guide",
+      ],
+      Settings: ["Eberron: Rising from the Last War", "Explorer's Guide to Wildemount", "Theros"],
+    },
+    "3.5e": {
+      "Core Rulebooks": ["Player's Handbook", "Dungeon Master's Guide", "Monster Manual"],
+      Supplements: ["Complete Warrior", "Complete Arcane", "Spell Compendium", "Book of Nine Swords"],
+    },
+    "AD&D 2e": {
+      "Core Rulebooks": ["Player's Handbook", "Dungeon Master Guide"],
+      Settings: ["Planescape Campaign Setting", "Dark Sun", "Ravenloft"],
+    },
+  },
+  Pathfinder: {
+    "2e": {
+      "Core Rulebooks": ["Core Rulebook", "Bestiary", "Gamemastery Guide", "Advanced Player's Guide"],
+      Adventures: ["Age of Ashes", "Extinction Curse", "Agents of Edgewatch", "Abomination Vaults"],
+    },
+    "1e": {
+      "Core Rulebooks": ["Core Rulebook", "Bestiary", "Advanced Player's Guide", "Ultimate Magic"],
+      Adventures: ["Rise of the Runelords", "Curse of the Crimson Throne", "Kingmaker", "Skull & Shackles"],
+    },
+  },
+  "Call of Cthulhu": {
+    "7e": {
+      "Core Rulebooks": ["Keeper Rulebook", "Investigator Handbook"],
+      Scenarios: ["Masks of Nyarlathotep", "The Haunting", "Horror on the Orient Express", "Doors to Darkness"],
+    },
+  },
+  "Blades in the Dark": { "1e": { "Core Rulebooks": ["Blades in the Dark"], Supplements: ["Deep Cuts"] } },
+  Mothership: {
+    "1e": {
+      "Core Rulebooks": ["Player's Survival Guide", "Warden's Operations Manual"],
+      Adventures: ["Gradient Descent", "Dead Planet", "A Pound of Flesh", "Another Bug Hunt"],
+    },
+  },
+  "Delta Green": { "1e": { "Core Rulebooks": ["Agent's Handbook", "Handler's Guide"], Scenarios: ["Impossible Landscapes", "God's Teeth"] } },
+  "Mörk Borg": { "1e": { "Core Rulebooks": ["Mörk Borg"], Supplements: ["Feretory", "Heretic"] } },
+  "Cyberpunk RED": { "1e": { "Core Rulebooks": ["Core Rulebook", "Easy Mode"], Supplements: ["Black Chrome", "Danger Gal Dossier"] } },
+  "Vampire: The Masquerade": { V5: { "Core Rulebooks": ["Corebook"], Supplements: ["Camarilla", "Anarch", "Chicago by Night"] } },
+  Shadowrun: { "6e": { "Core Rulebooks": ["Sixth World Core Rulebook"], Supplements: ["Street Wyrd", "Firing Squad"] } },
+};
+const NEW_TTRPG: [string, string, string, string][] = [
+  ["D&D", "5e", "Adventures", "Phandelver and Below"],
+  ["Dungeons and Dragons", "5e", "Supplements", "Bigby Presents: Glory of the Giants"],
+  ["Pathfinder", "2e", "Adventures", "Season of Ghosts"],
+  ["Lancer", "1e", "Core Rulebooks", "Lancer Core Book"],
+];
+const TTRPG_GENRES = ["Fantasy", "Horror", "Sci-Fi", "Cyberpunk", "Investigation", "OSR"];
+
+// ---------------------------------------------------------------- builder
+
+const pad = (n: number) => String(n).padStart(2, "0");
+
+class Builder {
+  lib: MLibrary;
+  r: Rng;
+  uid = 0;
+  constructor(kind: string, seed: number) {
+    this.lib = { kind, nodes: new Map(), items: [], nextNodeId: 1, nextProposalId: 1 };
+    this.r = rng(seed);
+  }
+  node(type: string, name: string, parentId: number | null, status: MNode["status"] = "confirmed") {
+    for (const n of this.lib.nodes.values()) {
+      if (n.type === type && n.name === name && n.parentId === parentId) return n.id;
+    }
+    const id = this.lib.nextNodeId++;
+    this.lib.nodes.set(id, { id, type, name, parentId, status });
+    return id;
+  }
+  file(path: string, size: number, role: FileRole = "main", preferred = true): FileEntry {
+    const ext = path.split(".").pop()!.toLowerCase();
+    const mediaType =
+      ext === "pdf" ? "application/pdf"
+      : ext === "epub" ? "application/epub+zip"
+      : ext === "zip" ? "application/zip"
+      : ext === "png" || ext === "jpg" ? `image/${ext === "jpg" ? "jpeg" : "png"}`
+      : "application/vnd.comicbook+zip";
+    return { hash: fakeHash(this.r), path, size, role, preferred, mediaType, state: "present" };
+  }
+  push(item: Omit<MItem, "uid" | "added">) {
+    const it: MItem = { ...item, uid: `itm_${(++this.uid).toString(36).padStart(5, "0")}`, added: this.uid };
+    this.lib.items.push(it);
+    return it;
+  }
+  /** Decide status for an item. fresh = brand-new library just scanned. */
+  status(fresh: boolean): { status: MItem["status"]; placed: boolean } {
+    const x = this.r.next();
+    if (fresh) {
+      if (x < 0.82) return { status: "proposed", placed: false };
+      if (x < 0.92) return { status: "filed", placed: true };
+      return { status: "inbox", placed: false };
+    }
+    if (x < 0.86) return { status: "filed", placed: true };
+    if (x < 0.92) return { status: "filed", placed: false };
+    if (x < 0.975) return { status: "proposed", placed: false };
+    return { status: "inbox", placed: false };
+  }
+  confidence() {
+    return this.r.chance(0.62) ? 0.85 + this.r.next() * 0.14 : 0.42 + this.r.next() * 0.4;
+  }
+}
+
+function genreTags(b: Builder, genres: string[]) {
+  return genres.map((g) => b.node("genre", g, null));
+}
+
+export function buildComics(target: number, fresh: boolean, seed = 7): MLibrary {
+  const b = new Builder("comics", seed);
+  const genres = genreTags(b, COMIC_GENRES);
+  const series: [number, string, string, number][] = []; // node, publisher, series, volumes
+  for (const [pub, list] of Object.entries(COMICS)) {
+    const p = b.node("publisher", pub, null);
+    for (const s of list) series.push([b.node("series", s, p), pub, s, b.r.int(3, 26)]);
+  }
+  const perVolumeTotal = series.reduce((a, s) => a + s[3], 0);
+  const scale = target / perVolumeTotal;
+
+  const messy = (s: string, v: number, y: number) =>
+    b.r.pick([
+      `Downloads/${s.toLowerCase().replace(/[^a-z0-9]+/g, "_")}_v${pad(v)}_(${y})(digital).cbz`,
+      `Downloads/Comics/${s} Vol. ${v} (${y}).cbz`,
+      `_Inbox/${s} - Volume ${v}.cbz`,
+      `Old Drive/comics/${s.replace(/[^A-Za-z0-9]+/g, ".")}.v${pad(v)}.cbz`,
+    ]);
+
+  for (const [leaf, pub, s, vols] of series) {
+    const n = Math.max(1, Math.round(vols * scale));
+    const startYear = b.r.int(1986, 2018);
+    const writer = b.r.pick(WRITERS);
+    const tagSet = [b.r.pick(genres), ...(b.r.chance(0.3) ? [b.r.pick(genres)] : [])];
+    for (let v = 1; v <= n; v++) {
+      const year = startYear + Math.floor(v * 0.8);
+      const { status, placed } = b.status(fresh);
+      const clean = `${pub}/${s}/${s} v${pad(v)}.cbz`;
+      const path = placed ? clean : messy(s, v, year);
+      const conf = b.confidence();
+      const files = [b.file(path, b.r.int(28, 260) * 1_000_000)];
+      if (b.r.chance(0.04)) files.push(b.file(path.replace(/\.cbz$/, ".pdf"), b.r.int(40, 400) * 1_000_000, "alt-format", false));
+      b.push({
+        title: `${s} v${pad(v)}`,
+        status,
+        leaf: status === "filed" ? leaf : null,
+        fields: { series: s, volume: String(v), year: String(year), publisher: pub, writer },
+        files,
+        signals: comicSignals(b, pub, s, v, year, placed, conf),
+        tags: Array.from(new Set(tagSet)),
+        duplicate: false,
+        missing: false,
+        placed,
+        proposal: status === "proposed" ? { id: b.lib.nextProposalId++, leaf, confidence: conf } : null,
+      });
+    }
+  }
+
+  // Brand-new series the analyzer would propose.
+  for (const [pub, s] of NEW_COMIC_SERIES) {
+    const pubExisting = [...b.lib.nodes.values()].find((n) => n.type === "publisher" && n.name === pub);
+    const p = pubExisting ? pubExisting.id : b.node("publisher", pub, null, "proposed");
+    const leaf = b.node("series", s, p, "proposed");
+    for (let v = 1; v <= b.r.int(2, 6); v++) {
+      const year = 2019 + v;
+      const conf = 0.55 + b.r.next() * 0.35;
+      b.push({
+        title: `${s} v${pad(v)}`,
+        status: "proposed",
+        leaf: null,
+        fields: { series: s, volume: String(v), year: String(year), publisher: pub },
+        files: [b.file(messy(s, v, year), b.r.int(40, 200) * 1_000_000)],
+        signals: comicSignals(b, pub, s, v, year, false, conf),
+        tags: [b.r.pick(genres)],
+        duplicate: false,
+        missing: false,
+        placed: false,
+        proposal: { id: b.lib.nextProposalId++, leaf, confidence: conf },
+      });
+    }
+  }
+
+  finishExtras(b);
+  return b.lib;
+}
+
+function comicSignals(b: Builder, pub: string, s: string, v: number, y: number, placed: boolean, conf: number): Signal[] {
+  const out: Signal[] = [];
+  if (b.r.chance(0.7)) {
+    out.push({ source: "comicinfo", key: "series", value: s, confidence: Math.min(0.99, conf + 0.05) });
+    out.push({ source: "comicinfo", key: "publisher", value: pub, confidence: Math.min(0.99, conf) });
+  }
+  if (placed) out.push({ source: "path", key: "series", value: s, confidence: 0.8 });
+  out.push({ source: "filename", key: "volume", value: String(v), confidence: 0.92 });
+  out.push({ source: "filename", key: "year", value: String(y), confidence: 0.85 });
+  if (b.r.chance(0.15)) out.push({ source: "provider:llm-local", key: "publisher", value: pub, confidence: 0.7 });
+  return out;
+}
+
+export function buildTtrpg(fresh: boolean, seed = 11): MLibrary {
+  const b = new Builder("ttrpg", seed);
+  const genres = genreTags(b, TTRPG_GENRES);
+  const add = (sys: string, ed: string, cat: string, prod: string, isNew: boolean) => {
+    const st = isNew ? "proposed" : "confirmed";
+    const sysExisting = [...b.lib.nodes.values()].find((n) => n.type === "system" && n.name === sys);
+    const s = sysExisting ? sysExisting.id : b.node("system", sys, null, st);
+    const e = b.node("edition", ed, s, isNew && !hasNode(b, "edition", ed, s) ? "proposed" : "confirmed");
+    const c = b.node("category", cat, e, isNew && !hasNode(b, "category", cat, e) ? "proposed" : "confirmed");
+    const leaf = b.node("product", prod, c, st);
+    const { status, placed } = isNew ? { status: "proposed" as const, placed: false } : b.status(fresh);
+    const base = placed ? `${sys}/${ed}/${cat}/${prod}` : b.r.pick(["Downloads", "_Inbox", "DriveThruRPG", "Humble Bundle"]);
+    const fileBase = placed ? prod : prod.replace(/[^A-Za-z0-9]+/g, "_");
+    const files = [b.file(`${base}/${fileBase}.pdf`, b.r.int(20, 380) * 1_000_000)];
+    if (b.r.chance(0.35)) files.push(b.file(`${base}/${fileBase} - Maps.zip`, b.r.int(5, 120) * 1_000_000, "supplement", false));
+    if (b.r.chance(0.25)) files.push(b.file(`${base}/${fileBase} - Handouts.pdf`, b.r.int(2, 30) * 1_000_000, "supplement", false));
+    if (b.r.chance(0.15)) files.push(b.file(`${base}/${fileBase} (Print Friendly).pdf`, b.r.int(10, 90) * 1_000_000, "alt-format", false));
+    const conf = isNew ? 0.5 + b.r.next() * 0.3 : b.confidence();
+    const signals: Signal[] = [
+      { source: "pdfinfo", key: "title", value: prod, confidence: Math.min(0.99, conf + 0.04) },
+      { source: "filename", key: "edition", value: ed, confidence: 0.75 },
+    ];
+    if (placed) signals.push({ source: "path", key: "system", value: sys, confidence: 0.85 });
+    if (b.r.chance(0.3)) signals.push({ source: "provider:llm-local", key: "category", value: cat, confidence: 0.72 });
+    b.push({
+      title: prod,
+      status,
+      leaf: status === "filed" ? leaf : null,
+      fields: { system: sys, edition: ed, category: cat, product: prod, year: String(b.r.int(1989, 2024)), pages: String(b.r.int(32, 400)) },
+      files,
+      signals,
+      tags: [b.r.pick(genres)],
+      duplicate: false,
+      missing: false,
+      placed,
+      proposal: status === "proposed" ? { id: b.lib.nextProposalId++, leaf, confidence: conf } : null,
+    });
+  };
+  for (const [sys, eds] of Object.entries(TTRPG))
+    for (const [ed, cats] of Object.entries(eds))
+      for (const [cat, prods] of Object.entries(cats)) for (const p of prods) add(sys, ed, cat, p, false);
+  for (const [sys, ed, cat, p] of NEW_TTRPG) add(sys, ed, cat, p, true);
+  finishExtras(b);
+  return b.lib;
+}
+
+function hasNode(b: Builder, type: string, name: string, parentId: number | null) {
+  for (const n of b.lib.nodes.values()) if (n.type === type && n.name === name && n.parentId === parentId) return true;
+  return false;
+}
+
+/** Sprinkle duplicates, missing files and one name collision. */
+function finishExtras(b: Builder) {
+  const items = b.lib.items;
+  for (let i = 0; i < Math.max(3, items.length * 0.015); i++) {
+    const it = b.r.pick(items);
+    it.duplicate = true;
+    const f = it.files[0];
+    it.files.push({ ...f, path: `Backup/${f.path.split("/").pop()}`, preferred: false });
+  }
+  for (let i = 0; i < Math.max(2, items.length * 0.006); i++) {
+    const it = b.r.pick(items);
+    it.missing = true;
+    it.files[0] = { ...it.files[0], state: "missing" };
+  }
+  // Two unplaced copies of the same volume → a collision in the plan.
+  const filedUnplaced = items.filter((i) => i.status === "filed" && !i.placed);
+  const victim = filedUnplaced[0];
+  if (victim) {
+    const twin = b.push({
+      ...victim,
+      files: victim.files.map((f) => ({ ...f, hash: fakeHash(b.r), path: `Old Drive/${f.path.split("/").pop()}` })),
+      signals: [...victim.signals],
+      proposal: null,
+    });
+    twin.title = victim.title;
+  }
+}
+
+export function emptyLibrary(kind: string): MLibrary {
+  return { kind, nodes: new Map(), items: [], nextNodeId: 1, nextProposalId: 1 };
+}
