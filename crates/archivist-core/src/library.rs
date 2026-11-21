@@ -14,7 +14,7 @@ use crate::{
     review::AssignOptions,
     scan::{self, ProgressSink, ScanReport},
     stamp::{self, StampGuard, StampHandle},
-    thumbs::{Cached, ThumbReport, ThumbSink, ThumbSize, ThumbSource, Thumbs},
+    thumbs::{Cached, RenderConfig, ThumbReport, ThumbSink, ThumbSize, ThumbSource, Thumbs},
     ContentHash, Error, Result,
 };
 use rusqlite::OptionalExtension;
@@ -218,6 +218,8 @@ pub struct Library {
     /// Id of an interrupted Organize journal, if any (journals are only written through
     /// this handle, which holds the lock, so it is refreshed after each filing call).
     organize_pending: Option<String>,
+    /// PDF page renderer for thumbnails ([`Library::set_renderer`]).
+    renderer: Option<RenderConfig>,
 }
 
 impl Drop for Library {
@@ -390,6 +392,7 @@ impl Library {
             warnings,
             snapshot,
             organize_pending: pending_ids.into_iter().next(),
+            renderer: None,
         })
     }
 
@@ -645,9 +648,16 @@ impl Library {
         journal::history_at(&self.root)
     }
 
-    /// The thumbnail cache (see [`crate::thumbs`]). The handle needs no library lock.
+    /// The thumbnail cache (see [`crate::thumbs`]), with this library's page renderer.
+    /// The handle needs no library lock.
     pub fn thumbs(&self) -> Thumbs {
-        Thumbs::new(&self.meta_dir())
+        Thumbs::new(&self.meta_dir()).with_renderer(self.renderer.clone())
+    }
+
+    /// Draw PDF covers with this page renderer from now on (`None`: embedded images
+    /// only, the default). Not stored: the app and the CLI set it on every open.
+    pub fn set_renderer(&mut self, renderer: Option<RenderConfig>) {
+        self.renderer = renderer;
     }
 
     /// Where to read each of `hashes` for a thumbnail: one present (not cloud-only)

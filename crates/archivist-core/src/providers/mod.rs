@@ -23,6 +23,8 @@
 mod comics;
 mod comicvine;
 mod command;
+// The process tree a command runs in; also bounds the PDF render helper (thumbs).
+pub(crate) use command::tree;
 mod config;
 pub mod consent;
 mod edit;

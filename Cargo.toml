@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/archivist-core", "crates/archivist-cli", "app/src-tauri"]
+members = ["crates/archivist-core", "crates/archivist-cli", "crates/archivist-render", "app/src-tauri"]
 
 [workspace.package]
 version = "0.1.0"
