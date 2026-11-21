@@ -1,3 +1,0 @@
-{% extends 'base.html' %}{% block title %}Compare files{% endblock %}{% block main %}
-<a class="back" href="{{ base }}/review?name={{ name|urlencode }}">← Review document</a><header class="pagehead"><div><h1>Compare files</h1><p>Images sampled from the first, middle, and last pages.</p></div></header><div class="cards">
-{% for r in results %}<section class="panel"><small>{{ 'Inbox document' if loop.first else 'Catalog file' }}</small><h2>{{ r.name }}</h2>{% if r.detail %}<p>{{ r.detail }}</p>{% else %}<p>{{ r.pages }} pages</p>{% for s in r.samples %}<p>{{ s }}</p>{% else %}<p>No embedded images on the sampled pages.</p>{% endfor %}{% endif %}</section>{% endfor %}</div>{% endblock %}

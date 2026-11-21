@@ -1,0 +1,1190 @@
+//! Read-side catalog queries for the CLI and the UI: item lists with keyset pagination
+//! and per-row aggregates, item details, locations, duplicates and summary statistics.
+
+use super::Catalog;
+use crate::{hash::ContentHash, ontology::PathNode, review::Suggestion, Error, Result};
+use rusqlite::{params, types::Value, OptionalExtension, Row};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+
+/// Largest page [`Catalog::items_query`] returns, whatever `limit` asks for.
+pub const MAX_PAGE: usize = 1000;
+
+/// Which items to list. All criteria are combined with AND; `None` means "any".
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ItemFilter {
+    /// Full-text search over title and paths; every word must match (as a prefix).
+    pub text: Option<String>,
+    /// Item status: `inbox`, `proposed`, `accepted` or `filed`.
+    pub status: Option<String>,
+    /// Items under this ontology node (leaf node or any descendant), or tagged with it.
+    pub node: Option<i64>,
+    /// Items with these tags (node ids): values of one facet are alternatives (OR),
+    /// facets must all match (AND).
+    pub tags: Vec<i64>,
+    /// Items whose release year lies in one of these decades (`1990`).
+    pub decades: Vec<i64>,
+    /// Items with a file of one of these types (`PDF`, `CBZ`; see [`crate::format`]).
+    pub formats: Vec<String>,
+    /// Smart list the items belong to.
+    pub list: ItemList,
+    /// Order of the results (and the shape of the cursor).
+    pub sort: ItemSort,
+}
+
+/// Smart lists of the library browser.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ItemList {
+    #[default]
+    All,
+    /// Needs review: status `inbox` or `proposed`.
+    Inbox,
+    /// Not placed in the hierarchy (no leaf node).
+    Unsorted,
+    /// Some content is present at more than one path.
+    Duplicates,
+    /// Some content vanished: only missing locations, no present or pending one.
+    Missing,
+}
+
+/// Sort orders of [`Catalog::items_query`]; ties are broken by item id.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ItemSort {
+    /// Natural title order ("v2" before "v10"), case and accents ignored.
+    #[default]
+    Title,
+    /// Newest first (when the item's first content was first seen).
+    Added,
+    /// Largest first.
+    Size,
+}
+
+/// Position after the last row of a page; pass it back to get the next page with the
+/// same filter and sort.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ItemCursor {
+    /// Sort value of the last row (natural title key, `added` or `size`).
+    pub key: SortKey,
+    /// Id of the last row (tie-breaker).
+    pub id: i64,
+}
+
+/// A sort value inside an [`ItemCursor`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum SortKey {
+    Int(i64),
+    Text(String),
+}
+
+/// One row of an item list.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ItemSummary {
+    pub id: i64,
+    /// Stable id (UI state, journals).
+    pub uid: String,
+    pub title: String,
+    /// `inbox` | `proposed` | `accepted` | `filed`.
+    pub status: String,
+    /// Reading status, e.g. `unmarked`.
+    pub reading: String,
+    /// Deepest hierarchy node the item is assigned to.
+    pub leaf_node: Option<i64>,
+    /// Free-form fields (volume, year, isbn, …).
+    pub fields: serde_json::Value,
+    /// Breadcrumb, outermost first: the assigned path, or else the suggested one.
+    pub path: Vec<PathNode>,
+    /// `path` comes from a pending suggestion, not an assignment.
+    pub path_suggested: bool,
+    /// Confidence of the pending suggestion, if any.
+    pub confidence: Option<f64>,
+    /// Files (blobs) that still have a location.
+    pub file_count: u64,
+    /// Bytes of those files.
+    pub size: u64,
+    /// Unix seconds when the item's first content was first seen.
+    pub added: i64,
+    /// Some content is present at more than one path.
+    pub has_duplicates: bool,
+    /// Some content has only missing locations.
+    pub has_missing: bool,
+    /// Nothing of the item is on this computer: its files are online-only cloud files
+    /// (Dropbox, OneDrive, iCloud). Either a placeholder item, whose content was never
+    /// read (no blob yet), or an item whose files the cloud client made online-only.
+    /// Organize leaves such items where they are.
+    pub online_only: bool,
+}
+
+/// A page of items.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ItemPage {
+    pub items: Vec<ItemSummary>,
+    /// Cursor for the next page, `None` on the last page.
+    pub next: Option<ItemCursor>,
+}
+
+/// An item with all its content.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ItemDetail {
+    pub item: ItemSummary,
+    /// Free-form fields (volume, year, isbn, …); same as `item.fields`.
+    pub fields: serde_json::Value,
+    pub blobs: Vec<BlobInfo>,
+    /// Online-only files of the item whose content was never read (`hash` is `None`):
+    /// all a placeholder item has until its file is downloaded.
+    pub placeholders: Vec<LocationInfo>,
+    /// Evidence about the item's blobs.
+    pub signals: Vec<SignalInfo>,
+    /// Applied tags of the item's tag groups (design §4.2).
+    pub tags: Vec<crate::tags::ItemTag>,
+    /// The pending suggestion with its reasons.
+    pub suggestion: Option<Suggestion>,
+}
+
+/// One signal of a blob (design §4, `signals`).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct SignalInfo {
+    pub hash: ContentHash,
+    pub source: String,
+    pub key: String,
+    pub value: String,
+    pub confidence: f64,
+}
+
+/// A blob (file content) and where it currently lives.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct BlobInfo {
+    pub hash: ContentHash,
+    pub size: u64,
+    pub media_type: String,
+    /// `main` | `alt-format` | `supplement` | `extra`.
+    pub role: String,
+    pub preferred: bool,
+    /// Previous content of the same file, if this blob replaced one.
+    pub supersedes: Option<ContentHash>,
+    /// Unix seconds when the content was first seen.
+    pub first_seen: i64,
+    pub locations: Vec<LocationInfo>,
+}
+
+/// A path holding a blob.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct LocationInfo {
+    /// Relative to the library root, `/`-separated, NFC.
+    pub path: String,
+    /// The path to use when touching the file: relative to the library root,
+    /// `/`-separated, in the spelling found on disk (may differ from `path` in Unicode
+    /// normalization, e.g. an NFD name on NTFS). Equals `path` when they agree.
+    pub disk_path: String,
+    /// Content at this path; `None` while pending (placeholder not hashed yet).
+    pub hash: Option<ContentHash>,
+    /// Item owning the content (or, for an online-only file never read, its placeholder
+    /// item), if any.
+    pub item_uid: Option<String>,
+    pub size: u64,
+    /// Modification time, nanoseconds since the Unix epoch.
+    pub mtime: i64,
+    /// `present` | `pending` | `missing`.
+    pub state: String,
+}
+
+/// One file of [`Catalog::cloud_files`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CloudFileRow {
+    pub item_uid: String,
+    pub item_title: String,
+    /// Catalog path (relative, `/`-separated, NFC).
+    pub path: String,
+    /// The on-disk spelling of `path` (use it to touch the file).
+    pub disk_path: String,
+    /// Full size (an online-only file reports it too).
+    pub size: u64,
+    /// `present` | `pending`.
+    pub state: String,
+}
+
+/// Content present at more than one path.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct DuplicateGroup {
+    pub hash: ContentHash,
+    pub size: u64,
+    pub media_type: String,
+    pub item_uid: Option<String>,
+    pub item_title: Option<String>,
+    /// All present paths, sorted.
+    pub paths: Vec<String>,
+}
+
+/// One tag group of [`Catalog::facet_counts`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct FacetCount {
+    pub id: String,
+    pub label: String,
+    /// Distinct values with matching items (`values` may hold fewer).
+    pub total: usize,
+    pub values: Vec<FacetValueCount>,
+}
+
+/// A value of a [`FacetCount`]: a tag (`node`), a decade (`decade`, e.g. 1990) or a
+/// file type (`format`, e.g. `PDF`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct FacetValueCount {
+    pub node: Option<i64>,
+    pub decade: Option<i64>,
+    pub format: Option<String>,
+    /// `Horror`, `1990s`.
+    pub name: String,
+    pub count: u64,
+}
+
+/// A facet's values cut to `limit`, keeping the selected ones.
+fn trimmed(
+    id: String,
+    label: String,
+    all: Vec<FacetValueCount>,
+    limit: usize,
+    selected: impl Fn(&FacetValueCount) -> bool,
+) -> FacetCount {
+    let total = all.len();
+    let mut values: Vec<FacetValueCount> = Vec::with_capacity(limit.min(total));
+    let mut rest = Vec::new();
+    for (i, value) in all.into_iter().enumerate() {
+        if i < limit {
+            values.push(value);
+        } else if selected(&value) {
+            rest.push(value);
+        }
+    }
+    values.extend(rest);
+    FacetCount {
+        id,
+        label,
+        total,
+        values,
+    }
+}
+
+fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    super::natural_sort_key(a).cmp(&super::natural_sort_key(b))
+}
+
+/// Catalog-wide counts.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct Stats {
+    pub items: u64,
+    pub items_inbox: u64,
+    pub blobs: u64,
+    pub locations_present: u64,
+    pub locations_pending: u64,
+    pub locations_missing: u64,
+    /// Bytes on disk: sum over present locations (duplicates counted each time).
+    pub total_bytes: u64,
+    /// Bytes of distinct present content (duplicates counted once).
+    pub unique_bytes: u64,
+    /// Number of blobs present at more than one path.
+    pub duplicate_groups: u64,
+}
+
+/// Items with their aggregates, one row per item, computed set-wise (no per-row
+/// subqueries). Columns are referenced by name in [`summary_from_row`] and the filters.
+/// `year`: the release year (the item's `year` field, else the suggested one).
+pub(crate) const ROWS_CTE: &str = "
+WITH bstat AS (
+  SELECT hash,
+         count(DISTINCT CASE WHEN state = 'present' THEN COALESCE(file_key, path) END)
+           AS present,
+         sum(state IN ('present', 'pending')) AS live,
+         sum(state = 'missing') AS gone,
+         sum(state = 'present') AS here,
+         sum(state = 'pending') AS cloud
+  FROM locations WHERE hash IS NOT NULL GROUP BY hash),
+pstat AS (
+  SELECT item_id, count(*) AS files, sum(size) AS size, min(mtime) AS seen,
+         sum(state = 'pending') AS cloud, sum(state = 'missing') AS gone
+  FROM locations WHERE item_id IS NOT NULL GROUP BY item_id),
+istat AS (
+  SELECT b.item_id,
+         count(s.hash) AS files,
+         COALESCE(sum(CASE WHEN s.hash IS NOT NULL THEN b.size END), 0) AS size,
+         min(b.first_seen) AS added,
+         max(COALESCE(s.present, 0) > 1) AS dup,
+         max(COALESCE(s.gone > 0 AND s.live = 0, 0)) AS missing,
+         max(COALESCE(s.here, 0) > 0) AS here,
+         max(COALESCE(s.cloud, 0) > 0) AS cloud
+  FROM blobs b LEFT JOIN bstat s ON s.hash = b.hash
+  WHERE b.item_id IS NOT NULL GROUP BY b.item_id),
+rows AS (
+  SELECT i.id, i.uid, i.title, i.status, i.reading, i.leaf_node, i.fields, i.sort_title,
+         COALESCE(a.files, 0) + COALESCE(p.files, 0) AS files,
+         COALESCE(a.size, 0) + COALESCE(p.size, 0) AS size,
+         COALESCE(a.added, p.seen / 1000000000, 0) AS added, COALESCE(a.dup, 0) AS dup,
+         COALESCE(a.missing, 0) OR COALESCE(p.gone > 0 AND p.cloud = 0, 0) AS missing,
+         g.confidence AS confidence, g.leaf_node AS suggested_leaf,
+         NOT COALESCE(a.here, 0) AND (COALESCE(a.cloud, 0) OR COALESCE(p.cloud, 0) > 0)
+           AS online_only,
+         CAST(COALESCE(CASE WHEN json_valid(i.fields) THEN json_extract(i.fields, '$.year') END,
+                       CASE WHEN json_valid(g.fields) THEN json_extract(g.fields, '$.year') END)
+              AS INTEGER) AS year
+  FROM items i
+  LEFT JOIN istat a ON a.item_id = i.id
+  LEFT JOIN pstat p ON p.item_id = i.id
+  LEFT JOIN suggestions g ON g.item_id = i.id)
+";
+
+const ROW_COLUMNS: &str = "r.id, r.uid, r.title, r.status, r.reading, r.leaf_node, r.fields, \
+     r.files, r.size, r.added, r.dup, r.missing, r.confidence, r.suggested_leaf, r.sort_title,      r.online_only";
+
+/// A summary row plus the node to build its breadcrumb from and its title sort key.
+struct RawRow {
+    summary: ItemSummary,
+    crumb: Option<i64>,
+    sort_title: String,
+}
+
+fn summary_from_row(row: &Row<'_>) -> rusqlite::Result<RawRow> {
+    let fields: String = row.get(6)?;
+    let leaf_node: Option<i64> = row.get(5)?;
+    let suggested: Option<i64> = row.get(13)?;
+    Ok(RawRow {
+        summary: ItemSummary {
+            id: row.get(0)?,
+            uid: row.get(1)?,
+            title: row.get(2)?,
+            status: row.get(3)?,
+            reading: row.get(4)?,
+            leaf_node,
+            fields: serde_json::from_str(&fields).unwrap_or(serde_json::Value::Null),
+            path: Vec::new(),
+            path_suggested: leaf_node.is_none() && suggested.is_some(),
+            confidence: row.get(12)?,
+            file_count: row.get(7)?,
+            size: row.get(8)?,
+            added: row.get(9)?,
+            has_duplicates: row.get(10)?,
+            has_missing: row.get(11)?,
+            online_only: row.get(15)?,
+        },
+        crumb: leaf_node.or(suggested),
+        sort_title: row.get(14)?,
+    })
+}
+
+/// Turn free text into a safe FTS5 query: every word quoted and prefix-matched.
+fn fts_query(text: &str) -> Option<String> {
+    let terms: Vec<String> = text
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .map(|word| format!("\"{word}\"*"))
+        .collect();
+    (!terms.is_empty()).then(|| terms.join(" "))
+}
+
+/// `WHERE` conditions (over `rows r`) for a filter, appending their arguments.
+fn filter_sql(filter: &ItemFilter, args: &mut Vec<Value>) -> String {
+    let mut sql = String::from(" WHERE 1");
+    if let Some(query) = filter.text.as_deref().and_then(fts_query) {
+        args.push(Value::Text(query));
+        sql += &format!(
+            " AND r.id IN (SELECT rowid FROM items_fts WHERE items_fts MATCH ?{})",
+            args.len()
+        );
+    }
+    if let Some(status) = &filter.status {
+        args.push(Value::Text(status.clone()));
+        sql += &format!(" AND r.status = ?{}", args.len());
+    }
+    if let Some(node) = filter.node {
+        args.push(Value::Integer(node));
+        let n = args.len();
+        sql += &format!(
+            " AND r.id IN (
+                WITH RECURSIVE sub(id) AS (
+                  SELECT ?{n} UNION SELECT c.id FROM nodes c JOIN sub ON c.parent_id = sub.id)
+                SELECT x.id FROM items x WHERE x.leaf_node IN (SELECT id FROM sub)
+                UNION SELECT t.item_id FROM item_tags t
+                WHERE t.node_id = ?{n} AND t.state = 'applied')"
+        );
+    }
+    if !filter.tags.is_empty() {
+        args.push(Value::Text(
+            serde_json::to_string(&filter.tags).expect("ids serialize"),
+        ));
+        let k = args.len();
+        // Set-wise: items having a tag of every facet asked for.
+        sql += &format!(
+            " AND r.id IN (
+                SELECT t.item_id FROM item_tags t JOIN nodes n ON n.id = t.node_id
+                WHERE t.state = 'applied' AND t.node_id IN (SELECT value FROM json_each(?{k}))
+                GROUP BY t.item_id
+                HAVING count(DISTINCT n.type_id) = (SELECT count(DISTINCT type_id) FROM nodes
+                  WHERE id IN (SELECT value FROM json_each(?{k}))))"
+        );
+    }
+    if !filter.decades.is_empty() {
+        args.push(Value::Text(
+            serde_json::to_string(&filter.decades).expect("decades serialize"),
+        ));
+        let k = args.len();
+        sql += &format!(
+            " AND r.year BETWEEN 1800 AND 2199
+              AND (r.year / 10) * 10 IN (SELECT value FROM json_each(?{k}))"
+        );
+    }
+    if !filter.formats.is_empty() {
+        args.push(Value::Text(
+            serde_json::to_string(&filter.formats).expect("formats serialize"),
+        ));
+        let k = args.len();
+        sql += &format!(
+            " AND r.id IN (SELECT f.item_id FROM ({}) f
+                           WHERE f.format IN (SELECT value FROM json_each(?{k})))",
+            crate::format::ITEM_FORMATS_SQL
+        );
+    }
+    sql += match filter.list {
+        ItemList::All => "",
+        ItemList::Inbox => " AND r.status IN ('inbox', 'proposed')",
+        ItemList::Unsorted => " AND r.leaf_node IS NULL",
+        ItemList::Duplicates => " AND r.dup",
+        ItemList::Missing => " AND r.missing",
+    };
+    sql
+}
+
+impl Catalog {
+    /// List items matching `filter` in `filter.sort` order. Pass the previous page's
+    /// `next` as `after` to continue; pages are stable under concurrent inserts (keyset
+    /// pagination, no OFFSET). A cursor from another sort order is an error.
+    pub fn items_query(
+        &self,
+        filter: &ItemFilter,
+        after: Option<&ItemCursor>,
+        limit: usize,
+    ) -> Result<ItemPage> {
+        let limit = limit.clamp(1, MAX_PAGE);
+        let mut args: Vec<Value> = Vec::new();
+        let mut sql = format!("{ROWS_CTE} SELECT {ROW_COLUMNS} FROM rows r");
+        sql += &filter_sql(filter, &mut args);
+        let (key_expr, ascending) = match filter.sort {
+            ItemSort::Title => ("r.sort_title", true),
+            ItemSort::Added => ("r.added", false),
+            ItemSort::Size => ("r.size", false),
+        };
+        if let Some(cursor) = after {
+            let key = match (&cursor.key, filter.sort) {
+                (SortKey::Text(text), ItemSort::Title) => Value::Text(text.clone()),
+                (SortKey::Int(n), ItemSort::Added | ItemSort::Size) => Value::Integer(*n),
+                _ => {
+                    return Err(Error::Conflict(
+                        "the list cursor does not match the sort order".into(),
+                    ))
+                }
+            };
+            args.push(key);
+            let k = args.len();
+            args.push(Value::Integer(cursor.id));
+            let id = args.len();
+            let cmp = if ascending { '>' } else { '<' };
+            sql += &format!(" AND ({key_expr} {cmp} ?{k} OR ({key_expr} = ?{k} AND r.id > ?{id}))");
+        }
+        let direction = if ascending { "ASC" } else { "DESC" };
+        // Fetch one extra row to learn whether another page follows.
+        sql += &format!(" ORDER BY {key_expr} {direction}, r.id LIMIT {}", limit + 1);
+
+        let mut rows = {
+            let mut stmt = self.conn().prepare(&sql)?;
+            let rows = stmt
+                .query_map(rusqlite::params_from_iter(args), summary_from_row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            rows
+        };
+        let next = if rows.len() > limit {
+            rows.truncate(limit);
+            rows.last().map(|last| ItemCursor {
+                key: match filter.sort {
+                    ItemSort::Title => SortKey::Text(last.sort_title.clone()),
+                    ItemSort::Added => SortKey::Int(last.summary.added),
+                    ItemSort::Size => {
+                        SortKey::Int(i64::try_from(last.summary.size).unwrap_or(i64::MAX))
+                    }
+                },
+                id: last.summary.id,
+            })
+        } else {
+            None
+        };
+        let items = self.with_breadcrumbs(rows)?;
+        Ok(ItemPage { items, next })
+    }
+
+    /// "Browse by": for each active tag group (and [`crate::tags::DECADE`] and
+    /// [`crate::format::FILE_TYPE`], the latter only with two types or more), its values
+    /// with the number of items matching `filter`, most items first, at most `limit`
+    /// per group (values `filter` selects are always included). A group's own
+    /// selection is left out of the filter for its counts, so its other values show
+    /// what choosing them too would add (OR within a group). Groups without values are
+    /// left out; `only` restricts the answer to one group.
+    pub fn facet_counts(
+        &self,
+        filter: &ItemFilter,
+        only: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<FacetCount>> {
+        let conn = self.conn();
+        let limit = limit.max(1);
+        let facets: Vec<(String, String)> = crate::tags::active_facets(conn)?
+            .into_iter()
+            .filter(|(id, _)| only.is_none_or(|o| o == id))
+            .collect();
+        // The facet of each selected tag.
+        let mut selected: HashMap<String, Vec<i64>> = HashMap::new();
+        if !filter.tags.is_empty() {
+            let ids = serde_json::to_string(&filter.tags).expect("ids serialize");
+            let mut stmt = conn.prepare_cached(
+                "SELECT id, type_id FROM nodes WHERE id IN (SELECT value FROM json_each(?1))",
+            )?;
+            for row in
+                stmt.query_map([ids], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?
+            {
+                let (id, facet) = row?;
+                selected.entry(facet).or_default().push(id);
+            }
+        }
+        // Values per facet for a filter: (facet, id, name, count), most items first.
+        let values =
+            |filter: &ItemFilter, facets: &[&str]| -> Result<Vec<(String, i64, String, u64)>> {
+                if facets.is_empty() {
+                    return Ok(Vec::new());
+                }
+                let mut args: Vec<Value> = Vec::new();
+                let mut sql = format!("{ROWS_CTE}, m AS (SELECT r.id FROM rows r");
+                sql += &filter_sql(filter, &mut args);
+                args.push(Value::Text(
+                    serde_json::to_string(facets).expect("facets serialize"),
+                ));
+                sql += &format!(
+                    ") SELECT n.type_id, n.id, n.name, count(*) AS c FROM m
+                   JOIN item_tags t ON t.item_id = m.id AND t.state = 'applied'
+                   JOIN nodes n ON n.id = t.node_id
+                   WHERE n.type_id IN (SELECT value FROM json_each(?{}))
+                   GROUP BY n.id ORDER BY n.type_id, c DESC, n.sort_name, n.id",
+                    args.len()
+                );
+                let mut stmt = conn.prepare(&sql)?;
+                let rows = stmt
+                    .query_map(rusqlite::params_from_iter(args), |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, i64>(1)?,
+                            r.get::<_, String>(2)?,
+                            u64::try_from(r.get::<_, i64>(3)?).unwrap_or(0),
+                        ))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok(rows)
+            };
+        let mut found: HashMap<String, Vec<FacetValueCount>> = HashMap::new();
+        let mut collect = |rows: Vec<(String, i64, String, u64)>| {
+            for (facet, id, name, count) in rows {
+                found.entry(facet).or_default().push(FacetValueCount {
+                    node: Some(id),
+                    decade: None,
+                    format: None,
+                    name,
+                    count,
+                });
+            }
+        };
+        // Facets without a selection of their own share one query.
+        let plain: Vec<&str> = facets
+            .iter()
+            .map(|(id, _)| id.as_str())
+            .filter(|id| !selected.contains_key(*id))
+            .collect();
+        collect(values(filter, &plain)?);
+        for (facet, ids) in &selected {
+            if !facets.iter().any(|(id, _)| id == facet) {
+                continue;
+            }
+            let mut without = filter.clone();
+            without.tags.retain(|t| !ids.contains(t));
+            collect(values(&without, &[facet.as_str()])?);
+        }
+        let mut out = Vec::new();
+        for (id, label) in facets {
+            let Some(all) = found.remove(&id) else {
+                continue;
+            };
+            out.push(trimmed(id, label, all, limit, |v| {
+                v.node.is_some_and(|n| filter.tags.contains(&n))
+            }));
+        }
+        if only.is_none_or(|o| o == crate::tags::DECADE) {
+            let mut without = filter.clone();
+            without.decades.clear();
+            let mut args: Vec<Value> = Vec::new();
+            let mut sql = format!("{ROWS_CTE}, m AS (SELECT r.year FROM rows r");
+            sql += &filter_sql(&without, &mut args);
+            sql += ") SELECT (m.year / 10) * 10 AS d, count(*) AS c FROM m
+                     WHERE m.year BETWEEN 1800 AND 2199 GROUP BY d ORDER BY c DESC, d DESC";
+            let mut stmt = conn.prepare(&sql)?;
+            let all: Vec<FacetValueCount> = stmt
+                .query_map(rusqlite::params_from_iter(args), |r| {
+                    let decade: i64 = r.get(0)?;
+                    Ok(FacetValueCount {
+                        node: None,
+                        decade: Some(decade),
+                        format: None,
+                        name: crate::tags::decade_name(decade),
+                        count: u64::try_from(r.get::<_, i64>(1)?).unwrap_or(0),
+                    })
+                })?
+                .collect::<rusqlite::Result<_>>()?;
+            if !all.is_empty() {
+                out.push(trimmed(
+                    crate::tags::DECADE.into(),
+                    crate::tags::DECADE_LABEL.into(),
+                    all,
+                    limit,
+                    |v| v.decade.is_some_and(|d| filter.decades.contains(&d)),
+                ));
+            }
+        }
+        if only.is_none_or(|o| o == crate::format::FILE_TYPE) {
+            let mut without = filter.clone();
+            without.formats.clear();
+            let mut args: Vec<Value> = Vec::new();
+            let mut sql = format!("{ROWS_CTE}, m AS (SELECT r.id FROM rows r");
+            sql += &filter_sql(&without, &mut args);
+            sql += &format!(
+                ") SELECT f.format, count(DISTINCT f.item_id) AS c
+                   FROM ({}) f JOIN m ON m.id = f.item_id
+                   WHERE f.format IS NOT NULL GROUP BY f.format ORDER BY c DESC, f.format",
+                crate::format::ITEM_FORMATS_SQL
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let all: Vec<FacetValueCount> = stmt
+                .query_map(rusqlite::params_from_iter(args), |r| {
+                    let format: String = r.get(0)?;
+                    Ok(FacetValueCount {
+                        node: None,
+                        decade: None,
+                        name: format.clone(),
+                        format: Some(format),
+                        count: u64::try_from(r.get::<_, i64>(1)?).unwrap_or(0),
+                    })
+                })?
+                .collect::<rusqlite::Result<_>>()?;
+            // One type for everything says nothing: the group shows once there is a
+            // choice (or a type is chosen).
+            if all.len() > 1 || !filter.formats.is_empty() {
+                out.push(trimmed(
+                    crate::format::FILE_TYPE.into(),
+                    crate::format::FILE_TYPE_LABEL.into(),
+                    all,
+                    limit,
+                    |v| {
+                        v.format
+                            .as_ref()
+                            .is_some_and(|f| filter.formats.contains(f))
+                    },
+                ));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Number of items matching `filter` (its sort is ignored).
+    pub fn items_count(&self, filter: &ItemFilter) -> Result<u64> {
+        let mut args: Vec<Value> = Vec::new();
+        let mut sql = format!("{ROWS_CTE} SELECT count(*) FROM rows r");
+        sql += &filter_sql(filter, &mut args);
+        let n: i64 = self
+            .conn()
+            .query_row(&sql, rusqlite::params_from_iter(args), |r| r.get(0))?;
+        Ok(u64::try_from(n).unwrap_or(0))
+    }
+
+    /// Fill in the breadcrumbs of `rows` with one query for all of them.
+    fn with_breadcrumbs(&self, rows: Vec<RawRow>) -> Result<Vec<ItemSummary>> {
+        let mut starts: Vec<i64> = rows.iter().filter_map(|r| r.crumb).collect();
+        starts.sort_unstable();
+        starts.dedup();
+        let mut paths: HashMap<i64, Vec<PathNode>> = HashMap::new();
+        if !starts.is_empty() {
+            let ids = serde_json::to_string(&starts).expect("ids serialize");
+            let mut stmt = self.conn().prepare_cached(
+                "WITH RECURSIVE anc(start, id, depth) AS (
+                   SELECT value, value, 0 FROM json_each(?1)
+                   UNION ALL
+                   SELECT anc.start, n.parent_id, anc.depth + 1
+                   FROM anc JOIN nodes n ON n.id = anc.id
+                   WHERE n.parent_id IS NOT NULL AND anc.depth < 64)
+                 SELECT anc.start, n.id, n.type_id, n.name, n.status
+                 FROM anc JOIN nodes n ON n.id = anc.id
+                 ORDER BY anc.start, anc.depth DESC",
+            )?;
+            let found = stmt.query_map([ids], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    PathNode {
+                        id: r.get(1)?,
+                        type_id: r.get(2)?,
+                        name: r.get(3)?,
+                        status: r.get(4)?,
+                    },
+                ))
+            })?;
+            for row in found {
+                let (start, node) = row?;
+                paths.entry(start).or_default().push(node);
+            }
+        }
+        Ok(rows
+            .into_iter()
+            .map(|row| {
+                let mut summary = row.summary;
+                if let Some(path) = row.crumb.and_then(|c| paths.get(&c)) {
+                    summary.path = path.clone();
+                }
+                summary
+            })
+            .collect())
+    }
+
+    /// The summary row of one item.
+    fn item_summary(&self, uid: &str) -> Result<Option<ItemSummary>> {
+        let sql = format!("{ROWS_CTE} SELECT {ROW_COLUMNS} FROM rows r WHERE r.uid = ?1");
+        let row = self
+            .conn()
+            .query_row(&sql, [uid], summary_from_row)
+            .optional()?;
+        Ok(self.with_breadcrumbs(row.into_iter().collect())?.pop())
+    }
+
+    /// An item with its blobs, their locations and signals, its free tags and its
+    /// pending suggestion, or `None` if `uid` is unknown.
+    pub fn item_get(&self, uid: &str) -> Result<Option<ItemDetail>> {
+        let Some(item) = self.item_summary(uid)? else {
+            return Ok(None);
+        };
+        let conn = self.conn();
+        let mut blob_stmt = conn.prepare_cached(
+            "SELECT hash, size, media_type, role, preferred, supersedes, first_seen
+             FROM blobs WHERE item_id = ?1 ORDER BY preferred DESC, first_seen, hash",
+        )?;
+        let mut blobs = blob_stmt
+            .query_map([item.id], |r| {
+                Ok(BlobInfo {
+                    hash: r.get(0)?,
+                    size: r.get(1)?,
+                    media_type: r.get(2)?,
+                    role: r.get(3)?,
+                    preferred: r.get(4)?,
+                    supersedes: r.get(5)?,
+                    first_seen: r.get(6)?,
+                    locations: Vec::new(),
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+
+        let mut loc_stmt = conn.prepare_cached(
+            "SELECT path, size, mtime, state, COALESCE(disk_path, path) FROM locations
+             WHERE hash = ?1 ORDER BY path",
+        )?;
+        let mut signal_stmt = conn.prepare_cached(
+            "SELECT source, key, value, confidence FROM signals WHERE hash = ?1
+             ORDER BY source, key, confidence DESC, value",
+        )?;
+        let mut signals = Vec::new();
+        for blob in &mut blobs {
+            let hash = blob.hash;
+            blob.locations = loc_stmt
+                .query_map([hash], |r| {
+                    Ok(LocationInfo {
+                        path: r.get(0)?,
+                        disk_path: r.get(4)?,
+                        hash: Some(hash),
+                        item_uid: Some(item.uid.clone()),
+                        size: r.get(1)?,
+                        mtime: r.get(2)?,
+                        state: r.get(3)?,
+                    })
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            for signal in signal_stmt.query_map([hash], |r| {
+                Ok(SignalInfo {
+                    hash,
+                    source: r.get(0)?,
+                    key: r.get(1)?,
+                    value: r.get(2)?,
+                    confidence: r.get(3)?,
+                })
+            })? {
+                signals.push(signal?);
+            }
+        }
+        let placeholders = conn
+            .prepare_cached(
+                "SELECT path, size, mtime, state, COALESCE(disk_path, path) FROM locations
+                 WHERE item_id = ?1 ORDER BY path",
+            )?
+            .query_map([item.id], |r| {
+                Ok(LocationInfo {
+                    path: r.get(0)?,
+                    disk_path: r.get(4)?,
+                    hash: None,
+                    item_uid: Some(item.uid.clone()),
+                    size: r.get(1)?,
+                    mtime: r.get(2)?,
+                    state: r.get(3)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let tags = crate::tags::item_tags(conn, item.id)?;
+        let suggestion = self.suggestion_get(uid)?;
+        Ok(Some(ItemDetail {
+            fields: item.fields.clone(),
+            item,
+            blobs,
+            placeholders,
+            signals,
+            tags,
+            suggestion,
+        }))
+    }
+
+    /// The catalog row of one path (relative, `/`-separated; NFC-normalized here): an
+    /// exact lookup by catalog path. Use the returned `disk_path` to touch the file.
+    pub fn location_get(&self, path: &str) -> Result<Option<LocationInfo>> {
+        use unicode_normalization::UnicodeNormalization;
+        let path: String = path.nfc().collect();
+        Ok(self
+            .conn()
+            .prepare_cached(
+                "SELECT l.path, l.hash, i.uid, l.size, l.mtime, l.state,
+                        COALESCE(l.disk_path, l.path) FROM locations l
+                 LEFT JOIN blobs b ON b.hash = l.hash
+                 LEFT JOIN items i ON i.id = COALESCE(b.item_id, l.item_id)
+                 WHERE l.path = ?1",
+            )?
+            .query_row([path], |r| {
+                Ok(LocationInfo {
+                    path: r.get(0)?,
+                    disk_path: r.get(6)?,
+                    hash: r.get(1)?,
+                    item_uid: r.get(2)?,
+                    size: r.get(3)?,
+                    mtime: r.get(4)?,
+                    state: r.get(5)?,
+                })
+            })
+            .optional()?)
+    }
+
+    /// Files of the items `uids` that are not missing (present or online-only), or with
+    /// `None` every online-only file of the library; sorted by item title, then path.
+    /// What a download or "free up space" request works on (`cloud.rs`).
+    pub fn cloud_files(&self, uids: Option<&[String]>) -> Result<Vec<CloudFileRow>> {
+        let base = "SELECT i.uid, i.title, l.path, COALESCE(l.disk_path, l.path), l.size, l.state
+             FROM locations l
+             LEFT JOIN blobs b ON b.hash = l.hash
+             JOIN items i ON i.id = COALESCE(b.item_id, l.item_id)
+             WHERE l.state != 'missing'";
+        let row = |r: &Row| {
+            Ok(CloudFileRow {
+                item_uid: r.get(0)?,
+                item_title: r.get(1)?,
+                path: r.get(2)?,
+                disk_path: r.get(3)?,
+                size: r.get(4)?,
+                state: r.get(5)?,
+            })
+        };
+        let conn = self.conn();
+        let mut out = match uids {
+            None => conn
+                .prepare(&format!("{base} AND l.state = 'pending'"))?
+                .query_map([], row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?,
+            Some(uids) => {
+                let mut stmt = conn.prepare_cached(&format!("{base} AND i.uid = ?1"))?;
+                let mut out = Vec::new();
+                for uid in uids {
+                    for r in stmt.query_map([uid], row)? {
+                        out.push(r?);
+                    }
+                }
+                out
+            }
+        };
+        out.sort_by(|a, b| {
+            natural_cmp(&a.item_title, &b.item_title).then_with(|| a.path.cmp(&b.path))
+        });
+        out.dedup_by(|a, b| a.path == b.path);
+        Ok(out)
+    }
+
+    /// Blobs present at more than one path, largest first.
+    pub fn duplicates(&self) -> Result<Vec<DuplicateGroup>> {
+        let mut stmt = self.conn().prepare(
+            "SELECT l.hash, b.size, b.media_type, i.uid, i.title, l.path
+             FROM locations l
+             JOIN blobs b ON b.hash = l.hash
+             LEFT JOIN items i ON i.id = b.item_id
+             WHERE l.state = 'present' AND l.hash IN (
+               SELECT hash FROM locations
+               WHERE state = 'present' AND hash IS NOT NULL
+               GROUP BY hash HAVING count(DISTINCT COALESCE(file_key, path)) > 1)
+             ORDER BY b.size DESC, l.hash, l.path",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut groups: Vec<DuplicateGroup> = Vec::new();
+        while let Some(r) = rows.next()? {
+            let hash: ContentHash = r.get(0)?;
+            let path: String = r.get(5)?;
+            match groups.last_mut() {
+                Some(group) if group.hash == hash => group.paths.push(path),
+                _ => groups.push(DuplicateGroup {
+                    hash,
+                    size: r.get(1)?,
+                    media_type: r.get(2)?,
+                    item_uid: r.get(3)?,
+                    item_title: r.get(4)?,
+                    paths: vec![path],
+                }),
+            }
+        }
+        Ok(groups)
+    }
+
+    /// Catalog-wide counts.
+    pub fn stats(&self) -> Result<Stats> {
+        let conn = self.conn();
+        let count = |sql: &str| -> Result<u64> {
+            let n: i64 = conn.query_row(sql, [], |r| r.get(0))?;
+            Ok(u64::try_from(n).unwrap_or(0))
+        };
+        Ok(Stats {
+            items: count("SELECT count(*) FROM items")?,
+            items_inbox: count("SELECT count(*) FROM items WHERE status = 'inbox'")?,
+            blobs: count("SELECT count(*) FROM blobs")?,
+            locations_present: count("SELECT count(*) FROM locations WHERE state = 'present'")?,
+            locations_pending: count("SELECT count(*) FROM locations WHERE state = 'pending'")?,
+            locations_missing: count("SELECT count(*) FROM locations WHERE state = 'missing'")?,
+            total_bytes: count(
+                "SELECT COALESCE(sum(size), 0) FROM locations WHERE state = 'present'",
+            )?,
+            unique_bytes: count(
+                "SELECT COALESCE(sum(size), 0) FROM blobs WHERE hash IN
+                   (SELECT hash FROM locations WHERE state = 'present')",
+            )?,
+            duplicate_groups: count(
+                "SELECT count(*) FROM (SELECT hash FROM locations
+                   WHERE state = 'present' AND hash IS NOT NULL
+                   GROUP BY hash HAVING count(DISTINCT COALESCE(file_key, path)) > 1)",
+            )?,
+        })
+    }
+
+    /// Resolve a full hash or a unique hex prefix (with or without `b3:`) to a known blob.
+    pub fn resolve_hash(&self, prefix: &str) -> Result<ContentHash> {
+        let (lo, hi) = ContentHash::prefix_range(prefix)
+            .ok_or_else(|| Error::InvalidHash(prefix.to_owned()))?;
+        let mut stmt = self
+            .conn()
+            .prepare_cached("SELECT hash FROM blobs WHERE hash BETWEEN ?1 AND ?2 LIMIT 2")?;
+        let found = stmt
+            .query_map(params![lo, hi], |r| r.get::<_, ContentHash>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        match found.as_slice() {
+            [hash] => Ok(*hash),
+            [] => Err(Error::HashNotFound(prefix.to_owned())),
+            _ => Err(Error::AmbiguousHash(prefix.to_owned())),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::catalog::refresh_fts;
+
+    #[test]
+    fn fts_query_quotes_words() {
+        assert_eq!(
+            fts_query("Spider-Man v2").unwrap(),
+            "\"Spider\"* \"Man\"* \"v2\"*"
+        );
+        assert_eq!(fts_query("  \"*  "), None);
+    }
+
+    /// Items `(title, [(path, size, first_seen, state)])`; each path is its own blob
+    /// unless two paths share a size (then they share content).
+    /// `(path, size, first_seen, state)`.
+    type File<'a> = (&'a str, u64, i64, &'a str);
+
+    fn catalog(items: &[(&str, &[File<'_>])]) -> Catalog {
+        let catalog = Catalog::open_in_memory().unwrap();
+        let conn = catalog.conn();
+        for (n, (title, files)) in items.iter().enumerate() {
+            conn.execute(
+                "INSERT INTO items(uid, title) VALUES (?1, ?2)",
+                params![format!("u{n}"), title],
+            )
+            .unwrap();
+            let id = conn.last_insert_rowid();
+            for (path, size, seen, state) in *files {
+                let mut hash = [0u8; 32];
+                hash[..8].copy_from_slice(&size.to_le_bytes());
+                let hash = ContentHash(hash);
+                conn.execute(
+                    "INSERT OR IGNORE INTO blobs(hash, size, media_type, item_id, first_seen)
+                     VALUES (?1, ?2, 'application/pdf', ?3, ?4)",
+                    params![hash, size, id, seen],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO locations(path, hash, size, mtime, state) VALUES (?1, ?2, ?3, 0, ?4)",
+                    params![path, hash, size, state],
+                )
+                .unwrap();
+            }
+            refresh_fts(conn, [id]).unwrap();
+        }
+        catalog
+    }
+
+    fn titles(page: &ItemPage) -> Vec<&str> {
+        page.items.iter().map(|i| i.title.as_str()).collect()
+    }
+
+    fn all_pages(catalog: &Catalog, filter: &ItemFilter, limit: usize) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut after = None;
+        loop {
+            let page = catalog.items_query(filter, after.as_ref(), limit).unwrap();
+            out.extend(page.items.iter().map(|i| i.title.clone()));
+            match page.next {
+                Some(next) => after = Some(next),
+                None => return out,
+            }
+        }
+    }
+
+    #[test]
+    fn rows_carry_aggregates() {
+        let catalog = catalog(&[
+            ("Saga v10", &[("a/Saga v10.cbz", 10, 5, "present")]),
+            (
+                "Saga v2",
+                &[
+                    ("a/Saga v2.cbz", 20, 3, "present"),
+                    ("b/copy.cbz", 20, 3, "present"),
+                ],
+            ),
+            ("Gone", &[("x/gone.pdf", 30, 9, "missing")]),
+            ("Empty", &[]),
+        ]);
+        let page = catalog
+            .items_query(&ItemFilter::default(), None, 10)
+            .unwrap();
+        assert_eq!(titles(&page), ["Empty", "Gone", "Saga v2", "Saga v10"]);
+        let v2 = &page.items[2];
+        assert_eq!((v2.file_count, v2.size, v2.added), (1, 20, 3));
+        assert!(v2.has_duplicates && !v2.has_missing);
+        assert!(page.items[1].has_missing);
+        assert_eq!(page.items[0].file_count, 0);
+
+        let list = |list| ItemFilter {
+            list,
+            ..ItemFilter::default()
+        };
+        let dups = catalog
+            .items_query(&list(ItemList::Duplicates), None, 10)
+            .unwrap();
+        assert_eq!(titles(&dups), ["Saga v2"]);
+        let missing = catalog
+            .items_query(&list(ItemList::Missing), None, 10)
+            .unwrap();
+        assert_eq!(titles(&missing), ["Gone"]);
+        assert_eq!(catalog.items_count(&list(ItemList::Inbox)).unwrap(), 4);
+        assert_eq!(catalog.items_count(&list(ItemList::Unsorted)).unwrap(), 4);
+
+        let loc = catalog.location_get("b/copy.cbz").unwrap().unwrap();
+        assert_eq!(loc.item_uid.as_deref(), Some("u1"));
+        assert_eq!(loc.disk_path, "b/copy.cbz");
+        let nfd = "b/cope\u{301}.cbz";
+        catalog
+            .conn()
+            .execute(
+                "INSERT INTO locations(path, size, mtime, state, disk_path)
+                 VALUES (?1, 1, 0, 'pending', ?2)",
+                params!["b/cop\u{e9}.cbz", nfd],
+            )
+            .unwrap();
+        // Exact lookup, NFC-normalized input, on-disk spelling returned.
+        let loc = catalog.location_get(nfd).unwrap().unwrap();
+        assert_eq!(loc.path, "b/cop\u{e9}.cbz");
+        assert_eq!(loc.disk_path, nfd);
+        assert!(catalog.location_get("b/cop").unwrap().is_none());
+        assert!(catalog.location_get("nope").unwrap().is_none());
+    }
+
+    #[test]
+    fn sorts_paginate_with_keysets() {
+        let catalog = catalog(&[
+            ("b v10", &[("1", 5, 1, "present")]),
+            ("b v2", &[("2", 7, 2, "present")]),
+            ("a", &[("3", 7, 2, "present"), ("4", 1, 2, "present")]),
+            ("c", &[("5", 2, 9, "present")]),
+        ]);
+        let by = |sort| ItemFilter {
+            sort,
+            ..ItemFilter::default()
+        };
+        assert_eq!(
+            all_pages(&catalog, &by(ItemSort::Title), 1),
+            ["a", "b v2", "b v10", "c"]
+        );
+        assert_eq!(
+            all_pages(&catalog, &by(ItemSort::Added), 1),
+            ["c", "b v2", "a", "b v10"]
+        );
+        // Path "3" holds the content of "b v2" (same size = same hash), so "a" is 1 byte.
+        assert_eq!(
+            all_pages(&catalog, &by(ItemSort::Size), 1),
+            ["b v2", "b v10", "c", "a"]
+        );
+        let title_cursor = catalog
+            .items_query(&by(ItemSort::Title), None, 1)
+            .unwrap()
+            .next
+            .unwrap();
+        assert!(catalog
+            .items_query(&by(ItemSort::Size), Some(&title_cursor), 1)
+            .is_err());
+    }
+
+    #[test]
+    fn search_finds_squashed_words() {
+        let catalog = catalog(&[
+            ("X-Men: Blue v01", &[("m/x.cbz", 1, 1, "present")]),
+            ("Daredevil", &[("m/d.cbz", 2, 1, "present")]),
+        ]);
+        for query in ["xmen", "x-men", "X men", "XMen blue"] {
+            let filter = ItemFilter {
+                text: Some(query.into()),
+                ..ItemFilter::default()
+            };
+            assert_eq!(
+                titles(&catalog.items_query(&filter, None, 10).unwrap()),
+                ["X-Men: Blue v01"],
+                "{query}"
+            );
+        }
+    }
+}

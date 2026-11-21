@@ -1,0 +1,184 @@
+// Tauri backend: thin wrappers around invoke() and listen().
+// Command names and payloads are documented in COMMANDS.md.
+import { convertFileSrc, invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+import type { Backend, MenuId } from "./backend";
+import type {
+  BackupRef,
+  CloudPlan,
+  CloudProgress,
+  Facet,
+  FacetCounts,
+  FilingResult,
+  OpenOutcome,
+  HistoryEntry,
+  Item,
+  ItemPage,
+  ItemTag,
+  LibraryInfo,
+  LibrarySettings,
+  LibraryStats,
+  OntologyNode,
+  OntologyTree,
+  PlanPreview,
+  PlanProgress,
+  PresetInfo,
+  Proposals,
+  ReaderBook,
+  ReadingStatus,
+  RecentLibrary,
+  ScanProgress,
+  Lookups,
+  LookupProgress,
+  TagValue,
+  ThumbReady,
+  UpdateInfo,
+} from "./types";
+import type { Update } from "@tauri-apps/plugin-updater";
+
+/** The reader's page scheme (`reader.rs` in the shell). */
+const PAGE_SCHEME = "archivist-page";
+
+/** The core sends cover thumbnails as file paths; the webview loads them through the asset protocol. */
+const url = (path: string | null) => (path ? convertFileSrc(path) : null);
+function withCovers<T extends { thumb: string | null; thumbLarge: string | null }>(it: T): T {
+  return { ...it, thumb: url(it.thumb), thumbLarge: url(it.thumbLarge) };
+}
+
+/** The update found by the last check, until it is installed. */
+let pendingUpdate: Update | null = null;
+
+export const tauriBackend: Backend = {
+  kind: "tauri",
+
+  coreVersion: () => invoke<string>("core_version"),
+  presets: () => invoke<PresetInfo[]>("presets"),
+  pickFolder: (title) => invoke<string | null>("folder_pick", { title }),
+
+  libraryCreate: (root, name, kind) => invoke<LibraryInfo>("library_create", { root, name, kind }),
+  libraryOpen: (root, force) => invoke<OpenOutcome>("library_open", { root, force: force ?? null }),
+  libraryRestoreBackup: (root, id) => invoke<OpenOutcome>("library_restore_backup", { root, id }),
+  libraryClose: () => invoke<void>("library_close"),
+  libraryRecent: () => invoke<RecentLibrary[]>("library_recent"),
+  libraryRecentRemove: (root) => invoke<void>("library_recent_remove", { root }),
+  libraryStats: () => invoke<LibraryStats>("library_stats"),
+
+  scanStart: () => invoke<void>("scan_start"),
+  scanCancel: () => invoke<void>("scan_cancel"),
+  scanConfirmMissing: () => invoke<void>("scan_confirm_missing"),
+  scanStatus: () => invoke<ScanProgress | null>("scan_status"),
+  onScanProgress: (cb) => listen<ScanProgress>("scan://progress", (e) => cb(e.payload)),
+
+
+  itemsQuery: async (query) => {
+    const page = await invoke<ItemPage>("items_query", { query });
+    return { ...page, items: page.items.map(withCovers) };
+  },
+  itemGet: async (uid) => withCovers(await invoke<Item>("item_get", { uid })),
+  onThumbsReady: (cb) =>
+    listen<{ items: ThumbReady[] }>("thumbs://ready", (e) =>
+      cb(e.payload.items.map((t) => ({ uid: t.uid, thumb: convertFileSrc(t.thumb), thumbLarge: url(t.thumbLarge) }))),
+    ),
+
+  ontologyTree: () => invoke<OntologyTree>("ontology_tree"),
+  nodeCreate: (type, name, parentId) => invoke<OntologyNode>("node_create", { type, name, parentId }),
+  nodeConfirm: (id) => invoke<void>("node_confirm", { id }),
+  nodeRename: (id, name) => invoke<void>("node_rename", { id, name }),
+  nodeMerge: (id, intoId) => invoke<void>("node_merge", { id, intoId }),
+  nodeMove: (id, parentId) => invoke<void>("node_move", { id, parentId }),
+  nodeReject: (id) => invoke<void>("node_reject", { id }),
+
+  proposalsList: async () => {
+    const p = await invoke<Proposals>("proposals_list");
+    return { ...p, items: p.items.map((x) => ({ ...x, item: withCovers(x.item) })) };
+  },
+  proposalAccept: (ids, nodeId, teach) => invoke<number>("proposal_accept", { ids, nodeId: nodeId ?? null, teach: teach ?? [] }),
+  proposalAcceptAll: (minConfidence) => invoke<number>("proposal_accept_all", { minConfidence: minConfidence ?? null }),
+  proposalReject: (ids) => invoke<number>("proposal_reject", { ids }),
+  itemAssignPath: (uid, names, teach) => invoke<number | null>("item_assign_path", { uid, names, teach: teach ?? [] }),
+  itemUnplace: (uid) => invoke<void>("item_unplace", { uid }),
+
+  facetsList: () => invoke<Facet[]>("facets_list"),
+  facetAdd: (label) => invoke<Facet>("facet_add", { label }),
+  facetRename: (id, label) => invoke<void>("facet_rename", { id, label }),
+  facetRemove: (id) => invoke<number>("facet_remove", { id }),
+  facetCounts: (query, facet, limit) => invoke<FacetCounts[]>("facet_counts", { query, facet: facet ?? null, limit: limit ?? null }),
+  tagValues: (facet, search, limit) => invoke<TagValue[]>("tag_values", { facet, search: search ?? null, limit: limit ?? null }),
+  itemTagAdd: (uid, facet, name) => invoke<ItemTag>("item_tag_add", { uid, facet, name }),
+  itemTagRemove: (uid, id) => invoke<void>("item_tag_remove", { uid, id }),
+  tagsRemoveSource: (source) => invoke<number>("tags_remove_source", { source }),
+  tagSourceCounts: () => invoke<Record<string, number>>("tag_source_counts"),
+
+  planBuild: () => invoke<PlanPreview>("plan_build"),
+  planApply: (planId, exclude) => invoke<FilingResult>("plan_apply", { planId, exclude: exclude ?? [] }),
+  planUndo: (historyId) => invoke<FilingResult>("plan_undo", { historyId }),
+  planCancel: () => invoke<void>("plan_cancel"),
+  onPlanProgress: (cb) => listen<PlanProgress>("plan://progress", (e) => cb(e.payload)),
+  historyList: () => invoke<HistoryEntry[]>("history_list"),
+  journalPending: () => invoke<HistoryEntry[]>("journal_pending"),
+  journalResume: (id) => invoke<FilingResult>("journal_resume", { id }),
+  journalRollback: (id) => invoke<FilingResult>("journal_rollback", { id }),
+
+  settingsGet: () => invoke<LibrarySettings>("settings_get"),
+  settingsSave: (settings) => invoke<LibraryInfo>("settings_save", { settings }),
+  backupsList: () => invoke<BackupRef[]>("backups_list"),
+  backupRestore: (id) => invoke<OpenOutcome>("backup_restore", { id }),
+
+  providersList: () => invoke<Lookups>("providers_list"),
+  providerAllow: (id, configHash) => invoke<Lookups>("provider_allow", { id, configHash }),
+  providerRevoke: (id) => invoke<Lookups>("provider_revoke", { id }),
+  providerSetKey: (id, origin, key) => invoke<Lookups>("provider_set_key", { id, origin, key }),
+  providerClearKey: (id, origin) => invoke<Lookups>("provider_clear_key", { id, origin }),
+  providerSetLogin: (id, origin, user, password) => invoke<Lookups>("provider_set_login", { id, origin, user, password }),
+  openServicePage: (page) => invoke<void>("open_service_page", { page }),
+  providerAdd: (draft) => invoke<{ id: string; list: Lookups }>("provider_add", { draft }),
+  providerRemove: (id) => invoke<Lookups>("provider_remove", { id }),
+  providersSetAuto: (auto) => invoke<Lookups>("providers_set_auto", { auto }),
+  providersRun: (scope) => invoke<void>("providers_run", { scope }),
+  providersCancel: () => invoke<void>("providers_cancel"),
+  providersStatus: () => invoke<LookupProgress | null>("providers_status"),
+  onProvidersProgress: (cb) => listen<LookupProgress>("providers://progress", (e) => cb(e.payload)),
+
+  async updateCheck(): Promise<UpdateInfo | null> {
+    // Dev builds (no update key configured) never check.
+    if (!(await invoke<boolean>("updater_enabled"))) return null;
+    const { check } = await import("@tauri-apps/plugin-updater");
+    pendingUpdate = await check();
+    return pendingUpdate ? { version: pendingUpdate.version, notes: pendingUpdate.body ?? null } : null;
+  },
+  async updateDownload() {
+    if (!pendingUpdate) throw new Error("There is no update to download.");
+    await pendingUpdate.download();
+  },
+  async updateRestart() {
+    if (!pendingUpdate) throw new Error("There is no update to install.");
+    // On Windows the installer takes over and restarts Archivist itself.
+    await pendingUpdate.install();
+    await invoke<void>("app_restart");
+  },
+
+  openPath: (path) => invoke<void>("open_path", { path }),
+  revealPath: (path) => invoke<void>("reveal_path", { path }),
+
+  cloudPlan: (action, scope) => invoke<CloudPlan>("cloud_plan", { action, scope }),
+  cloudStart: (action, scope) => invoke<void>("cloud_start", { action, scope }),
+  cloudCancel: () => invoke<void>("cloud_cancel"),
+  cloudStatus: () => invoke<CloudProgress | null>("cloud_status"),
+  onCloudProgress: (cb) => listen<CloudProgress>("cloud://progress", (e) => cb(e.payload)),
+
+  readerOpen: (uid) => invoke<ReaderBook>("reader_open", { uid }),
+  readerClose: (token) => invoke<void>("reader_close", { token }),
+  readerProgress: (token, position) => invoke<{ reading: ReadingStatus }>("reader_progress", { token, position }),
+  readerSetRtl: (token, rtl) => invoke<void>("reader_set_rtl", { token, rtl }),
+  // Pages come from the reader's own URI scheme, scoped to the open book's token:
+  // archivist-page://localhost/<token>%2F<n> (Windows: http://archivist-page.localhost/…).
+  readerPageUrl: (book, page, width) => convertFileSrc(`${book.token}/${page}`, PAGE_SCHEME) + (width ? `?w=${Math.round(width)}` : ""),
+  readerBookUrl: (book) => convertFileSrc(`${book.token}/book`, PAGE_SCHEME),
+  itemSetReading: (uid, reading) => invoke<{ reading: ReadingStatus }>("item_set_reading", { uid, reading }),
+
+  async onMenu(cb) {
+    const ids: MenuId[] = ["new-library", "open-library", "close-library", "rescan", "settings", "find", "toggle-inspector"];
+    const offs = await Promise.all(ids.map((id) => listen(`menu://${id}`, () => cb(id))));
+    return () => offs.forEach((off) => off());
+  },
+};

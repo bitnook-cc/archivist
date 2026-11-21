@@ -1,0 +1,265 @@
+//! Cover thumbnails (design §3, M6).
+//!
+//! Item rows carry the absolute path of their cached thumbnail when there is one
+//! (`ItemSummary.thumb` / `thumbLarge`); the webview turns it into an asset URL
+//! (`convertFileSrc`). Only lookups happen on the command path: rendering is done by a
+//! background [`ThumbWorker`] that runs `Thumbs::generate_all` off the library lock,
+//! after each scan + analysis (and on open when the first scan is held back). As covers
+//! appear it emits `thumbs://ready` with batches of items, so the grid swaps them in,
+//! and `thumbs://progress`.
+
+use crate::dto::{ItemSummary, ThumbReady, ThumbsProgress, ThumbsReady};
+use crate::items::db_err;
+use archivist_core::{
+    thumbs::{Cached, ThumbProgress},
+    Catalog, ContentHash, ItemFilter, Library, RenderConfig, ThumbSize, ThumbSource, Thumbs,
+};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, OnceLock,
+    },
+    thread::JoinHandle,
+    time::{Duration, Instant},
+};
+use tauri::{AppHandle, Emitter, Runtime};
+
+pub const READY_EVENT: &str = "thumbs://ready";
+pub const PROGRESS_EVENT: &str = "thumbs://progress";
+/// Ready batches and progress go out at most this often.
+const EMIT_EVERY: Duration = Duration::from_millis(250);
+/// A ready batch is sent early once it holds this many items.
+const BATCH: usize = 48;
+
+/// The PDF page renderer, found once at start-up ([`init_renderer`]).
+static RENDERER: OnceLock<Option<RenderConfig>> = OnceLock::new();
+
+/// Find the page renderer: the `archivist-render` sidecar next to the app's executable
+/// and the PDFium library among the bundle's resources (Windows: `pdfium/pdfium.dll`;
+/// macOS: `Contents/Frameworks/libpdfium.dylib`). `ARCHIVIST_RENDER_HELPER` and
+/// `ARCHIVIST_PDFIUM` override both; in debug builds the library is also looked for
+/// where `scripts/fetch-pdfium.sh` puts it. When either is missing, PDF covers come from
+/// embedded images only: never an error.
+pub fn init_renderer<R: Runtime>(app: &AppHandle<R>) {
+    let _ = RENDERER.set(find_renderer(app));
+}
+
+fn find_renderer<R: Runtime>(app: &AppHandle<R>) -> Option<RenderConfig> {
+    use archivist_core::thumbs::render::{helper_file_name, PDFIUM_LIBRARY};
+    use tauri::Manager;
+    if let Some(config) = RenderConfig::from_env().filter(RenderConfig::is_available) {
+        return Some(config);
+    }
+    let exe_dir = std::env::current_exe().ok()?.parent()?.to_owned();
+    let helper = exe_dir.join(helper_file_name());
+    let mut libraries = Vec::new();
+    if let Ok(resources) = app.path().resource_dir() {
+        libraries.push(resources.join("pdfium").join(PDFIUM_LIBRARY));
+    }
+    libraries.push(exe_dir.join("../Frameworks").join(PDFIUM_LIBRARY));
+    if cfg!(debug_assertions) {
+        libraries.push(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("resources/pdfium")
+                .join(PDFIUM_LIBRARY),
+        );
+    }
+    let found = RenderConfig::find(libraries.into_iter().map(|lib| (helper.clone(), lib)));
+    match &found {
+        Some(config) => eprintln!(
+            "archivist: PDF pages are drawn by {} with {}",
+            config.helper().display(),
+            config.pdfium().display()
+        ),
+        None => eprintln!("archivist: no PDF page renderer; covers from embedded images"),
+    }
+    found
+}
+
+/// The page renderer found at start-up, if any.
+pub fn renderer() -> Option<RenderConfig> {
+    RENDERER.get().cloned().flatten()
+}
+
+/// The thumbnail cache of the library at `root`.
+pub fn cache(root: &Path) -> Thumbs {
+    let root = std::path::absolute(root).unwrap_or_else(|_| root.to_owned());
+    Thumbs::new(&root.join(archivist_core::META_DIR))
+}
+
+fn hit(thumbs: &Thumbs, hash: &ContentHash, size: ThumbSize) -> Option<PathBuf> {
+    match thumbs.lookup(hash, size) {
+        Cached::Hit(path) => Some(path),
+        _ => None,
+    }
+}
+
+fn text(path: PathBuf) -> String {
+    path.to_string_lossy().into_owned()
+}
+
+/// Fill `thumb` / `thumbLarge` of item rows from the cache (lookups only).
+pub fn fill<'a>(
+    reader: &Catalog,
+    thumbs: &Thumbs,
+    rows: impl IntoIterator<Item = &'a mut ItemSummary>,
+) {
+    let mut rows: Vec<&mut ItemSummary> = rows.into_iter().collect();
+    let ids: Vec<i64> = rows.iter().map(|r| r.id).collect();
+    // Covers are a nicety: a catalog hiccup leaves the generated ones.
+    let Ok(hashes) = reader.cover_hashes(&ids) else {
+        return;
+    };
+    let by_id: HashMap<i64, ContentHash> = hashes.into_iter().collect();
+    for row in rows.iter_mut() {
+        if let Some(hash) = by_id.get(&row.id) {
+            row.thumb = hit(thumbs, hash, ThumbSize::Small).map(text);
+            row.thumb_large = row
+                .thumb
+                .as_ref()
+                .and(hit(thumbs, hash, ThumbSize::Large))
+                .map(text);
+        }
+    }
+}
+
+/// What the worker renders: where to read each cover, and which items it stands for.
+pub struct ThumbJob {
+    thumbs: Thumbs,
+    sources: Vec<ThumbSource>,
+    uids: HashMap<ContentHash, Vec<String>>,
+}
+
+impl ThumbJob {
+    /// Collect the covers of every item (needs the library, briefly).
+    pub fn collect(library: &Library) -> Result<ThumbJob, String> {
+        let catalog = library.catalog();
+        let covers = catalog.cover_hashes_all().map_err(db_err)?;
+        let uid_of: HashMap<i64, String> =
+            crate::items::collect_all(catalog, &ItemFilter::default())?
+                .into_iter()
+                .map(|s| (s.id, s.uid))
+                .collect();
+        let mut uids: HashMap<ContentHash, Vec<String>> = HashMap::new();
+        for (id, hash) in &covers {
+            if let Some(uid) = uid_of.get(id) {
+                uids.entry(*hash).or_default().push(uid.clone());
+            }
+        }
+        let hashes: Vec<ContentHash> = uids.keys().copied().collect();
+        // Keep the grid's order (title), so the covers on screen tend to come first.
+        let order: HashMap<ContentHash, usize> = covers
+            .iter()
+            .enumerate()
+            .map(|(i, (_, h))| (*h, i))
+            .collect();
+        let mut sources = library.thumb_sources(&hashes).map_err(db_err)?;
+        sources.sort_by_key(|s| order.get(&s.hash).copied().unwrap_or(usize::MAX));
+        Ok(ThumbJob {
+            thumbs: library.thumbs().with_renderer(renderer()),
+            sources,
+            uids,
+        })
+    }
+}
+
+/// Background thumbnail generation for one open library. A new job cancels the one
+/// running; [`ThumbWorker::stop`] (on close) cancels and waits, so no event of a
+/// closed library goes out afterwards.
+#[derive(Default)]
+pub struct ThumbWorker {
+    run: Mutex<Option<(Arc<AtomicBool>, JoinHandle<()>)>>,
+}
+
+impl ThumbWorker {
+    pub fn start<R: Runtime>(&self, app: &AppHandle<R>, job: ThumbJob) {
+        let mut run = self.run.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((cancel, handle)) = run.take() {
+            cancel.store(true, Ordering::Release);
+            let _ = handle.join();
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        let flag = cancel.clone();
+        let app = app.clone();
+        let spawned = std::thread::Builder::new()
+            .name("archivist-thumbs".into())
+            .spawn(move || work(&app, job, &flag));
+        if let Ok(handle) = spawned {
+            *run = Some((cancel, handle));
+        }
+    }
+
+    pub fn stop(&self) {
+        let taken = self.run.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some((cancel, handle)) = taken {
+            cancel.store(true, Ordering::Release);
+            let _ = handle.join();
+        }
+    }
+}
+
+struct Emitted {
+    at: Option<Instant>,
+    ready: Vec<ThumbReady>,
+}
+
+fn work<R: Runtime>(app: &AppHandle<R>, job: ThumbJob, cancel: &AtomicBool) {
+    let state = Mutex::new(Emitted {
+        at: None,
+        ready: Vec::new(),
+    });
+    let flush = |state: &mut Emitted, progress: Option<ThumbsProgress>| {
+        if cancel.load(Ordering::Acquire) {
+            return;
+        }
+        if !state.ready.is_empty() {
+            let items = std::mem::take(&mut state.ready);
+            let _ = app.emit(READY_EVENT, ThumbsReady { items });
+        }
+        if let Some(p) = progress {
+            let _ = app.emit(PROGRESS_EVENT, p);
+        }
+        state.at = Some(Instant::now());
+    };
+    let sink = |p: ThumbProgress| {
+        let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(small) = hit(&job.thumbs, &p.hash, ThumbSize::Small) {
+            let large = hit(&job.thumbs, &p.hash, ThumbSize::Large).map(text);
+            for uid in job.uids.get(&p.hash).into_iter().flatten() {
+                state.ready.push(ThumbReady {
+                    uid: uid.clone(),
+                    thumb: text(small.clone()),
+                    thumb_large: large.clone(),
+                });
+            }
+        }
+        let due = state.at.is_none_or(|t| t.elapsed() >= EMIT_EVERY);
+        if due || state.ready.len() >= BATCH {
+            let progress = ThumbsProgress {
+                done: p.done,
+                total: p.total,
+                finished: false,
+            };
+            flush(&mut state, Some(progress));
+        }
+    };
+    // A panic must not take the app down: covers are a nicety.
+    let report = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        job.thumbs.generate_all(&job.sources, &sink, cancel)
+    }));
+    let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
+    let total = report
+        .as_ref()
+        .map(|r| (r.generated + r.no_cover + r.errors.len()) as u64)
+        .unwrap_or(0);
+    flush(
+        &mut state,
+        Some(ThumbsProgress {
+            done: total,
+            total,
+            finished: true,
+        }),
+    );
+}

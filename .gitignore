@@ -1,6 +1,24 @@
-__pycache__/
-*.py[cod]
-.venv/
-*.egg-info/
 build/
 dist/
+
+# Rust
+target/
+
+# Frontend
+node_modules/
+app/dist/
+
+# Tauri generated
+app/src-tauri/gen/
+
+# Local Python virtualenvs
+.venv/
+
+# Agent worktrees
+.claude/worktrees/
+
+# PDFium and the render helper for bundles (scripts/fetch-pdfium.sh,
+# scripts/build-render-helper.sh); never committed
+app/src-tauri/resources/pdfium/
+app/src-tauri/resources/pdfium.fetched
+app/src-tauri/binaries/

@@ -1,0 +1,1134 @@
+mod output;
+
+use anyhow::{Context, Result};
+use archivist_core::{
+    backup, providers, recent, teach_candidates, AssignOptions, ItemFilter, Library, OpenOptions,
+    PlanScope, Preset, ProviderScope, RenderConfig, SuggestionFilter, HIGH_CONFIDENCE,
+};
+use clap::{Parser, Subcommand};
+use std::{
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
+    time::Instant,
+};
+
+/// Organize document libraries (comics, TTRPGs, books, …).
+#[derive(Parser)]
+#[command(name = "archivist", version = archivist_core::VERSION)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+    /// Open the library even though another computer seems to have it open (only if
+    /// that computer is off or crashed, or the sync is behind).
+    #[arg(long, global = true)]
+    force_open: bool,
+}
+
+/// `--force-open` was given.
+static FORCE_OPEN: AtomicBool = AtomicBool::new(false);
+
+#[derive(Subcommand)]
+enum Command {
+    /// Turn a folder into a library.
+    Init {
+        /// Folder to turn into a library.
+        dir: PathBuf,
+        /// Display name (defaults to the folder name).
+        #[arg(long)]
+        name: Option<String>,
+        /// Library type: one of `archivist types`.
+        #[arg(long = "type", default_value = "custom")]
+        kind: String,
+    },
+    /// List recently opened libraries (shared with the app), newest first.
+    Recent {
+        /// Remove this library folder from the list instead.
+        #[arg(long, value_name = "DIR")]
+        forget: Option<PathBuf>,
+        /// Print JSON instead of text.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Render cover thumbnails for every item (normally done on demand).
+    Thumbs {
+        /// Any folder inside the library (defaults to the current directory).
+        dir: Option<PathBuf>,
+        /// Delete the thumbnail cache instead.
+        #[arg(long)]
+        clear: bool,
+        /// Print the report as JSON instead of text.
+        #[arg(long)]
+        json: bool,
+        /// PDFium library for drawing PDF pages (with --render-helper; default:
+        /// $ARCHIVIST_PDFIUM). Without both, PDF covers come from embedded images only.
+        #[arg(long, value_name = "FILE")]
+        pdfium: Option<PathBuf>,
+        /// The archivist-render helper that draws PDF pages (default:
+        /// $ARCHIVIST_RENDER_HELPER).
+        #[arg(long, value_name = "FILE")]
+        render_helper: Option<PathBuf>,
+    },
+    /// Show a library's configuration.
+    Info {
+        /// Any folder inside the library (defaults to the current directory).
+        dir: Option<PathBuf>,
+        /// Print JSON instead of text.
+        #[arg(long)]
+        json: bool,
+    },
+    /// List the built-in library types.
+    Types,
+    /// Scan the library folder and update the catalog.
+    Scan {
+        /// Any folder inside the library (defaults to the current directory).
+        dir: Option<PathBuf>,
+        /// Print the report as JSON instead of text.
+        #[arg(long)]
+        json: bool,
+    },
+    /// List items, sorted by title.
+    Ls {
+        /// Any folder inside the library (defaults to the current directory).
+        dir: Option<PathBuf>,
+        /// Full-text search over titles and paths.
+        #[arg(long, short)]
+        search: Option<String>,
+        /// Only items with this status (inbox, proposed, accepted, filed).
+        #[arg(long)]
+        status: Option<String>,
+        /// Maximum number of items to print.
+        #[arg(long, short = 'n', default_value_t = 50)]
+        limit: usize,
+        /// Print JSON instead of text.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show content stored at more than one path.
+    Dups {
+        /// Any folder inside the library (defaults to the current directory).
+        dir: Option<PathBuf>,
+        /// Print JSON instead of text.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show catalog statistics.
+    Stats {
+        /// Any folder inside the library (defaults to the current directory).
+        dir: Option<PathBuf>,
+        /// Print JSON instead of text.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Analyze the library: extract metadata, propose an ontology and suggest a place
+    /// for every undecided item.
+    Analyze {
+        /// Any folder inside the library (defaults to the current directory).
+        dir: Option<PathBuf>,
+        /// Print the report as JSON instead of text.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show the ontology as an indented tree with item counts (`?` = proposed).
+    Tree {
+        /// Any folder inside the library (defaults to the current directory).
+        dir: Option<PathBuf>,
+        /// Show node ids (for `node` commands).
+        #[arg(long)]
+        ids: bool,
+        /// Print JSON instead of text.
+        #[arg(long)]
+        json: bool,
+    },
+    /// List pending suggestions, most confident first.
+    Suggestions {
+        /// Any folder inside the library (defaults to the current directory).
+        dir: Option<PathBuf>,
+        /// Only suggestions at least this confident.
+        #[arg(long)]
+        min: Option<f64>,
+        /// Only suggestions at most this confident.
+        #[arg(long)]
+        max: Option<f64>,
+        /// Maximum number of suggestions to print.
+        #[arg(long, short = 'n', default_value_t = 100)]
+        limit: usize,
+        /// Print JSON instead of text.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Accept suggestions: `accept [dir] <uid>…` or `accept [dir] --all-above 0.8`.
+    Accept {
+        /// Optional library folder, then item uids (or unique prefixes).
+        args: Vec<String>,
+        /// Accept every suggestion at least this confident.
+        #[arg(long)]
+        all_above: Option<f64>,
+    },
+    /// Reject suggestions: `reject [dir] <uid>…`.
+    Reject {
+        /// Optional library folder, then item uids (or unique prefixes).
+        args: Vec<String>,
+    },
+    /// Place an item by hand: `assign [dir] <uid> "D&D/5e/Adventures/Curse of Strahd"`.
+    /// The correction applies to this item only, unless `--teach` is given.
+    Assign {
+        /// Optional library folder, the item uid (or prefix) and the path of names.
+        args: Vec<String>,
+        /// Extra fields, `key=value` (repeatable).
+        #[arg(long = "field")]
+        fields: Vec<String>,
+        /// Also file what analysis extracted for this item (e.g. a series name it read)
+        /// under the chosen nodes from now on, so similar items follow.
+        #[arg(long)]
+        teach: bool,
+    },
+    /// List the automatic catalog snapshots, newest first.
+    Backups {
+        /// Any folder inside the library (defaults to the current directory).
+        dir: Option<PathBuf>,
+        /// Print JSON instead of text.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Replace the catalog with a snapshot: `restore [dir] <snapshot>` or
+    /// `restore [dir] --latest`. Works when the catalog cannot be opened.
+    Restore {
+        /// Optional library folder, then the snapshot id (see `backups`).
+        args: Vec<String>,
+        /// Restore the newest snapshot.
+        #[arg(long)]
+        latest: bool,
+    },
+    /// Edit the ontology: `node [dir] rename <node> <name>`, `merge <into> <node>…`,
+    /// `confirm <node>`, `reject <node>`, `move <node> <parent|->`, `alias <node> <alias>`.
+    /// A node is its id (see `tree --ids`) or its path of names (`D&D/5e`).
+    Node {
+        /// Optional library folder, the action and its arguments.
+        args: Vec<String>,
+    },
+    /// Tags grouped by facet: `tags [dir]` lists the tag groups with their use;
+    /// `tags [dir] show <uid>` an item's tags and where they came from;
+    /// `add <uid> <group> <name>` / `remove <uid> <group> <name>` edit them (a removed
+    /// tag stays removed); `remove-source <source>` removes every tag from one source
+    /// (`provider:comicvine`); `group-add <label>`, `group-remove <id>`; `refresh`
+    /// applies what files and look-ups say again.
+    Tags {
+        /// Optional library folder, then an action and its arguments.
+        args: Vec<String>,
+        /// Print JSON instead of text.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show where accepted items would be filed (before → after), without moving.
+    Plan {
+        /// Any folder inside the library (defaults to the current directory).
+        dir: Option<PathBuf>,
+        /// Print the plan as JSON instead of text.
+        #[arg(long)]
+        json: bool,
+    },
+    /// File accepted items: move and rename them to their template paths.
+    Organize {
+        /// Any folder inside the library (defaults to the current directory).
+        dir: Option<PathBuf>,
+        /// Do not ask for confirmation.
+        #[arg(long, short)]
+        yes: bool,
+        /// Print the report as JSON instead of text.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Undo an applied plan: `undo [dir] <plan-id>` or `undo [dir] --last`.
+    Undo {
+        /// Optional library folder, then the plan id (see `history`).
+        args: Vec<String>,
+        /// Undo the most recent plan that can be undone.
+        #[arg(long)]
+        last: bool,
+    },
+    /// List applied plans, newest first.
+    History {
+        /// Any folder inside the library (defaults to the current directory).
+        dir: Option<PathBuf>,
+        /// Print JSON instead of text.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Tag providers (`[providers]` in library.toml): `providers [dir]` lists them with
+    /// what runs or where data goes, and whether this computer approved them;
+    /// `providers [dir] approve <id>` / `revoke <id>` grant or withdraw this computer's
+    /// consent; `set-key <id>` / `clear-key <id>` keep an API key in the OS keychain
+    /// (read from stdin), `set-login <id> <user>` a user name and password (Metron);
+    /// `run [uid…]` asks the approved providers about the inbox (or
+    /// the given items, or `--all`).
+    Providers {
+        /// Optional library folder, then an action and its arguments.
+        args: Vec<String>,
+        /// Approve without asking.
+        #[arg(long, short)]
+        yes: bool,
+        /// `run`: ask about every item, not only the inbox.
+        #[arg(long)]
+        all: bool,
+        /// Print JSON instead of text.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Finish (or with --rollback, reverse) interrupted plans.
+    Resume {
+        /// Any folder inside the library (defaults to the current directory).
+        dir: Option<PathBuf>,
+        /// Reverse the interrupted plans instead of finishing them.
+        #[arg(long)]
+        rollback: bool,
+    },
+}
+
+/// The root of the library enclosing `dir` (or the current directory).
+fn library_root(dir: Option<PathBuf>) -> Result<PathBuf> {
+    let start = match dir {
+        Some(dir) => dir,
+        None => std::env::current_dir()?,
+    };
+    Library::find(&start).with_context(|| format!("{} is not inside a library", start.display()))
+}
+
+/// Open the library enclosing `dir` (or the current directory).
+fn open_library(dir: Option<PathBuf>) -> Result<Library> {
+    let options = OpenOptions {
+        force: FORCE_OPEN.load(Ordering::Relaxed),
+    };
+    let library = Library::open_with(library_root(dir)?, options)?;
+    remember(&library);
+    Ok(library)
+}
+
+/// Put `library` at the top of the recent list (shared with the app).
+fn remember(library: &Library) {
+    let root: PathBuf = std::path::absolute(library.root())
+        .unwrap_or_else(|_| library.root().to_owned())
+        .components()
+        .collect();
+    let config = library.config();
+    recent::touch(&root, &config.name, &config.kind, None);
+}
+
+/// Exit quietly when stdout is closed early (`archivist tree | head`) instead of
+/// panicking in `println!`.
+fn quiet_broken_pipe() {
+    let default = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let message = info
+            .payload()
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| info.payload().downcast_ref::<&str>().copied())
+            .unwrap_or_default();
+        if message.contains("failed printing to stdout") && message.contains("pipe") {
+            std::process::exit(0);
+        }
+        default(info);
+    }));
+}
+
+fn main() -> Result<()> {
+    quiet_broken_pipe();
+    let cli = Cli::parse();
+    FORCE_OPEN.store(cli.force_open, Ordering::Relaxed);
+    match cli.command {
+        Command::Init { dir, name, kind } => {
+            let name = match name {
+                Some(name) => name,
+                None => dir
+                    .canonicalize()
+                    .with_context(|| format!("cannot open {}", dir.display()))?
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "Library".into()),
+            };
+            let library = Library::create(&dir, &name, &kind)?;
+            remember(&library);
+            println!(
+                "Created {} library '{}' in {}",
+                library.config().kind,
+                library.config().name,
+                library.root().display()
+            );
+        }
+        Command::Recent { forget, json } => {
+            if let Some(dir) = forget {
+                let root: PathBuf = std::path::absolute(&dir)?.components().collect();
+                if !recent::remove(&root) {
+                    anyhow::bail!("{} is not on the recent list", root.display());
+                }
+                return Ok(());
+            }
+            let list = recent::list();
+            if json {
+                println!("{}", serde_json::to_string_pretty(&list)?);
+            } else if list.is_empty() {
+                println!("No libraries opened yet.");
+            } else {
+                output::print_recent(&list);
+            }
+        }
+        Command::Thumbs {
+            dir,
+            clear,
+            json,
+            pdfium,
+            render_helper,
+        } => {
+            let mut library = open_library(dir)?;
+            let env = |name| {
+                std::env::var_os(name)
+                    .filter(|v| !v.is_empty())
+                    .map(PathBuf::from)
+            };
+            let helper = render_helper.or_else(|| env(archivist_core::thumbs::render::HELPER_ENV));
+            let pdfium = pdfium.or_else(|| env(archivist_core::thumbs::render::PDFIUM_ENV));
+            match (helper, pdfium) {
+                (Some(helper), Some(pdfium)) => {
+                    let renderer = RenderConfig::new(helper, pdfium);
+                    for file in [renderer.helper(), renderer.pdfium()] {
+                        if !file.is_file() {
+                            anyhow::bail!("{} does not exist", file.display());
+                        }
+                    }
+                    library.set_renderer(Some(renderer));
+                }
+                (None, None) => {}
+                _ => anyhow::bail!(
+                    "drawing PDF pages needs both --pdfium and --render-helper \
+                     (or ARCHIVIST_PDFIUM and ARCHIVIST_RENDER_HELPER)"
+                ),
+            }
+            if clear {
+                library.thumbs().clear()?;
+                println!("Removed the thumbnail cache.");
+                return Ok(());
+            }
+            let hashes: Vec<_> = library
+                .catalog()
+                .cover_hashes_all()?
+                .into_iter()
+                .map(|(_, hash)| hash)
+                .collect();
+            let progress = output::StderrProgress::new();
+            let cancel = AtomicBool::new(false);
+            let report = library.thumbnails_generate(&hashes, &progress, &cancel)?;
+            progress.clear();
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!(
+                    "{} rendered, {} already cached, {} without a cover, {} not on disk",
+                    report.generated, report.cached, report.no_cover, report.unavailable
+                );
+                for (hash, error) in &report.errors {
+                    println!("  could not read {hash}: {error}");
+                }
+            }
+        }
+        Command::Info { dir, json } => {
+            let library = open_library(dir)?;
+            let config = library.config();
+            let warnings = library.warnings();
+            if json {
+                let info = serde_json::json!({
+                    "config": config,
+                    "location_warning": library.location_warning(),
+                    "warnings": warnings,
+                    "backups": library.backups()?.len(),
+                });
+                println!("{}", serde_json::to_string_pretty(&info)?);
+            } else {
+                println!("Name:     {}", config.name);
+                println!("Type:     {}", config.kind);
+                println!("Root:     {}", library.root().display());
+                println!("Levels:   {}", config.schema.levels.join(" › "));
+                println!("Template: {}", config.schema.template);
+                println!("Backups:  {}", library.backups()?.len());
+                for warning in warnings {
+                    println!("Warning:  {warning}");
+                }
+            }
+        }
+        Command::Types => {
+            for preset in Preset::all() {
+                println!("{:<8} {}: {}", preset.id, preset.label, preset.description);
+            }
+        }
+        Command::Scan { dir, json } => {
+            let mut library = open_library(dir)?;
+            let started = Instant::now();
+            let progress = output::StderrProgress::new();
+            // TODO: wire Ctrl-C to this flag.
+            let cancel = AtomicBool::new(false);
+            let report = library.scan(&progress, &cancel)?;
+            progress.clear();
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                output::print_scan_report(&report, started.elapsed());
+            }
+            // `[providers] auto = true`: ask the providers this computer approved.
+            if providers::auto(&library) {
+                let progress = output::StderrProgress::new();
+                let report = library.providers_run(&ProviderScope::Inbox, &progress, &cancel)?;
+                progress.clear();
+                if !json && !report.providers.is_empty() {
+                    output::print_provider_report(&report);
+                }
+            }
+        }
+        Command::Ls {
+            dir,
+            search,
+            status,
+            limit,
+            json,
+        } => {
+            let library = open_library(dir)?;
+            let filter = ItemFilter {
+                text: search,
+                status,
+                node: None,
+                ..ItemFilter::default()
+            };
+            let mut items = Vec::new();
+            let mut cursor = None;
+            let mut more = false;
+            while items.len() < limit {
+                let page =
+                    library
+                        .catalog()
+                        .items_query(&filter, cursor.as_ref(), limit - items.len())?;
+                items.extend(page.items);
+                match page.next {
+                    Some(next) => {
+                        cursor = Some(next);
+                        more = true;
+                    }
+                    None => {
+                        more = false;
+                        break;
+                    }
+                }
+            }
+            if json {
+                println!("{}", serde_json::to_string_pretty(&items)?);
+            } else {
+                output::print_items(&items);
+                if more {
+                    eprintln!("(more items; raise --limit to see them)");
+                }
+            }
+        }
+        Command::Dups { dir, json } => {
+            let library = open_library(dir)?;
+            let groups = library.catalog().duplicates()?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&groups)?);
+            } else {
+                output::print_duplicates(&groups);
+            }
+        }
+        Command::Stats { dir, json } => {
+            let library = open_library(dir)?;
+            let stats = library.catalog().stats()?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&stats)?);
+            } else {
+                output::print_stats(&stats);
+            }
+        }
+        Command::Analyze { dir, json } => {
+            let mut library = open_library(dir)?;
+            let started = Instant::now();
+            let progress = output::StderrProgress::new();
+            // TODO: wire Ctrl-C to this flag.
+            let cancel = AtomicBool::new(false);
+            let report = library.analyze(&progress, &cancel)?;
+            progress.clear();
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                output::print_analyze_report(&report, started.elapsed());
+            }
+        }
+        Command::Tree { dir, ids, json } => {
+            let library = open_library(dir)?;
+            let tree = library.catalog().ontology_tree()?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&tree)?);
+            } else {
+                output::print_tree(&tree, ids);
+            }
+        }
+        Command::Suggestions {
+            dir,
+            min,
+            max,
+            limit,
+            json,
+        } => {
+            let library = open_library(dir)?;
+            let filter = SuggestionFilter {
+                min_confidence: min,
+                max_confidence: max,
+            };
+            let mut suggestions = Vec::new();
+            let mut cursor = None;
+            let mut more = false;
+            while suggestions.len() < limit {
+                let page = library.catalog().suggestions_list(
+                    &filter,
+                    cursor.as_ref(),
+                    limit - suggestions.len(),
+                )?;
+                suggestions.extend(page.suggestions);
+                more = page.next.is_some();
+                match page.next {
+                    Some(next) => cursor = Some(next),
+                    None => break,
+                }
+            }
+            if json {
+                println!("{}", serde_json::to_string_pretty(&suggestions)?);
+            } else {
+                output::print_suggestions(&suggestions);
+                if more {
+                    eprintln!("(more suggestions; raise --limit to see them)");
+                }
+            }
+        }
+        Command::Accept { args, all_above } => {
+            let (dir, uids) = split_dir(args, usize::from(all_above.is_none()));
+            let mut library = open_library(dir)?;
+            if let Some(min) = all_above {
+                let count = library.catalog_mut().accept_all(min)?;
+                println!("Accepted {count} suggestions with confidence ≥ {min}");
+            } else if uids.is_empty() {
+                anyhow::bail!("give item uids or --all-above (e.g. --all-above {HIGH_CONFIDENCE})");
+            }
+            for prefix in &uids {
+                let uid = library.catalog().item_resolve_uid(prefix)?;
+                library.catalog_mut().suggestion_accept(&uid)?;
+                println!("Accepted {}", short(&uid));
+            }
+        }
+        Command::Reject { args } => {
+            let (dir, uids) = split_dir(args, 1);
+            let mut library = open_library(dir)?;
+            for prefix in &uids {
+                let uid = library.catalog().item_resolve_uid(prefix)?;
+                library.catalog_mut().suggestion_reject(&uid)?;
+                println!("Rejected the suggestion for {}", short(&uid));
+            }
+        }
+        Command::Assign {
+            args,
+            fields,
+            teach,
+        } => {
+            let (dir, rest) = split_dir(args, 2);
+            let [prefix, path] = rest.as_slice() else {
+                anyhow::bail!("usage: archivist assign [dir] <uid> \"Level/Level/…\"");
+            };
+            let mut library = open_library(dir)?;
+            let uid = library.catalog().item_resolve_uid(prefix)?;
+            let mut map = serde_json::Map::new();
+            for field in &fields {
+                let (key, value) = field
+                    .split_once('=')
+                    .with_context(|| format!("--field {field}: expected key=value"))?;
+                let value = value
+                    .parse::<i64>()
+                    .map(serde_json::Value::from)
+                    .unwrap_or_else(|_| serde_json::Value::from(value));
+                map.insert(key.trim().to_owned(), value);
+            }
+            let names: Vec<&str> = path.split('/').collect();
+            let mut options = AssignOptions::default();
+            if teach {
+                if let Some(suggestion) = library.catalog().suggestion_get(&uid)? {
+                    options.teach = teach_candidates(&suggestion)
+                        .into_iter()
+                        .filter(|c| {
+                            !names
+                                .iter()
+                                .any(|n| n.trim().eq_ignore_ascii_case(&c.value))
+                        })
+                        .map(|c| c.value)
+                        .collect();
+                }
+            }
+            let leaf = library.item_assign_path_with(&uid, &names, map, &options)?;
+            let shown = match leaf {
+                Some(leaf) => library
+                    .catalog()
+                    .node_path(leaf)?
+                    .iter()
+                    .map(|n| n.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" › "),
+                None => "(nowhere)".to_owned(),
+            };
+            println!("Assigned {} to {shown}", short(&uid));
+            for value in &options.teach {
+                println!("  '{value}' is now filed there too");
+            }
+        }
+        Command::Backups { dir, json } => {
+            let root = library_root(dir)?;
+            let backups = backup::list(&root)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&backups)?);
+            } else if backups.is_empty() {
+                println!("No snapshots yet (one is taken when the library is opened).");
+            } else {
+                for b in &backups {
+                    println!("{}  {:>10} bytes", b.id, b.size);
+                }
+            }
+        }
+        Command::Restore { args, latest } => {
+            let (dir, rest) = split_dir(args, usize::from(!latest));
+            let root = library_root(dir)?;
+            let id = match (latest, rest.as_slice()) {
+                (true, []) => backup::list(&root)?
+                    .first()
+                    .map(|b| b.id.clone())
+                    .context("there are no snapshots to restore")?,
+                (false, [id]) => id.clone(),
+                _ => anyhow::bail!("usage: archivist restore [dir] <snapshot> | --latest"),
+            };
+            backup::restore(&root, &id)?;
+            println!(
+                "Restored snapshot {id}; the replaced catalog was kept in .archivist/{}/. \
+                 Run `archivist scan` to reconcile the files.",
+                backup::BACKUP_DIR
+            );
+        }
+        Command::Node { args } => {
+            let (dir, rest) = split_dir(args, 2);
+            let mut library = open_library(dir)?;
+            node_command(&mut library, &rest)?;
+        }
+        Command::Tags { args, json } => {
+            let (dir, rest) = split_dir(args, 0);
+            let mut library = open_library(dir)?;
+            tags_command(&mut library, &rest, json)?;
+        }
+        Command::Plan { dir, json } => {
+            let library = open_library(dir)?;
+            warn_pending(&library)?;
+            let plan = library.plan(&PlanScope::All)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&plan)?);
+            } else {
+                output::print_plan(&plan);
+            }
+        }
+        Command::Organize { dir, yes, json } => {
+            let mut library = open_library(dir)?;
+            let plan = library.plan(&PlanScope::All)?;
+            if plan.moves.is_empty() && plan.items.iter().all(|i| i.blocked || i.status == "filed")
+            {
+                println!("Nothing to organize.");
+                if !plan.collisions.is_empty() {
+                    output::print_plan(&plan);
+                }
+                return Ok(());
+            }
+            if !yes {
+                output::print_plan(&plan);
+                if !confirm(&format!("{}?", plan.summary()))? {
+                    println!("Nothing was changed.");
+                    return Ok(());
+                }
+            }
+            let progress = output::StderrProgress::new();
+            let cancel = AtomicBool::new(false);
+            let report = library.apply(&plan, &progress, &cancel)?;
+            progress.clear();
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                output::print_filing_report("Organized", &report);
+            }
+        }
+        Command::Undo { args, last } => {
+            let (dir, rest) = split_dir(args, usize::from(!last));
+            let mut library = open_library(dir)?;
+            let id = match (last, rest.as_slice()) {
+                (true, []) => library
+                    .last_undoable()?
+                    .context("there is no applied plan to undo")?,
+                (false, [id]) => id.clone(),
+                _ => anyhow::bail!("usage: archivist undo [dir] <plan-id> | --last"),
+            };
+            let progress = output::StderrProgress::new();
+            let report = library.undo(&id, &progress, &AtomicBool::new(false))?;
+            progress.clear();
+            output::print_filing_report("Undid", &report);
+        }
+        Command::History { dir, json } => {
+            let library = open_library(dir)?;
+            let history = library.history_list()?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&history)?);
+            } else {
+                output::print_history(&history);
+            }
+        }
+        Command::Providers {
+            args,
+            yes,
+            all,
+            json,
+        } => providers_command(args, yes, all, json)?,
+        Command::Resume { dir, rollback } => {
+            let mut library = open_library(dir)?;
+            let pending = library.pending_journals()?;
+            if pending.is_empty() {
+                println!("No interrupted plans.");
+            }
+            for journal in pending {
+                let progress = output::StderrProgress::new();
+                let cancel = AtomicBool::new(false);
+                let report = if rollback {
+                    library.journal_rollback(&journal.id, &progress, &cancel)?
+                } else {
+                    library.journal_resume(&journal.id, &progress, &cancel)?
+                };
+                progress.clear();
+                output::print_filing_report(
+                    if rollback { "Rolled back" } else { "Resumed" },
+                    &report,
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Tell the user about interrupted plans.
+fn warn_pending(library: &Library) -> Result<()> {
+    for journal in library.pending_journals()? {
+        eprintln!(
+            "Plan {} was interrupted ({}). Run `archivist resume` (or `resume --rollback`).",
+            journal.id, journal.summary
+        );
+    }
+    Ok(())
+}
+
+/// Ask a yes/no question on the terminal (default no).
+fn confirm(question: &str) -> Result<bool> {
+    use std::io::{BufRead, Write};
+    print!("{question} [y/N] ");
+    std::io::stdout().flush()?;
+    let mut answer = String::new();
+    std::io::stdin().lock().read_line(&mut answer)?;
+    Ok(matches!(answer.trim().to_lowercase().as_str(), "y" | "yes"))
+}
+
+/// Split an optional leading library folder off positional `args`, when more than
+/// `min_rest` arguments are given and the first is a directory.
+fn split_dir(mut args: Vec<String>, min_rest: usize) -> (Option<PathBuf>, Vec<String>) {
+    if args.len() > min_rest && Path::new(&args[0]).is_dir() {
+        let dir = PathBuf::from(args.remove(0));
+        (Some(dir), args)
+    } else {
+        (None, args)
+    }
+}
+
+/// `archivist tags …` (see [`Command::Tags`]).
+fn tags_command(library: &mut Library, args: &[String], json: bool) -> Result<()> {
+    let words: Vec<&str> = args.iter().map(String::as_str).collect();
+    let tag_id = |library: &Library, uid: &str, group: &str, name: &str| -> Result<i64> {
+        library
+            .catalog()
+            .tag_values(group, Some(name), 50)?
+            .into_iter()
+            .find(|v| v.name.eq_ignore_ascii_case(name))
+            .map(|v| v.id)
+            .with_context(|| format!("{} has no {group} tag '{name}'", short(uid)))
+    };
+    match words.as_slice() {
+        [] => {
+            let facets = library.facets()?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&facets)?);
+            } else {
+                for f in &facets {
+                    let note = match (f.derived, f.folder_level) {
+                        (true, _) => " (from the release year)",
+                        (_, true) => " (folder level)",
+                        _ => "",
+                    };
+                    println!(
+                        "{:<16} {:<18} {:>6} values {:>6} items{note}",
+                        f.id, f.label, f.values, f.items
+                    );
+                }
+            }
+        }
+        ["show", prefix] => {
+            let uid = library.catalog().item_resolve_uid(prefix)?;
+            let tags = library.catalog().item_tags(&uid)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&tags)?);
+            } else if tags.is_empty() {
+                println!("{} has no tags", short(&uid));
+            } else {
+                for t in &tags {
+                    println!("{:<16} {}  ({})", t.facet, t.name, t.source);
+                }
+            }
+        }
+        ["add", prefix, group, name @ ..] if !name.is_empty() => {
+            let uid = library.catalog().item_resolve_uid(prefix)?;
+            let tag = library.item_tag_add(&uid, group, &name.join(" "))?;
+            println!("Tagged {} {group} '{}'", short(&uid), tag.name);
+        }
+        ["remove", prefix, group, name @ ..] if !name.is_empty() => {
+            let uid = library.catalog().item_resolve_uid(prefix)?;
+            let name = name.join(" ");
+            let id = tag_id(library, &uid, group, &name)?;
+            library.catalog_mut().item_tag_remove(&uid, id)?;
+            println!("Removed {group} '{name}' from {}", short(&uid));
+        }
+        ["remove-source", source] => {
+            let n = library.catalog_mut().tags_remove_source(source)?;
+            println!("Removed {n} tags from {source}");
+        }
+        ["group-add", label @ ..] if !label.is_empty() => {
+            let facet = library.catalog_mut().facet_add(&label.join(" "))?;
+            println!("Added the tag group {} ({})", facet.label, facet.id);
+        }
+        ["group-remove", id] => {
+            let n = library.facet_remove(id)?;
+            println!("Removed the tag group {id} ({n} items had tags in it)");
+        }
+        ["refresh"] => {
+            let report = library.tags_refresh()?;
+            println!(
+                "{} tags added, {} dropped on {} items",
+                report.added, report.removed, report.items
+            );
+        }
+        _ => anyhow::bail!(
+            "usage: archivist tags [dir] [show <uid> | add <uid> <group> <name> | \
+             remove <uid> <group> <name> | remove-source <source> | group-add <label> | \
+             group-remove <id> | refresh]"
+        ),
+    }
+    Ok(())
+}
+
+fn short(uid: &str) -> &str {
+    uid.get(..8).unwrap_or(uid)
+}
+
+/// A node by id or by its path of names (`D&D/5e`).
+fn node_ref(library: &Library, text: &str) -> Result<i64> {
+    if let Ok(id) = text.parse::<i64>() {
+        return Ok(id);
+    }
+    let names: Vec<&str> = text.split('/').collect();
+    library
+        .catalog()
+        .node_resolve_path(&names)?
+        .with_context(|| format!("no node {text}"))
+}
+
+fn node_command(library: &mut Library, args: &[String]) -> Result<()> {
+    let usage = "usage: archivist node [dir] rename <node> <name> | merge <into> <node>… | \
+                 confirm <node> | reject <node> | move <node> <parent|-> | alias <node> <alias>";
+    let Some((action, rest)) = args.split_first() else {
+        anyhow::bail!(usage);
+    };
+    match (action.as_str(), rest) {
+        ("rename", [node, name]) => {
+            let id = node_ref(library, node)?;
+            library.catalog_mut().node_rename(id, name)?;
+            println!("Renamed {node} to {name}");
+        }
+        ("merge", [into, sources @ ..]) if !sources.is_empty() => {
+            let into_id = node_ref(library, into)?;
+            let ids = sources
+                .iter()
+                .map(|s| node_ref(library, s))
+                .collect::<Result<Vec<_>>>()?;
+            library.catalog_mut().node_merge(&ids, into_id)?;
+            println!("Merged {} into {into}", sources.join(", "));
+        }
+        ("confirm", nodes) if !nodes.is_empty() => {
+            for node in nodes {
+                let id = node_ref(library, node)?;
+                library.catalog_mut().node_confirm(id)?;
+                println!("Confirmed {node}");
+            }
+        }
+        ("reject", nodes) if !nodes.is_empty() => {
+            for node in nodes {
+                let id = node_ref(library, node)?;
+                let affected = library.catalog_mut().node_reject(id)?;
+                println!("Rejected {node} ({affected} items back in the inbox)");
+            }
+        }
+        ("move", [node, parent]) => {
+            let id = node_ref(library, node)?;
+            let parent_id = match parent.as_str() {
+                "-" | "" => None,
+                p => Some(node_ref(library, p)?),
+            };
+            library.catalog_mut().node_move(id, parent_id)?;
+            println!("Moved {node} under {parent}");
+        }
+        ("alias", [node, alias]) => {
+            let id = node_ref(library, node)?;
+            library.catalog_mut().alias_add(id, alias)?;
+            println!("Added alias {alias} to {node}");
+        }
+        _ => anyhow::bail!(usage),
+    }
+    Ok(())
+}
+
+const PROVIDER_ACTIONS: &[&str] = &[
+    "list",
+    "approve",
+    "revoke",
+    "set-key",
+    "set-login",
+    "clear-key",
+    "run",
+];
+
+fn providers_command(mut args: Vec<String>, yes: bool, all: bool, json: bool) -> Result<()> {
+    let usage = "usage: archivist providers [dir] [list | approve <id> | revoke <id> | \
+                 set-key <id> | set-login <id> <user> | clear-key <id> | run [uid…] [--all]]";
+    let is_action = |a: &String| PROVIDER_ACTIONS.contains(&a.as_str());
+    let dir = match args.first() {
+        Some(first) if !is_action(first) => Some(PathBuf::from(args.remove(0))),
+        _ => None,
+    };
+    let action = if args.is_empty() {
+        "list".to_owned()
+    } else {
+        args.remove(0)
+    };
+    let mut library = open_library(dir)?;
+    let find = |library: &Library, id: &str| -> Result<providers::ProviderInfo> {
+        providers::configured(library)?
+            .into_iter()
+            .find(|p| p.id == id)
+            .with_context(|| format!("no provider '{id}' in library.toml"))
+    };
+    match (action.as_str(), args.as_slice()) {
+        ("list", []) => {
+            let list = providers::configured(&library)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&list)?);
+            } else {
+                output::print_providers(&list, providers::auto(&library));
+            }
+        }
+        ("approve", [id]) => {
+            let info = find(&library, id)?;
+            if let Some(error) = &info.error {
+                anyhow::bail!("provider '{id}' is invalid: {error}");
+            }
+            if info.approved {
+                println!("'{id}' is already approved on this computer.");
+                return Ok(());
+            }
+            println!("{}", info.summary);
+            if !yes && !confirm(&format!("Allow '{id}' to run on this computer?"))? {
+                println!("Not approved.");
+                return Ok(());
+            }
+            providers::approve(&library, id, &info.config_hash)?;
+            println!("Approved '{id}' on this computer (until its configuration changes).");
+        }
+        ("revoke", [id]) => {
+            if providers::revoke(&library, id)? {
+                println!("'{id}' no longer runs on this computer.");
+            } else {
+                println!("'{id}' was not approved on this computer.");
+            }
+        }
+        ("set-key" | "clear-key", [id]) => {
+            let info = find(&library, id)?;
+            let (Some(endpoint), Some(origin)) = (&info.endpoint, &info.origin) else {
+                anyhow::bail!("provider '{id}' does not use an HTTP endpoint");
+            };
+            if action == "clear-key" {
+                providers::clear_key(endpoint)?;
+                println!("Removed the API key for {origin}.");
+                return Ok(());
+            }
+            let key = read_secret(&format!("API key for {origin} (only ever sent there): "))?;
+            providers::set_key(endpoint, &key)?;
+            println!("Saved the API key for {origin} in the system keychain.");
+        }
+        ("set-login", [id, user]) => {
+            let info = find(&library, id)?;
+            let (Some(endpoint), Some(origin)) = (&info.endpoint, &info.origin) else {
+                anyhow::bail!("provider '{id}' does not use an HTTP endpoint");
+            };
+            let password = read_secret(&format!(
+                "Password of {user} at {origin} (only ever sent there): "
+            ))?;
+            providers::set_login(endpoint, user, &password)?;
+            println!("Saved the login for {origin} in the system keychain.");
+        }
+        ("run", uids) => {
+            let scope = if all {
+                ProviderScope::All
+            } else if uids.is_empty() {
+                ProviderScope::Inbox
+            } else {
+                ProviderScope::Items(
+                    uids.iter()
+                        .map(|u| library.catalog().item_resolve_uid(u))
+                        .collect::<archivist_core::Result<_>>()?,
+                )
+            };
+            let progress = output::StderrProgress::new();
+            // TODO: wire Ctrl-C to this flag.
+            let cancel = AtomicBool::new(false);
+            let report = library.providers_run(&scope, &progress, &cancel)?;
+            progress.clear();
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                output::print_provider_report(&report);
+            }
+        }
+        _ => anyhow::bail!(usage),
+    }
+    Ok(())
+}
+
+/// A secret from the terminal without echo, or a line from piped stdin.
+fn read_secret(prompt: &str) -> Result<String> {
+    use std::io::{BufRead, IsTerminal};
+    let secret = if std::io::stdin().is_terminal() {
+        rpassword::prompt_password(prompt)?
+    } else {
+        let mut line = String::new();
+        std::io::stdin().lock().read_line(&mut line)?;
+        line
+    };
+    let secret = secret.trim().to_owned();
+    if secret.is_empty() {
+        anyhow::bail!("no key given");
+    }
+    Ok(secret)
+}

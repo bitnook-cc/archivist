@@ -1,0 +1,212 @@
+import type {
+  BackupRef,
+  CloudAction,
+  CloudPlan,
+  CloudProgress,
+  CloudScope,
+  Facet,
+  FacetCounts,
+  FilingResult,
+  OpenOutcome,
+  HistoryEntry,
+  Item,
+  ItemPage,
+  ItemQuery,
+  ItemTag,
+  LibraryInfo,
+  LibrarySettings,
+  LibraryStats,
+  OntologyNode,
+  OntologyTree,
+  PlanPreview,
+  PlanProgress,
+  PresetInfo,
+  Proposals,
+  ReaderBook,
+  ReaderPosition,
+  ReadingStatus,
+  RecentLibrary,
+  ScanProgress,
+  Lookups,
+  LookupDraft,
+  LookupProgress,
+  LookupScope,
+  ServicePage,
+  TagValue,
+  ThumbReady,
+  UpdateInfo,
+} from "./types";
+
+export type Unlisten = () => void;
+
+/** Everything the UI can ask of the core. Implemented by the Tauri and mock backends. */
+export interface Backend {
+  readonly kind: "tauri" | "mock";
+
+  coreVersion(): Promise<string>;
+  presets(): Promise<PresetInfo[]>;
+  /** Native folder dialog (shown by the core; library commands only accept folders picked here or on the recent list). */
+  pickFolder(title: string): Promise<string | null>;
+
+  libraryCreate(root: string, name: string, kind: string): Promise<LibraryInfo>;
+  /** `force`: open even though another computer seems to have it open. */
+  libraryOpen(root: string, force?: boolean): Promise<OpenOutcome>;
+  /** Restore the newest-or-chosen backup of a library that couldn't be opened, then open it. */
+  libraryRestoreBackup(root: string, id: string): Promise<OpenOutcome>;
+  /** Release the open library (stops a running scan). */
+  libraryClose(): Promise<void>;
+  libraryRecent(): Promise<RecentLibrary[]>;
+  libraryRecentRemove(root: string): Promise<void>;
+  libraryStats(): Promise<LibraryStats>;
+
+  scanStart(): Promise<void>;
+  scanCancel(): Promise<void>;
+  /** Rescan and mark vanished files missing (after the user confirmed a suspicious vanish). */
+  scanConfirmMissing(): Promise<void>;
+  /** The running scan's latest progress, or null. */
+  scanStatus(): Promise<ScanProgress | null>;
+  onScanProgress(cb: (p: ScanProgress) => void): Promise<Unlisten>;
+
+  itemsQuery(query: ItemQuery): Promise<ItemPage>;
+  itemGet(uid: string): Promise<Item>;
+  /** Covers rendered in the background (after a scan), in batches. */
+  onThumbsReady(cb: (items: ThumbReady[]) => void): Promise<Unlisten>;
+
+  ontologyTree(): Promise<OntologyTree>;
+  nodeCreate(type: string, name: string, parentId: number | null): Promise<OntologyNode>;
+  nodeConfirm(id: number): Promise<void>;
+  nodeRename(id: number, name: string): Promise<void>;
+  nodeMerge(id: number, intoId: number): Promise<void>;
+  nodeMove(id: number, parentId: number | null): Promise<void>;
+  nodeReject(id: number): Promise<void>;
+
+  proposalsList(): Promise<Proposals>;
+  /**
+   * Accept proposals, optionally placing them under a different leaf node. `teach`: extracted values the
+   * user asked to always file under that place. Resolves to the number placed.
+   */
+  proposalAccept(ids: number[], nodeId?: number, teach?: string[]): Promise<number>;
+  /** Accept every suggestion at least this confident (default: "Sure"). Resolves to the number accepted. */
+  proposalAcceptAll(minConfidence?: number): Promise<number>;
+  /** Leave items unsorted. Resolves to the number changed. */
+  proposalReject(ids: number[]): Promise<number>;
+  /** Place an item under a path of names (outermost first), creating missing places. Resolves to the leaf id. */
+  itemAssignPath(uid: string, names: string[], teach?: string[]): Promise<number | null>;
+  /** Take back a placement that waits for Organize; the item gets a suggestion again. */
+  itemUnplace(uid: string): Promise<void>;
+
+  /** All tag groups, also empty ones, in display order (Decade last: derived, not editable). */
+  facetsList(): Promise<Facet[]>;
+  /** Add a tag group by its label ("Universe"); resolves to the new group. */
+  facetAdd(label: string): Promise<Facet>;
+  facetRename(id: string, label: string): Promise<void>;
+  /** Remove a tag group and all its tags. Resolves to the number of items that lost tags. */
+  facetRemove(id: string): Promise<number>;
+  /**
+   * "Browse by": tag groups with value counts for the items `query` lists (its `tags` filters applied, except
+   * a group's own filters for that group's counts). Only groups with values. `facet`: only that group;
+   * `limit`: values per group (default 8).
+   */
+  facetCounts(query: ItemQuery, facet?: string, limit?: number): Promise<FacetCounts[]>;
+  /** Values of a tag group (type-ahead, Settings › Tags): names starting with `search` (words), most used first. */
+  tagValues(facet: string, search?: string, limit?: number): Promise<TagValue[]>;
+  /** Add a tag to an item (an existing value of the group, else a new one). */
+  itemTagAdd(uid: string, facet: string, name: string): Promise<ItemTag>;
+  /** Remove a tag from an item; it is never added back by re-reading the file or a look-up. */
+  itemTagRemove(uid: string, id: number): Promise<void>;
+  /** Remove every tag that came from `source` (e.g. "provider:comicvine"). Resolves to the number removed. */
+  tagsRemoveSource(source: string): Promise<number>;
+  /** Applied tags per source (e.g. { "provider:comicvine": 120, "comicinfo": 840 }). */
+  tagSourceCounts(): Promise<Record<string, number>>;
+
+  planBuild(): Promise<PlanPreview>;
+  /** Resolves when finished. `exclude`: item uids to leave out. */
+  planApply(planId: string, exclude?: string[]): Promise<FilingResult>;
+  planUndo(historyId: string): Promise<FilingResult>;
+  /** Stop the running organize/undo after the current file. */
+  planCancel(): Promise<void>;
+  onPlanProgress(cb: (p: PlanProgress) => void): Promise<Unlisten>;
+  historyList(): Promise<HistoryEntry[]>;
+  /** Interrupted runs to finish or put back. */
+  journalPending(): Promise<HistoryEntry[]>;
+  journalResume(id: string): Promise<FilingResult>;
+  journalRollback(id: string): Promise<FilingResult>;
+
+  settingsGet(): Promise<LibrarySettings>;
+  settingsSave(settings: LibrarySettings): Promise<LibraryInfo>;
+  /** Catalog snapshots of the open library, newest first. */
+  backupsList(): Promise<BackupRef[]>;
+  /** Put the open library's catalog back to a snapshot (closes and reopens it). */
+  backupRestore(id: string): Promise<OpenOutcome>;
+
+  /** Look-ups (tag providers) with this computer's permission. */
+  providersList(): Promise<Lookups>;
+  /** Allow a look-up on this computer, for the definition the user was shown. */
+  providerAllow(id: string, configHash: string): Promise<Lookups>;
+  providerRevoke(id: string): Promise<Lookups>;
+  /** Save a key in the system keychain for the address (origin) the user was shown. */
+  providerSetKey(id: string, origin: string, key: string): Promise<Lookups>;
+  providerClearKey(id: string, origin: string): Promise<Lookups>;
+  /** Save a Metron user name and password in the system keychain (for `origin` as shown). Removed with `providerClearKey`. */
+  providerSetLogin(id: string, origin: string, user: string, password: string): Promise<Lookups>;
+  /** Open a look-up service's sign-up page in the system browser. */
+  openServicePage(page: ServicePage): Promise<void>;
+  /** Add an AI model or Open Library (still needs "Allow on this computer"). */
+  providerAdd(draft: LookupDraft): Promise<{ id: string; list: Lookups }>;
+  providerRemove(id: string): Promise<Lookups>;
+  /** Ask the allowed look-ups after each scan. */
+  providersSetAuto(auto: boolean): Promise<Lookups>;
+  /** Ask the allowed look-ups in the background (`providers://progress`). */
+  providersRun(scope: LookupScope): Promise<void>;
+  providersCancel(): Promise<void>;
+  /** The running look-up's latest progress, or null. */
+  providersStatus(): Promise<LookupProgress | null>;
+  onProvidersProgress(cb: (p: LookupProgress) => void): Promise<Unlisten>;
+
+  /** A newer version on GitHub Releases, or null (none, or this build can't update itself). */
+  updateCheck(): Promise<UpdateInfo | null>;
+  /** Download the update found by `updateCheck` (quietly, in the background). */
+  updateDownload(): Promise<void>;
+  /** Install the downloaded update and restart. Refused while files are being organized. */
+  updateRestart(): Promise<void>;
+
+  openPath(path: string): Promise<void>;
+  revealPath(path: string): Promise<void>;
+
+  /** What downloading (or freeing up) the files of `scope` would do, for the confirmation. */
+  cloudPlan(action: CloudAction, scope: CloudScope): Promise<CloudPlan>;
+  /** Start it in the background (`cloud://progress`); a rescan follows when it's done. */
+  cloudStart(action: CloudAction, scope: CloudScope): Promise<void>;
+  /** Stop: a download stops after the current piece (that file goes back online-only); freeing up stops waiting. */
+  cloudCancel(): Promise<void>;
+  /** The running request's latest progress, or null. */
+  cloudStatus(): Promise<CloudProgress | null>;
+  onCloudProgress(cb: (p: CloudProgress) => void): Promise<Unlisten>;
+
+  /** Open an item in the reader (marks an unmarked item "Reading"). Rejects with a plain sentence when it can't be shown. */
+  readerOpen(uid: string): Promise<ReaderBook>;
+  /** Close a book: its page URLs stop working. */
+  readerClose(token: string): Promise<void>;
+  /** Remember where the reader is; reaching the end marks the item "Read" (never taken back automatically). */
+  readerProgress(token: string, position: ReaderPosition): Promise<{ reading: ReadingStatus }>;
+  /** Read right to left (manga), remembered for the book's series. */
+  readerSetRtl(token: string, rtl: boolean): Promise<void>;
+  /** URL of page `page` (from 0); PDFs are drawn `width` device pixels wide. */
+  readerPageUrl(book: ReaderBook, page: number, width?: number): string;
+  /** URL of the whole EPUB file of an open book. */
+  readerBookUrl(book: ReaderBook): string;
+  /** Set an item's reading status (Details). */
+  itemSetReading(uid: string, reading: ReadingStatus): Promise<{ reading: ReadingStatus }>;
+
+  /** Native menu items (`menu://<id>` events), e.g. "new-library", "settings". */
+  onMenu(cb: (id: MenuId) => void): Promise<Unlisten>;
+}
+
+export type MenuId =
+  | "new-library"
+  | "open-library"
+  | "close-library"
+  | "rescan"
+  | "settings"
+  | "find"
+  | "toggle-inspector";

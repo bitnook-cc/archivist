@@ -1,0 +1,1701 @@
+# Archivist — Desktop Rewrite Design
+
+Status: 1.0 (M0–M7 done) · Branch: `tauri-rewrite`
+
+## 1. Goals
+
+Archivist turns any folder into a **library**: a self-contained collection that knows what
+it holds, how its contents relate, and where each file belongs.
+
+1. **Create a library in a folder.** The folder gets a config file and a catalog; the
+   library stays portable: the folder can be moved, copied and synced and everything
+   comes along, but it is opened from one machine at a time (§3).
+2. **Analyze contents.** Extract signals from paths, filenames, and embedded metadata.
+3. **Build a tag ontology.** Propose typed, hierarchical tags (e.g. *D&D → 5e*) that the
+   user reviews and corrects.
+4. **Organize by schema.** Each library type defines a hierarchy and a path template;
+   Archivist plans moves, previews them, and applies them safely with undo.
+
+Platforms: **macOS and Windows** first-class. Linux is "should build", not a target.
+
+### Non-goals (v1)
+
+- Reading ebooks/comics in-app (open in the system default app; preview first page only).
+- Format conversion, OPDS server, multi-user/sync service, web deployment.
+- Editing file contents (metadata is written to the catalog, never into files).
+
+## 2. Architecture
+
+```
+archivist/                     (repo: bitnook-cc/archivist)
+├─ Cargo.toml                  Rust workspace
+├─ crates/
+│  ├─ archivist-core/          all domain logic, no UI, no Tauri dependency
+│  └─ archivist-cli/           thin CLI over core (dev/test/scripting)
+├─ app/
+│  ├─ src/                     React + TypeScript (Vite)
+│  └─ src-tauri/               Tauri 2 shell: commands → core, events → UI
+├─ presets/                    built-in library types (comics.toml, ttrpg.toml, …)
+└─ docs/
+```
+
+**Rule:** `archivist-core` is UI-agnostic. Everything the app can do, the CLI can do.
+This keeps the core testable without a window and leaves the door open for native UIs later.
+
+### Core modules
+
+| Module      | Responsibility |
+|-------------|----------------|
+| `library`   | create/open/close a library, `library.toml` parsing, locking |
+| `catalog`   | SQLite schema, migrations, queries (rusqlite) |
+| `scan`      | walk the tree, hash, detect add/remove/rename, incremental rescans |
+| `extract`   | per-format metadata extractors (see §6.1) |
+| `ontology`  | node types, nodes, aliases, merge/split, inference |
+| `schema`    | levels + path templates, rendering, name sanitizing |
+| `plan`      | compute a filing plan (list of moves) from assignments + template |
+| `journal`   | apply/undo/resume plans crash-safely |
+| `thumbs`    | cover extraction and cache (§3, Thumbnails) |
+| `reader`    | the in-app reader's file side: comic pages, PDF pages through the helper's serve mode, EPUB bytes (§9.1) |
+| `tags`      | tag groups (facets), tags with provenance from signals, user edits, facet counts (§4.2) |
+| `providers` | `TagProvider` trait, built-in/command/LLM providers, consent, `[providers]` writer, result cache (§7) |
+| `home`      | the per-user settings folder (§3, Per-user settings) |
+| `cloud`     | download online-only files and free up space (pin/unpin, iCloud), free disk space (§3) |
+| `recent`    | recently opened libraries, shared by the app and the CLI (§3) |
+
+### Key crates
+
+`rusqlite` (bundled, FTS5), `serde` + `toml`, `walkdir`/`ignore`, `blake3` (hashing),
+`zip` (CBZ/EPUB), `unrar` (CBR: bindings to the official unRAR C++ source, built by `cc`
+with the platform's default compiler; its licence allows extraction only, see
+`crates/archivist-core/THIRD-PARTY.md`), `sevenz-rust2` (CB7, pure Rust, no AES),
+`quick-xml` (OPF, ComicInfo), `lopdf` (PDF info, first-page images),
+`pdfium-render` (in the separate `archivist-render` helper only: PDF page covers and
+reader pages with PDFium, §3, §9.1), `foliate-js` (the app's EPUB reader, §9.1), `image` (decode, resize, JPEG encode), `flate2` (PDF image streams), `thiserror`, `tracing`, `uuid`, `rayon` (parallel hashing),
+`notify` (inbox watcher), `ureq` (providers: blocking, rustls, no async runtime), `keyring` (provider secrets).
+
+### Tauri boundary
+
+- **Commands** (request/response): `library_create`, `library_open`, `items_query`,
+  `item_get`, `ontology_get`, `ontology_edit`, `analysis_start`, `plan_build`,
+  `plan_apply`, `plan_undo`, …
+- **Events** (core → UI): scan/analysis progress, plan apply progress, filesystem changes.
+- Long operations run on a background thread pool and are **cancellable**.
+- Types shared with TS: today mirrored by hand (`app/src-tauri/src/dto.rs` ↔
+  `app/src/api/types.ts`, checked by the IPC tests); generated bindings via
+  `specta`/`tauri-specta` are planned, not in place.
+- File access is done only in Rust; the webview never gets filesystem access.
+
+## 3. Library on disk
+
+```
+MyComics/
+├─ .archivist/
+│  ├─ library.toml        human-readable config + schema (source of truth for settings)
+│  ├─ catalog.sqlite3     items, files, ontology, assignments, FTS index
+│  ├─ journal/            one file per plan; written before any move
+│  ├─ backups/            automatic catalog snapshots (`VACUUM INTO`), newest 5 kept
+│  ├─ thumbs/             cover cache keyed by content hash (disposable): ab/<hash>-256.jpg
+│  ├─ attempts/           "attempting" markers of content extraction (see §6.5)
+│  ├─ open-on.json        machine stamp while open: machine id, host, heartbeat
+│  └─ lock                OS lock while open: prevents two writers on one machine
+├─ Marvel/…
+└─ _Inbox/                optional drop folder for new files
+```
+
+Decisions:
+
+- **Not a zip.** SQLite needs random access; a zipped DB would be rewritten on every
+  change and conflict constantly under sync tools. A zip is used only for
+  **export/backup** (`.archivist-backup`).
+- **Paths in the catalog are relative** to the library root, stored with `/` separators,
+  NFC-normalized.
+- **Everything lives in the catalog; snapshots protect it.** There are no sidecar files
+  (dropped in review C16). When a library is opened, before any migration, the catalog
+  is checked (`PRAGMA quick_check`) and a snapshot is written to `.archivist/backups/`
+  with `VACUUM INTO` (never a file copy of a WAL database), unless nothing changed since
+  the last one (`meta.change_counter`, bumped once per session that wrote). The newest
+  `[backups] keep` (default 5) are kept. `archivist backups` lists them,
+  `archivist restore --latest` restores one (also when the catalog no longer opens:
+  `Error::CatalogDamaged`; the replaced catalog is moved aside to
+  `backups/replaced-<date>-<time>[-n].sqlite3`, never overwriting an earlier one, not
+  deleted), and a scan
+  afterwards reconciles the files. If the whole `.archivist/` folder is deleted, a new
+  scan and analysis recover what the folder structure shows; other decisions (aliases,
+  merges, rejections, accepted-but-unfiled items, fields) are lost.
+- **One machine at a time.** The `lock` file is an OS lock and only works on one
+  machine: it does not travel through Dropbox, OneDrive or iCloud. So an open library
+  also keeps `open-on.json` (a separate file, because sync clients cannot upload an
+  exclusively locked file): a stable per-installation machine id (generated once, kept
+  in the per-user settings folder, below), the host name and a heartbeat refreshed about once a
+  minute (the app calls `Library::heartbeat`, or a `StampHandle` from
+  `Library::stamp_handle()`, on a timer; there is no background thread). The handle is
+  `Send + Sync + Clone` and needs no library lock, so the stamp stays fresh while a long
+  scan or filing run holds the `Library`; after the library is closed it does nothing,
+  so it never brings a removed stamp back. It is written atomically and removed on a clean close. On open, a fresh
+  stamp (heartbeat within 10 minutes) of another machine refuses the open
+  (`Error::OpenElsewhere`, naming the host and time) unless the user opens anyway
+  (`OpenOptions { force }`, CLI `--force-open`); a stale stamp is taken over.
+  `Library::warnings()` reports a sync-folder or network-share location, conflict
+  copies of the catalog left by a sync client (`catalog (conflicted copy …).sqlite3`,
+  `catalog-HOST.sqlite3`, `catalog (1).sqlite3`), a taken-over stamp and an unclean last
+  close; `archivist info` prints them. In a sync folder the WAL is checkpointed
+  (`TRUNCATE`) on close, so a closed library is one consistent file for the sync client.
+- **The catalog belongs to its library.** `meta.library_id` must equal the `id` in
+  `library.toml`; a catalog copied in from another library is refused
+  (`Error::WrongCatalog`).
+- **Nested libraries:** a scan stops at any subfolder containing `.archivist/`.
+- **Ignored paths:** `.archivist/`, dotfiles, OS junk (`Thumbs.db`, `.DS_Store`), plus
+  user globs in `library.toml`.
+- **Online-only files.** In a sync folder some files may be online-only (Dropbox,
+  OneDrive "Files On-Demand", iCloud "Optimize storage"). Reading one would download
+  it, so a scan never does: it notes the file (§4.1, placeholder items) and the app
+  says, calmly and once per change of the number, "42 files are online-only (Dropbox,
+  OneDrive or iCloud) and weren't read. Download them to include them."
+  (dismissal remembered per library; the `done` scan event carries the count and the
+  first 50 paths). The files show as greyed items with a cloud badge until they are
+  downloaded. Archivist never downloads on its own: only when the user asks (below,
+  or "Open (downloads it)" in the details panel, through the OS).
+- **Download and free up space** (`archivist_core::cloud`, the shell's `cloud.rs`,
+  commands `cloud_plan` / `cloud_start` / `cloud_cancel` / `cloud_status`, event
+  `cloud://progress`). The user can bring online-only files to this computer and make
+  downloaded ones online-only again, always seeing the total size first (placeholders
+  report their full size, recorded at scan): "Download (240 MB)" in Details, "Download
+  all 42 files (3.8 GB)" in the online-only notice, "Download 12 files (860 MB)" /
+  "Free up 2.1 GB" for a selection (Ctrl/⌘-click, Shift-click, Ctrl/⌘+A in grid and
+  list). The download confirmation names the free space on the library's drive when
+  the download takes more than half of it ("3.8 GB to download, 2.1 GB free on this
+  drive"); freeing up asks once more when an item is being read (reading status
+  "reading", or open in the reader). Mechanism per platform:
+  - *Windows* (Cloud Files API: OneDrive, Dropbox, iCloud for Windows). Support is
+    `CfGetSyncRootInfoByPath` succeeding for the file. Download = pin
+    (`SetFileAttributesW`: set `FILE_ATTRIBUTE_PINNED`, clear `UNPINNED`, i.e.
+    "Always keep on this device", only the settable attributes passed back), then read
+    the file once start to end in the background (a data access hydrates it through the
+    cloud filter, gives byte progress and works even where a client ignores pins;
+    `CfHydratePlaceholder` was not used: it adds nothing over reading for a
+    non-provider app). Free up = unpin (`UNPINNED` set, `PINNED` cleared; Explorer's
+    "Free up space", `attrib +U -P`); the client dehydrates in its own time and the
+    app waits up to two minutes for the files to turn into placeholders
+    (`CfDehydratePlaceholder` is meant for the sync provider and is not used).
+  - *macOS*. iCloud Drive (`isUbiquitousItemAtURL`, or an old `.Name.icloud` stub):
+    `startDownloadingUbiquitousItemAtURL:` (then read through, or wait for the stub to
+    go) and `evictUbiquitousItemAtURL:` (objc2-foundation, safe bindings). File Provider
+    folders (`~/Library/CloudStorage/…`: Dropbox, OneDrive, Google Drive) and other
+    dataless files: download by reading them through; freeing up is not available to
+    other apps, so Details says "Use “Remove Download” in Finder for files in Dropbox or
+    OneDrive."
+  - *Elsewhere*: nothing is offered.
+  A request runs on its own thread without the library lock (like the thumbnail
+  worker), one at a time, one file after another; `cloud://progress` carries files and
+  bytes done, the items still waiting and the current item's fraction (the cloud badge
+  shows a ring). When it ends, a normal rescan starts as soon as the library is free:
+  downloaded placeholders become normal items through the existing hydration path
+  (§4.1: same uid, place, tags, reading status; covers and details follow), freed
+  files become pending locations of the same item (stat unchanged, so the blob and
+  everything on it stay). **Stop**: a download stops after the current 1 MB piece; the
+  file being downloaded is unpinned again (made online-only, as it was), finished files
+  stay. Freeing up only stops waiting; what was asked for may still be done by the
+  client. Closing the library stops a request the same way. Not verified against real
+  clients: whether OneDrive, Dropbox and iCloud for Windows honour pin/unpin promptly
+  (no safe test sync root was available); the flow is tested with a fake client.
+
+### `library.toml`
+
+```toml
+format = 1
+id     = "8f1c…"          # uuid, stable across moves
+name   = "My Comics"
+type   = "comics"         # preset id; schema below may override it
+
+[schema]
+levels   = ["publisher", "series"]          # node types forming the folder hierarchy
+# tag_levels = ["universe"]                 # levels that are tag groups (§4.2, §8.1)
+item     = "volume"                         # what a leaf item is called in the UI
+template = "{publisher}/{series}/{series} v{volume:02} ({year}).{ext}"
+fallback = "_Unsorted/{original_path}"      # where items with missing levels go
+
+[filing]
+mode      = "move"        # "move" | "catalog-only" (never touch files)
+inbox     = "_Inbox"
+
+[backups]
+keep      = 5             # catalog snapshots kept in .archivist/backups/; 0 = off
+
+[scan]
+extensions = ["cbz", "cbr", "cb7", "pdf", "epub"]
+ignore     = ["**/Scans in progress/**"]
+
+[providers]                  # tag providers (§7): definitions only. A provider runs only
+enabled = ["metron", "llm-local"]        # after *this machine* approved it (§7.3)
+auto    = false              # true: the app runs approved providers after a scan
+
+[providers.metron]           # built-in comic look-up; needs a Metron login saved
+kind = "metron"              # on this computer (§7.3)
+
+[providers.llm-local]
+kind     = "llm"
+endpoint = "http://localhost:11434/v1"   # any OpenAI-compatible API
+model    = "qwen2.5:14b"
+send     = { text_chars = 4000 }         # first 4000 characters of text (PDFs)
+
+[providers.my-script]
+kind    = "command"
+command = ["python", "tools/tag.py"]      # TagRequest on stdin, TagResponse on stdout
+files   = ["lib"]                         # more code it loads (tools/ is covered already)
+timeout = 60
+```
+
+### Per-user settings
+
+What Archivist keeps about this user account rather than about a library lives in one
+folder owned by the core (`archivist_core::home::dir()`), shared by the app and the CLI:
+
+| Platform | Folder |
+|----------|--------|
+| Windows  | `%APPDATA%\Archivist` |
+| macOS    | `~/Library/Application Support/Archivist` |
+| Linux    | `$XDG_CONFIG_HOME/archivist` (usually `~/.config/archivist`) |
+
+It holds `machine-id` (§3, one machine at a time), `provider-approvals.json` (which tag
+providers this computer allowed, §7.3) and `recent.json` (recently opened libraries:
+`archivist_core::recent::{list, touch, update, remove}`, or a `RecentList` for another
+folder; newest first, at most 10, a folder that is no longer a library is dropped, one
+that cannot be reached is kept with `available: false`). The CLI touches the list
+whenever it opens or creates a library and `archivist recent` lists it (`--forget <dir>`
+removes one). The environment variable `ARCHIVIST_HOME` overrides the folder; the tests
+set it (`home::isolate_for_tests`) so they never touch the real one. Window state and
+webview storage stay with Tauri. API keys are not here: they live in the OS keychain
+(§7.3).
+
+### Thumbnails (M6)
+
+Module `thumbs`. A cover is derived from content, so it is cached by hash:
+`.archivist/thumbs/<first 2 hex>/<hash>-256.jpg` and `-512.jpg` (long edge; smaller
+images are not enlarged). Both sizes come from one decode (a box filter first for huge
+scans, then Lanczos3) and are JPEG, quality 85: the `image` crate's WebP encoder is
+lossless only, which makes photographic covers several times larger. A file without a
+readable cover gets `<hash>.none` holding `THUMB_VERSION`, so it is not tried again until
+the version is bumped. A file that cannot be read (gone, locked, offline: an I/O error
+from opening or from inside a reader) caches nothing and is retried. Rendering is
+guarded by `<hash>.attempt` (holding `THUMB_VERSION`), written before the reader starts
+and removed when it ends: if the process dies mid-parse (a stack overflow aborts it),
+the next attempt finds the marker and caches "no cover" instead of crashing again,
+until `THUMB_VERSION` changes. Threads of this process working on the same file do not
+take each other's markers for crashes. Files are written via a unique temp name and a replacing rename,
+not synced: the folder is disposable (`Thumbs::clear`, CLI `archivist thumbs --clear`).
+
+- **Sources.** CBZ / ZIP: an image entry named `cover*`, else the first image in natural
+  order (`page2` before `page10`), skipping `__MACOSX/` and hidden entries. EPUB: the
+  OPF item with `properties="cover-image"`, else the one `<meta name="cover">` names (an
+  image, or a cover page to look into), else an image item whose id or file name says
+  cover, else the first `<img>`/SVG `<image>` of the first spine document. PDF: page 1
+  as drawn by PDFium (below, "Rendering") when a renderer is set; else, or when it
+  declines or fails, the embedded images: lopdf
+  loads the file with every stream's data dropped (dictionaries only); the image
+  XObjects of page 1 (and of Form XObjects on it, two levels deep) are tried largest
+  first, their data read from the file at the xref offset: `DCTDecode` is decoded as
+  JPEG, raw or `FlateDecode` 8-bit Gray/RGB/CMYK/ICC (with PNG predictors) as pixels.
+  Without the renderer a page of text and vector art and JPX/CCITT/JBIG2 images have no
+  cover; encrypted files never do (the UI draws a generated one). Plain JPEG/PNG/GIF/WebP files are
+  their own cover. CBR / CB7 (and plain RAR / 7z): the same page choice as CBZ, by the
+  container sniffed from the file (a `.cbr` that is a ZIP is read as a ZIP), the chosen
+  entry extracted into memory (§6.5). `THUMB_VERSION` is 3 (2: CBR / CB7; 3: page
+  rendering), so earlier "no cover" files are retried; existing thumbnails are kept.
+- **Rendering** (`thumbs::render`, crate `archivist-render`). PDFs are untrusted and
+  PDFium (Chrome's PDF engine, C++) is not memory-safe, so it never runs in the app's
+  process: a `RenderConfig` (helper executable + PDFium library path, set with
+  `Thumbs::with_renderer` / `Library::set_renderer` by the app and the CLI) makes each
+  PDF cover a run of the `archivist-render` helper: `--pdfium <lib> --input <pdf>
+  --output <png> --size 512 --max-bytes <4 GiB> --timeout 15`. The helper binds PDFium
+  with `pdfium-render` (`Pdfium::bind_to_library`, feature `pdfium_8125`), opens the file
+  with `load_pdf_from_file` — a seekable reader over the open file
+  (`FPDF_LoadCustomDocument`), so PDFium reads only the cross-reference table and the
+  objects of the pages it draws, never the whole file into memory — draws page 1 on white with its long edge at `--size` (aspect kept,
+  at most 2048 px a side) and writes a PNG; exit 0 = written, 3 no pages, 4 needs a
+  password, 5 PDFium cannot read it, 6 over `--max-bytes`, 7 its own watchdog fired
+  (it exits after `--timeout` even if nobody waits), 8 PDFium not loadable, 2 bad
+  arguments (`--version` says `protocol 2`: version 2 added the reader's long-lived
+  `--serve` mode, §9.1). Core checks the render cap before starting it
+  (`thumbs::render::MAX_RENDER_PDF_BYTES`, 4 GiB, `RenderConfig::max_bytes`; the in-process
+  200 MB cap exists because lopdf loads the whole file, which PDFium does not, and PDFium
+  runs out of process with a time limit, so 4 GiB is only a sanity bound beyond real books
+  and scans). There is no nesting pre-scan for the helper (§6.5: it guards lopdf in this
+  process; a helper that overflows its stack only ends itself, which counts as a crash
+  below). It runs at most 2 helpers at once (in an empty temp folder, no console window, in
+  the providers' process tree: a Job Object / process group), kills the tree 2 s after
+  the timeout, accepts at most 32 MB of PNG and decodes it within the usual limits; the
+  512 px page is written as `-512.jpg` and downscaled for `-256.jpg`. Declined (3–6)
+  or an unusable image: fall back to the embedded images. A crash (any other exit, a
+  signal) or a timeout writes `<hash>.norender` (holding `THUMB_VERSION`): that file is
+  not rendered again until the version changes, and falls back to embedded images.
+  A helper that cannot start or a library that does not load (2, 8) turn rendering off
+  for that file without marking it. A PDF without a cover that was looked at *without*
+  a renderer gets `<hash>.none` holding `3 unrendered`: a `Thumbs` with a renderer
+  treats it as not generated, so turning rendering on later retries it, while
+  thumbnails that exist are never redone. The whole run sits inside the `<hash>.attempt`
+  guard like any other reader.
+- **Bounds.** lopdf (the embedded-image fallback) does not open PDFs over the extraction
+  cap (200 MB) and batches keep those loads within the 256 MB extraction budget; the
+  helper takes PDFs up to 4 GiB (larger ones get no cover) and needs no budget (nothing is
+  loaded in this process); archive entries and PDF image streams over
+  64 MB are not read; archives whose central directory lists more than 100 000 entries
+  or exceeds 32 MB are refused before the zip crate reads it, and archive entries are
+  read within the same 256 MB byte budget; RAR / 7z: the same entry and count limits,
+  encrypted entries refused, at most 256 MB of earlier entries decompressed in a solid
+  archive; decoding is limited to 20 000 px a side and 256 MB of pixels;
+  inflated output is capped at the expected pixel size. Batches render on at most 4
+  threads. Reader panics become "no cover". PDFs are guarded against deep nesting
+  (§6.5).
+- **API.** `Library::thumbnail(hash, size) -> Result<Option<PathBuf>>` (lazy: cached
+  path, or render now; `None` = no cover, or no present copy right now;
+  `Error::HashNotFound` for an unknown blob), `Library::thumbnails_generate(hashes,
+  sink, cancel) -> ThumbReport`, and for work off the library lock
+  `Library::thumb_sources(hashes)` (one present, non-placeholder location per blob) plus
+  `Library::thumbs()`, a `Thumbs` handle (`Send + Sync + Clone`) with `lookup`,
+  `generate`, `get_or_generate`, `generate_all` and `clear`.
+  `Catalog::cover_hashes(item_ids)` / `cover_hashes_all()` name the blob standing for
+  each item (its preferred file, else a main one, else any present one). CLI:
+  `archivist thumbs [dir] [--clear] [--pdfium <lib> --render-helper <exe>]` (or
+  `ARCHIVIST_PDFIUM` / `ARCHIVIST_RENDER_HELPER`). The app finds the helper next to its
+  executable (the sidecar) and PDFium among its bundle files (§10); either missing
+  means embedded images only, never an error.
+
+## 4. Data model
+
+Four concepts: **ontology nodes** (the tag tree), **items** (the things you collect),
+**blobs** (file contents, identified by hash), and **locations** (where a blob currently
+sits on disk).
+
+**One content, one item.** `blobs.item_id` is a single reference, so identical content
+belongs to exactly one item. When the same file ships with two products, it belongs to
+one of them; the other copy is a *duplicate*: it stays where it is when its product is
+filed, and the plan preview names it ("Duplicates left in place", with the path of the
+copy that is filed). This is accepted for v1 (review D4). Zero-length files are the
+degenerate case (they would all be one blob) and are skipped by the scan
+(`ScanReport::skipped_empty`).
+
+### 4.1 Content addressing
+
+Every file is identified by the **BLAKE3 hash of its contents**, which is the primary key
+of the `blobs` table. Paths are only a mutable property of a blob.
+
+Consequences (all intended):
+
+- **Renames and moves are free.** A file that moved outside the app is still the same blob;
+  the rescan just updates its location. No device/inode heuristics needed for identity.
+- **Duplicates are structural.** Two paths with the same hash are two locations of one
+  blob; the "Duplicates" view is a `GROUP BY hash HAVING count > 1`.
+- **Everything derived from content is cached by hash:** extracted metadata, text
+  excerpts, thumbnails (`thumbs/<xx>/<hash>-<px>.jpg`), and provider results (§7). Re-analysis of an
+  unchanged file costs nothing, even after it moved or the catalog was rebuilt.
+- **The journal references hashes,** so filing can verify content regardless of path.
+- **Filing verification is exact:** before each move the source must match the catalog
+  stat, else a rehash must equal the expected hash; cross-volume copies are
+  BLAKE3-verified before the source is deleted (§8.1).
+
+Costs and mitigations:
+
+- **Hashing is I/O-bound.** BLAKE3 runs at several GB/s per core (files are streamed,
+  never memory-mapped; files run in parallel and large ones use `rayon` inside BLAKE3),
+  so disk speed is the limit. A **stat cache** on `locations`
+  (`size`, `mtime`, `file_key`) means a file is only rehashed when its stat changes.
+  First scan of a large library shows progress and is resumable; items appear as they hash.
+- **Content changes create a new blob.** If a file at a known path changes (e.g. another
+  app rewrote PDF metadata), the scan sees a new hash at the old path and records a
+  **supersedes** link from the new blob to the old, carrying over the item assignment.
+  The user sees it as "file updated", not "new file".
+- **Cloud placeholders** (iCloud/OneDrive files-on-demand) cannot be hashed without
+  downloading. They are recorded as `pending` locations and hashed when available.
+  One that was never read still gets an item (a *placeholder item*, below), so the
+  library looks complete.
+
+Hash encoding: 32 raw bytes in SQLite (`BLOB`, `WITHOUT ROWID` tables); shown in the UI,
+CLI, journals and provider requests as `b3:` + lowercase hex (shortenable to a unique prefix,
+like git).
+
+Implementation notes (M1), deviations from the sketch below:
+
+- `locations.mtime` is nanoseconds since the Unix epoch. `file_key` is `dev:inode` on
+  Unix and `volume serial:file index` on Windows (`GetFileInformationByHandle`, opened
+  without data access; placeholders get none).
+- There are extra indexes (`items(title COLLATE NOCASE, id)` for keyset pagination, and
+  `locations(state)`, `blobs(supersedes)`, plus one per remaining foreign key) and a
+  `meta(key, value)` table. The schema below plus the later additions (§6.5, §8.1, §7.3)
+  is catalog version 1 (`PRAGMA user_version = 1`); a future change appends a
+  migration, and a catalog with a newer version than the build knows is refused
+  (`Error::UnsupportedCatalog`). Version 2 adds `suggestions.missing` (§6.5); version
+  3 adds `locations.item_id` (partial index `locations_item`) and the
+  `placeholder_signals` table for placeholder items (below). Pending locations left
+  without an item by an older version get their placeholder item on the next scan.
+  Version 4 adds tag provenance (`item_tags.source`, `state`, `added`, index
+  `item_tags_source`) and tag groups (`node_types.facet`, `position`), §4.2.
+- Ignore globs that contain `/` match the whole relative path. Globs without `/` match
+  any file or folder name, as in `.gitignore`. Matching is case-insensitive.
+- A placeholder is always recorded as `pending` (checked before the stat cache, since a
+  dehydrated file keeps its stat); if its stat still matches the cached hash, the hash
+  is kept, because its identity is already known. (Changed in M3: pending files are
+  never moved by filing.)
+- **Placeholder items** (catalog v3). A placeholder whose content was never read has
+  no hash, so no blob; it gets an item anyway, linked through `locations.item_id` (set
+  only while `hash` is NULL; the blob link replaces it once content is known). The
+  item is titled from the file name like any other (`title_from_path`). Nothing is
+  read from it: no hashing, content extraction, covers or look-ups; analysis builds
+  its evidence from its path and file name only (`extract::path_signals`, computed,
+  never stored, since `signals` is keyed by hash), so it gets a suggestion and can be
+  reviewed and placed by name. User decisions that are normally `user` signals on the
+  content (the chosen place, a rejected path) are kept in `placeholder_signals`
+  (item id, key, value) until the content arrives. `ItemSummary::online_only` is true
+  when nothing of the item is on this computer: a placeholder item, or an item whose
+  known files were all made online-only again; `ItemDetail::placeholders` lists the
+  never-read files. Placeholder items count in "All items", have `added` from the
+  file's mtime, are found by search (their paths are in the FTS row), and are never
+  duplicates (no hash).
+  - *Download.* When a later scan finds the file present and hashes it, a new blob
+    joins the same item: uid, place, status, fields, reading status and tags stay;
+    `placeholder_signals` move to `signals` on the new hash; extraction, covers and
+    look-ups then run as usual (`ScanReport::hydrated`). If the content is already
+    known (an exact duplicate of an existing blob), the existing item is kept and the
+    placeholder item is merged into it (`review::join_items`, its uid redirected via
+    `item_redirects`); when the existing item is undecided and the placeholder item was
+    placed by the user, the placement (leaf, fields, title, status, `assigned_by`)
+    carries over, as do a reading status and tags.
+  - *Known file made online-only again:* keeps its blob and item (stat matches). If its
+    stat changed while online-only, the location loses its hash and becomes a
+    placeholder of the same item (no second item); the downloaded content joins it.
+  - *Moved while online-only:* a new placeholder path whose size and mtime match exactly
+    one vanished never-read placeholder (and no other new placeholder) takes over its
+    item (`renamed`).
+  - *Gone:* a vanished placeholder is marked `missing` like any file (the item shows as
+    missing); one the `[scan]` rules now exclude is dropped, and a placeholder item left
+    with neither content nor a path is deleted.
+  - `ScanReport::online_only` counts never-read placeholders seen by the scan (also
+    counted in `pending`), `online_only_paths` lists the first 50.
+  - Tests simulate online-only files with iCloud stubs (`.Name.pdf.icloud`), which the
+    walker recognizes by name on every platform, so they use the real detection path
+    (`tests/placeholders.rs`).
+- Locations keep the NFC `path` as their key and, in `disk_path`, the on-disk spelling
+  when it differs (NTFS does not equate NFC and NFD names). Every file access (extract,
+  filing) uses the disk spelling; two NFC-equal names in one folder are reported.
+- A scan whose root cannot be read fails instead of marking everything missing; when
+  more than half of the known files (and at least 20) vanish at once, none is marked
+  missing and the report sets `suspicious_vanish` (`Library::scan_confirm_missing`
+  marks them after the user confirms). File keys are compared by inode only (device
+  numbers change on remount). Files are hashed by streaming (no mmap) and discarded
+  if their size or mtime changed while reading. A changed file whose old content is
+  still present elsewhere (copy, then edit) becomes a new item instead of superseding;
+  a superseding blob takes over the `preferred` flag. Hard links (same file key) are
+  not duplicates.
+- A cancelled scan keeps the batches it already committed and skips marking files as
+  missing.
+- Since the review fixes: a new path with the size and mtime of a vanished location
+  (and the same file key where both have one; without keys only when the match is
+  unique) is a rename and is not read again. Known paths that the current `[scan]`
+  rules no longer include (narrowed extensions, a new ignore glob, a new nested library)
+  are *excluded*, not missing: their rows are dropped (`ScanReport::excluded`) and they
+  do not count towards a mass vanish. Zero-length files are skipped. On macOS, dataless
+  files (`SF_DATALESS` in `st_flags`: iCloud Drive "optimize storage", Dropbox and
+  OneDrive via File Provider) are placeholders like OneDrive's Windows placeholders.
+
+```sql
+-- Ontology ------------------------------------------------------------
+CREATE TABLE node_types (
+  id          TEXT PRIMARY KEY,          -- "publisher", "series", "system", "genre"
+  label       TEXT NOT NULL,
+  parent_type TEXT REFERENCES node_types, -- series must sit under a publisher
+  hierarchical INTEGER NOT NULL           -- 1 = part of the schema levels, 0 = free tag
+);
+CREATE TABLE nodes (
+  id        INTEGER PRIMARY KEY,
+  type_id   TEXT NOT NULL REFERENCES node_types,
+  parent_id INTEGER REFERENCES nodes,
+  name      TEXT NOT NULL,                -- canonical display name
+  sort_name TEXT NOT NULL,
+  status    TEXT NOT NULL DEFAULT 'confirmed', -- 'proposed' | 'confirmed'
+  UNIQUE(type_id, parent_id, name)
+);
+CREATE TABLE node_aliases (                -- "DnD", "Dungeons & Dragons" → D&D
+  node_id INTEGER NOT NULL REFERENCES nodes ON DELETE CASCADE,
+  alias   TEXT NOT NULL,                   -- normalized (casefold + NFKC + strip punct.)
+  PRIMARY KEY(alias, node_id)
+);
+
+-- Items -----------------------------------------------------------------
+CREATE TABLE items (
+  id        INTEGER PRIMARY KEY,
+  uid       TEXT NOT NULL UNIQUE,          -- stable id (UI state, journals)
+  title     TEXT NOT NULL,
+  leaf_node INTEGER REFERENCES nodes,      -- deepest hierarchy node (series / product parent)
+  fields    TEXT NOT NULL DEFAULT '{}',    -- JSON: volume, year, issue, isbn, category…
+  reading   TEXT NOT NULL DEFAULT 'unmarked',
+  status    TEXT NOT NULL DEFAULT 'inbox'  -- 'inbox' | 'proposed' | 'accepted' | 'filed'
+);
+CREATE TABLE item_tags (                    -- tags (§4.2): nodes of tag-group types
+  item_id INTEGER NOT NULL REFERENCES items ON DELETE CASCADE,
+  node_id INTEGER NOT NULL REFERENCES nodes,
+  source  TEXT NOT NULL DEFAULT 'user',     -- v4: comicinfo|opf|pdfinfo|filename|provider:<id>|user
+  state   TEXT NOT NULL DEFAULT 'applied',  -- v4: applied | removed (by the user: a tombstone)
+  added   INTEGER NOT NULL DEFAULT 0,       -- v4: unix seconds (primary value of a group)
+  PRIMARY KEY(item_id, node_id)
+);
+CREATE INDEX item_tags_node ON item_tags(node_id);
+CREATE INDEX item_tags_source ON item_tags(source, state);
+-- v4: node_types gains facet (1 = a tag group) and position (display order).
+
+-- Content (primary identity) --------------------------------------------
+CREATE TABLE blobs (
+  hash       BLOB PRIMARY KEY,             -- BLAKE3, 32 bytes
+  size       INTEGER NOT NULL,
+  media_type TEXT NOT NULL,                -- sniffed from content, not the extension
+  item_id    INTEGER REFERENCES items ON DELETE SET NULL,
+  role       TEXT NOT NULL DEFAULT 'main', -- 'main' | 'alt-format' | 'supplement' | 'extra'
+  preferred  INTEGER NOT NULL DEFAULT 0,
+  supersedes BLOB REFERENCES blobs,        -- previous content of the same file (§4.1)
+  first_seen INTEGER NOT NULL
+) WITHOUT ROWID;
+CREATE INDEX blobs_item ON blobs(item_id);
+CREATE UNIQUE INDEX blobs_one_preferred ON blobs(item_id) WHERE preferred = 1;
+
+-- Where content lives right now (a cache of the filesystem) -------------
+CREATE TABLE locations (
+  path     TEXT PRIMARY KEY,               -- relative, '/'-separated, NFC
+  hash     BLOB REFERENCES blobs,          -- NULL while pending (placeholder / not yet hashed)
+  size     INTEGER NOT NULL,               -- stat cache: rehash only if these change
+  mtime    INTEGER NOT NULL,
+  file_key TEXT,                           -- inode (mac) / file index (win), rename hint only
+  state    TEXT NOT NULL DEFAULT 'present' -- 'present' | 'pending' | 'missing'
+) WITHOUT ROWID;
+CREATE INDEX locations_hash ON locations(hash);
+
+-- Evidence (why we think what we think) ---------------------------------
+CREATE TABLE signals (
+  hash    BLOB NOT NULL REFERENCES blobs ON DELETE CASCADE,
+  source  TEXT NOT NULL,                   -- 'path' | 'filename' | 'comicinfo' | 'opf' | 'pdfinfo' | 'provider:<id>' | 'user'
+  key     TEXT NOT NULL,                   -- 'series', 'publisher', 'volume', 'system'…
+  value   TEXT NOT NULL,
+  confidence REAL NOT NULL
+);
+CREATE INDEX signals_hash ON signals(hash);
+-- content-derived signals (embedded metadata) are cached forever by hash;
+-- path/filename signals are recomputed when a blob's location changes.
+
+-- Search ----------------------------------------------------------------
+CREATE VIRTUAL TABLE items_fts USING fts5(title, path_text, tags_text,
+  tokenize = 'unicode61 remove_diacritics 2');
+```
+
+The provider cache table is defined in §7.3.
+
+Rules: index every foreign key, never correlate a subquery per row, paginate every list
+(keyset pagination), use FTS5 with Unicode folding for search.
+
+### 4.2 Tags (facets)
+
+Words, as the owner settled them: a **field** is one value per item, a fact (release
+year, series start year, issue, volume, page count, ISBN, title, subtitle; `items.fields`
+and the suggestion's fields). A **tag** is a label, many per item, shared across items
+and browsable (Horror, Grant Morrison, Vertigo). A **facet** is the kind of tag (Genre,
+Writer); the word is internal only: the app says "details" (fields) and "tags", and
+shows a facet's label as a heading. Folder levels are facets whose tags also decide
+folders; every other facet only describes and filters, and never moves a file unless
+the user makes it a folder level. Code: `crates/archivist-core/src/tags.rs`.
+
+- **Facets** are node types with `node_types.facet = 1`; a facet is *active* while it is
+  not a node level (`hierarchical = 0`). Presets list theirs (`[[facets]]`, §5); they are
+  added to a catalog once, when it is opened (`meta.facets_seeded`), so a group the user
+  removed does not come back. Comics' `publisher` and books' `author` are facets that
+  stay inactive while they are folder levels of places (their value is the place) and
+  become tag groups if the user removes them as levels. The user adds groups by label
+  (`facet_add("Story arc")` → id `story_arc`, made unique), renames and removes them
+  (removing deletes the group's tags and tombstones and its values; a group used as a
+  folder level must be taken out of the folder structure first; nodes a place still
+  uses stay and the type only stops being a facet).
+- **Values** are top-level nodes of the facet's type, confirmed. Matching reuses the
+  ontology: normalized names and aliases (`normalize_name`), then the preset's
+  `seed.<facet>` spellings (`Sci-Fi`, `SF` → Science Fiction; `HC` → Hardcover; Series
+  → Issue; the seed's aliases are added to the node); a value written all in lower
+  case is title-cased; `Unknown`, `N/A`, `Rating Pending` are dropped; language codes
+  become names (`en-GB` → English). Merging two values (`node_merge`) moves the tags and
+  makes the old name an alias, so the file's spelling keeps finding the survivor;
+  renaming keeps the old name as an alias too.
+- **Applying** (`tags::sync`, after every analysis and after look-ups): signals become
+  tags. Mapping (signal key → first *active* facet): `genre` → Genre; `writer` → Writer,
+  else Author, else Designer; `author`, `co_author` → Author, Writer, Designer;
+  `artist`, `illustrator` → Artist; `characters`, `team` → Characters; `story_arc`,
+  `imprint`, `format`, `age_rating`, `language`, `universe`, `publisher`, `designer`,
+  `level_range`, `product_type`, `edition_era` → the facet of that name; EPUB `subject`
+  → Genre when it names a known genre (seed or existing value; BISAC paths like
+  `FICTION / Fantasy / Epic` → Fantasy), else Subjects (books) or Genre; PDF `keywords`
+  (split on `,` `;`) → known genres, else Subjects, else nothing (keywords are noisy);
+  a look-up's `concept` → Genre only when it is a known genre; any other key equal to
+  an active facet id feeds that facet (custom groups, scripts, AI models). `user` and
+  `path` signals are never tags (they are placement); look-up tags below 0.5 are left
+  out. One row per item and value; its `source` is the strongest source naming it
+  (user, then ComicInfo/OPF, PDF info, the file name, look-ups).
+- **User edits win.** `source = 'user'` rows are never touched by `sync`; removing a tag
+  (`item_tag_remove`) leaves `state = 'removed'`, a tombstone that keeps every later
+  analysis, re-extraction or look-up from adding it again; adding it by hand applies it
+  again as the user's. `tags_remove_source("provider:comicvine")` ("Remove all tags from
+  ComicVine", per library) tombstones every applied tag from that source, so asking
+  ComicVine again (or its cached answer) does not bring them back either. Tags whose
+  source no longer says them (a changed file) are dropped unless the user owns them.
+  Joining items moves their tags (tombstones too).
+- **Decade** is derived, not stored: the release year (`year` of the item's fields, else
+  of its suggestion) floored to ten (`1990s`), computed in the item queries. It is
+  browsable and filterable (`d:1990`), listed by `facets()` as `derived`, and usable in
+  templates as `{decade}`.
+- **Queries.** `ItemFilter { tags: [node ids], decades: [1990] }`: values of one facet
+  are alternatives (OR), facets must all match (AND), set-wise (`GROUP BY item HAVING
+  count(DISTINCT type) = …`). `Catalog::facet_counts(filter, only, limit)` lists each
+  active facet with values (most items first, at most `limit`, selected values always
+  kept, `total` = distinct values) for the items `filter` selects, a facet's own
+  selection left out for its counts (so its other values say what OR-ing them would
+  add); one query for all unselected facets plus one per facet with a selection, then
+  Decade. `facets(tag_levels)` (values and items per group), `tag_values(facet, search,
+  limit)` (word-prefix match over names and aliases, most used first),
+  `tag_source_counts()`, `item_tags(uid)`; `ItemDetail.tags` holds the applied tags.
+  Search: the FTS `tags_text` holds the names and aliases of the applied tags, refreshed
+  whenever an item's tags change (sync, edits, removal by source, merge, rename).
+- **Primary value** of a facet for an item (used by tag levels, §8.1): of its applied
+  tags in that facet, the one from the strongest source (user, ComicInfo/OPF, PDF info,
+  file name, look-ups), then the earliest added (`added`, then insertion order). So the
+  first universe the user gave wins; to change it, remove the others or remove and add
+  again.
+- **Measured** (release, the synthetic 20k-item library of `tests/analyze.rs`): applying
+  6,667 tags 0.55 s, a pass that changes nothing 0.09 s.
+- **API and CLI.** `Library::{tags_refresh, item_tag_add, facets, facet_remove}`,
+  `Catalog::{item_tags, item_tag_remove, tags_remove_source, tag_values,
+  tag_source_counts, facet_counts, facet_add, facet_rename, tags_sync}`. CLI:
+  `archivist tags [dir]` (groups with use), `show <uid>`, `add <uid> <group> <name>`,
+  `remove <uid> <group> <name>`, `remove-source <source>`, `group-add <label>`,
+  `group-remove <id>`, `refresh`. Tests: `tests/tags.rs` (extraction per source to
+  tags, normalization and aliases, user edits across re-analysis, filters, counts and
+  search, groups, a tag group as a folder level), `tests/providers.rs` (Metron and
+  ComicVine tags from mocked answers, removal by source surviving a cached re-ask, the
+  ComicVine detail switch), unit tests for each extractor, the mapping and the v3 → v4
+  migration, the app's IPC test `tags_are_shown_browsed_edited_and_used_as_folders`.
+
+## 5. Schemas and presets
+
+A **preset** is a TOML file defining levels, item name, template, fallback, scan
+extensions and a seed ontology (known publishers, game systems with editions). Presets
+ship in `presets/`. On creation the schema (levels, item, template, fallback) and the
+extensions are copied into `library.toml`, so those never depend on the app version.
+The seed is not copied: it is read from the built-in preset named by `type` at analysis
+time (§6.5). A preset's `[providers]` section is copied too: the comics preset lists the
+built-in Metron and ComicVine look-ups (`enabled = ["metron", "comicvine"]` with their
+tables), so a new comics library shows them in Settings › Look-ups as "not allowed on
+this computer" and "needs login / key". Listing is never permission (§7.3): they send
+nothing until this computer approves them and their login or key is saved. Analysis heuristics are also keyed on the level names `publisher`,
+`author`, `series`, `edition` and `category`, so a custom schema with other level names
+gets no seed and none of those heuristics, only generic folder and filename matching.
+
+| Preset  | Levels (folders)                        | Item     | Template |
+|---------|-----------------------------------------|----------|----------|
+| Comics  | publisher › series                      | volume   | `{publisher}/{series}/{series} v{volume:02}{ #issue:03?}{ - subtitle?}.{ext}` |
+| TTRPG   | system › edition? › category › product  | file set | `{system}/{edition?}/{category}/{product}/{file}` |
+| Books   | author › series?                        | book     | `{author}/{series?}/{series_index?} - {title}.{ext}` |
+| Custom  | user-defined                            | user     | user-defined |
+
+Tag groups per preset (`[[facets]]`, §4.2; Decade is added to every library, derived):
+
+| Preset | Tag groups (labels) |
+|--------|---------------------|
+| Comics | Genre, Universe, Imprint, Writer, Artist, Story arc, Characters, Format (TPB, Hardcover, Issue, Omnibus…), Age rating, Language; Publisher (only when it is not a folder level) |
+| TTRPG  | Genre / Setting, Product type, Designer, Level range, Edition era |
+| Books  | Genre, Author (only when it is not a folder level), Language, Subjects |
+| Custom | Genre |
+
+Seed spellings for tag values: genres per preset, comics formats and imprints, TTRPG
+product types and edition eras (`[[seed.genre]]` …), read from the built-in preset like
+the other seeds.
+
+TTRPG note: the **product** is the item; its files (main PDF, maps, handouts, VTT assets)
+are the item's files with roles, placed under the product folder keeping their names.
+
+### Templates
+
+- `{field}`, `{field:02}` (zero-pad), `{field?}` (optional; drops the segment and its
+  adjacent separator when empty), `{ - field?}` (punctuation and spaces before the name
+  are written only when the field has a value: `Locke & Key v02 - Head Games`, or just
+  `Saga v01`), `{ext}`, `{file}` (original filename), `{original_path}`.
+- The comics template keeps a volume's subtitle (`subtitle`: the ComicInfo title, the
+  file name's part after the volume — `Locke & Key - Vol 02 - Head Games` — or what
+  follows the volume in an EPUB/PDF title) and the issue number of single issues
+  (`The Invisibles v01 #003.cbr`), so issues of one volume never collide. Existing
+  libraries keep the template in their `library.toml`.
+- Rendered names pass through a **sanitizer** that is the union of Windows and macOS rules:
+  no `<>:"/\|?*`, no control chars, no trailing dot/space, no reserved names (`CON`,
+  `NUL`, `COM1`…), max 200 bytes per component, NFC.
+- **Collision rule:** two items rendering to the same path is a plan error shown to the
+  user, never an overwrite. Case-only differences count as collisions (both target OSes
+  are case-insensitive by default).
+
+## 6. Analysis pipeline
+
+```
+scan → extract signals → resolve to nodes → propose ontology → user review → assign items → plan
+```
+
+### 6.1 Signal extraction (offline, always on)
+
+| Source        | Gives |
+|---------------|-------|
+| Folder path   | existing hierarchy (each folder level mapped to schema levels by depth or by match) |
+| Filename      | volume/issue (`v03`, `#12`, `Vol. 3`), year `(2019)`, edition markers (`5e`, `2nd Ed`), scan-group noise to strip; tags: a format in brackets (`[TPB]`, `(HC)`, `(Digital)`, `(Digital-Empire)`, `(Omnibus)` → `format`), a TTRPG level range (`Levels 1-5`, `lvl 3`, `(1st-3rd level)` → `level_range`) |
+| ComicInfo.xml (CBZ/CBR/CB7) | series, volume, number, publisher, year, title; tags (one signal per value, lists split on `,` and `;`): Genre, Writer, Penciller/Inker/Colorist → `artist`, Characters, Teams → `team`, StoryArc → `story_arc`, Imprint, Format, AgeRating → `age_rating`, LanguageISO → `language`. A `<Volume>` that is a year (1900–2100) is also the series start year (`series_year` field) |
+| EPUB OPF      | title, author (the first creator with role `aut` or none), series (calibre:series / belongs-to-collection), ISBN, publisher, year; tags: other authors (`co_author`), illustrators (`ill`, `art`: `illustrator`; roles from `opf:role` or EPUB 3 `refines`), each `dc:subject` (`subject`), `dc:language` |
+| PDF info      | title, author, subject, keywords (tags, see §4.2), page count, producer |
+| Content hash  | identity, duplicates, cache key for all derived data (§4.1) |
+
+Each signal is stored with a confidence. Embedded metadata > curated folder path >
+filename parsing.
+
+### 6.2 Resolution and ontology proposal
+
+1. Normalize values (casefold, NFKC, strip punctuation/articles) and match against
+   existing nodes + aliases.
+2. Unmatched values cluster into **proposed nodes** (fuzzy match: token-set similarity
+   + edit distance, threshold per node type). "Dungeons and Dragons 5e" and "D&D 5E"
+   should land in one cluster → one system node + one edition node.
+3. Parent constraints are enforced: an edition proposal must attach to a system.
+4. Seed ontology from the preset (known systems/editions/publishers) boosts matches.
+   Seeds stay invisible until used (see §6.5).
+
+### 6.3 Optional enrichment (tag providers, off by default)
+
+Online databases (Metron, ComicVine, Open Library, Google Books), LLMs and custom scripts
+all plug in through one generic interface (file in, tags out), described in §7. Their
+tags are stored as signals and resolved exactly like the built-in ones above.
+
+### 6.4 Review (the important UX step)
+
+- **Ontology review:** proposed nodes listed per type with example items; actions:
+  confirm, rename, merge into…, move under…, mark as alias, reject.
+- **Item review:** grouped by confidence. High-confidence items can be accepted in bulk;
+  low-confidence items stay in the inbox with their best guess pre-filled.
+- Every user correction becomes a strong `user` signal for that item. It applies to that
+  item only: teaching an extracted value as an alias ("Always file 'Marvel
+  Masterworks' under X-Men") is an explicit opt-in at correction time, unchecked by
+  default (review C6).
+- Tags from providers land in the **same review queue** as rule-based ones, labelled with
+  their source.
+
+### 6.5 Implementation notes (M2)
+
+What `archivist analyze` / `Library::analyze` actually does (modules `extract`,
+`ontology`, `analyze`, `review` in `archivist-core`):
+
+- **Analysis tables.** `suggestions(item_id PK, leaf_node, fields JSON, confidence,
+  reasons JSON, created)`: one pending suggestion per item; the suggested path is the
+  ancestor chain of `leaf_node` (so merging/rejecting nodes re-points or drops
+  suggestions with plain SQL). `extract_state(hash, content_ver, path_key)` records which
+  extractors ran. `node_rejections(type_id, parent_id, alias)` remembers rejected names.
+  `items.grouping` (`auto` | `user`) and `items.assigned_by` (`accept` | `user`). New item
+  status `accepted` (placed in the hierarchy, not yet filed; M3 sets `filed`).
+- **Extraction.** Content signals (`comicinfo`, `opf`, `pdfinfo`) are extracted once per
+  hash and `CONTENT_VERSION`, in parallel, best-effort (errors and panics → no signals +
+  a `tracing::debug!` line, listed in the report). PDFs go through `lopdf` with page
+  content streams dropped while loading; files > 200 MB are skipped; encrypted files
+  without an empty password yield nothing. Comic archives are read by the container they
+really are, sniffed from the magic bytes whatever the extension (`PK\x03\x04` ZIP,
+`Rar!\x1a\x07\x00` RAR 4, `Rar!\x1a\x07\x01\x00` RAR 5, `7z\xbc\xaf\x27\x1c` 7z;
+unknown bytes are tried as a ZIP), and the scan records that container: a `.cbr` that is
+a ZIP becomes `application/vnd.comicbook+zip`, a RAR `application/vnd.comicbook-rar`, a
+7z `application/x-cb7` (module `extract::archive`). ZIPs keep the directory limits
+below; RAR goes through `unrar` (list, then extract the one entry into memory), 7z
+through `sevenz-rust2` (the 32-byte start header is checked first: the header it names
+must lie inside the file and be ≤ 32 MB). Both: at most 100 000 entries, `ComicInfo.xml`
+≤ 4 MB, encrypted entries and archives with encrypted headers refused, entries split
+across volumes refused, and in solid archives at most 256 MB of earlier entries are
+decompressed (and dropped) to reach one, else the entry is refused. `CONTENT_VERSION` is
+3 (2 re-extracted files read before CBR/CB7 support; 3 reads the tag fields of §6.1, so
+an existing library re-reads its files' metadata once on the next analysis). Path
+signals (`dir`)
+  and filename signals (`cleaned`, `series`, `volume`, `issue`, `year`, `edition`,
+  `edition_prefix`, `category`, `product_code`, `tag`, `format`, `level_range`) are
+  recomputed when the blob's first present path (or `PATH_VERSION`, now 4) changes.
+- **Deeply nested PDFs** (`extract::pdfsafe`). lopdf's parsers recurse once per nesting
+  level, and a stack overflow aborts the process (no `catch_unwind`). Three layers, for
+  metadata, embedded-image covers and provider text excerpts (everything lopdf parses in
+  this process; PDFium in the crash-isolated helper — rendered covers, the reader — is not
+  pre-scanned: a helper that dies is a crash there, marked like any other): (1) a bounded, streaming pre-scan of the
+  raw bytes tracks the depth of `[` and `<<` (skipping literal strings with escapes and
+  nested parentheses, hex strings, comments, names and `stream`…`endstream` bodies) and
+  refuses files nested deeper than 256 before lopdf sees them; compressed object
+  streams are checked the same way inside the load filter (and dropped when too deep),
+  page content streams before `extract_text`; (2) lopdf runs on a thread with a 64 MB
+  stack; (3) "attempting" markers: `.archivist/attempts/<hash>.extract` (holding
+  `CONTENT_VERSION`) is written before a file's content is parsed and removed after;
+  a marker left by a process that died makes the next analysis record the file as
+  having no metadata (reported: "reading this file stopped Archivist last time"),
+  retried only when `CONTENT_VERSION` changes. Thumbnails use `<hash>.attempt` the same
+  way (§3).
+- **Levels.** Node levels are the schema levels minus a last level equal to
+  `schema.item` (TTRPG `product` is the item title, stored as field `product`). A level
+  written `{level?}` in the template is optional; the TTRPG template is now
+  `{system}/{edition?}/{category}/{product}/{file}` so edition-less games skip it.
+  Parent constraints allow skipping optional levels (a category may sit under a system).
+- **Seed vocabulary** (`[[seed.<type>]]` in presets, with `aliases` and child lists such
+  as `edition = [...]`) is read from the built-in preset at analysis time, not copied
+  into `library.toml`. It is matching vocabulary only: a seed entry becomes a
+  `proposed` node (with its aliases) the first time an item is suggested under it, so
+  the visible ontology never shows unused seeds. Top-level seeds of a deeper type
+  (TTRPG `category`) are templates that can appear under any parent.
+- **Matching.** Values are normalized (NFKD, accents and case folded, `&` → `and`,
+  apostrophes dropped, punctuation → spaces, leading "The" stripped); editions match
+  by canonical key (`5th Edition` = `5E` = `5e`). Known names are *spotted* inside file
+  names, folder names, bracket tags and PDF titles (longest alias wins; one-word aliases
+  only at a segment start, on acronym-like words or when ≥ 7 letters). Distinct seeded
+  edition aliases (`PF2e`, `SR5`, `Cyberpunk RED`) imply their system. Unmatched values
+  are matched fuzzily (normalized Levenshtein, word order ignored; ≥ 0.88, categories
+  ≥ 0.86, editions exact only) and otherwise become new proposed nodes, so later items
+  cluster onto them. Since M3, names whose number tokens differ, whose word counts
+  differ, or with a differing word that is not itself a near match (≥ 0.75) are never
+  fuzzy matches ("Black Hunter 939" ≠ "439", "Spider-Woman" ≠ "Spider-Man"), and a level
+  matched only fuzzily is capped at 0.7, so such items are never bulk-accepted. File
+  names whose last ` - ` segment ends with an issue number take the whole name before
+  it as the series ("Wolverine - Origins 001"); a series that is only a first segment
+  is reported at confidence 0.5. TTRPG product folders gather only files directly in
+  them and in subfolders without documents of their own (or named like `Maps/`).
+- **Folders.** Each folder name is spotted against the vocabulary; a folder right below
+  a recognized one is taken as the next level (`Marvel/Daredevil`); a folder matching
+  the item's series is the series. Library-wide statistics map folder depth → level when
+  ≥ 30% of the folders at that depth are recognized, so partially organized libraries
+  work and flat ones (`Downloads/`, junk names) add no evidence.
+- **Scoring.** Per level, candidates are grouped by target; sources combine as a
+  noisy-or (best confidence per source), a match to a known node adds a bonus, and a
+  competing target lowers the result (half as much when it only comes from weaker
+  sources: user > ComicInfo/OPF > folders > file names > PDF info). Missing optional
+  levels with known children cost 0.5; a missing required level caps the item at 0.3.
+  Overall confidence = 0.7·min + 0.3·mean over levels. When a level has no evidence, a
+  deeper value that matches exactly one known node anywhere supplies its ancestor (a
+  flat `Saga v03.cbz` → Image, because `Image/Saga` exists). Items are resolved
+  strongest evidence first. Suggestions ≥ 0.8 (`HIGH_CONFIDENCE`) are bulk-acceptable.
+- **Grouping.** TTRPG products: a folder holding a PDF named like the folder (and no
+  other standalone documents), or a single PDF next to `Maps/`, `Handouts/`…, becomes
+  one item (PDF `main`, the rest `extra`); in one folder, `X - Maps.zip` /
+  `X - Player Handouts.pdf` join `X.pdf`. Other presets: same folder + same cleaned name
+  + different extension → `alt-format`. Only `auto`-grouped undecided items are joined;
+  nothing is split automatically.
+- **Review API** (`Catalog`): `suggestions_list(filter, cursor, limit)` (keyset by
+  confidence desc), `suggestion_get`, `suggestion_accept`, `accept_all(min)`,
+  `suggestion_reject` (stores a `user` signal `rejected_path`; since M3 that exact path
+  is never suggested again — the item stays in the inbox until new evidence leads
+  elsewhere), `item_assign(uid, leaf, fields)` / `Library::item_assign_path`
+  (user correction: `user` signals for that item only), `item_assign_with` /
+  `item_assign_path_with` with `AssignOptions { teach }` (also adds the listed extracted
+  values, from `teach_candidates(&suggestion)`, as aliases of the chosen nodes at their
+  levels, unless a confirmed sibling owns the name; CLI `assign --teach`),
+  `item_join`, `item_split`, `item_unplace` (take back an `accepted` placement: the
+  item is undecided again; `Library::item_unplace` suggests again). Ontology: `node_create/rename/merge/move/confirm/reject`,
+  `alias_add`, `node_find`, `node_resolve_path`, `ontology_tree` (counts of assigned and
+  suggested items per subtree), `ontology_rev` (bumped on every change). Renaming,
+  moving or merging into a node confirms it; the old name stays an alias. Re-analysis
+  skips accepted/user-assigned/filed items and prunes proposed nodes nothing uses.
+- **Review fixes.** One analysis runs group → resolve → write rounds in
+  one transaction until nothing joins, no node is created and none is pruned (at most
+  4), so nodes proposed in a round are vocabulary for the next exactly as they would
+  be for the next analysis: analyzing twice gives identical results. A node analysis
+  only proposed earns the known-node bonus only through agreement of other items in
+  the same run, not by being in the catalog; only confirmed or seeded nodes do.
+  Inferred or implied candidates never become aliases. Only a suggestion with a place
+  makes an item `proposed`; the others keep their pre-filled fields in the `inbox`.
+  Rejections are stored per parent (`node_rejections(type_id, parent_id, alias)`,
+  0 = top level) and only stop analysis from
+  *creating* that name (a new value, template instance or seed entry) there; existing
+  nodes still match, and an explicit `node_create` / `item_assign_path` / rename clears
+  the rejection. Node inserts that hit a uniqueness constraint are `Error::Conflict`.
+  `item_assign_path` takes an optional level when the name is known vocabulary there
+  (`D&D/5e/Adventures` = system, edition, category). Decided (accepted or filed)
+  auto-grouped products take new files from their product folder without changing
+  their assignment; hand-grouped items are never changed. Normalization removes only
+  Latin accents (U+0300–U+036F) and keeps other marks (`ガンダム` ≠ `カンタム`). The search
+  index covers the names and aliases of the item's hierarchy path and is refreshed on
+  assign, accept and node rename, alias, merge, move and reject. PDF extraction holds
+  at most 256 MB of PDFs in memory at once (larger files run alone; the cap is 200 MB
+  per file) and checks cancel per file.
+- **Siblings follow a placement.** `Library::refresh_suggestions` (`analyze::refresh`)
+  runs the group → resolve → write rounds again from the stored signals, without
+  reading any file, so a place the user just created or confirmed is vocabulary for
+  every undecided item: after "Black Cloak v01" goes under a new `Image › Black Cloak`,
+  "Black Cloak v02" is suggested there (the series is known, its publisher inferred).
+  `Library::item_assign_path` and `item_unplace` refresh themselves; the app refreshes
+  after `proposal_accept` / `proposal_accept_all`. Results equal a full analysis.
+- **A missing upper level.** When a required level has no evidence (loose
+  `The Invisibles v1 001 [Morrison & Yeowell].cbr` files, no publisher anywhere), no
+  node is proposed (parent constraints) and the item stays in the inbox, but the
+  suggestion's reasons still name what the deeper levels' evidence says (series
+  "The Invisibles"). The app asks only for the missing level ("Choose a publisher"),
+  creates `[publisher, series]` and the other issues follow through the refresh.
+  An issue number right after a volume (`v1 001`, `v2 #3`) is no longer read as a
+  title, and a comic's title shows both (`The Invisibles v01 #2`).
+  An incomplete suggestion records the level it lacks (`suggestions.missing`, catalog
+  migration v2; `Suggestion::missing`, also set when a place stops early, `D&D › 5e`
+  without a category): it is capped at 0.3, never counted as confident,
+  `accept_all` skips it at any threshold (`Suggestion::confident()` = complete and
+  ≥ 0.8; the app's "look right" / "Accept N" use that flag, and the summary says
+  "12 look right; 5 need a publisher"). A look-up's publisher (a `publisher` tag, or
+  the `parent` of its series tag) fills the level like any other evidence, capped
+  (§7.1): `Fishflies/` + ComicVine "Image" → `Image › Fishflies`, not sure.
+- **Implied ancestors are not independent evidence.** A deeper known node implies its
+  ancestor ("PF2e" → Pathfinder; a flat `Saga v03` → Image). When a node on that link
+  is only proposed, the ancestor is an earlier guess (in the next round possibly the
+  item's own look-up answer: `Fishflies/` spotted the proposed series Fishflies and
+  "found" its look-up-given publisher Image in the folder, rating the item sure at
+  0.96). Such an ancestor still fills a level nothing names, but it is ignored when the
+  item names that level itself, and an item placed somewhere only because look-ups
+  said so gives other items no "known" bonus there.
+- **Measured:** the comics fixture (34 items, flat + organized + ComicInfo) and the
+  TTRPG fixture (48 items) in `tests/analyze.rs` get every confident expectation right
+  (29/29, 43/43) with all ambiguous items below 0.8; 20k items analyze in ~3.5 s
+  (release, synthetic files).
+
+
+## 7. Tag providers
+
+Anything beyond built-in extraction (online databases, LLMs, custom scripts) plugs in
+through **one generic interface: a file goes in, tags come out.** Providers produce
+*signals*, never decisions; their output flows through the normal resolution (§6.2)
+and review (§6.4) steps like any other evidence. Code: `crates/archivist-core/src/providers/`.
+
+### 7.1 Interface
+
+```rust
+pub trait TagProvider: Send + Sync {
+    fn id(&self) -> &str;                      // "openlibrary", "llm-local", …
+    fn version(&self) -> &str;                 // bump to invalidate cached results
+    fn accepts(&self, media_type: &str) -> bool;
+    fn tag(&self, req: &TagRequest) -> Result<TagResponse>;
+    fn wants(&self) -> Wants { … }             // absolute path? text chars? known names?
+}
+```
+
+```jsonc
+// TagRequest
+{
+  "hash": "b3:9f2c…",
+  "path": "D&D/5e/phb.pdf",                   // absolute for command providers only (D1)
+  "name": "phb.pdf",
+  "media_type": "application/pdf",
+  "library": {
+    "type": "ttrpg",
+    "levels": ["system", "edition", "category", "product"],
+    "known": { "system": ["D&D", "Pathfinder"], "edition": ["5e", "2e"] }  // ≤ 200 per level, ≤ 500 total
+  },
+  "signals": [ { "key": "title", "value": "Player's Handbook", "source": "pdfinfo" } ],
+  "text": "…"                                 // only with send.text_chars > 0
+}
+
+// TagResponse
+{
+  "tags": [
+    { "type": "system",   "value": "D&D",             "confidence": 0.95 },
+    { "type": "edition",  "value": "5e", "parent": "D&D", "confidence": 0.9 },
+    { "type": "category", "value": "Core Rulebook",   "confidence": 0.8 },
+    { "type": "genre",    "value": "Fantasy",         "confidence": 0.7 }
+  ],
+  "fields": { "product": "Player's Handbook", "year": "2014" }   // optional; numbers allowed
+}
+```
+
+Answers are validated (`TagResponse::from_json`): at most 100 tags, confidences in
+0..=1 (missing = 0.5), values trimmed and clipped to 300 characters, empty tags dropped.
+
+Each tag becomes a signal with `source = provider:<id>` and `key = type` (confidence
+clamped to ≤ 0.95); a tag's `parent` also becomes a signal for the level above unless
+the answer tags that level itself; each field becomes a signal (confidence 0.6). Tags
+whose type is a schema level feed the hierarchy; fields like `year`, `isbn`,
+`series_index` fill the suggestion's fields; a provider's `title` is used for books
+without an OPF title. Other types become tags when they name an active tag group
+(§4.2): applied right away, labelled with their source (`provider:<id>`), removable one
+by one or all at once per source. Level values are matched against existing nodes and
+aliases; unknown ones become *proposed* nodes in review.
+
+**Capped confidence.** In resolution (`analyze/resolve.rs`) providers rank like folder
+evidence (between embedded metadata and file names), but a provider's confidence counts
+fully only when the value names a **confirmed or seeded** node. Otherwise it is capped
+at `PROVIDER_CAP = 0.7` for that level (the whole level: several look-ups agreeing,
+or a look-up plus what it implies through nodes analysis only proposed, stay at 0.7
+unless a folder, file name or embedded metadata names the value too), and other items
+agreeing *only through providers* earn no "known" bonus. One capped level keeps the overall confidence
+(`0.7·min + 0.3·mean`) below `HIGH_CONFIDENCE` (0.8), so provider output alone never
+makes an item bulk-acceptable; corroborating built-in evidence (a file name, a folder)
+still adds up.
+
+### 7.2 Provider kinds
+
+| Kind | How it runs | Status |
+|------|-------------|--------|
+| **command** | `command = [argv…]`, no shell, in a fresh empty folder outside the library (a relative program path with a separator is taken from the library; relative arguments naming library files or folders are passed absolute; `ARCHIVIST_LIBRARY` names the library; `PYTHONSAFEPATH=1`, `PYTHONDONTWRITEBYTECODE=1`, `NODE_PATH` unset). Optional `files = [...]`: more library files or folders it loads (part of the approval, see §7.3). `TagRequest` JSON on stdin, `TagResponse` JSON on stdout. Timeout (default 60 s, then the command and everything it started are killed: a Windows Job Object with kill-on-close, a Unix process group; leftovers are also killed when the command exits), stdout ≤ 4 MiB, a non-zero exit is an error with an excerpt of stderr. No console window on Windows. | done |
+| **llm** | OpenAI-compatible `POST {endpoint}/chat/completions` (`endpoint` usually ends in `/v1`), `model`, temperature 0, `response_format: json_object` (dropped automatically when the server answers 400; `json_mode = false` turns it off). System prompt: a built-in one per library type (comics, ttrpg, books, generic) or `prompt = "…"` (`{type}`, `{levels}` expand); the user message is the `TagRequest` JSON. The answer's JSON object is taken out of code fences/chatter and validated; an invalid one is retried once with the validation error, then reported. Default timeout 120 s, concurrency 1. | done |
+| **openlibrary** (built-in, books) | ISBN (10/13) from the signals → `GET {endpoint}/api/books?bibkeys=ISBN:…&format=json&jscmd=details` (default endpoint `https://openlibrary.org`, injectable for tests) → author, series (+ index), title, year, publisher. No key; files without an ISBN make no request. Can be enabled by id alone (`enabled = ["openlibrary"]`). | done |
+| **metron** (built-in, comics) | Login (§7.3). `GET {endpoint}/api/series/?name=<series>` (≤ 3 pages, `next` followed only on the same origin) → `GET /api/issue/?series_id=<id>&number=<n>` → `GET /api/issue/<id>/` (title, credits, arcs, characters, teams, universes, imprint, series genres). Default endpoint `https://metron.cloud`. | done (mock-tested; not run against the live service) |
+| **comicvine** (built-in, comics) | API key (§7.3), sent as `api_key=` with `format=json` and a `field_list`: `GET {endpoint}/api/volumes/?filter=name:<series>` → `GET /api/issues/?filter=volume:<id>,issue_number:<n>` → `GET /api/issue/4000-<id>/` (tags; `details = false` leaves it out); publisher and series start year from the volume. Default endpoint `https://comicvine.gamespot.com`. | done (mock-tested; not run against the live service) |
+| Google Books | needs a key | TODO |
+
+**Comic look-ups (metron, comicvine; `providers/comics.rs`).** Both take only the series
+name, issue number (else a file name's volume number, for collected editions; never
+ComicInfo's `<Volume>`, which is the series volume), year and publisher from the
+signals (user, then ComicInfo, then file name) and send nothing else; an item without a
+series makes no request. Only series whose normalized name equals the query's are
+candidates (no fuzzy guesses); several are narrowed by series type (Metron: collected
+editions for volume numbers), publisher, then year (the series ran in it; then the
+latest started by then). Answer: `publisher` and `series` tags (series `parent` =
+publisher), fields `issue` (or `volume`), `year` (cover year: the release year),
+`title` (issues only), `writer`, `series_year` (the series' start year); and, when the
+issue was found (and its year does not contradict the file's), the issue's tags at the
+answer's confidence (§4.2), at most 25 characters, 10 artists, 8 genres, teams and
+concepts, 6 writers and arcs, 4 universes: Metron from the issue detail it reads anyway
+(`credits` by role: writers, and pencillers/inkers/colorists/artists as artists;
+`series.genres`, `arcs`, `universes`, `imprint`, `characters`, `teams`), ComicVine from
+`/api/issue/4000-<id>/` (`person_credits` by role, `character_credits`,
+`team_credits`, `story_arc_credits`, `concept_credits`): one more request per issue
+found, to the `issue` resource, which has its own hourly allowance (200), cached with
+the answer; `details = false` in `[providers.comicvine]` turns it off. Provider
+versions are `metron2-…` and `cv2-…`: answers cached before lack the tags, so asking
+again refreshes them; nothing asks again by itself. Series are named without a year (`Batman`), like file
+names and ComicInfo, unless the library already knows `Batman (2016)`. Confidence: exact
+name, one candidate, issue found, cover year within ±1 of the file's: 0.9 (0.85 without
+a year); chosen among several: 0.8 (0.7 without a year); series without the issue: 0.6;
+a contradicting cover year: 0.5 and no issue fields; several and nothing to tell them
+apart: 0.5, the name and a shared publisher only. Resolution caps these at 0.7 unless
+they name known nodes (§7.1). Series look-ups are memoized per run (fifty issues of one
+series cost one series request); answers are cached per content hash like every
+provider's (a renamed file keeps its cached answer). Concurrency is always 1. User-Agent
+`Archivist/<version> (+https://github.com/bitnook-cc/archivist)` (all HTTP providers).
+
+**Rate limits** (`providers/limit.rs`, per run, not persisted, shared by the worker
+threads): a sliding-window log per limit plus a minimum gap. Metron: 20 / minute and
+5,000 / day (Metron's own documentation, `api/RATELIMIT.md`; the brief said 30 / 10,000,
+the lower published defaults are used), 250 ms apart, and its `X-RateLimit-*-Remaining:
+0` / `-Reset` headers are followed. ComicVine: 200 / hour per resource (`volumes`,
+`issues`) and at least 1 s between requests. A `429` (or ComicVine's `420`) holds every
+limiter for `Retry-After` (default 60 s) and retries up to 3 times; a wait over 2 minutes
+(a used-up hourly or daily allowance) fails that file at once with "…'s request limit is
+used up for now; try again in 37 min" instead of blocking the run. Endpoints on this
+machine (tests, mirrors) are not throttled. ComicVine's `status_code` 100 (bad key) and
+107 (limit) become plain errors. The ComicVine key travels in the URL, so it is redacted
+(`[redacted]`, also URL-encoded) from every error text.
+
+Text excerpts (`send.text_chars`, default 0, max 20000): the first 3 pages of a PDF
+via lopdf `extract_text` (PDFs ≤ 200 MB), the start of a plain-text file; other formats
+send file name and metadata only. `send.page_image` is accepted but not supported yet.
+
+HTTP uses `ureq` (blocking, rustls; no async runtime in core) with a global timeout,
+**no redirects** (a redirect could carry the request and its key elsewhere), and no
+proxy for loopback endpoints.
+
+Common table keys: `kind`, `timeout` (s), `concurrency` (1–8; default 2, LLM 1),
+`media_types` (default all), `version` (bump to drop cached answers), `send = {
+text_chars, known }` (`known` = include the library's names, default true).
+
+### 7.3 Consent, secrets, running
+
+- **Per-machine consent (review D1).** Definitions live in `library.toml`, so a library
+  still describes itself, but a provider runs only after *this machine* approved it.
+  Approvals are stored outside every library, as `provider-approvals.json` in the
+  per-user settings folder (§3, next to the machine id; `Approvals` in
+  `providers/consent.rs`), keyed by **library id, provider id and config hash**.
+  The config hash is blake3 over the provider id and its `[providers.<id>]` table in a
+  canonical form (key order and formatting do not matter) plus, for command providers,
+  the code they can load from the library: the whole folder tree (recursive, sorted,
+  path + content) of every argument that names a file or folder inside the library
+  (`tools/tag.py` covers all of `tools/`, so an edited `tools/helper.py` it imports
+  counts), and every entry of `files = [...]`. Bounded by 2,000 files and 50 MB (over
+  the bound the provider is invalid, with a plain error); a script at the top of the
+  library must be listed in `files` itself, and a folder argument may not be the
+  library. Interpreter flags that load library code by name (`python -m tools.tag`,
+  `node --require/-r/--import/--loader`) are refused unless that code's folder is
+  declared in `files`. So a script changed by a sync needs approval again. The hash is
+  recomputed right before every command start and must still equal the approved one
+  (a script changed during a run is refused, not run), and the command runs outside the
+  library (§7.2), so a stray `json.py` next to the library's files cannot shadow a
+  standard module. A changed
+  config is unapproved (`ProviderInfo.changed`) and asks again, showing what will run
+  (`runs`) or where data goes (`origin`/`endpoint`) and what is sent (`sends`,
+  `summary`). `approve` takes the hash the user was shown and refuses if the config
+  changed meanwhile. `[providers] enabled` is the order and an intent, never
+  permission; `[providers]` is read straight from the file each time, so what is
+  checked is what runs. Opening a library someone else made never runs its commands or
+  sends its data anywhere by itself.
+- **Secrets.** API keys and logins live in the OS keychain (`keyring`: macOS Keychain,
+  Windows Credential Manager), service `archivist`, account = the endpoint's **origin**
+  (`https://api.openai.com`; scheme + host + non-default port; URLs with user info are
+  refused). A provider looks up only the key of its own endpoint's origin and sends
+  requests only there, so a `library.toml` that points it elsewhere finds no key.
+  Never in `library.toml`. Behind a `SecretStore` trait (`KeychainSecrets`,
+  `MemorySecrets` for tests). What a look-up needs is `ProviderInfo.credential`:
+  `none` (command, Open Library), `api-key` (`set_key`: ComicVine, required; LLM,
+  optional) or `login` (`set_login(endpoint, user, password)`: Metron, required; stored
+  as one secret `user:password` and sent only to its origin as HTTP Basic auth; a
+  Metron API token saved with `set_key` is sent as `Bearer`). An approved look-up whose
+  required credential is not saved is skipped with a reason
+  (`ProviderReport.missing_credential`: `("metron", "needs your Metron login")`), never
+  run and never an error per file.
+- **Paths (D1).** `TagRequest.path` is absolute only for command providers; HTTP
+  providers get the library-relative path.
+- **When.** Never implicitly: analysis does not call providers. The app asks
+  explicitly (`Library::providers_run(scope)`, scope `Inbox | Items(uids) | All`, e.g.
+  "Ask llm-local about 34 unsorted items"), or after a scan when the library opts in
+  with `[providers] auto = true` (`providers::auto`; the CLI `scan` honours it).
+- **Running.** Approved, enabled, valid providers run in `enabled` order on each item's
+  main file (preferred, else role `main`; duplicate content once), after bringing
+  extracted signals up to date. Workers per provider = `concurrency`; each request has
+  the provider's timeout. Failures are counted and listed (first 50), never abort the
+  run, and are not cached. Answers replace the blob's `provider:<id>` signals; if any
+  item's provider signals changed, analysis runs again (the normal suggestion path; no
+  direct assignment). When nothing changed but some answer came from the cache, the
+  suggestions are refreshed from the stored signals anyway (`refresh_suggestions`, no
+  file read, no request), so a library whose suggestions were written by an older
+  resolution gets corrected ones by asking again. Cancel stops before the next file.
+- **Caching.** By `(hash, provider id, provider version, config hash)`, so a changed model, prompt or endpoint never reuses old answers. Content addressing
+  means a moved, renamed or duplicate file never triggers a second call, and a rebuilt
+  catalog keeps its cache if `provider_cache` is preserved.
+
+```sql
+CREATE TABLE provider_cache (
+  hash     BLOB NOT NULL,
+  provider TEXT NOT NULL,
+  version  TEXT NOT NULL,
+  config   TEXT NOT NULL,                    -- config hash (§7.3)
+  response TEXT NOT NULL,                    -- TagResponse JSON
+  created  INTEGER NOT NULL,
+  PRIMARY KEY(hash, provider, version, config)
+) WITHOUT ROWID;
+```
+
+### 7.4 API and CLI (M7)
+
+```rust
+providers::configured(&Library) -> Result<Vec<ProviderInfo>>      // id, kind, enabled, approved,
+    // changed, config_hash, runs, endpoint, origin, sends, summary, has_key, credential
+    // (None | ApiKey | Login), credential_required, account (Login: the user name), error
+providers::approve(&Library, id, config_hash) -> Result<()>
+providers::revoke(&Library, id) -> Result<bool>
+providers::auto(&Library) -> bool
+// *_in variants take a ProviderEnv { approvals, secrets } (tests, app settings); the
+// *_at variants need no open Library, only what they use, so the app can list and
+// approve while a scan or provider run holds the library:
+providers::configured_at(root, library_id, &ProviderEnv) / approve_at(root, library_id, &env, id, hash)
+providers::revoke_at(library_id, &env, id) / auto_at(root)
+// [providers] writer (toml_edit: comments, formatting and unknown keys kept; atomic):
+providers::add(root, &ProviderDraft::{OpenLibrary | Metron | ComicVine
+    | Llm { endpoint, model, text_chars }}) -> id   // built-ins: id = kind, added once
+providers::remove(root, id) -> bool / set_enabled(root, id, bool) / set_auto(root, bool)
+providers::set_key(endpoint, key) / clear_key(endpoint) / has_key(endpoint)
+providers::set_login(endpoint, user, password)   // Metron; clear_key removes it too
+// endpoints: providers::{METRON_ENDPOINT, COMICVINE_ENDPOINT, OPENLIBRARY_ENDPOINT}, or
+// ProviderInfo.endpoint (an `endpoint` key in the table overrides them, for tests)
+Library::providers_run(&mut self, &ProviderScope, &dyn ProviderSink, &AtomicBool)
+    -> Result<ProviderReport>    // items, answered, providers[{id, asked, cached, failed, skipped, tags}],
+                                 // not_approved, invalid, missing_credential, touched,
+                                 // failures, analysis, cancelled
+// providers_run_with takes a ProviderEnv
+```
+
+`answered` counts the items some provider had an answer for (tags or fields), asked now
+or taken from the cache, so a repeat run reports the same number; `touched` counts the
+items whose provider signals changed. `sends` are plain phrases with thousands
+separators ("up to 4,000 characters of the file's text"). Writing a definition never
+approves it.
+
+Progress: `ProviderProgress { phase: asking | analyzing, provider, done, total,
+current_path }`.
+
+CLI: `archivist providers [dir]` (list: status, what runs / where data goes, key),
+`providers [dir] approve <id> [--yes]` (shows the summary, asks), `revoke <id>`,
+`set-key <id>` (reads the key without echo, or from piped stdin), `set-login <id>
+<user>` (reads the password the same way), `clear-key <id>`,
+`run [uid…] [--all]`.
+
+Tests (`crates/archivist-core/tests/providers.rs`, with a fake command provider binary
+`archivist-fake-provider` and a std `TcpListener` mock server): an unapproved or
+enabled-only provider does not run; approval is per library; a changed config needs a
+new approval; failures, garbage and timeouts are counted; command providers get the
+absolute path, HTTP providers the relative one; the LLM retry path; a key is not sent
+to a different endpoint; Open Library against a mock; a cache hit avoids a second call;
+provider tags end up as reviewable suggestions, capped unless they name confirmed nodes.
+Live ComicVine answers (cached in a real library) replayed through the fake (which can
+answer per file name): `Fishflies/` → `Image › Fishflies` below 0.8 with no folder
+evidence for the publisher, loose Invisibles issues → `DC › The Invisibles` with issue
+fields, incomplete suggestions not accepted by `accept_all(0.0)`, two look-ups alone
+capped at 0.7, a cached re-run that fixes stale suggestions without a request, and a
+series-only library keeping the publisher as the clue's parent.
+Metron and ComicVine against mocks: an exact match (DC › Batman with issue, year, title,
+writer), Basic auth on every Metron request and a token as Bearer, three issues of one
+series → one series request, a cached second run → no request, ambiguous and unknown
+series → no issue request, a `429` with `Retry-After: 1` waited out and retried, a login
+saved for metron.cloud not sent to another endpoint (skipped: missing credential), the
+ComicVine key in every request's query and never in an error that echoes the URL, and a
+new comics library listing both look-ups that do nothing until allowed and given their
+credentials. CBR/CB7 (`extract::archive` unit tests, `tests/thumbs.rs`): RAR 4 and RAR 5
+archives of stored files are built byte by byte in a test helper (the RAR tool cannot be
+shipped) and committed as tiny fixtures in `crates/archivist-core/tests/fixtures/`
+(`rar4.cbr`, `rar5-solid.cbr`, `comic.cb7` written by sevenz-rust2, `zip-named.cbr`; an
+ignored test rewrites them); covered: listing, reading, the byte budget, encrypted
+entries, the solid cap, truncated and lying headers (errors, no panics), covers and
+ComicInfo through a scanned library, media types by real container. Compressed RAR data
+is not covered by a fixture (only unRAR's own code decompresses it).
+
+## 8. Filing: plan → preview → apply → undo
+
+1. **Plan:** for every assigned item render target paths; produce a list of moves plus
+   folder creations/removals. Report collisions and unsafe names as blocking errors.
+2. **Preview:** tree diff (before/after) in the UI; user can exclude items.
+3. **Apply:**
+   - Write the plan to `journal/<plan-id>.json` and fsync **before** touching files.
+   - For each move: verify the source's content hash (stat cache first, rehash if stat
+     changed),
+     move with **no-replace** semantics (`renamex_np(RENAME_EXCL)` on macOS,
+     `MoveFileExW` without `MOVEFILE_REPLACE_EXISTING` on Windows), update the catalog
+     row, mark the journal entry done.
+   - Cross-volume moves (rare: inbox on another drive) = copy → verify hash of the copy
+     → delete source.
+   - Remove folders left empty, only within the library.
+4. **Undo:** replay the journal in reverse with the same no-replace checks.
+5. **Resume:** on open, any journal not marked complete is offered for resume or rollback.
+
+`filing.mode = "catalog-only"` skips steps 3–5 entirely: the hierarchy exists only in
+the app (a "virtual view").
+
+Windows specifics: use `\\?\` long paths internally; handle files locked by other
+processes (retry, then skip with a clear error). Cloud placeholders are never read or
+moved until downloaded: Windows Files On-Demand attributes, macOS dataless files
+(`SF_DATALESS`) and old iCloud `.icloud` stubs. Placeholder items (§4.1) can be placed
+in review by name, but Organize skips their files ("Online only. Make it available
+offline to organize it.").
+
+### 8.1 Implementation notes (M3)
+
+Modules `schema` (templates, sanitizer), `plan`, `journal`, `filing` (apply, undo,
+resume, rollback; `filing::fsops` for the platform file operations) in
+`archivist-core`; `Library::{plan, apply, undo, last_undoable, pending_journals,
+journal_resume, journal_rollback, history_list, save_config}`.
+
+- **Templates.** `{field}`, `{field:02}`, `{field?}`, `{field:02?}`, `{ - field?}`
+  (a prefix of punctuation and spaces, written only with a value; an empty prefixed
+  field drops nothing else), `{{`/`}}`. Values:
+  node names by level type id, then item fields (strings, numbers, arrays joined with
+  `, `), then the item title for `title` and the product level. An empty optional field
+  drops itself, the literal characters glued to it (`v` in ` v{volume?}`, the brackets
+  of `({year?})`) and one adjacent separator run (preferably the one before it); a
+  folder that renders empty disappears. A missing required field (a comic without a
+  volume number, a novel placed under a comics series) sends a placed item into its
+  place's folders keeping its original file name — `{level}/…/{file}`, levels the
+  template marks optional stay optional — so it is never filed as `_Unsorted`. Only
+  items without a place, or whose place lacks a level, use the fallback template
+  (`PlanItem.fallback`). `{file}` is the path relative to the item's common folder
+  (so TTRPG `Maps/` subfolders survive) or the file name for single-file items;
+  `{original_path}` drops the fallback's own literal prefix so `_Unsorted/…` stays put.
+  The books preset template is now `{author}/{series?}/{series_index?} - {title}.{ext}`.
+- **Tag levels** (§4.2). `[schema] tag_levels = ["universe"]` marks levels that are tag
+  groups: `levels = ["universe", "publisher", "series"]` files `{universe?}/{publisher}/
+  {series}/…`. Places (analysis, review, the hierarchy tree, `item_assign_path`) use
+  only the other levels (`Schema::node_levels()`; node types follow them), so adding or
+  removing a tag level never changes an item's place or suggestion; only Organize
+  moves its files. The folder is the item's primary tag of that group (§4.2); a tag
+  level is always optional (the plan reads `{universe}` as `{universe?}`), so an item
+  without one skips that folder instead of falling back. A tag level must be an
+  existing tag group listed in `levels`, and at least one level must be a place
+  (`save_config` refuses otherwise); a group used as a level cannot be removed.
+  Limitations: one folder per item (the primary value; other values of the group stay
+  tags only); `{decade}` is available in templates but Decade is not offered as a
+  folder level in the app; changing the primary tag moves the files at the next
+  Organize, like any change of place.
+- **Sanitizer** (per component): NFC; control chars removed; `:` → ` -`; `<>"/\|?*` →
+  `_`; whitespace collapsed; leading dots/spaces removed (a leading dot would hide the
+  file and the scanner skips dotfiles); trailing dots/spaces removed; Windows device
+  names (`CON`, `NUL`, `COM1`–`9`, `LPT1`–`9`, also `COM¹²³`, with any extension) get a
+  `_` after the base name; at most 200 bytes, cut on a char boundary keeping an
+  extension of ≤ 16 bytes; never empty (`_`).
+- **Plan.** Scope: all `accepted` and `filed` items (filed ones so a changed template
+  re-files them; in-place files are `unchanged`), or given uids. Per blob one present
+  location: one already at its target, else the first path; other copies are
+  `duplicates` (left in place). Pending (cloud) and missing files are `skipped` and the
+  item is not `complete` (it is not marked filed); so are the never-read files of
+  placeholder items (`plan::CLOUD_REASON`, "cloud file not downloaded yet"). Collisions compare paths
+  case-insensitively after NFC (`schema::path_key`): two moves to one target, a target
+  that stays occupied by an unchanged/duplicate file, or a target that exists on disk
+  and is not moved away block the items involved (iterated to a fixed point); the rest
+  proceeds. Target folders are spelled as they already exist on disk (matched
+  case-insensitively after NFC; else as an earlier move of the same plan spells them),
+  so a template saying `Image/Saga` next to an existing `image/saga` files into
+  `image/saga` and records that spelling in the catalog: planning again settles.
+  `new_folders` lists folders to create. Moves are sorted by target; plans
+  are deterministic apart from `id` (`YYYYMMDD-HHMMSS-<random>`) and `created`.
+  `Plan::without_items` removes items the user excluded in the preview. The CLI
+  preview (`archivist plan`) lists the duplicates left in place with the path of the
+  copy that is filed (one content belongs to one item, §4).
+- **Apply.** Steps are ordered so a move never targets a path another move still has
+  to vacate; case-only renames and cycles go through a temporary name
+  (`.archivist-<id>-<n>.tmp` in the source folder; a case-only rename's two halves are
+  adjacent). The journal
+  (`.archivist/journal/<id>.json`: entries `pending|done|failed|undone`, items with
+  their previous status, removed folders, `seq` for ordering) is written via temp file
+  + fsync + rename + directory fsync before the first move, and flushed every 32
+  entries and at the end. Per entry: the source must exist and match the catalog stat
+  (else a rehash must equal the expected hash), the target must not exist; the rename
+  is no-replace (`renamex_np(RENAME_EXCL)` on macOS with a checked-rename fallback on
+  filesystems without it, `MoveFileExW` without `MOVEFILE_REPLACE_EXISTING` on Windows,
+  `link`+`unlink` elsewhere); `EXDEV`/`ERROR_NOT_SAME_DEVICE` → copy to `<to>.archivist-part`,
+  fsync, BLAKE3-verify, rename into place, delete the source. Windows sharing/lock
+  violations are retried 3× (100/250/500 ms), then the entry fails with a plain message.
+  The catalog row (path, stat, `disk_path`) and the item's search text are updated in
+  the same step. A failed second half of a temp move puts the file back. Items whose
+  entries all succeeded (and that were complete) become `filed`. Then folders left
+  empty are removed (never the root or
+  `.archivist/`; `.DS_Store`, `Thumbs.db`, `desktop.ini`… do not keep a folder alive and
+  are deleted with it). Cancel stops after the current move, but never while any file
+  sits at a temporary name (the set of parked files is tracked from the journal: a
+  park done, its unpark not); the journal stays `applying`. **No file is ever left at a
+  temporary name in a finished journal:** at the end of every apply, undo, resume or
+  rollback each parked file is moved on to its target or back to its source (whichever
+  is free, preferring the run's direction); if both are taken, the journal stays
+  pending (`applying`/`undoing`) and the file is reported. Scans list stray
+  `.archivist-*.tmp` files in `ScanReport.parked` (they are dotfiles, never cataloged).
+  While any journal is pending, apply, undo of another plan, scans and
+  `Library::item_assign_path` fail with `Error::OrganizePending { id }`; the app offers
+  resume or rollback first. Long paths use `\\?\` / `\\?\UNC\` for the Win32 calls.
+- **Undo** reverses `done` entries newest first with the same checks; items whose
+  entries were all reversed get their previous status back. When a step fails, files
+  the undo already parked under a temporary name go back on to where the plan put them
+  (the mirror of the apply side), so that part stays applied and the undo can be
+  retried. If some entry cannot be
+  reversed (its original path is taken, the file changed), the journal stays `complete`
+  so undo can be retried; otherwise it becomes `undone`.
+- **Resume / rollback.** `Library::open` logs pending journals; `pending_journals()`
+  lists them. Both first *reconcile*: an entry whose file is already at its destination
+  (and verifies) is recorded as done, which covers a crash between the rename and the
+  journal flush; the second half of a temporary move only after its first half (on a
+  case-insensitive volume the untouched source would otherwise "verify" at the
+  target). `journal_resume` finishes the interrupted operation; `journal_rollback`
+  reverses it (an interrupted undo is rolled back by re-applying). Crash-injection tests
+  (`filing::tests`, a `cfg(test)` hook aborting right after the N-th rename, before the
+  catalog and journal record it) check that both leave disk and catalog consistent.
+- **History:** `history_list()` (or `journal::history_at(root)`, which needs no open
+  library and no lock, for an app that wants the history without the library mutex)
+  reads the journals: id, created, finished, state,
+  moved/failed counts, undone flag and a summary ("Moved 132 files into 14 folders",
+  "Filed 12 items (catalog only)").
+- **Catalog-only mode** renders the same plan (for the virtual view) but the journal
+  has no entries: apply only marks items filed, undo restores their status.
+- **Config.** `[filing]` (`mode`, `inbox`) and `[backups]` (`keep`), with serde
+  defaults for missing keys; `format = 1` is the `library.toml` format number (a newer
+  one is refused). `Library::save_config` validates templates and globs, keeps id/format, merges
+  the values into the existing TOML with `toml_edit` (unchanged values keep their
+  formatting; comments and unknown tables such as `[providers]` survive), writes
+  atomically and re-syncs node types.
+- **Browser queries (for the app).** `items_query` returns per-row file count, size,
+  `added`, `has_duplicates`, `has_missing`, the breadcrumb (assigned path, else the
+  suggested one, `path_suggested`), fields and suggestion confidence, computed set-wise
+  in one statement plus one recursive query for all breadcrumbs of the page. Filter:
+  `list` = `all | inbox (inbox+proposed) | unsorted (no leaf) | duplicates | missing`,
+  combined with `text`, `status` and `node` (descendants and tags). Sorts: `title`
+  (natural key in `items.sort_title`: case/accents folded, numbers zero-padded to 10
+  digits), `added` (newest first), `size` (largest first); all keyset-paginated with
+  `ItemCursor { key, id }`; `items_count(filter)`. `item_get` adds signals, free tags
+  and the suggestion with reasons; `location_get(path)`. The FTS table gained a
+  `title_alt` column with squashed punctuated words (`X-Men` → `xmen`). The catalog also
+  has `items.sort_title`, `locations.disk_path`, `item_redirects` (uids of items joined
+  into others resolve to the survivor) and a partial unique index on top-level node
+  names.
+  `Catalog::open_readonly` opens a query connection without migrations; catalogs on
+  UNC paths use the rollback journal instead of WAL (`Library::location_warning`).
+- **Unsafe code:** the workspace lint is `deny` (was `forbid`) so the two FFI calls in
+  `filing/fsops.rs` can be allowed locally.
+
+## 9. UI (React + TypeScript)
+
+Stack: Vite, React, TanStack Query (over Tauri commands), TanStack Virtual (large
+grids/lists), Radix primitives + a small design system, Zustand for UI state.
+
+Screens:
+
+1. **Welcome:** create library (pick folder → pick preset → name), open recent.
+2. **Library:** left sidebar = ontology tree (by level) + free tags + smart lists
+   (Inbox, Unsorted, Duplicates, Missing); main = virtualized cover grid / table toggle;
+   right = item inspector (fields, files, signals "why", reading status).
+3. **Analyze:** progress, then ontology review and item review (§6.4).
+4. **Plan:** before/after tree diff, errors, apply, with progress and cancel.
+5. **History:** applied plans with undo.
+6. **Settings:** schema editor with live template preview, ignore rules, backups, and
+   Look-ups (tag providers: allow on this computer, keys, add an AI model or Open
+   Library, ask automatically after scans). The provider editor is no longer hidden
+   (review S8 was settled by hiding it until M7; it is real now). When a library defines
+   look-ups this computer has not set up, the library grid shows a compact one-line
+   note ("Online look-ups (Metron and ComicVine) can help name your files. Set up…"),
+   dismissed per library. It never shows during a scan or on Review, and only when no
+   other bar (scan progress, scan notice, look-up result, review nudge) is showing:
+   one bar at a time.
+
+Tags in the UI (§4.2; the word "facet" never appears): the Details panel's **About**
+section lists the details (fields: release year, series start year, pages, issue…;
+folder levels and tag groups left out) and then each tag group that has tags, under its
+label, as chips; hovering a chip says where it came from ("Read from the comic's
+details", "From the file name", "From ComicVine", "Added by you"; look-up chips are
+tinted). A chip filters the list, its × removes the tag (for good), "+ Add" offers
+type-ahead over the group's values and creates a new one on Enter, "Add tags…" picks a
+group without tags first. The sidebar's **Browse by** lists the groups with values for
+the current list (collapsible, top 5 with counts, "Show all"); a value toggles a filter
+(OR within a group, AND across), shown as removable chips under the toolbar and
+cleared when the view changes. **Settings › Tags** lists the groups with counts: add,
+rename, remove (with a confirmation naming how many items lose tags), and per group its
+values with rename and "Merge into…"; Decade is read-only. **Settings › Folder
+structure** offers "Use tags as a folder…", which adds a group as an optional folder
+level; **Settings › Look-ups** offers "Remove all tags from ComicVine (N)…".
+
+UI notes (usability pass): when the window is wide enough for the Details panel to sit
+beside the items (≥ 1100 px), it is always there, showing "Nothing selected" when
+nothing is, so selecting never makes the grid's covers jump or the list's columns
+resize; in narrower windows it floats over the content and comes only with a
+selection. Its toggle (Ctrl/⌘ I) is remembered per view mode (grid, list). The toolbar title keeps at least ~100 px and
+the item count and search box give way first (container queries on the content
+column). Sheets and the place picker are modal over a full-window dimmed, blurred
+backdrop and fit the window with 24 px margins. Placing an item says "Placed in
+Image › Black Cloak" with Undo (`item_unplace`); the review queue then shows next an
+item that now has the same suggested place. Organize's preview heading counts only the
+ticked files and their folders.
+
+**File types.** Each item shows what its files are (module `format`): a calm upper-case
+badge on the cover in the grid, bottom left (10 px, white on a 36 % black chip, above the
+reading bar; the volume badge stays bottom right, the online-only cloud top left), a
+**Type** column in the list (after Location), "File type" in Details › About, and each
+file's type in its line under Files. The type is the sniffed media type's (PDF, CBZ, CBR,
+CB7, EPUB, ZIP, RAR, 7Z, MOBI, AZW3, JPG, PNG, GIF, WEBP, TIFF…), i.e. what the file
+really is: a `.cbr` that is a ZIP shows **CBZ**, with a dotted underline and the tooltip
+"Named .cbr, actually a ZIP comic" (Details: "CBZ (named .cbr)"). Matching names need no
+note, so for almost every file the badge simply repeats the extension the user knows.
+Content that was not recognised, and online-only files never read, use the extension. An
+item lists the types of its main and alternative-format files, the preferred one first,
+each once ("CBZ · PDF"; the grid and list show two, then "+1"); extras and supplements
+(maps, handouts) are left out unless there is nothing else. **Browse by › File type** is
+derived like Decade (`f:PDF` filter keys; SQL function `archivist_format(media_type, path)`
+registered on every catalog connection, the same Rust rule): shown only when the current
+list has two types or more (or one is chosen), not in Settings › Tags, never a folder level.
+
+Platform polish: one instance per user (`tauri-plugin-single-instance`: launching Archivist again unminimizes and focuses the open window and exits), native menus and shortcuts, drag files in from Finder/Explorer,
+"Reveal in Finder/Explorer", open in default app, Quick Look (macOS) on space.
+
+### 9.1 Reader
+
+Comics (CBZ / CBR / CB7 and other ZIP / RAR / 7z archives of images), single pictures,
+PDFs and EPUBs open in the app. Everything else still opens in its own app.
+
+**UI.** **Read** (or **Continue reading** with "42% read") in the Details panel, and
+double-click or Enter on a cover, open a full-window reader *over* the library: the grid
+underneath is never unmounted, so Esc returns to exactly the same scroll position,
+selection and focus. The controls (title, "12 / 180", view options and close at the top;
+previous / next, a page scrubber and a page strip at the bottom) come with the mouse and
+fade after ~2.6 s at rest, and stay while the pointer or keyboard focus is on them or a
+panel is open; the cursor hides with them. Online-only items show "This item is online
+only · Make it available offline to read it" (the Details button is disabled with the
+same words); anything that can't be opened gets one calm sentence and "Back to the
+library". Light and dark follow the app.
+
+- **Comics, pictures and PDFs** (`PagedReader`): *One page*, *Two pages* (the cover
+  alone, then 1–2, 3–4…; a landscape page — a double-page scan — stands alone and pairing
+  starts again after it; a last page without a partner is alone) or *Scroll down* (one
+  continuous strip, for webtoons and long PDFs); *Fit page* or *Fit width*; zoom
+  100–400 % (+ / −, Ctrl/⌘ + wheel or + / − / 0, buttons) with drag to pan; *Right to left
+  (manga)* for comics, kept per series in the catalog. Arrow keys follow the reading
+  direction, PageUp / PageDown / Space (Shift+Space back) / Home / End, clicks on the left
+  and right thirds turn pages (the middle shows or hides the controls), the wheel turns
+  the page once the page itself can't scroll further. Layout and fit are remembered per
+  kind on this computer (comics default to one page fitted, PDFs to the strip fitted to
+  the width). PDF pages are asked for at the width they are shown × the device pixel
+  ratio, rounded up to 128 px steps (so sizes share the cache), at most 4096; the next
+  two views and the previous one are fetched ahead. A page that can't be drawn shows
+  "This page couldn't be shown" and, for a PDF, **Open in your PDF app**. The navigation
+  rules are pure functions (`app/src/screens/reader/nav.ts`, unit tested).
+- **EPUB** (`EpubReader`): foliate-js 1.0.1 (MIT, `crates/archivist-core/THIRD-PARTY.md`)
+  paginates the book (two columns on wide windows, at most 720 px a column), with text
+  size 80–200 %, page colour *Like the app* / Light / Sepia / Dark, a contents panel, a
+  position scrubber and "Chapter · 34%". Keys, clicks and the wheel inside the book's
+  frames are forwarded to the same navigation.
+
+**Reading status and progress.** `items.reading` is `unmarked` ("Not started"),
+`reading` or `read`, and Details has a three-way control for it. The reader moves it
+forwards only: opening an unmarked item makes it *Reading*; showing the last page (in a
+spread: the view with the last page; in the strip: the bottom; an EPUB: the end) makes
+it *Read*; nothing automatic ever takes *Read* back. Where the reader is goes to the
+catalog (`reading_progress`, v5): the first page shown as text (or the EPUB CFI), page,
+page count and a 0..1 fraction, sent at most every 0.7 s and once more on close. Covers
+in the grid and list carry a thin bar (blue while reading, green when read; hidden when
+"Not started"), patched into the cached lists without a refetch. Joining items keeps the
+target's progress, else takes the source's. While a scan, Organize or look-up holds the
+library, these changes wait in memory (`OpenLibrary::reading_write`) and are written
+when it is free, at the latest when the library closes; the command answers with the
+status it will have.
+
+**Serving pages.** The webview gets no file access for the reader either. `reader_open`
+chooses the file (preferred readable, else main, else any), opens it in Rust and returns
+a **token**: 128 random bits. Pages are then plain `<img>` URLs on the custom
+**`archivist-page`** scheme (`register_asynchronous_uri_scheme_protocol`, answered on
+their own thread): `archivist-page://localhost/<token>/<n>` (Windows:
+`http://archivist-page.localhost/…`, the `/` percent-encoded by `convertFileSrc`),
+`?w=<px>` for PDFs, `<token>/book` for an EPUB's file. A request reaches only the book its
+token names; tokens die on `reader_close`, when newer books push old ones out (at most 4
+open books, of them 2 PDFs) and when the library closes. Only `GET`, only the main
+window; responses carry `nosniff`, `default-src 'none'; sandbox` and `private,
+max-age=3600` (a token's pages never change). If the file moved meanwhile (Organize), the
+book is found again by its hash and read from there.
+
+**Comic pages** (`archivist_core::reader::ComicBook`): the archive's images in natural
+order without `__MACOSX/` and hidden entries (the cover rules, minus the `cover*`
+preference), up to 20 000 pages; each page read when asked, through the same limits as
+covers (64 MB per entry, directory limits, encrypted entries refused) and within a
+256 MB reader byte budget for what is being read at once. Pages are kept in a 96 MB LRU
+per book. A **solid** RAR or 7z can only reach a page by decompressing what comes before
+it, so a miss there decodes a *run* — that page and up to 15 more, at most 48 MB — in one
+pass (`extract::archive::read_run`, still capped at 256 MB skipped) and keeps them:
+paging forward re-reads the archive once per run, not once per page.
+
+**PDF pages** (`reader::PdfBook`): one long-lived `archivist-render --serve` helper per
+open PDF (protocol 2, `crates/archivist-render/src/serve.rs`): it loads PDFium and the
+document once and answers line-delimited JSON on stdin — `{"op":"render","page":i,
+"width":w}` → a header line `{"ok":true,"width":W,"height":H,"len":L}` and `L` bytes of
+JPEG (quality 88) on stdout; `{"op":"count"}`; `{"op":"quit"}` / end of stdin.
+Out-of-range pages and bad requests get `{"ok":false,"error":…}` and the helper carries
+on. Before it starts: the render cap (4 GiB, §3 "Rendering"; no nesting pre-scan, §6.5);
+over it, `ReaderError::TooLarge` and "This PDF is too large to show here. Open it in your
+PDF app." with **Open in your PDF app** (the reader's open errors that name the PDF app —
+this one and "no renderer" — offer that button, opening the item's preferred PDF). At start
+a hello line with the page count and page sizes, or the one-shot exit codes (password,
+unreadable, too large, no PDFium). Large scans are fine within the 15 s per page: measured
+on Windows (release helper, PDFium chromium/8125, file in the OS cache) with a 1 GB PDF of
+89 A4 pages at 600 dpi (one 11 MB JPEG each): open 30–90 ms, a page at 1280 px 160 ms, at
+2560 px 370 ms, at 4096 px 430 ms, the 512 px cover 140 ms; opening it with a damaged
+cross-reference table (PDFium rebuilds it by reading the file) 0.3 s; one A4 page at
+1200 dpi (45 MB JPEG) 0.6 s at 1280 px and 0.9 s at 4096 px
+(`timing_a_1_gb_scanned_pdf` in `crates/archivist-render/tests/pdfium.rs`, `--ignored`). A
+cold read adds the disk's time for the bytes a page needs (a page's own image, not the
+file), so the limit stays 15 s, also for the first page. The helper's own watchdog ends it after `--timeout` (15 s) on one
+page and after `--idle` (300 s) without a request; this side waits timeout + 2 s, caps
+answers at 64 MB and lines at 1 MB, and kills the helper's process tree (Job Object /
+process group, so the helper also dies with the app). A crash, a stall or an answer that
+breaks the protocol fails *that* page (`Crashed`, never tried again) and the next page
+starts a fresh helper, at most 3 times per document; an idle exit restarts quietly.
+Drawn pages are kept in a 64 MB LRU per (page, width).
+
+**EPUB sandboxing.** The EPUB file is fetched whole through its token and unpacked by
+foliate-js in the webview (zip.js without workers); its chapters render in iframes from
+`blob:` URLs, which inherit the app's CSP. Three locks: (1) the CSP allows scripts only
+from the app (`script-src 'self'`, no `blob:`, no inline), so book scripts never run —
+foliate-js needs `allow-scripts` on its frames (WebKit bug 218086), which is exactly why
+the CSP matters; (2) before a chapter or stylesheet is handed to the renderer
+(foliate's `transformTarget` `data` hook) `<script>`, frames, `<object>`/`<embed>`,
+forms, `<base>`, `meta refresh`, `on*` attributes and every URL that leaves the book
+(`https:`, `//`, `javascript:`, `file:`…) are removed, also from CSS `@import` / `url()`
+(`app/src/screens/reader/sanitize.ts`, tested) — this also covers `npm run dev`, where
+the CSP is not applied; (3) nothing in the CSP allows a remote host (`connect-src`,
+`img-src`, `font-src` and `style-src` name only the app, IPC, the asset and page schemes,
+`data:` and `blob:`), and links out of the book (`external-link`) are cancelled instead of
+opening a window. Styles in the book stay. The CFI of the current location is the stored
+position.
+
+**Mock.** `npm run dev` without Tauri reads demo books: generated comic pages (24, SVG),
+pre-drawn PDF text pages (14) and a three-chapter EPUB built in memory (one chapter
+carries a script that must not run). `?demo=pagecrash` makes page 3 of a PDF fail,
+`?demo=norender` pretends there is no PDF renderer, `?demo=bigpdf` that a PDF is over the
+renderer's cap, `?demo=slowbook` slows opening.
+
+**Checking the real app.** Debug builds only: `ARCHIVIST_READER_SMOKE=<folder>` (with
+`ARCHIVIST_PDFIUM` and `ARCHIVIST_RENDER_HELPER`) opens or creates that library at
+start-up, opens every readable item and lets the webview itself load pages through the
+scheme as `<img>` and `fetch`; results are printed as `[reader smoke] …`
+(`app/src-tauri/src/smoke.rs`).
+
+**Not yet.** PDFs over 200 MB open and get covers but have no details (title, author, page
+count) and no look-up text excerpt: those are read in-process by lopdf, which loads the whole
+file. A small `--info` / `--text` mode of the helper could read them through PDFium; it needs
+the render config in the analysis pipeline and a `CONTENT_VERSION` bump, so it is left for
+later. No search inside books, no bookmarks or highlights, no fixed-layout tuning
+for comics made as EPUB, no reading of PDFs without the renderer (they open in the
+PDF app), no per-book zoom memory, and no touch gestures beyond the mouse equivalents.
+
+## 10. Distribution
+
+- **Bundles** (`app/src-tauri/tauri.conf.json`): identifier `cc.bitnook.archivist`,
+  `.dmg` with one universal binary (macOS 11+), NSIS installer (per-user, no admin) and
+  `.msi` (per-machine) for Windows. Signing is optional: macOS signing + notarization via
+  secrets; Windows signing not set up yet.
+- **PDF page renderer** (§3 "Rendering"). PDFium is the prebuilt
+  `bblanchon/pdfium-binaries` release **chromium/8125** (PDFium 158.0.8125.0; it matches
+  `pdfium-render`'s `pdfium_8125` API), pinned by SHA-256 in `scripts/fetch-pdfium.sh`,
+  which downloads `pdfium-<target>.tgz`, checks the hash and puts the library, its
+  `LICENSE` and `licenses/` in `app/src-tauri/resources/pdfium/` (gitignored; never
+  committed). macOS universal uses upstream's `mac-univ` archive (arm64 + x86_64 in one
+  dylib, what `lipo` would make). `scripts/build-render-helper.sh [<triple> |
+  universal-apple-darwin]` builds `archivist-render` (release) into
+  `app/src-tauri/binaries/archivist-render-<triple>[.exe]` (universal: both Apple
+  targets joined with `lipo`), the name Tauri wants for `bundle.externalBin`. Both go
+  into the bundle only through `--config src-tauri/tauri.render.windows.json` /
+  `tauri.render.macos.json` on `tauri build`, so plain `cargo build` / `cargo test` and
+  `tauri dev` need neither file. Windows: the helper next to `Archivist.exe`, PDFium
+  and its licences as resources in `pdfium\`. macOS: the helper in `Contents/MacOS`,
+  `libpdfium.dylib` in `Contents/Frameworks` (`bundle.macOS.frameworks`, so it is
+  signed and notarized with the app), the licences in `Contents/Resources/pdfium/`. At
+  start-up the app takes `ARCHIVIST_RENDER_HELPER` + `ARCHIVIST_PDFIUM` if both exist,
+  else `archivist-render[.exe]` beside its executable and the library in
+  `resource_dir()/pdfium/`, `../Frameworks/` or (debug builds) the fetch script's
+  folder; `tauri dev` therefore uses `target/debug/archivist-render` once the workspace
+  is built and PDFium fetched. Missing pieces only turn rendering off. Updating
+  PDFium: a newer chromium/NNNN with a matching `pdfium_NNNN` feature, new hashes, and
+  a `THUMB_VERSION` bump. Size on Windows: NSIS installer 6.6 → 9.6 MiB, MSI 9.2 →
+  13.1 MiB (PDFium 7.6 MB and the helper 1 MB uncompressed).
+- **Version**: `app/package.json` is the app version (`tauri.conf.json` points at it);
+  the workspace `Cargo.toml` version must match. The release workflow checks both against
+  the tag.
+- **Release**: `.github/workflows/release.yml` on tags `v*`, matrix `macos-latest`
+  (`--target universal-apple-darwin`) + `windows-latest`, `tauri-apps/tauri-action`,
+  draft GitHub release with the installers and `latest.json`. How to cut one and which
+  secrets exist: `docs/RELEASING.md`.
+- **Auto-update**: Tauri updater plugin against
+  `releases/latest/download/latest.json`. The public key is injected by the release
+  workflow (`TAURI_UPDATER_PUBKEY`); the repository config has none, and without it the
+  plugin is not registered (dev builds never check). The app checks quietly at most once a
+  day, downloads in the background, and offers "Update ready · Restart to update" in the
+  sidebar (and Settings › Check for updates); never a blocking dialog, and not while files
+  are being organized. Windows installs through NSIS in passive mode.
+- **Webview security**: CSP `default-src 'self'; script-src 'self'`, `connect-src` IPC
+  and the reader's page scheme, images from `'self'`, the asset protocol, the page
+  scheme, `data:` and `blob:`, styles `'self' 'unsafe-inline' blob:`, fonts `'self'
+  data: blob:`, frames only `blob:` (the EPUB renderer), no workers, no objects, no
+  forms; no remote host anywhere. The asset protocol is scoped to
+  `**/.archivist/thumbs/**` (plus the open library's thumbnail folder at runtime): the
+  only files the webview can load are cover thumbnails, and the pages of a book open in
+  the reader through its token on the `archivist-page` scheme (§9.1).
+- **CI**: GitHub Actions matrix `macos-latest` + `windows-latest`, started by hand
+  (`workflow_dispatch`) on a branch before it is merged into `main` (Actions minutes are
+  limited; macOS minutes count ×10): `npm ci`, `npm run build` (includes the typecheck), `npm test`, `npm run lint`,
+  `scripts/fetch-pdfium.sh` (sets `ARCHIVIST_PDFIUM`, so the real-PDFium tests in
+  `crates/archivist-render/tests/pdfium.rs` run), `scripts/build-render-helper.sh`,
+  `cargo fmt --check`, `cargo clippy --workspace --all-targets -D warnings`,
+  `cargo test --workspace`. The release workflow fetches PDFium (`mac-univ` /
+  `win-x64`), builds the helper (universal on macOS), checks that it loads the library
+  (`--probe`) and passes the render config to `tauri build`.
+
+## 11. Milestones
+
+| # | Milestone | Done when | Status |
+|---|-----------|-----------|--------|
+| M0 | Workspace scaffold | Cargo workspace, Tauri app opens a window, CI green on mac + win | done |
+| M1 | Core: library + catalog + scan | CLI `archivist init/scan/ls` on a 20k-file test library; rescan with a warm stat cache in seconds; renames/duplicates detected by hash | done |
+| M2 | Extractors + ontology inference | CLI `archivist analyze` proposes a sane ontology for comics + TTRPG fixture sets | done |
+| M3 | Plan / apply / undo | CLI `archivist plan/apply/undo`; crash-injection tests pass on both OSes | done |
+| M4 | App: library browser | open library, browse ontology tree, virtualized grid, inspector, search | done |
+| M5 | App: analyze + review + plan | full create → analyze → review → file → undo flow in the UI | done |
+| M6 | Polish + release | thumbnails, signed builds, updater | done: covers, stamp handle, `history_at`, release workflow and updater (§10); Windows signing not set up |
+| M7 | Tag providers | `TagProvider` trait, command + LLM (OpenAI-compatible) providers, Open Library, cache | done (§7.4): trait, command/LLM/Open Library, per-machine consent, keychain keys, cache, `[providers]` writer, CLI, app Look-ups; Metron and ComicVine in core (app UI for logins pending) |
+
+## 12. Open questions
+
+1. **Default filing mode:** physical moves (proposed default) vs catalog-only.
+2. **LLM providers:** is an OpenAI-compatible endpoint plus the command kind enough, or
+   is a native Anthropic/Gemini adapter wanted too?
+3. ~~Sync folders~~ — decided: libraries may live in sync folders and are opened from
+   one machine at a time (machine stamp, warnings, snapshots; §3). No sidecars.
+4. ~~CBR/RAR support~~ — decided: read-only (covers and ComicInfo) through `unrar`,
+   whose licence permits extraction only (`crates/archivist-core/THIRD-PARTY.md`);
+   converting to CBZ is not offered.
+5. **Item granularity for comics:** volume (TPB) only, or also single issues?

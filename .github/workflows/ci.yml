@@ -1,0 +1,66 @@
+name: CI
+
+on:
+  # Manual only (Actions minutes are limited): run it on a branch before merging it into
+  # main, which is also what makes a release (see docs/RELEASING.md). Actions > CI >
+  # "Run workflow", or `gh workflow run ci.yml --ref <branch>`.
+  workflow_dispatch:
+
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+
+      - name: Install frontend dependencies
+        working-directory: app
+        run: npm ci
+
+      # The Tauri crate embeds app/dist at compile time, so build the frontend first.
+      - name: Typecheck and build frontend
+        working-directory: app
+        run: npm run build
+
+      - name: Frontend tests
+        working-directory: app
+        run: npm test
+
+      - name: Frontend lint
+        working-directory: app
+        run: npm run lint
+
+      # PDFium (pinned, SHA-256 checked) for the page renderer's integration tests
+      # (crates/archivist-render/tests/pdfium.rs run when ARCHIVIST_PDFIUM is set).
+      - name: Fetch PDFium
+        shell: bash
+        run: echo "ARCHIVIST_PDFIUM=$(bash scripts/fetch-pdfium.sh | tail -n 1)" >> "$GITHUB_ENV"
+
+      # The sidecar as the bundles get it (release build, Tauri's file name).
+      - name: Build the render helper
+        shell: bash
+        run: bash scripts/build-render-helper.sh
+
+      - name: rustfmt
+        run: cargo fmt --all --check
+
+      - name: clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: test
+        run: cargo test --workspace

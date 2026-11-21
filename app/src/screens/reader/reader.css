@@ -1,0 +1,432 @@
+/* The reader: a full-window layer over the library. Calm: the page has the window to itself and
+   the controls come with the mouse. */
+.reader {
+  --reader-bg: #e8e7e3;
+  --reader-bar: rgba(250, 250, 248, 0.92);
+  --reader-bar-border: rgba(0, 0, 0, 0.08);
+  --reader-shadow: 0 1px 3px rgba(0, 0, 0, 0.12), 0 6px 18px rgba(0, 0, 0, 0.08);
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  background: var(--reader-bg);
+  color: var(--text);
+  outline: none;
+  overflow: hidden;
+}
+
+@media (prefers-color-scheme: dark) {
+  .reader {
+    --reader-bg: #121214;
+    --reader-bar: rgba(34, 34, 37, 0.92);
+    --reader-bar-border: rgba(255, 255, 255, 0.07);
+    --reader-shadow: 0 1px 3px rgba(0, 0, 0, 0.5), 0 6px 18px rgba(0, 0, 0, 0.4);
+  }
+}
+
+.reader__paged,
+.reader__epub {
+  position: absolute;
+  inset: 0;
+}
+
+.reader__paged.is-calm,
+.reader__paged.is-calm .reader__stage {
+  cursor: none;
+}
+
+/* ---- Bars ---------------------------------------------------------------------------- */
+
+.reader__bar {
+  position: absolute;
+  left: 0;
+  right: 0;
+  z-index: 3;
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  background: var(--reader-bar);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  transition: opacity var(--dur-slow) var(--ease), transform var(--dur-slow) var(--ease);
+}
+
+.reader__bar--top {
+  top: 0;
+  border-bottom: 1px solid var(--reader-bar-border);
+}
+
+.reader__bar--bottom {
+  bottom: 0;
+  flex-direction: column;
+  align-items: stretch;
+  border-top: 1px solid var(--reader-bar-border);
+  padding-bottom: var(--space-3);
+}
+
+.reader__bar--top.is-hidden {
+  opacity: 0;
+  transform: translateY(-8px);
+  pointer-events: none;
+}
+
+.reader__bar--bottom.is-hidden {
+  opacity: 0;
+  transform: translateY(8px);
+  pointer-events: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .reader__bar {
+    transition: opacity var(--dur) linear;
+  }
+  .reader__bar.is-hidden {
+    transform: none;
+  }
+}
+
+.reader__title {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+  font-size: var(--text-base);
+  font-weight: var(--weight-semibold);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.reader__where {
+  color: var(--text-2);
+  font-size: var(--text-md);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  max-width: 40vw;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.reader__nav {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.reader__scrubber {
+  flex: 1;
+  min-width: 80px;
+  accent-color: var(--primary);
+  height: 24px;
+}
+
+/* ---- Options ------------------------------------------------------------------------- */
+
+.reader__options {
+  position: absolute;
+  top: 56px;
+  right: var(--space-3);
+  z-index: 4;
+  display: grid;
+  gap: var(--space-3);
+  padding: var(--space-4);
+  min-width: 300px;
+  max-width: calc(100vw - 24px);
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-lg);
+}
+
+.reader__option {
+  display: grid;
+  gap: var(--space-1);
+}
+
+.reader__option-label {
+  font-size: var(--text-sm);
+  color: var(--text-2);
+}
+
+.reader__zoom {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+}
+
+.reader__zoom-value {
+  min-width: 56px;
+  height: var(--control-sm);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-1);
+  color: var(--text);
+  font: inherit;
+  font-size: var(--text-md);
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+}
+
+/* ---- Pages --------------------------------------------------------------------------- */
+
+.reader__stage {
+  position: absolute;
+  inset: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  user-select: none;
+  -webkit-user-select: none;
+  cursor: default;
+}
+
+.reader__stage.is-zoomed {
+  cursor: grab;
+}
+
+.reader__stage.is-zoomed:active {
+  cursor: grabbing;
+}
+
+/* Centred when it fits; scrollable from its edges when it doesn't. */
+.reader__spread {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 100%;
+  min-height: 100%;
+  width: max-content;
+  margin: 0 auto;
+}
+
+.reader__spread > * {
+  flex: none;
+}
+
+.reader__strip {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  overflow-anchor: auto;
+}
+
+.reader__page {
+  display: block;
+  background: var(--surface-2);
+  opacity: 0;
+  transition: opacity var(--dur) var(--ease);
+  box-shadow: var(--reader-shadow);
+}
+
+.reader__page.is-loaded {
+  opacity: 1;
+  background: none;
+}
+
+.reader__paged--vertical .reader__page {
+  box-shadow: none;
+}
+
+.reader__page--failed {
+  opacity: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-3);
+  padding: var(--space-6);
+  color: var(--text-2);
+  background: var(--bg);
+  border: 1px dashed var(--border-strong);
+  text-align: center;
+}
+
+.reader__page--failed p {
+  margin: 0;
+}
+
+/* ---- Page strip ------------------------------------------------------------------------ */
+
+.reader__thumbs {
+  display: flex;
+  gap: var(--space-2);
+  overflow-x: auto;
+  padding: var(--space-1) var(--space-1) var(--space-3);
+  scrollbar-width: thin;
+}
+
+.reader__thumb {
+  flex: none;
+  display: grid;
+  gap: var(--space-1);
+  justify-items: center;
+  padding: 3px;
+  border: 2px solid transparent;
+  border-radius: var(--radius-sm);
+  background: none;
+  color: var(--text-2);
+  font: inherit;
+  font-size: var(--text-xs);
+  cursor: pointer;
+}
+
+.reader__thumb img {
+  width: 56px;
+  height: 84px;
+  object-fit: contain;
+  background: var(--surface-2);
+}
+
+.reader__thumb:hover {
+  background: var(--surface-1);
+}
+
+.reader__thumb.is-current {
+  border-color: var(--primary);
+  color: var(--text);
+}
+
+/* ---- EPUB ------------------------------------------------------------------------------ */
+
+.reader__epub--light {
+  --book-bg: #ffffff;
+}
+.reader__epub--sepia {
+  --book-bg: #f4ecd8;
+}
+.reader__epub--dark {
+  --book-bg: #1e1e20;
+}
+
+.reader__epub {
+  background: var(--book-bg);
+}
+
+.reader__epub-host {
+  position: absolute;
+  inset: 52px 0 64px;
+}
+
+.reader__epub-view {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.reader__epub-wait {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-3);
+  color: var(--text-2);
+  pointer-events: none;
+}
+
+.reader__epub--sepia .reader__epub-wait {
+  color: #6b5a40;
+}
+
+.reader__toc {
+  position: absolute;
+  top: 52px;
+  left: 0;
+  bottom: 0;
+  z-index: 4;
+  width: min(340px, 86vw);
+  overflow: auto;
+  padding: var(--space-4);
+  background: var(--bg-elevated);
+  border-right: 1px solid var(--border);
+  box-shadow: var(--shadow-lg);
+}
+
+.reader__toc h2 {
+  margin: 0 0 var(--space-3);
+  font-size: var(--text-lg);
+}
+
+.reader__toc ol {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.reader__toc ol ol {
+  padding-left: var(--space-4);
+}
+
+.reader__toc-item {
+  display: block;
+  width: 100%;
+  padding: var(--space-2) var(--space-2);
+  border: none;
+  border-radius: var(--radius-sm);
+  background: none;
+  color: var(--text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.reader__toc-item:hover {
+  background: var(--surface-1);
+}
+
+.reader__toc-item.is-current {
+  background: var(--primary-soft);
+  color: var(--primary-fg);
+  font-weight: var(--weight-medium);
+}
+
+/* ---- Messages ------------------------------------------------------------------------------ */
+
+.reader__message {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: var(--space-6);
+}
+
+.reader__message-close {
+  position: absolute;
+  top: var(--space-2);
+  left: var(--space-3);
+}
+
+.reader__message-box {
+  display: grid;
+  justify-items: center;
+  gap: var(--space-3);
+  max-width: 420px;
+  text-align: center;
+}
+
+.reader__message-box h2 {
+  margin: 0;
+  font-size: var(--text-xl);
+}
+
+.reader__message-box p {
+  margin: 0;
+  color: var(--text-2);
+}
+
+.reader__message-icon {
+  display: grid;
+  place-items: center;
+  width: 56px;
+  height: 56px;
+  border-radius: var(--radius-full);
+  background: var(--surface-2);
+  color: var(--text-2);
+}
+
+.reader__message-actions {
+  display: flex;
+  gap: var(--space-2);
+  margin-top: var(--space-2);
+}

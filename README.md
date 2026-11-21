@@ -1,70 +1,114 @@
-# Library Desk
+<p align="center"><img src="app/app-icon.svg" width="112" alt="Archivist logo"></p>
 
-Library Desk is a local web app for cataloging and filing books. Each library has a root folder, a type, and its own `library.sqlite3`. The app remembers the roots you open. Books remain ordinary files inside each root.
+# Archivist
 
-## Run
+A desktop app (macOS and Windows) that turns any folder into an organized document
+library: comics, tabletop RPGs, books, or your own hierarchy. It analyzes the files,
+builds a tag ontology, and files everything according to a schema such as
+*Publisher › Series › Volume* or *Game system › Edition › Category › Product*.
 
-Use Python 3.11 or later from the project directory.
+**Status:** 1.0. The design is in [docs/design.md](docs/design.md); the review that
+preceded the release is in [docs/review.md](docs/review.md).
 
-**Windows (PowerShell)**
+## Features
 
-```powershell
-py -3 -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -e ".[test]"
-.\.venv\Scripts\python.exe -m library_desk
-```
+- **Libraries in any folder.** A library keeps its configuration and catalog in
+  `.archivist/` inside the folder, so it can be moved, copied or synced (Dropbox,
+  OneDrive, iCloud Drive) and is opened from one computer at a time. Automatic catalog
+  snapshots, with restore.
+- **Fast, content-addressed scans.** Files are identified by their BLAKE3 hash: renames,
+  moves, duplicates and cloud placeholders are recognized, and rescans with a warm stat
+  cache take seconds.
+- **Analysis and review.** Metadata from ComicInfo, EPUB OPF and PDF info plus folder
+  and file names becomes a proposed tag hierarchy and a suggested place for every item.
+  You confirm, rename, merge or reject places, and accept suggestions one by one or all
+  the confident ones at once.
+- **Organize with undo.** A preview shows every move; files are moved with no-replace
+  semantics through a crash-safe journal and can be put back. An interrupted run is
+  offered for finishing or putting back.
+- **Covers.** Thumbnails from CBZ, EPUB, PDF and image files, cached by content.
+- **Look-ups (optional).** Ask Open Library, an OpenAI-compatible AI model (Ollama,
+  LM Studio, OpenAI, …) or your own script about your files. A look-up defined in a
+  library runs only after you allowed it on this computer; API keys stay in the system
+  keychain.
+- **Desktop app and CLI.** Everything the app does, the `archivist` command does too.
+- **Updates.** The app checks quietly once a day and offers "Restart to update".
 
-After setup you can double-click **Start Library Desk.cmd**.
-
-**macOS or Linux**
-
-```sh
-python3 -m venv .venv
-.venv/bin/python -m pip install -e ".[test]"
-.venv/bin/python -m library_desk
-```
-
-The app opens your browser at `http://127.0.0.1:8741`. Closing the server terminal stops the app. Use `--no-browser` to run without opening a tab or `--port` to choose another local port.
-
-## Use a library
-
-1. **Create a library** in an existing folder or **Open a library** that already contains a catalog. Comics and TTRPGs are starter presets. Choose Custom for a different type. The initial scan recognizes PDF, EPUB, CBZ, CBR, ZIP and MOBI documents. It catalogs the existing paths and carries forward a `read` folder’s reading status.
-2. **Browse** and search editions by title or tag. An edition can have several files and one preferred copy. Click an edition to open a file, adjust its tags, or mark it as read.
-3. **Add documents** from the Inbox screen, or place them directly into the library’s `Inbox` folder. Select a document to review its title and tags. An optional metadata sidecar can fill these in. Choose an existing edition to attach another format. For PDFs, **Compare** reports page counts and the largest embedded image on three sample pages. These samples support a human decision about scan quality.
-4. **Preview filing** shows the destination and any proposed new tags. Confirm to move the document. An occupied destination requires another filename. Use **Move history** to undo a filing or resume an interrupted move.
-5. **Rescan** after changing files outside the app. A unique same-filesystem rename can reconnect a missing file using its file identity, size, and modification time. Uncertain matches remain separate, and missing files are marked in the catalog.
-6. **Settings** holds tag types and the filing rules. Folder levels are ordered tag type IDs. A trailing asterisk marks a required level. For a multi-valued tag, the first value supplies the folder. Rule changes apply to new filing previews.
-
-A library catalog stores relative paths and travels with the books. Opening a moved root reconnects it to the desk. Local root shortcuts live in `~/.library-desk/roots.sqlite3`. Set `LIBRARY_DESK_HOME` to use a different local settings folder.
-
-For Dropbox, use one computer to edit a library at a time. Let Dropbox finish syncing the closed catalog before opening it elsewhere. Catalog scans use file attributes. Opening a book, inspecting its PDF pages, or checking a supplied content fingerprint can download an online-only document.
-
-## Metadata handoff
-
-For `littlemonsters_vol1.pdf`, place `littlemonsters_vol1.pdf.metadata.json` beside it in the Inbox. A person or an external tagging tool can write the file. Ingestion runs locally and makes no model calls.
-
-```json
-{
-  "schema_version": 1,
-  "title": "Little Monsters",
-  "volume": "1",
-  "tags": [
-    {"type": "publisher", "name": "Image Comics", "evidence": "Publisher credit on the copyright page"},
-    {"type": "series", "name": "Little Monsters"}
-  ]
-}
-```
-
-Open **Settings → Open tag vocabulary** for the library’s tag type IDs and existing tag IDs. Use `{"type": "publisher", "id": "existing-tag-id"}` when a value already exists. Supply `name` to propose a value for review. Order multiple values of a type by preferred filing value first. Omit unknown values. A tool can include an optional `sha256` hex digest of the document. Library Desk checks it at import.
-
-After filing, the catalog preserves the source sidecar in move history. Undo restores the document and its original metadata to the Inbox.
-
-## Verify
-
-With the project environment active, run:
+## Run the app
 
 ```sh
-python -m unittest discover -s tests -v
+cd app
+npm install
+npm run tauri dev        # the desktop app with hot reload
 ```
 
-Tests use temporary libraries and cover rescans, tagging, uploads, attaching formats, PDF comparison, interrupted moves, collision checks, undo and the browser workflow.
+`npm run dev` alone runs the frontend in a browser against an in-memory mock (for UI
+work; `?demo=interrupted,lookups,…` switches are listed in `app/src/api/mock/index.ts`).
+
+## CLI quickstart
+
+```sh
+cargo install --path crates/archivist-cli      # or: cargo run -p archivist-cli -- <command>
+archivist types                                # built-in library types
+archivist init ~/Comics --type comics
+cd ~/Comics
+archivist scan && archivist analyze
+archivist suggestions
+archivist accept --all-above 0.8
+archivist plan && archivist organize           # preview, then move files into place
+archivist undo --last                          # put the last run back
+archivist history
+archivist providers                            # look-ups, and whether this computer allowed them
+archivist recent                               # recently opened libraries (shared with the app)
+archivist info                                 # configuration and location warnings
+```
+
+`--force-open` opens a library that another computer seems to have open (only if that
+computer is off or crashed, or the sync is behind).
+
+## Where settings live
+
+- **Per library:** `.archivist/library.toml` (schema, filing, skip rules, look-up
+  definitions) and the catalog, inside the library folder.
+- **Per user:** one folder shared by the app and the CLI, holding the machine id, which
+  look-ups this computer allowed (`provider-approvals.json`) and the recent libraries
+  (`recent.json`):
+  - Windows: `%APPDATA%\Archivist`
+  - macOS: `~/Library/Application Support/Archivist`
+  - Linux: `~/.config/archivist`
+
+  Set `ARCHIVIST_HOME` to use another folder (the tests do).
+- **API keys:** the system keychain (macOS Keychain, Windows Credential Manager).
+- Window size and position are kept by the app itself.
+
+## Layout
+
+| Path | What |
+|------|------|
+| `crates/archivist-core` | all domain logic (no UI) |
+| `crates/archivist-cli` | `archivist` command-line tool |
+| `app/` | Tauri 2 desktop app: React + TypeScript frontend, `src-tauri/` Rust shell |
+| `presets/` | built-in library types |
+| `docs/` | design, review, release notes |
+
+## Prerequisites
+
+- Rust (stable, via [rustup](https://rustup.rs))
+- Node.js 20+
+- Windows: Visual Studio Build Tools with the C++ workload; WebView2 (preinstalled on Windows 11)
+- macOS: Xcode Command Line Tools (`xcode-select --install`)
+
+## Develop
+
+```sh
+cd app && npm install && npm run build   # the shell's tests need the built frontend once
+cd .. && cargo test --workspace          # core, CLI and app-shell tests
+cd app && npm test && npm run lint
+```
+
+## Release build
+
+```sh
+cd app
+npm run tauri build      # .dmg/.app on macOS, .msi/NSIS installer on Windows
+```

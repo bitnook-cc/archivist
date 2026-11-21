@@ -1,0 +1,225 @@
+import { CheckCircle2, Copy, FileQuestion, FolderOpen, FolderSearch, LayoutGrid, List, PanelRight, RefreshCw, SearchX, Sparkles, Tags, TriangleAlert, Wand2, X } from "lucide-react";
+import { forwardRef, useCallback, useMemo } from "react";
+import { api, type ItemSummary } from "../../api";
+import { useStats, useTree } from "../../api/queries";
+import { plural } from "../../lib/format";
+import { mod, useBusy, useUI, type View } from "../../state/store";
+import { Button, EmptyState, IconButton, Loading, SearchField, Segmented, toast, Tooltip, Truncate, Toolbar } from "../../ui";
+import { ItemGrid } from "./ItemGrid";
+import { ItemTable } from "./ItemTable";
+import { ScanBanner } from "./ScanBanner";
+import { SelectionBar } from "./CloudActions";
+import { AskLookupsButton } from "./AskLookups";
+import { LookupHint } from "./LookupBanner";
+import { useItemList } from "./useItemList";
+import { canRead, useReader } from "../../state/reader";
+
+const LIST_TITLES: Record<string, string> = {
+  all: "All items",
+  review: "Needs review",
+  unsorted: "Unsorted",
+  duplicates: "Duplicates",
+  missing: "Missing files",
+};
+
+export function useViewTitle(view: View) {
+  const tree = useTree();
+  if (view.kind === "list") return LIST_TITLES[view.list];
+  if (view.kind === "history") return "History";
+  return tree.data?.nodes.find((n) => n.id === view.id)?.name ?? "…";
+}
+
+export const BrowseView = forwardRef<HTMLInputElement>(function BrowseView(_props, searchRef) {
+  const view = useUI((s) => s.view);
+  const viewMode = useUI((s) => s.viewMode);
+  const setViewMode = useUI((s) => s.setViewMode);
+  const inspectorOpen = useUI((s) => s.inspectorOpen);
+  const toggleInspector = useUI((s) => s.toggleInspector);
+  const search = useUI((s) => s.search);
+  const setSearch = useUI((s) => s.setSearch);
+  const openSheet = useUI((s) => s.openSheet);
+  const go = useUI((s) => s.go);
+  const scan = useUI((s) => s.scan);
+  const stats = useStats();
+  const busy = useBusy();
+  const title = useViewTitle(view);
+  const list = useItemList();
+  const filters = useUI((s) => s.filters);
+  const removeFilter = useUI((s) => s.removeFilter);
+  const clearFilters = useUI((s) => s.clearFilters);
+
+  const activate = useCallback((it: ItemSummary) => {
+    // Books, comics, PDFs and pictures open in the reader; anything else in its own app.
+    if (canRead(it)) {
+      useReader.getState().open(it);
+      return;
+    }
+    api
+      .itemGet(it.uid)
+      .then((full) => {
+        const f = full.files.find((x) => x.preferred) ?? full.files[0];
+        if (f) return api.openPath(f.path);
+      })
+      .catch((e) => toast({ tone: "error", title: "Couldn't open the file", description: String(e) }));
+  }, []);
+
+  const scanNotice = useUI((s) => s.scanNotice);
+  const lookup = useUI((s) => s.lookup);
+  const lookupDone = useUI((s) => s.lookupDone);
+  const nudge = (stats.data?.review ?? 0) > 0 && !busy && view.kind === "list" && view.list === "all" && !search;
+  const ready = (stats.data?.toOrganize ?? 0) + (stats.data?.accepted ?? 0);
+  const label = `${title}, ${plural(list.total, "item")}`;
+
+  const body = useMemo(() => {
+    if (list.isLoading) return <Loading label="Loading items…" />;
+    if (list.isError)
+      return (
+        <EmptyState icon={<TriangleAlert size={26} />} title="Couldn't load items" action={<Button onClick={() => list.refetch()}>Try again</Button>}>
+          {String(list.error)}
+        </EmptyState>
+      );
+    if (!list.items.length) {
+      if (filters.length)
+        return (
+          <EmptyState icon={<Tags size={26} />} title="Nothing matches these tags" action={<Button onClick={clearFilters}>Clear filters</Button>}>
+            {search.trim() ? "Try fewer tags, or a shorter search." : "Try fewer tags, or look in All items."}
+          </EmptyState>
+        );
+      if (search.trim())
+        return (
+          <EmptyState icon={<SearchX size={26} />} title={`No matches for “${search.trim()}”`} action={<Button onClick={() => setSearch("")}>Clear search</Button>}>
+            Try a shorter word, or search in All items.
+          </EmptyState>
+        );
+      return <ViewEmpty view={view} scanning={!!scan} />;
+    }
+    // Keyed by the query: a new view or search starts at the top (F7).
+    const key = JSON.stringify(list.query);
+    return viewMode === "grid" ? (
+      <ItemGrid key={key} items={list.items} onActivate={activate} loadMoreNear={list.loadMoreNear} label={label} />
+    ) : (
+      <ItemTable key={key} items={list.items} onActivate={activate} loadMoreNear={list.loadMoreNear} label={label} />
+    );
+  }, [list, search, viewMode, activate, label, view, scan, setSearch, filters.length, clearFilters]);
+
+  return (
+    <>
+      <Toolbar>
+        <div className="toolbar__title">
+          <Truncate as="h1">{title}</Truncate>
+          {!list.isLoading && <span className="toolbar__count">{plural(list.total, "item")}</span>}
+        </div>
+        <SearchField
+          ref={searchRef}
+          className="toolbar__search"
+          value={search}
+          onChange={setSearch}
+          placeholder={view.kind === "list" && view.list === "all" ? "Search library" : `Search ${title}`}
+          shortcut={`${mod}F`}
+        />
+        <Segmented
+          label="View as"
+          value={viewMode}
+          onChange={setViewMode}
+          options={[
+            { value: "grid", label: "Grid", icon: <LayoutGrid size={15} />, iconOnly: true },
+            { value: "list", label: "List", icon: <List size={15} />, iconOnly: true },
+          ]}
+        />
+        <IconButton label={inspectorOpen ? "Hide details" : "Show details"} icon={<PanelRight size={17} />} active={inspectorOpen} onClick={() => toggleInspector()} shortcut={`${mod}I`} />
+        {/* History and Settings live in the sidebar; only the one action that belongs here stays. */}
+        <IconButton
+          label={scan ? "Checking for changes…" : "Scan for changes"}
+          icon={<RefreshCw size={16} />}
+          disabled={!!scan}
+          onClick={() => api.scanStart().catch((e) => toast({ tone: "error", title: "Couldn’t start a scan", description: String(e) }))}
+        />
+        {/* Unsorted items: ask the allowed look-ups (all loaded rows, else every undecided item). */}
+        {view.kind === "list" && view.list === "unsorted" && !search && list.total > 0 && (
+          list.items.length >= list.total ? (
+            <AskLookupsButton scope={{ kind: "items", uids: list.items.map((i) => i.uid) }} count={list.total} />
+          ) : (
+            <AskLookupsButton scope={{ kind: "inbox" }} count={(stats.data?.unsorted ?? 0) + (stats.data?.review ?? 0)} />
+          )
+        )}
+        {/* The primary action appears only when there is something to organize. */}
+        {ready > 0 && (
+          <Tooltip content={busy ? "You can organize as soon as Archivist has finished looking through your files." : `${plural(ready, "item")} ready to move into place`}>
+            <span>
+              <Button variant="primary" icon={<Wand2 size={15} />} disabled={busy} onClick={() => openSheet("organize")}>
+                Organize…
+              </Button>
+            </span>
+          </Tooltip>
+        )}
+      </Toolbar>
+      {filters.length > 0 && (
+        <div className="filter-bar" role="region" aria-label="Tag filters">
+          <span className="filter-bar__label">Showing items with</span>
+          {filters.map((f) => (
+            <span key={f.key} className="filter-chip">
+              <span className="filter-chip__text">
+                <span className="filter-chip__group">{f.facetLabel}:</span> {f.label}
+              </span>
+              <button type="button" className="filter-chip__remove" aria-label={`Stop filtering by ${f.facetLabel} ${f.label}`} onClick={() => removeFilter(f.key)}>
+                <X size={12} />
+              </button>
+            </span>
+          ))}
+          {filters.length > 1 && (
+            <button type="button" className="link filter-bar__clear" onClick={clearFilters}>
+              Clear
+            </button>
+          )}
+        </div>
+      )}
+      <ScanBanner />
+      <SelectionBar />
+      {/* Not while a scan runs: reviewing waits for it anyway, and one bar at a time is calmer. */}
+      {nudge && (
+        <div className="review-nudge">
+          <Sparkles size={15} />
+          <span>
+            {plural(stats.data!.review, "item")} {stats.data!.review === 1 ? "has" : "have"} a suggested place and {stats.data!.review === 1 ? "needs" : "need"} your OK.
+          </span>
+          <Button size="sm" variant="secondary" onClick={() => go({ kind: "list", list: "review" })}>
+            Review now
+          </Button>
+        </div>
+      )}
+      {/* The look-up hint waits until no other bar is showing (the scan banner wins). */}
+      {!nudge && !scan && !scanNotice && !lookup && !lookupDone?.result && <LookupHint />}
+      <div className="browse__body">{body}</div>
+    </>
+  );
+});
+
+function ViewEmpty({ view, scanning }: { view: View; scanning: boolean }) {
+  if (scanning)
+    return (
+      <EmptyState icon={<FolderSearch size={26} />} title="Archivist is looking through your files">
+        Items appear here as they’re found. A big folder can take a few minutes. When it’s done, you’ll check where everything goes.
+      </EmptyState>
+    );
+  if (view.kind === "list") {
+    switch (view.list) {
+      case "unsorted":
+        return <EmptyState icon={<CheckCircle2 size={26} />} title="Nothing unsorted">Every item has a place. Nice work.</EmptyState>;
+      case "duplicates":
+        return <EmptyState icon={<Copy size={26} />} title="No duplicates">When the same file shows up twice, you’ll find it here.</EmptyState>;
+      case "missing":
+        return <EmptyState icon={<FileQuestion size={26} />} title="No missing files">Files moved or deleted outside Archivist will show up here.</EmptyState>;
+      default:
+        return (
+          <EmptyState
+            icon={<FolderOpen size={26} />}
+            title="This library is empty"
+            action={<Button variant="primary" icon={<RefreshCw size={15} />} onClick={() => api.scanStart().catch(() => undefined)}>Scan for files</Button>}
+          >
+            Copy some files into the library folder, then scan to bring them in.
+          </EmptyState>
+        );
+    }
+  }
+  return <EmptyState icon={<FolderOpen size={26} />} title="Nothing here yet">Items you organize into this folder will appear here.</EmptyState>;
+}

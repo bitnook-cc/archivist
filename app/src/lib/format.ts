@@ -1,0 +1,248 @@
+import type { FileFormat, ItemStatus, ItemSummary, Signal } from "../api";
+import type { Tone } from "../ui";
+
+/** The reading bar on a cover: how far it was read, unless it was marked "Not started". */
+export function shownProgress(it: Pick<ItemSummary, "reading" | "progress">): number | null {
+  if (it.reading === "unmarked") return null;
+  if (it.reading === "read") return 1;
+  return it.progress ?? null;
+}
+
+/** "Read", "40% read", or null, for screen readers. */
+export function readingText(it: Pick<ItemSummary, "reading" | "progress">): string | null {
+  if (it.reading === "read") return "Read";
+  if (it.reading === "reading") return it.progress ? `${Math.round(it.progress * 100)}% read` : "Reading";
+  return null;
+}
+
+/** What a file type is, in words ("a ZIP comic"), for the misnamed-file note. */
+const FORMAT_WORDS: Record<string, string> = {
+  CBZ: "a ZIP comic",
+  CBR: "a RAR comic",
+  CB7: "a 7z comic",
+  PDF: "a PDF",
+  EPUB: "an EPUB book",
+  ZIP: "a ZIP archive",
+  RAR: "a RAR archive",
+  "7Z": "a 7z archive",
+  JPG: "a JPEG picture",
+  PNG: "a PNG picture",
+  GIF: "a GIF picture",
+  WEBP: "a WebP picture",
+};
+
+/** "Named .cbr, actually a ZIP comic", or null when the file name and the content agree. */
+export function formatNote(f: FileFormat): string | null {
+  if (!f.namedAs) return null;
+  return `Named .${f.namedAs}, actually ${FORMAT_WORDS[f.format] ?? `a ${f.format} file`}`;
+}
+
+/**
+ * The file-type badge of an item: "PDF", "CBZ · PDF" (at most `max` types, then "+1"), with a
+ * tooltip only when a file is misnamed. Null when its type isn't known.
+ */
+export function formatBadge(formats: FileFormat[] | undefined, max = 2): { label: string; title: string | null } | null {
+  if (!formats?.length) return null;
+  const shown = formats.slice(0, max).map((f) => f.format);
+  const more = formats.length - shown.length;
+  const notes = formats.map(formatNote).filter((n): n is string => !!n);
+  return { label: shown.join(" · ") + (more > 0 ? ` +${more}` : ""), title: notes.length ? notes.join(". ") : null };
+}
+
+export function formatBytes(n: number) {
+  if (n < 1024) return `${n} B`;
+  const units = ["KB", "MB", "GB", "TB"];
+  let v = n / 1024;
+  let i = 0;
+  while (v >= 1000 && i < units.length - 1) {
+    v /= 1024;
+    i++;
+  }
+  return `${v < 10 ? v.toFixed(1) : Math.round(v)} ${units[i]}`;
+}
+
+export const formatNumber = (n: number) => n.toLocaleString();
+
+export function plural(n: number, one: string, many = `${one}s`) {
+  return `${n.toLocaleString()} ${n === 1 ? one : many}`;
+}
+
+const rtf = new Intl.RelativeTimeFormat(undefined, { numeric: "auto" });
+export function relativeTime(iso: string) {
+  const diff = (new Date(iso).getTime() - Date.now()) / 1000;
+  const abs = Math.abs(diff);
+  if (abs < 60) return "just now";
+  if (abs < 3600) return rtf.format(Math.round(diff / 60), "minute");
+  if (abs < 86400) return rtf.format(Math.round(diff / 3600), "hour");
+  if (abs < 86400 * 30) return rtf.format(Math.round(diff / 86400), "day");
+  return new Date(iso).toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" });
+}
+
+export function formatDate(iso: string) {
+  return new Date(iso).toLocaleString(undefined, { month: "short", day: "numeric", year: "numeric", hour: "numeric", minute: "2-digit" });
+}
+
+export const STATUS: Record<ItemStatus, { label: string; tone: Tone }> = {
+  inbox: { label: "Unsorted", tone: "neutral" },
+  proposed: { label: "Needs review", tone: "accent" },
+  accepted: { label: "Ready to organize", tone: "primary" },
+  filed: { label: "Organized", tone: "success" },
+};
+
+export function sourceLabel(source: string) {
+  if (source.startsWith("provider:")) return "Look-up";
+  return (
+    {
+      path: "Folder name",
+      filename: "File name",
+      comicinfo: "Details inside the comic",
+      opf: "Details inside the eBook",
+      pdfinfo: "Details inside the PDF",
+      user: "Your choice",
+      "filename tag": "Tag in the file name",
+      inferred: "Similar items",
+    }[source] ?? source
+  );
+}
+
+/** Suggestions at least this confident are "Sure" and can be accepted in bulk (matches the core). */
+export const HIGH_CONFIDENCE = 0.8;
+const LIKELY = 0.5;
+
+/** Confidence in words: we never show raw percentages. */
+export function confidenceLabel(c: number): { label: "Sure" | "Likely" | "Unsure"; tone: Tone; hint: string } {
+  if (c >= HIGH_CONFIDENCE) return { label: "Sure", tone: "success", hint: "Strong clues agree on this place." };
+  if (c >= LIKELY) return { label: "Likely", tone: "primary", hint: "Good clues, but worth a quick look." };
+  return { label: "Unsure", tone: "warning", hint: "Few or conflicting clues. Please check." };
+}
+
+/** Plain-language clue. The core sends `text`; this covers older data and the mock. */
+export function clueText(s: Signal): string {
+  if (s.text) return s.text;
+  const what = s.key === "system" ? "game system" : s.key;
+  switch (s.source) {
+    case "path":
+      return `Found “${s.value}” in the folder name`;
+    case "filename":
+      if (s.key === "volume") return `File name mentions volume ${s.value}`;
+      if (s.key === "issue") return `File name mentions issue #${s.value}`;
+      if (s.key === "year") return `File name mentions the year ${s.value}`;
+      if (s.key === "edition") return `File name mentions the ${s.value} edition`;
+      return `File name mentions “${s.value}”`;
+    case "comicinfo":
+      return `The comic’s details say ${what} is “${s.value}”`;
+    case "opf":
+      return `The eBook’s details say ${what} is “${s.value}”`;
+    case "pdfinfo":
+      return `The PDF’s details say ${what} is “${s.value}”`;
+    case "user":
+      return `You chose “${s.value}” for this before`;
+    case "inferred":
+      return `Similar items are already under “${s.value}”`;
+  }
+  if (s.source.startsWith("provider:")) return `A look-up suggested the ${what} “${s.value}”`;
+  return `${fieldLabel(s.key)}: ${s.value}`;
+}
+
+/** Strength of a single clue in words. */
+export function clueStrength(c: number) {
+  return c >= 0.85 ? "Strong clue" : c >= 0.6 ? "Good clue" : "Weak clue";
+}
+
+export function fieldLabel(key: string) {
+  return (
+    {
+      series: "Series", volume: "Volume", year: "Year", publisher: "Publisher", writer: "Writer",
+      system: "Game system", edition: "Edition", category: "Category", product: "Product", pages: "Pages",
+      author: "Author", isbn: "ISBN", issue: "Issue", title: "Title",
+    }[key] ?? key.charAt(0).toUpperCase() + key.slice(1)
+  );
+}
+
+/** "Saga · Vol. 3 · 2014" style secondary line. */
+export function itemSubtitle(item: ItemSummary) {
+  const parts: string[] = [];
+  const parent = item.path.length ? item.path[item.path.length - 1].name : item.fields.series ?? item.fields.system;
+  if (parent && parent !== item.title) parts.push(parent);
+  if (item.fields.volume) parts.push(`Vol. ${item.fields.volume}`);
+  else if (item.fields.edition && !parts.length) parts.push(item.fields.edition);
+  if (item.fields.year) parts.push(item.fields.year);
+  return parts.join(" · ");
+}
+
+/** Color seed so items in the same series share a hue. */
+export function coverSeed(item: ItemSummary) {
+  return item.fields.series ?? item.path[item.path.length - 1]?.name ?? item.title;
+}
+
+export function levelLabel(id: string) {
+  return (
+    {
+      publisher: "Publisher", series: "Series", system: "Game system", edition: "Edition",
+      category: "Category", product: "Product", author: "Author", genre: "Genre",
+    }[id] ?? id.charAt(0).toUpperCase() + id.slice(1)
+  );
+}
+
+export function basename(p: string) {
+  return p.split(/[\\/]/).filter(Boolean).pop() ?? p;
+}
+export function dirname(p: string) {
+  const parts = p.split("/");
+  parts.pop();
+  return parts.join("/");
+}
+
+/** Plain labels for item details (one value per item). */
+export const DETAIL_LABELS: Record<string, string> = {
+  subtitle: "Subtitle",
+  year: "Release year",
+  series_year: "Series start year",
+  volume: "Volume",
+  issue: "Issue",
+  issue_count: "Issues",
+  series_index: "Number in series",
+  pages: "Pages",
+  isbn: "ISBN",
+  product_code: "Product code",
+};
+/** Details are shown in this order; others follow alphabetically. */
+const DETAIL_ORDER = Object.keys(DETAIL_LABELS);
+/** Keys that are the item's name or place, never shown as details. */
+const NOT_DETAILS = new Set(["title", "product", "series", "publisher", "system", "edition", "category", "author", "writer"]);
+
+/** The details worth showing, in order, without folder levels and tag groups. */
+export function detailRows(details: Record<string, string> | undefined, skip: Iterable<string>): { key: string; label: string; value: string }[] {
+  const hidden = new Set([...skip, ...NOT_DETAILS]);
+  const rank = (k: string) => (DETAIL_ORDER.includes(k) ? DETAIL_ORDER.indexOf(k) : DETAIL_ORDER.length);
+  return Object.entries(details ?? {})
+    .filter(([k, v]) => v && !hidden.has(k))
+    .sort(([a], [b]) => rank(a) - rank(b) || a.localeCompare(b))
+    .map(([key, value]) => ({ key, label: DETAIL_LABELS[key] ?? fieldLabel(key), value }));
+}
+
+const LOOKUP_NAMES: Record<string, string> = { comicvine: "ComicVine", metron: "Metron", openlibrary: "Open Library" };
+
+/** The look-up's name for a tag source "provider:<id>" ("ComicVine"), else null. */
+export function lookupName(source: string, names?: Record<string, string>): string | null {
+  if (!source.startsWith("provider:")) return null;
+  const id = source.slice("provider:".length);
+  return names?.[id] ?? LOOKUP_NAMES[id] ?? null;
+}
+
+/** Where a tag came from, in plain words ("Read from the comic's details", "From ComicVine", "Added by you"). */
+export function tagSourceLabel(source: string, names?: Record<string, string>): string {
+  if (source.startsWith("provider:")) {
+    const name = lookupName(source, names);
+    return name ? `From ${name}` : "From a look-up";
+  }
+  return (
+    {
+      comicinfo: "Read from the comic’s details",
+      opf: "Read from the eBook’s details",
+      pdfinfo: "Read from the PDF’s details",
+      filename: "From the file name",
+      user: "Added by you",
+    }[source] ?? "Read from the file"
+  );
+}

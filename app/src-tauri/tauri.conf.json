@@ -1,0 +1,70 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Archivist",
+  "version": "../package.json",
+  "identifier": "cc.bitnook.archivist",
+  "build": {
+    "beforeDevCommand": "npm run dev",
+    "devUrl": "http://localhost:1420",
+    "beforeBuildCommand": "npm run build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "Archivist",
+        "width": 1100,
+        "height": 720,
+        "minWidth": 800,
+        "minHeight": 540,
+        "dragDropEnabled": false
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; script-src 'self'; connect-src ipc: http://ipc.localhost archivist-page: http://archivist-page.localhost; img-src 'self' asset: http://asset.localhost data: blob: archivist-page: http://archivist-page.localhost; style-src 'self' 'unsafe-inline' blob:; font-src 'self' data: blob:; frame-src blob:; child-src blob:; worker-src 'none'; object-src 'none'; base-uri 'self'; form-action 'none'",
+      "assetProtocol": {
+        "enable": true,
+        "scope": ["**/.archivist/thumbs/**"]
+      }
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["dmg", "app", "nsis", "msi"],
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico"
+    ],
+    "publisher": "bitnook",
+    "copyright": "© 2026 bitnook",
+    "homepage": "https://github.com/bitnook-cc/archivist",
+    "category": "Productivity",
+    "shortDescription": "A calm home for your comics, game books and documents.",
+    "longDescription": "Archivist looks through a folder of comics, tabletop RPG books or documents, suggests a tidy place for every file, and moves them only when you say so. Every change can be undone.",
+    "createUpdaterArtifacts": false,
+    "macOS": {
+      "minimumSystemVersion": "11.0"
+    },
+    "windows": {
+      "nsis": {
+        "installMode": "currentUser"
+      },
+      "wix": {
+        "language": "en-US"
+      }
+    }
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "",
+      "endpoints": ["https://github.com/bitnook-cc/archivist/releases/latest/download/latest.json"],
+      "windows": {
+        "installMode": "passive"
+      }
+    }
+  }
+}

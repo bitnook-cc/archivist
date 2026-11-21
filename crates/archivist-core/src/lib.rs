@@ -1,0 +1,166 @@
+//! Domain logic for Archivist.
+//!
+//! This crate is UI-agnostic: the desktop app and the CLI are thin layers over it.
+//! See `docs/design.md` for the overall design and milestones.
+
+pub mod analyze;
+pub(crate) mod attempt;
+pub mod backup;
+pub mod catalog;
+pub mod cloud;
+pub mod extract;
+pub mod filing;
+pub mod format;
+pub mod hash;
+pub mod home;
+pub mod journal;
+pub mod library;
+pub mod lock;
+pub mod ontology;
+pub mod plan;
+pub mod preset;
+pub mod providers;
+pub mod reader;
+pub mod recent;
+pub mod review;
+pub mod scan;
+pub mod schema;
+pub mod stamp;
+pub mod tags;
+pub mod thumbs;
+
+pub use analyze::{
+    AnalysisPhase, AnalysisProgress, AnalysisSink, AnalyzeReport, Reason, HIGH_CONFIDENCE,
+};
+pub use backup::BackupInfo;
+pub use catalog::{Catalog, ItemCursor, ItemFilter, ItemList, ItemSort, SortKey};
+pub use filing::{FilingProgress, FilingReport, FilingSink};
+pub use hash::ContentHash;
+pub use journal::{history_at, iso_utc, HistoryEntry, Journal, JournalState};
+pub use library::{
+    BackupConfig, FilingConfig, FilingMode, Library, LibraryConfig, LibraryWarning,
+    LocationWarning, OpenOptions, ScanConfig, Schema, META_DIR,
+};
+pub use ontology::{NodeInfo, PathNode, TreeNode};
+pub use plan::{Collision, Move, Plan, PlanScope};
+pub use preset::{Preset, SeedNode};
+pub use providers::{
+    ProviderEnv, ProviderInfo, ProviderPhase, ProviderProgress, ProviderReport, ProviderScope,
+    ProviderSink, TagProvider, TagRequest, TagResponse,
+};
+pub use recent::{RecentLibrary, RecentList};
+pub use review::{
+    teach_candidates, AssignOptions, Suggestion, SuggestionCursor, SuggestionFilter,
+    SuggestionPage, TeachCandidate,
+};
+pub use scan::{NoProgress, ProgressSink, ScanPhase, ScanProgress, ScanReport};
+pub use stamp::StampHandle;
+pub use tags::{FacetInfo, ItemTag, TagSyncReport, TagValue};
+pub use thumbs::{RenderConfig, ThumbReport, ThumbSink, ThumbSize, ThumbSource, Thumbs};
+
+/// Version of the core library, shown in the app's About box and `archivist --version`.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Errors returned by `archivist-core`.
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("{0} is already an Archivist library")]
+    AlreadyLibrary(std::path::PathBuf),
+    #[error("{0} is not an Archivist library (no .archivist/library.toml)")]
+    NotLibrary(std::path::PathBuf),
+    #[error("{0} is not a directory")]
+    NotDirectory(std::path::PathBuf),
+    #[error("unknown library type '{0}'")]
+    UnknownPreset(String),
+    #[error("unsupported library format {found} (this version supports up to {supported})")]
+    UnsupportedFormat { found: u32, supported: u32 },
+    #[error("invalid library.toml: {0}")]
+    InvalidConfig(#[from] toml::de::Error),
+    #[error("library is already open elsewhere (lock held on {0})")]
+    Locked(std::path::PathBuf),
+    /// Another machine has the library open (its stamp is fresh; see [`stamp`]).
+    /// Open with [`OpenOptions::force`] only if that machine is off or crashed, or the
+    /// sync is behind.
+    #[error(
+        "this library is open on {host} (last active {}); close it there first, or open it anyway if {host} is off or crashed",
+        describe_time(*since)
+    )]
+    OpenElsewhere {
+        host: String,
+        /// Unix seconds of that machine's last heartbeat.
+        since: i64,
+    },
+    /// The catalog failed its integrity check or is not a database. Offer
+    /// [`backup::restore`] with the latest snapshot ([`backup::list`]).
+    #[error("the catalog {} is damaged ({detail}); restore a snapshot (`archivist restore --latest`)", path.display())]
+    CatalogDamaged {
+        path: std::path::PathBuf,
+        detail: String,
+    },
+    /// The catalog belongs to another library (its `library_id` differs from
+    /// `library.toml`), e.g. it was copied in from elsewhere.
+    #[error("the catalog {} belongs to another library; restore a snapshot of this library or remove the file to start a new catalog", path.display())]
+    WrongCatalog { path: std::path::PathBuf },
+    #[error("no catalog snapshot {0}")]
+    BackupNotFound(String),
+    #[error(
+        "unsupported catalog schema version {found} (this version supports up to {supported})"
+    )]
+    UnsupportedCatalog { found: usize, supported: usize },
+    #[error("invalid ignore pattern {0}")]
+    InvalidGlob(String),
+    #[error("'{0}' is not a valid hash or hash prefix")]
+    InvalidHash(String),
+    #[error("no content with hash {0}")]
+    HashNotFound(String),
+    #[error("hash prefix {0} is ambiguous")]
+    AmbiguousHash(String),
+    #[error("no item {0}")]
+    ItemNotFound(String),
+    #[error("no ontology node {0}")]
+    NodeNotFound(i64),
+    #[error("invalid ontology change: {0}")]
+    InvalidOntology(String),
+    #[error("{0}")]
+    Conflict(String),
+    #[error("invalid template {0}")]
+    InvalidTemplate(String),
+    /// An Organize run (apply or undo) was interrupted: resume or roll it back first
+    /// ([`Library::journal_resume`], [`Library::journal_rollback`]). Scans, assignments,
+    /// new plans and undos wait until then.
+    #[error("an Organize run (plan {id}) was interrupted; resume it or roll it back first")]
+    OrganizePending { id: String },
+    #[error("no filing journal {0}")]
+    JournalNotFound(String),
+    #[error("invalid journal {0}")]
+    InvalidJournal(String),
+    /// A tag provider failed, or its configuration, approval or key is unusable.
+    #[error("{0}")]
+    Provider(String),
+    #[error("catalog error: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+}
+
+pub type Result<T, E = Error> = std::result::Result<T, E>;
+
+/// "3 minutes ago", "at 2026-11-21 15:30 UTC".
+fn describe_time(unix: i64) -> String {
+    let ago = journal::unix_now() - unix;
+    match ago {
+        i64::MIN..=59 => "just now".into(),
+        60..=3599 => format!("{} minutes ago", ago / 60),
+        _ => {
+            let (date, time) = journal::utc_parts(unix);
+            format!(
+                "on {}-{}-{} at {}:{} UTC",
+                &date[..4],
+                &date[4..6],
+                &date[6..],
+                &time[..2],
+                &time[2..4]
+            )
+        }
+    }
+}

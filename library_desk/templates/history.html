@@ -1,5 +1,0 @@
-{% extends 'base.html' %}{% block title %}Move history{% endblock %}{% block main %}
-<header class="pagehead"><div><h1>Move history</h1><p>Undo a filing to return its document and metadata to the Inbox.</p></div></header>
-{% for r in rows %}<article class="history-row"><div><small>{{ r.state|capitalize }}</small><strong>{{ r.destination }}</strong><code>{{ r.source }}</code></div>
-{% if r.state in ['filed','filing','undoing'] %}<form method="post" action="{{ base }}/history/{{ r.id }}/{{ 'undo' if r.state=='filed' else 'resume' }}"><input type="hidden" name="token" value="{{ token }}"><button class="secondary">{{ 'Undo filing' if r.state=='filed' else 'Resume' }}</button>{% if r.state!='filed' %} <button class="textbtn" formaction="{{ base }}/history/{{ r.id }}/cancel">Cancel pending move</button>{% endif %}</form>{% endif %}</article>
-{% else %}<p class="empty">Completed imports will appear here.</p>{% endfor %}{% endblock %}

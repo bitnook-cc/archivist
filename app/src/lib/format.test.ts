@@ -1,0 +1,36 @@
+import { describe, expect, it } from "vitest";
+import { formatBadge, formatNote } from "./format";
+
+describe("file type badge", () => {
+  it("shows the type, or several joined", () => {
+    expect(formatBadge([{ format: "PDF", namedAs: null }])).toEqual({ label: "PDF", title: null });
+    expect(
+      formatBadge([
+        { format: "CBZ", namedAs: null },
+        { format: "PDF", namedAs: null },
+      ]),
+    ).toEqual({ label: "CBZ · PDF", title: null });
+  });
+
+  it("keeps it short: at most two types, then a count", () => {
+    const three = [
+      { format: "CBZ", namedAs: null },
+      { format: "PDF", namedAs: null },
+      { format: "EPUB", namedAs: null },
+    ];
+    expect(formatBadge(three)?.label).toBe("CBZ · PDF +1");
+    expect(formatBadge(three, 3)?.label).toBe("CBZ · PDF · EPUB");
+  });
+
+  it("says when a file is misnamed", () => {
+    expect(formatBadge([{ format: "CBZ", namedAs: "cbr" }])).toEqual({ label: "CBZ", title: "Named .cbr, actually a ZIP comic" });
+    expect(formatNote({ format: "ZIP", namedAs: "pdf" })).toBe("Named .pdf, actually a ZIP archive");
+    expect(formatNote({ format: "MOBI", namedAs: "epub" })).toBe("Named .epub, actually a MOBI file");
+    expect(formatNote({ format: "CBR", namedAs: null })).toBeNull();
+  });
+
+  it("has nothing to show without a known type", () => {
+    expect(formatBadge([])).toBeNull();
+    expect(formatBadge(undefined)).toBeNull();
+  });
+});

@@ -1,0 +1,181 @@
+name: Release
+
+# Releases are only made from `main`: a merge (push) to main whose app version
+# (app/package.json, kept in step with Cargo.toml) has no `v<version>` tag yet builds
+# installers for macOS and Windows and attaches them to a *draft* GitHub release
+# tagged v<version> on that commit (publish it by hand once checked). Merges that
+# don't bump the version build nothing. See docs/RELEASING.md.
+# Every secret is optional: without them the build is unsigned and has no auto-update.
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      release: ${{ steps.v.outputs.release }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Read the app version and check for an existing release
+        id: v
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          pkg=$(node -p "require('./app/package.json').version")
+          cargo=$(sed -n '/^\[workspace.package\]/,/^\[/{s/^version *= *"\(.*\)"/\1/p}' Cargo.toml)
+          conf=$(node -p "require('./app/src-tauri/tauri.conf.json').version")
+          echo "package.json=$pkg Cargo.toml=$cargo tauri.conf.json=$conf"
+          if [ "$pkg" != "$cargo" ]; then
+            echo "::error::app/package.json ($pkg) and Cargo.toml ($cargo) disagree. See docs/RELEASING.md."
+            exit 1
+          fi
+          if [ "$conf" != "../package.json" ] && [ "$conf" != "$pkg" ]; then
+            echo "::error::tauri.conf.json version ($conf) should be \"../package.json\"."
+            exit 1
+          fi
+          echo "version=$pkg" >> "$GITHUB_OUTPUT"
+          if gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/v$pkg" >/dev/null 2>&1; then
+            echo "v$pkg already exists: nothing to release."
+            echo "release=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "release=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    needs: version
+    if: needs.version.outputs.release == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # pdfium / helper-target: what scripts/fetch-pdfium.sh and
+          # scripts/build-render-helper.sh build for; the render config adds the
+          # helper sidecar and PDFium to the bundle.
+          - platform: macos-latest
+            args: --target universal-apple-darwin --config src-tauri/tauri.render.macos.json
+            rust-targets: aarch64-apple-darwin,x86_64-apple-darwin
+            pdfium: mac-univ
+            helper-target: universal-apple-darwin
+          - platform: windows-latest
+            args: --config src-tauri/tauri.render.windows.json
+            rust-targets: ""
+            pdfium: win-x64
+            helper-target: x86_64-pc-windows-msvc
+    runs-on: ${{ matrix.platform }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust-targets }}
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+
+      - name: Install frontend dependencies
+        working-directory: app
+        run: npm ci
+
+      # PDF covers: the pinned PDFium build (SHA-256 checked) and the archivist-render
+      # helper, which the bundle carries as a sidecar (design §10).
+      - name: PDFium and the render helper
+        shell: bash
+        run: |
+          pdfium=$(bash scripts/fetch-pdfium.sh ${{ matrix.pdfium }} | tail -n 1)
+          helper=$(bash scripts/build-render-helper.sh ${{ matrix.helper-target }} | tail -n 1)
+          ls -l "$helper"
+          # The helper this runner can run loads the library: a broken download or a
+          # mismatched build fails here, not in users' hands.
+          "$helper" --pdfium "$pdfium" --probe
+
+      # Updates: only when both halves of the update signing key are configured. The
+      # public key goes into the app (plugins.updater.pubkey); the private key signs the
+      # update bundles that latest.json points to. Without them the app never updates
+      # itself (it stays quiet about it).
+      - name: Configure updates (optional)
+        id: config
+        shell: bash
+        env:
+          UPDATER_PUBKEY: ${{ secrets.TAURI_UPDATER_PUBKEY }}
+          HAS_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
+        run: |
+          if [ -n "$UPDATER_PUBKEY" ] && [ "$HAS_PRIVATE_KEY" = "true" ]; then
+            node -e '
+              const fs = require("fs");
+              const cfg = { bundle: { createUpdaterArtifacts: true }, plugins: { updater: { pubkey: process.env.UPDATER_PUBKEY } } };
+              fs.writeFileSync("app/src-tauri/tauri.release.json", JSON.stringify(cfg));
+            '
+            echo "args=--config src-tauri/tauri.release.json" >> "$GITHUB_OUTPUT"
+            echo "Updates are on."
+          else
+            echo "args=" >> "$GITHUB_OUTPUT"
+            echo "::warning::No update signing key configured: this build won't update itself."
+          fi
+
+      # Signing secrets are passed on only when set: the Tauri CLI treats an empty
+      # APPLE_CERTIFICATE or APPLE_SIGNING_IDENTITY as "sign with this", and fails.
+      - name: Signing (optional)
+        shell: bash
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          pass() {
+            local name="$1"
+            if [ -n "${!name}" ]; then
+              { echo "$name<<__SECRET__"; echo "${!name}"; echo "__SECRET__"; } >> "$GITHUB_ENV"
+            fi
+          }
+          if [ -n "$TAURI_SIGNING_PRIVATE_KEY" ]; then
+            pass TAURI_SIGNING_PRIVATE_KEY
+            # The CLI expects the variable even for a key without a password.
+            { echo "TAURI_SIGNING_PRIVATE_KEY_PASSWORD<<__SECRET__"; echo "$TAURI_SIGNING_PRIVATE_KEY_PASSWORD"; echo "__SECRET__"; } >> "$GITHUB_ENV"
+          fi
+          if [ "$RUNNER_OS" = "macOS" ] && [ -n "$APPLE_CERTIFICATE" ]; then
+            for v in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY; do pass "$v"; done
+            # Notarization needs all three; signing works without it.
+            if [ -n "$APPLE_ID" ] && [ -n "$APPLE_PASSWORD" ] && [ -n "$APPLE_TEAM_ID" ]; then
+              for v in APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID; do pass "$v"; done
+            else
+              echo "::warning::Signed but not notarized: set APPLE_ID, APPLE_PASSWORD and APPLE_TEAM_ID."
+            fi
+          elif [ "$RUNNER_OS" = "macOS" ]; then
+            echo "::warning::No Apple certificate: the macOS app is not signed."
+          fi
+
+      - name: Build and upload
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          projectPath: app
+          tagName: v${{ needs.version.outputs.version }}
+          releaseName: Archivist v${{ needs.version.outputs.version }}
+          releaseCommitish: ${{ github.sha }}
+          releaseBody: See the assets below to download and install Archivist.
+          releaseDraft: true
+          prerelease: false
+          # latest.json for the updater; Windows updates use the NSIS installer
+          # (per-user, no admin rights).
+          includeUpdaterJson: true
+          updaterJsonPreferNsis: true
+          args: ${{ matrix.args }} ${{ steps.config.outputs.args }}

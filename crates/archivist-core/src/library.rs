@@ -1,0 +1,1167 @@
+//! A library is a folder with an `.archivist/` directory holding `library.toml`
+//! (config + schema), the catalog and a lock file. See design §3.
+
+use crate::{
+    analyze::{self, AnalysisSink, AnalyzeReport},
+    backup::BackupInfo,
+    catalog::{Catalog, CATALOG_FILE},
+    filing::{self, FilingReport, FilingSink},
+    journal::{self, HistoryEntry, Journal, JournalState},
+    lock::LibraryLock,
+    plan::{self, Plan, PlanScope},
+    preset::Preset,
+    providers::{ProviderEnv, ProviderReport, ProviderScope, ProviderSink},
+    review::AssignOptions,
+    scan::{self, ProgressSink, ScanReport},
+    stamp::{self, StampGuard, StampHandle},
+    thumbs::{Cached, RenderConfig, ThumbReport, ThumbSink, ThumbSize, ThumbSource, Thumbs},
+    ContentHash, Error, Result,
+};
+use rusqlite::OptionalExtension;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::{Path, PathBuf},
+    sync::atomic::AtomicBool,
+};
+
+/// Name of the hidden directory that marks a folder as a library.
+pub const META_DIR: &str = ".archivist";
+/// Config file inside [`META_DIR`].
+pub const CONFIG_FILE: &str = "library.toml";
+/// Highest `library.toml` format this build understands.
+pub const FORMAT: u32 = 1;
+
+/// Contents of `.archivist/library.toml`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LibraryConfig {
+    pub format: u32,
+    /// Stable id, kept when the folder is moved or synced.
+    pub id: String,
+    pub name: String,
+    /// Preset the library was created from.
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub schema: Schema,
+    #[serde(default)]
+    pub scan: ScanConfig,
+    #[serde(default)]
+    pub filing: FilingConfig,
+    #[serde(default)]
+    pub backups: BackupConfig,
+}
+
+/// Automatic catalog snapshots (`[backups]` in `library.toml`, see [`crate::backup`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BackupConfig {
+    /// Snapshots to keep; 0 turns snapshots off.
+    pub keep: usize,
+}
+
+impl Default for BackupConfig {
+    fn default() -> Self {
+        BackupConfig {
+            keep: crate::backup::DEFAULT_KEEP,
+        }
+    }
+}
+
+/// How to open a library ([`Library::open_with`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct OpenOptions {
+    /// Open even though another machine's stamp says it has the library open
+    /// ([`Error::OpenElsewhere`]): for when that machine crashed or the sync is behind.
+    pub force: bool,
+}
+
+/// Something about an open library the user should know (see [`Library::warnings`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum LibraryWarning {
+    /// Inside Dropbox / OneDrive / iCloud Drive: open it from one machine at a time.
+    SyncFolder,
+    /// On a network share (no WAL; slower, less safe).
+    NetworkShare,
+    /// A sync client's conflict copy of the catalog in `.archivist/` (file name).
+    ConflictCopy { file: String },
+    /// Another machine's stale stamp was taken over (or overridden with `force`).
+    TookOver { host: String, since: i64 },
+    /// The previous session on this machine did not close cleanly.
+    NotClosedCleanly,
+}
+
+impl std::fmt::Display for LibraryWarning {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            LibraryWarning::SyncFolder => f.write_str(
+                "this library is in a sync folder: open it on one computer at a time, and \
+                 let the sync finish before opening it elsewhere",
+            ),
+            LibraryWarning::NetworkShare => f.write_str(
+                "this library is on a network share: it works, but more slowly and with \
+                 less protection against interruptions",
+            ),
+            LibraryWarning::ConflictCopy { file } => write!(
+                f,
+                "the sync client left a conflict copy of the catalog: .archivist/{file} \
+                 (changes made on another computer may be in it)"
+            ),
+            LibraryWarning::TookOver { host, .. } => write!(
+                f,
+                "{host} had this library open but has not been seen recently; it was taken over"
+            ),
+            LibraryWarning::NotClosedCleanly => {
+                f.write_str("the library was not closed cleanly last time")
+            }
+        }
+    }
+}
+
+/// How filing works (`[filing]` in `library.toml`, design §8).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FilingConfig {
+    pub mode: FilingMode,
+    /// Drop folder for new files, relative to the root.
+    pub inbox: String,
+}
+
+impl Default for FilingConfig {
+    fn default() -> Self {
+        FilingConfig {
+            mode: FilingMode::Move,
+            inbox: "_Inbox".into(),
+        }
+    }
+}
+
+/// See [`Library::location_warning`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum LocationWarning {
+    /// Inside Dropbox / OneDrive / iCloud Drive.
+    SyncFolder,
+    /// On a network share.
+    NetworkShare,
+}
+
+/// `filing.mode`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum FilingMode {
+    /// Move and rename files to their template paths.
+    #[default]
+    Move,
+    /// Never touch files: the hierarchy exists only in the app (a virtual view).
+    CatalogOnly,
+}
+
+/// Folder names that mark a sync client's folder (case-insensitive; `OneDrive` also
+/// matches `OneDrive - Company`).
+const SYNC_FOLDERS: &[&str] = &["dropbox", "onedrive", "icloud drive", "mobile documents"];
+
+/// Whether `root` lies inside a sync client's folder (Dropbox, OneDrive, iCloud Drive),
+/// as far as its path shows.
+pub fn is_sync_folder(root: &Path) -> bool {
+    let root = std::path::absolute(root).unwrap_or_else(|_| root.to_owned());
+    root.components().any(|c| {
+        let name = c.as_os_str().to_string_lossy().to_lowercase();
+        SYNC_FOLDERS
+            .iter()
+            .any(|sync| name == *sync || (*sync == "onedrive" && name.starts_with("onedrive -")))
+    })
+}
+
+/// Folder hierarchy and naming rules (design §5).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Schema {
+    /// Folder levels, outermost first: node types that form the hierarchy (places),
+    /// and tag groups listed in `tag_levels`.
+    pub levels: Vec<String>,
+    /// Levels that are tag groups (facets, design §4.2) rather than places: their
+    /// folder is the item's primary tag of that group ([`crate::tags::primary_tags`]),
+    /// and an item without one skips the folder. Analysis never proposes them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tag_levels: Vec<String>,
+    /// What a leaf item is called in the UI ("volume", "product", …).
+    pub item: String,
+    /// Path template rendered for each item's files.
+    pub template: String,
+    /// Where items with missing levels are placed.
+    pub fallback: String,
+}
+
+impl Schema {
+    /// The levels that are places in the hierarchy (node levels): `levels` without
+    /// the tag levels.
+    pub fn node_levels(&self) -> Vec<String> {
+        self.levels
+            .iter()
+            .filter(|l| !self.tag_levels.contains(l))
+            .cloned()
+            .collect()
+    }
+}
+
+/// What a scan includes (`[scan]` in `library.toml`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ScanConfig {
+    /// File extensions to include (case-insensitive, without the dot); empty = all files.
+    #[serde(default)]
+    pub extensions: Vec<String>,
+    /// Globs to skip. Patterns containing `/` match the whole relative path
+    /// (e.g. `**/Scans in progress/**`); others match any file or folder name (`*.tmp`).
+    #[serde(default)]
+    pub ignore: Vec<String>,
+}
+
+/// An opened library. Holds the catalog connection, the exclusive library lock and this
+/// machine's stamp (see [`crate::stamp`]) until dropped, so only one `Library` per
+/// folder can be open at a time, and one machine at a time.
+#[derive(Debug)]
+pub struct Library {
+    root: PathBuf,
+    config: LibraryConfig,
+    catalog: Catalog,
+    /// Dropped after `catalog` (field order): the stamp goes after the last write.
+    stamp: StampGuard,
+    lock: LibraryLock,
+    /// `Catalog::total_changes` right after opening: more means this session wrote.
+    baseline: u64,
+    warnings: Vec<LibraryWarning>,
+    snapshot: Option<BackupInfo>,
+    /// Id of an interrupted Organize journal, if any (journals are only written through
+    /// this handle, which holds the lock, so it is refreshed after each filing call).
+    organize_pending: Option<String>,
+    /// PDF page renderer for thumbnails ([`Library::set_renderer`]).
+    renderer: Option<RenderConfig>,
+}
+
+impl Drop for Library {
+    fn drop(&mut self) {
+        // Snapshots are skipped while the change counter stays the same.
+        if self.catalog.total_changes() > self.baseline {
+            if let Err(e) = self.catalog.bump_change_counter() {
+                tracing::warn!(%e, "could not record catalog changes");
+            }
+        }
+        // In a sync folder, leave one consistent file behind for the sync client.
+        if self.warnings.contains(&LibraryWarning::SyncFolder) {
+            if let Err(e) =
+                self.catalog
+                    .conn()
+                    .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+            {
+                tracing::warn!(%e, "could not checkpoint the catalog");
+            }
+        }
+    }
+}
+
+/// `meta` table key holding the library id the catalog belongs to.
+const META_LIBRARY_ID: &str = "library_id";
+
+impl Library {
+    /// Turn `root` (an existing directory) into a new library of type `preset`.
+    pub fn create(root: impl AsRef<Path>, name: &str, preset: &str) -> Result<Library> {
+        let root = root.as_ref();
+        if !root.is_dir() {
+            return Err(Error::NotDirectory(root.to_owned()));
+        }
+        let meta = root.join(META_DIR);
+        if meta.join(CONFIG_FILE).exists() {
+            return Err(Error::AlreadyLibrary(root.to_owned()));
+        }
+        let preset = Preset::get(preset)?;
+        let config = LibraryConfig {
+            format: FORMAT,
+            id: uuid::Uuid::new_v4().to_string(),
+            name: name.to_owned(),
+            kind: preset.id,
+            schema: preset.schema,
+            scan: ScanConfig {
+                extensions: preset.extensions,
+                ignore: Vec::new(),
+            },
+            filing: FilingConfig::default(),
+            backups: BackupConfig::default(),
+        };
+        fs::create_dir_all(&meta)?;
+        let lock = LibraryLock::acquire(&meta)?;
+        let mut text = toml::to_string_pretty(&config).expect("config serializes");
+        if let Some(providers) = preset.providers {
+            let mut section = toml::Table::new();
+            section.insert("providers".into(), toml::Value::Table(providers));
+            text.push('\n');
+            text.push_str(&toml::to_string(&section).expect("providers serialize"));
+        }
+        write_atomic(&meta.join(CONFIG_FILE), text.as_bytes())?;
+        Self::finish_open(root, config, lock, OpenOptions::default())
+    }
+
+    /// Open the library rooted at `root`. Fails with [`Error::OpenElsewhere`] while
+    /// another machine has it open, and with [`Error::CatalogDamaged`] when the catalog
+    /// fails its integrity check (offer [`crate::backup::restore`]).
+    pub fn open(root: impl AsRef<Path>) -> Result<Library> {
+        Self::open_with(root, OpenOptions::default())
+    }
+
+    /// [`Library::open`] with options (e.g. `force` to override another machine's
+    /// stamp).
+    pub fn open_with(root: impl AsRef<Path>, options: OpenOptions) -> Result<Library> {
+        let root = root.as_ref();
+        let path = root.join(META_DIR).join(CONFIG_FILE);
+        let text = match fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(Error::NotLibrary(root.to_owned()))
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let config: LibraryConfig = toml::from_str(&text)?;
+        if config.format > FORMAT {
+            return Err(Error::UnsupportedFormat {
+                found: config.format,
+                supported: FORMAT,
+            });
+        }
+        let lock = LibraryLock::acquire(&root.join(META_DIR))?;
+        Self::finish_open(root, config, lock, options)
+    }
+
+    /// Once the lock is held: check and take over the machine stamp, snapshot and
+    /// check the catalog, then open (creating or migrating) it.
+    fn finish_open(
+        root: &Path,
+        config: LibraryConfig,
+        lock: LibraryLock,
+        options: OpenOptions,
+    ) -> Result<Library> {
+        let meta = root.join(META_DIR);
+        let now = journal::unix_now();
+        let mut warnings = Vec::new();
+        let mut unclean = false;
+        if let Some(stamp) = stamp::read(&meta) {
+            if stamp.machine_id == stamp::machine_id() {
+                unclean = true;
+                warnings.push(LibraryWarning::NotClosedCleanly);
+            } else if stamp.is_fresh(now) && !options.force {
+                return Err(Error::OpenElsewhere {
+                    host: stamp.host,
+                    since: stamp.heartbeat,
+                });
+            } else {
+                warnings.push(LibraryWarning::TookOver {
+                    host: stamp.host,
+                    since: stamp.heartbeat,
+                });
+            }
+        }
+        let stamp = StampGuard::new(&meta, now)?;
+        let snapshot = crate::backup::on_open(&meta, config.backups.keep, unclean)?;
+        let mut catalog = Catalog::open(&meta.join(CATALOG_FILE))?;
+        match catalog.meta_get(META_LIBRARY_ID)? {
+            None => catalog.meta_set(META_LIBRARY_ID, &config.id)?,
+            Some(id) if id != config.id => {
+                return Err(Error::WrongCatalog {
+                    path: meta.join(CATALOG_FILE),
+                })
+            }
+            Some(_) => {}
+        }
+        catalog.sync_node_types(&config.schema.node_levels())?;
+        if let Ok(preset) = Preset::get(&config.kind) {
+            crate::tags::seed_facets(catalog.conn(), &preset.facets)?;
+        }
+        let absolute = std::path::absolute(root).unwrap_or_else(|_| root.to_owned());
+        if crate::catalog::is_network_path(&absolute) {
+            warnings.push(LibraryWarning::NetworkShare);
+        } else if is_sync_folder(&absolute) {
+            warnings.push(LibraryWarning::SyncFolder);
+        }
+        warnings.extend(
+            stamp::conflict_copies(&meta)
+                .into_iter()
+                .map(|file| LibraryWarning::ConflictCopy { file }),
+        );
+        let pending_ids: Vec<String> = journal::load_all(&root.join(META_DIR))
+            .map(|all| {
+                all.into_iter()
+                    .filter(Journal::is_pending)
+                    .map(|j| j.id)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let pending = pending_ids.len();
+        if pending > 0 {
+            tracing::warn!(
+                pending,
+                "interrupted filing journals; resume or roll them back"
+            );
+        }
+        let baseline = catalog.total_changes();
+        Ok(Library {
+            root: root.to_owned(),
+            config,
+            catalog,
+            stamp,
+            lock,
+            baseline,
+            warnings,
+            snapshot,
+            organize_pending: pending_ids.into_iter().next(),
+            renderer: None,
+        })
+    }
+
+    /// Refresh this machine's stamp (see [`crate::stamp`]). The app calls this on a
+    /// timer, about every [`crate::stamp::HEARTBEAT_EVERY`]; without it, another
+    /// machine may take the library over after [`crate::stamp::STALE_AFTER_SECS`].
+    pub fn heartbeat(&mut self) -> Result<()> {
+        self.stamp.handle().heartbeat()
+    }
+
+    /// A handle that refreshes this machine's stamp without the library: keep it on the
+    /// app's heartbeat timer so the stamp stays fresh while a long scan, analysis or
+    /// filing holds the `Library` (see [`StampHandle`]).
+    pub fn stamp_handle(&self) -> StampHandle {
+        self.stamp.handle()
+    }
+
+    /// What the user should know about this library, found when it was opened: its
+    /// location (sync folder, network share), conflict copies of the catalog left by a
+    /// sync client, a taken-over stamp, an unclean last close. Show them on create and
+    /// open.
+    pub fn warnings(&self) -> &[LibraryWarning] {
+        &self.warnings
+    }
+
+    /// Catalog snapshots, newest first (see [`crate::backup`]).
+    pub fn backups(&self) -> Result<Vec<BackupInfo>> {
+        crate::backup::list(&self.root)
+    }
+
+    /// The snapshot taken when this library was opened, if one was.
+    pub fn opened_snapshot(&self) -> Option<&BackupInfo> {
+        self.snapshot.as_ref()
+    }
+
+    /// Close the library, replace its catalog with snapshot `id` and open it again
+    /// (see [`crate::backup::restore`]; when the catalog cannot be opened at all, call
+    /// that directly). Scan afterwards to reconcile the files.
+    pub fn restore_backup(self, id: &str) -> Result<Library> {
+        let root = self.root.clone();
+        drop(self);
+        crate::backup::restore(&root, id)?;
+        Library::open(root)
+    }
+
+    /// Walk up from `path` (relative paths are taken from the current directory) to
+    /// the nearest enclosing library, if any.
+    pub fn find(path: impl AsRef<Path>) -> Option<PathBuf> {
+        // `components` drops `.` segments (`absolute` keeps them on Unix).
+        let path: PathBuf = std::path::absolute(path.as_ref())
+            .ok()?
+            .components()
+            .collect();
+        path.ancestors()
+            .find(|dir| dir.join(META_DIR).join(CONFIG_FILE).is_file())
+            .map(Path::to_owned)
+    }
+
+    /// The library folder.
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// The `.archivist/` folder.
+    pub fn meta_dir(&self) -> PathBuf {
+        self.root.join(META_DIR)
+    }
+
+    /// Path of the held lock file.
+    pub fn lock_path(&self) -> &Path {
+        self.lock.path()
+    }
+
+    /// Settings from `library.toml`.
+    pub fn config(&self) -> &LibraryConfig {
+        &self.config
+    }
+
+    /// The catalog (read queries).
+    pub fn catalog(&self) -> &Catalog {
+        &self.catalog
+    }
+
+    /// The catalog, mutably (writes).
+    pub fn catalog_mut(&mut self) -> &mut Catalog {
+        &mut self.catalog
+    }
+
+    /// Replace the settings: validate `config`, write it to `library.toml` atomically
+    /// (keeping unknown keys, comments and formatting of the file), then use it. The
+    /// library id and format cannot change. Node types follow the new levels.
+    pub fn save_config(&mut self, mut config: LibraryConfig) -> Result<()> {
+        config.id.clone_from(&self.config.id);
+        config.format = self.config.format;
+        if config.schema.node_levels().is_empty() || config.schema.template.trim().is_empty() {
+            return Err(Error::Conflict(
+                "the schema needs at least one level that is not a tag group, and a template"
+                    .into(),
+            ));
+        }
+        config.schema.tag_levels.dedup();
+        if let Some(stray) = config
+            .schema
+            .tag_levels
+            .iter()
+            .find(|t| !config.schema.levels.contains(t))
+        {
+            return Err(Error::Conflict(format!(
+                "the tag group '{stray}' is not one of the folder levels"
+            )));
+        }
+        for tag_level in &config.schema.tag_levels {
+            if !crate::tags::is_facet(self.catalog.conn(), tag_level)? {
+                return Err(Error::Conflict(format!(
+                    "'{tag_level}' is not a tag group of this library"
+                )));
+            }
+        }
+        crate::schema::Template::parse(&config.schema.template)?;
+        crate::schema::Template::parse(&config.schema.fallback)?;
+        crate::scan::validate_config(&config.scan)?;
+
+        let path = self.meta_dir().join(CONFIG_FILE);
+        let _guard = config_write_lock();
+        let current = fs::read_to_string(&path).unwrap_or_default();
+        let text = merge_toml(&current, &config)?;
+        // Never write what we could not read back.
+        let parsed: LibraryConfig = toml::from_str(&text)?;
+        debug_assert_eq!(parsed, config);
+        write_atomic(&path, text.as_bytes())?;
+        self.catalog.sync_node_types(&config.schema.node_levels())?;
+        self.config = config;
+        Ok(())
+    }
+
+    /// Scan the library folder and update the catalog (see [`crate::scan`]).
+    /// Set `cancel` (typically shared as an `Arc<AtomicBool>`) to stop early.
+    pub fn scan(&mut self, progress: &dyn ProgressSink, cancel: &AtomicBool) -> Result<ScanReport> {
+        self.ensure_no_pending_organize()?;
+        scan::scan(
+            &mut self.catalog,
+            &self.root,
+            &self.config.scan,
+            progress,
+            cancel,
+            false,
+        )
+    }
+
+    /// Scan like [`Library::scan`], but mark vanished files missing even when most of
+    /// the library vanished at once (after the user confirmed a
+    /// [`ScanReport::suspicious_vanish`]).
+    pub fn scan_confirm_missing(
+        &mut self,
+        progress: &dyn ProgressSink,
+        cancel: &AtomicBool,
+    ) -> Result<ScanReport> {
+        self.ensure_no_pending_organize()?;
+        scan::scan(
+            &mut self.catalog,
+            &self.root,
+            &self.config.scan,
+            progress,
+            cancel,
+            true,
+        )
+    }
+
+    /// Why this library's location needs care, if it does: a sync folder (open it
+    /// from one machine at a time; conflict copies possible) or a network share (no WAL; slower, less safe).
+    pub fn location_warning(&self) -> Option<LocationWarning> {
+        let root = std::path::absolute(&self.root).unwrap_or_else(|_| self.root.clone());
+        if crate::catalog::is_network_path(&root) {
+            Some(LocationWarning::NetworkShare)
+        } else if is_sync_folder(&root) {
+            Some(LocationWarning::SyncFolder)
+        } else {
+            None
+        }
+    }
+
+    /// Build a filing plan (see [`crate::plan`]).
+    pub fn plan(&self, scope: &PlanScope) -> Result<Plan> {
+        let root = std::path::absolute(&self.root).unwrap_or_else(|_| self.root.clone());
+        plan::plan_build(&self.catalog, &self.config, &root, scope)
+    }
+
+    /// Apply a plan (see [`crate::filing`]). Set `cancel` to stop after the current
+    /// move; the journal then stays pending and can be resumed.
+    pub fn apply(
+        &mut self,
+        plan: &Plan,
+        progress: &dyn FilingSink,
+        cancel: &AtomicBool,
+    ) -> Result<FilingReport> {
+        let result = filing::apply(self, plan, progress, cancel);
+        self.refresh_organize_pending();
+        result
+    }
+
+    /// Undo an applied plan by id.
+    pub fn undo(
+        &mut self,
+        id: &str,
+        progress: &dyn FilingSink,
+        cancel: &AtomicBool,
+    ) -> Result<FilingReport> {
+        let result = filing::undo(self, id, progress, cancel);
+        self.refresh_organize_pending();
+        result
+    }
+
+    /// [`Error::OrganizePending`] while an Organize run (apply or undo) is interrupted:
+    /// scans and assignments would change what its journal relies on. The app offers
+    /// [`Library::journal_resume`] or [`Library::journal_rollback`] first.
+    pub fn ensure_no_pending_organize(&self) -> Result<()> {
+        match &self.organize_pending {
+            Some(id) => Err(Error::OrganizePending { id: id.clone() }),
+            None => Ok(()),
+        }
+    }
+
+    fn refresh_organize_pending(&mut self) {
+        if let Ok(all) = journal::load_all(&self.meta_dir()) {
+            self.organize_pending = all.into_iter().find(Journal::is_pending).map(|j| j.id);
+        }
+    }
+
+    /// The most recent plan that can be undone.
+    pub fn last_undoable(&self) -> Result<Option<String>> {
+        Ok(journal::load_all(&self.meta_dir())?
+            .into_iter()
+            .find(|j| j.state == JournalState::Complete)
+            .map(|j| j.id))
+    }
+
+    /// Journals of interrupted applies or undos, newest first. Offer each for
+    /// [`Library::journal_resume`] or [`Library::journal_rollback`].
+    pub fn pending_journals(&self) -> Result<Vec<HistoryEntry>> {
+        Ok(filing::pending_journals(self)?
+            .iter()
+            .map(Journal::history_entry)
+            .collect())
+    }
+
+    /// Finish an interrupted apply or undo.
+    pub fn journal_resume(
+        &mut self,
+        id: &str,
+        progress: &dyn FilingSink,
+        cancel: &AtomicBool,
+    ) -> Result<FilingReport> {
+        let result = filing::resume(self, id, progress, cancel);
+        self.refresh_organize_pending();
+        result
+    }
+
+    /// Reverse an interrupted apply or undo.
+    pub fn journal_rollback(
+        &mut self,
+        id: &str,
+        progress: &dyn FilingSink,
+        cancel: &AtomicBool,
+    ) -> Result<FilingReport> {
+        let result = filing::rollback(self, id, progress, cancel);
+        self.refresh_organize_pending();
+        result
+    }
+
+    /// Applied plans, newest first.
+    pub fn history_list(&self) -> Result<Vec<HistoryEntry>> {
+        journal::history_at(&self.root)
+    }
+
+    /// The thumbnail cache (see [`crate::thumbs`]), with this library's page renderer.
+    /// The handle needs no library lock.
+    pub fn thumbs(&self) -> Thumbs {
+        Thumbs::new(&self.meta_dir()).with_renderer(self.renderer.clone())
+    }
+
+    /// Draw PDF covers with this page renderer from now on (`None`: embedded images
+    /// only, the default). Not stored: the app and the CLI set it on every open.
+    pub fn set_renderer(&mut self, renderer: Option<RenderConfig>) {
+        self.renderer = renderer;
+    }
+
+    /// Where to read each of `hashes` for a thumbnail: one present (not cloud-only)
+    /// location per blob. Hashes with no present file are left out.
+    pub fn thumb_sources(&self, hashes: &[ContentHash]) -> Result<Vec<ThumbSource>> {
+        let root = std::path::absolute(&self.root).unwrap_or_else(|_| self.root.clone());
+        let mut stmt = self.catalog.conn().prepare_cached(
+            "SELECT b.media_type, b.size, COALESCE(l.disk_path, l.path)
+             FROM blobs b JOIN locations l ON l.hash = b.hash AND l.state = 'present'
+             WHERE b.hash = ?1 ORDER BY l.path LIMIT 1",
+        )?;
+        let mut out = Vec::with_capacity(hashes.len());
+        for hash in hashes {
+            let row: Option<(String, i64, String)> = stmt
+                .query_row([hash], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .optional()?;
+            if let Some((media_type, size, rel)) = row {
+                out.push(ThumbSource {
+                    hash: *hash,
+                    media_type,
+                    size: u64::try_from(size).unwrap_or(0),
+                    path: crate::filing::fsops::abs_path(&root, &rel),
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    /// The cover thumbnail of blob `hash` at `size`, rendered and cached on first use
+    /// (see [`crate::thumbs`]). `None`: the file has no readable cover (remembered), or
+    /// no present copy right now (not remembered). [`Error::HashNotFound`] for an
+    /// unknown blob.
+    pub fn thumbnail(&self, hash: &ContentHash, size: ThumbSize) -> Result<Option<PathBuf>> {
+        let thumbs = self.thumbs();
+        match thumbs.lookup(hash, size) {
+            Cached::Hit(path) => return Ok(Some(path)),
+            Cached::NoCover => return Ok(None),
+            Cached::Unknown => {}
+        }
+        let known: bool = self
+            .catalog
+            .conn()
+            .prepare_cached("SELECT 1 FROM blobs WHERE hash = ?1")?
+            .exists([hash])?;
+        if !known {
+            return Err(Error::HashNotFound(hash.to_string()));
+        }
+        match self.thumb_sources(std::slice::from_ref(hash))?.first() {
+            Some(source) => thumbs.get_or_generate(source, size),
+            None => Ok(None),
+        }
+    }
+
+    /// Render the thumbnails of `hashes` that are not cached yet (see
+    /// [`Thumbs::generate_all`]). For work off the library lock, take
+    /// [`Library::thumb_sources`] and [`Library::thumbs`] and call `generate_all` on
+    /// another thread instead.
+    pub fn thumbnails_generate(
+        &self,
+        hashes: &[ContentHash],
+        progress: &dyn ThumbSink,
+        cancel: &AtomicBool,
+    ) -> Result<ThumbReport> {
+        let sources = self.thumb_sources(hashes)?;
+        let unavailable = hashes.len() - sources.len();
+        let mut report = self.thumbs().generate_all(&sources, progress, cancel);
+        report.unavailable = unavailable;
+        Ok(report)
+    }
+
+    /// Known vocabulary of this library's type (empty for types without a preset).
+    pub fn seed(&self) -> BTreeMap<String, Vec<crate::preset::SeedNode>> {
+        Preset::get(&self.config.kind)
+            .map(|preset| preset.seed)
+            .unwrap_or_default()
+    }
+
+    /// Analyze the library (see [`crate::analyze`]): extract signals, group files into
+    /// items, propose ontology nodes and write a suggestion for every undecided item.
+    /// Set `cancel` to stop early; a cancelled run writes no suggestions.
+    pub fn analyze(
+        &mut self,
+        progress: &dyn AnalysisSink,
+        cancel: &AtomicBool,
+    ) -> Result<AnalyzeReport> {
+        let seed = self.seed();
+        let mut report = analyze::analyze(
+            &mut self.catalog,
+            &self.root,
+            &self.config.schema,
+            &seed,
+            progress,
+            cancel,
+        )?;
+        if !report.cancelled {
+            report.tags = self.catalog.tags_sync(&seed)?;
+        }
+        Ok(report)
+    }
+
+    /// Bring every item's tags in line with what its files and look-ups say (see
+    /// [`crate::tags`]): the user's own tags and removals are kept. Analysis does this
+    /// itself.
+    pub fn tags_refresh(&mut self) -> Result<crate::tags::TagSyncReport> {
+        let seed = self.seed();
+        self.catalog.tags_sync(&seed)
+    }
+
+    /// Add a tag to item `uid` as the user (see [`Catalog::item_tag_add`]).
+    pub fn item_tag_add(&mut self, uid: &str, facet: &str, name: &str) -> Result<crate::ItemTag> {
+        let seed = self.seed();
+        self.catalog.item_tag_add(uid, facet, name, &seed)
+    }
+
+    /// Tag groups of this library (see [`Catalog::facets`]).
+    pub fn facets(&self) -> Result<Vec<crate::FacetInfo>> {
+        self.catalog.facets(&self.config.schema.tag_levels)
+    }
+
+    /// Remove tag group `id` and its tags (see [`Catalog::facet_remove`]).
+    pub fn facet_remove(&mut self, id: &str) -> Result<usize> {
+        let tag_levels = self.config.schema.tag_levels.clone();
+        self.catalog.facet_remove(id, &tag_levels)
+    }
+
+    /// Suggest again for the undecided items from the stored signals (no file is read;
+    /// see [`analyze::refresh`]). [`Library::item_assign_path`] does this itself; call
+    /// it after accepting suggestions or placing items through the [`Catalog`], so items
+    /// like the one just placed follow it.
+    pub fn refresh_suggestions(&mut self) -> Result<AnalyzeReport> {
+        let seed = self.seed();
+        analyze::refresh(&mut self.catalog, &self.config.schema, &seed)
+    }
+
+    /// Take back a placement that was not organized yet and suggest a place for the
+    /// item again (see [`Catalog::item_unplace`]).
+    pub fn item_unplace(&mut self, uid: &str) -> Result<()> {
+        self.ensure_no_pending_organize()?;
+        self.catalog.item_unplace(uid)?;
+        self.refresh_suggestions()?;
+        Ok(())
+    }
+
+    /// Ask the enabled tag providers that *this machine* approved (design §7, review D1)
+    /// about the items in `scope`, in `[providers] enabled` order, using this user's
+    /// approval store and the OS keychain. Answers are cached and stored as
+    /// `provider:<id>` signals; analysis then runs again so they reach the
+    /// suggestions (never a direct assignment). Failures are counted in the report.
+    pub fn providers_run(
+        &mut self,
+        scope: &ProviderScope,
+        progress: &dyn ProviderSink,
+        cancel: &AtomicBool,
+    ) -> Result<ProviderReport> {
+        let env = ProviderEnv::system()?;
+        self.providers_run_with(&env, scope, progress, cancel)
+    }
+
+    /// [`Library::providers_run`] with the given approval store and key store.
+    pub fn providers_run_with(
+        &mut self,
+        env: &ProviderEnv,
+        scope: &ProviderScope,
+        progress: &dyn ProviderSink,
+        cancel: &AtomicBool,
+    ) -> Result<ProviderReport> {
+        crate::providers::run_providers(self, env, scope, progress, cancel)
+    }
+
+    /// Assign an item by a path of names, outermost first
+    /// (`["D&D", "5e", "Adventures", "Curse of Strahd"]`). Missing nodes are created
+    /// (confirmed); in product libraries a name past the last node level is the product
+    /// title. This is a user correction for this item only (see
+    /// [`Catalog::item_assign`]). Returns the leaf.
+    pub fn item_assign_path(
+        &mut self,
+        uid: &str,
+        names: &[&str],
+        fields: Map<String, Value>,
+    ) -> Result<Option<i64>> {
+        self.item_assign_path_with(uid, names, fields, &AssignOptions::default())
+    }
+
+    /// [`Library::item_assign_path`] with options, e.g. extracted values to teach as
+    /// aliases of the chosen nodes (see [`Catalog::item_assign_with`]).
+    pub fn item_assign_path_with(
+        &mut self,
+        uid: &str,
+        names: &[&str],
+        mut fields: Map<String, Value>,
+        options: &AssignOptions,
+    ) -> Result<Option<i64>> {
+        self.ensure_no_pending_organize()?;
+        if self.catalog.item_get(uid)?.is_none() {
+            return Err(Error::ItemNotFound(uid.to_owned()));
+        }
+        let seed = self.seed();
+        let (leaf, product) =
+            analyze::resolve_user_path(&mut self.catalog, &self.config.schema, &seed, names)?;
+        if let Some(product) = product {
+            fields.insert("product".into(), Value::from(product.clone()));
+            fields.insert("title".into(), Value::from(product));
+        }
+        self.catalog.item_assign_with(uid, leaf, &fields, options)?;
+        self.refresh_suggestions()?;
+        Ok(leaf)
+    }
+}
+
+/// Write `bytes` to `path` via a synced temp file and a rename, so a crash never leaves
+/// a half-written file.
+/// Serializes read-modify-write of `library.toml` within this process
+/// ([`Library::save_config`] and the `[providers]` writer).
+pub(crate) fn config_write_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+    let mut tmp_name = path.file_name().unwrap_or_default().to_owned();
+    tmp_name.push(".tmp");
+    let tmp = path.with_file_name(tmp_name);
+    let result = (|| -> std::io::Result<()> {
+        let mut file = fs::File::create(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp, path)?;
+        crate::filing::fsops::sync_dir(path.parent().unwrap_or(Path::new(".")));
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    Ok(result?)
+}
+
+/// `current` (the existing `library.toml`) with every value of `config` written into
+/// it. Values that did not change keep their formatting; keys `config` does not model
+/// (e.g. `[providers]`) and comments are kept.
+fn merge_toml(current: &str, config: &LibraryConfig) -> Result<String> {
+    use toml_edit::{DocumentMut, Item};
+    let fresh: DocumentMut = toml::to_string_pretty(config)
+        .expect("config serializes")
+        .parse()
+        .expect("serialized config parses");
+    let Ok(mut doc) = current.parse::<DocumentMut>() else {
+        return Ok(fresh.to_string());
+    };
+    fn same(a: &Item, b: &Item) -> bool {
+        // Compare values, not formatting.
+        let strip = |item: &Item| {
+            let mut doc = DocumentMut::new();
+            doc["v"] = item.clone();
+            toml::from_str::<toml::Value>(&doc.to_string()).ok()
+        };
+        strip(a) == strip(b)
+    }
+    for (key, item) in fresh.iter() {
+        match (item, doc.get_mut(key)) {
+            (Item::Table(table), Some(Item::Table(existing))) => {
+                for (sub, value) in table.iter() {
+                    let unchanged = existing.get(sub).is_some_and(|old| same(old, value));
+                    if !unchanged {
+                        existing.insert(sub, value.clone());
+                    }
+                }
+                let stale: Vec<String> = existing
+                    .iter()
+                    .filter(|(sub, old)| !table.contains_key(sub) && !old.is_table_like())
+                    .map(|(sub, _)| sub.to_owned())
+                    .collect();
+                // Keys the config models but no longer has (none today; keeps it exact).
+                for sub in stale {
+                    if is_modelled(key, &sub) {
+                        existing.remove(&sub);
+                    }
+                }
+            }
+            (_, Some(existing)) => {
+                if !same(existing, item) {
+                    *existing = item.clone();
+                }
+            }
+            (_, None) => {
+                doc.insert(key, item.clone());
+            }
+        }
+    }
+    Ok(doc.to_string())
+}
+
+/// Whether `table.key` is a field of [`LibraryConfig`] (as opposed to a key we do not
+/// know and must keep).
+fn is_modelled(table: &str, key: &str) -> bool {
+    matches!(
+        (table, key),
+        (
+            "schema",
+            "levels" | "tag_levels" | "item" | "template" | "fallback"
+        ) | ("scan", "extensions" | "ignore")
+            | ("filing", "mode" | "inbox")
+            | ("backups", "keep")
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn create_then_open_round_trips() {
+        let dir = tempfile::tempdir().unwrap();
+        let created = Library::create(dir.path(), "My Comics", "comics")
+            .unwrap()
+            .config()
+            .clone();
+        let opened = Library::open(dir.path()).unwrap();
+        assert_eq!(&created, opened.config());
+        assert_eq!(opened.config().name, "My Comics");
+        assert_eq!(opened.config().kind, "comics");
+        assert_eq!(opened.config().schema.levels, ["publisher", "series"]);
+    }
+
+    #[test]
+    fn create_twice_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        drop(Library::create(dir.path(), "A", "custom").unwrap());
+        let err = Library::create(dir.path(), "B", "custom").unwrap_err();
+        assert!(matches!(err, Error::AlreadyLibrary(_)));
+    }
+
+    #[test]
+    fn open_plain_folder_is_not_a_library() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(matches!(
+            Library::open(dir.path()),
+            Err(Error::NotLibrary(_))
+        ));
+    }
+
+    #[test]
+    fn newer_format_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        drop(Library::create(dir.path(), "A", "custom").unwrap());
+        let path = dir.path().join(META_DIR).join(CONFIG_FILE);
+        let text = fs::read_to_string(&path)
+            .unwrap()
+            .replace("format = 1", "format = 99");
+        fs::write(&path, text).unwrap();
+        assert!(matches!(
+            Library::open(dir.path()),
+            Err(Error::UnsupportedFormat { found: 99, .. })
+        ));
+    }
+
+    #[test]
+    fn old_config_without_filing_parses() {
+        let text = r#"
+format = 1
+id = "x"
+name = "Old"
+type = "comics"
+
+[schema]
+levels = ["publisher", "series"]
+item = "volume"
+template = "{publisher}/{series}/{series} v{volume:02}.{ext}"
+fallback = "_Unsorted/{original_path}"
+"#;
+        let config: LibraryConfig = toml::from_str(text).unwrap();
+        assert_eq!(config.filing, FilingConfig::default());
+        assert_eq!(config.filing.mode, FilingMode::Move);
+        let partial: FilingConfig = toml::from_str("mode = \"catalog-only\"").unwrap();
+        assert_eq!(partial.mode, FilingMode::CatalogOnly);
+        assert_eq!(partial.inbox, "_Inbox");
+    }
+
+    #[test]
+    fn save_config_keeps_comments_and_unknown_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut library = Library::create(dir.path(), "A", "comics").unwrap();
+        let path = dir.path().join(META_DIR).join(CONFIG_FILE);
+        let text = fs::read_to_string(&path).unwrap();
+        // The comics preset lists its look-ups; a hand edit of that list is kept.
+        assert!(
+            text.contains("enabled = [\"metron\", \"comicvine\"]"),
+            "{text}"
+        );
+        let text = text
+            .replace("[schema]", "# my schema notes\n[schema]")
+            .replace(
+                "enabled = [\"metron\", \"comicvine\"]",
+                "enabled = [\"metron\"]",
+            );
+        fs::write(&path, text).unwrap();
+
+        let mut config = library.config().clone();
+        config.name = "Renamed".into();
+        config.filing.mode = FilingMode::CatalogOnly;
+        config.schema.levels = vec!["publisher".into(), "series".into(), "arc".into()];
+        config.id = "ignored".into();
+        library.save_config(config).unwrap();
+
+        let saved = fs::read_to_string(&path).unwrap();
+        assert!(saved.contains("# my schema notes"), "{saved}");
+        assert!(saved.contains("enabled = [\"metron\"]"), "{saved}");
+        assert!(saved.contains("mode = \"catalog-only\""), "{saved}");
+        drop(library);
+        let reopened = Library::open(dir.path()).unwrap();
+        assert_eq!(reopened.config().name, "Renamed");
+        assert_ne!(reopened.config().id, "ignored");
+        assert_eq!(reopened.config().schema.levels.len(), 3);
+
+        let mut bad = reopened.config().clone();
+        bad.schema.template = "{publisher".into();
+        let mut reopened = reopened;
+        assert!(reopened.save_config(bad).is_err());
+    }
+
+    #[test]
+    fn sync_folders_are_detected() {
+        assert!(is_sync_folder(Path::new("/Users/me/Dropbox/Comics")));
+        assert!(is_sync_folder(Path::new(
+            "C:/Users/me/OneDrive - Acme/Books"
+        )));
+        assert!(is_sync_folder(Path::new(
+            "/Users/me/Library/Mobile Documents/com~apple~CloudDocs/RPG"
+        )));
+        assert!(!is_sync_folder(Path::new("/Users/me/Documents/Comics")));
+    }
+
+    #[test]
+    fn find_walks_up_to_the_library_root() {
+        let dir = tempfile::tempdir().unwrap();
+        Library::create(dir.path(), "A", "ttrpg").unwrap();
+        let nested = dir.path().join("D&D").join("5e");
+        fs::create_dir_all(&nested).unwrap();
+        assert_eq!(Library::find(&nested).as_deref(), Some(dir.path()));
+    }
+}
+
+#[cfg(test)]
+mod lock_tests {
+    use super::*;
+
+    #[test]
+    fn second_open_fails_while_locked() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = Library::create(dir.path(), "A", "comics").unwrap();
+        assert!(matches!(Library::open(dir.path()), Err(Error::Locked(_))));
+        drop(first);
+        let reopened = Library::open(dir.path()).unwrap();
+        assert!(reopened.lock_path().ends_with("lock"));
+    }
+
+    #[test]
+    fn create_seeds_catalog() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = Library::create(dir.path(), "A", "ttrpg").unwrap();
+        assert!(dir.path().join(META_DIR).join(CATALOG_FILE).is_file());
+        let id = library.catalog().meta_get(META_LIBRARY_ID).unwrap();
+        assert_eq!(id.as_deref(), Some(library.config().id.as_str()));
+        assert_eq!(library.catalog().stats().unwrap().items, 0);
+    }
+}

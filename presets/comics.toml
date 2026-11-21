@@ -1,0 +1,455 @@
+id = "comics"
+label = "Comics"
+description = "Publisher › Series › Volume"
+extensions = ["cbz", "cbr", "cb7", "pdf", "epub"]
+
+[schema]
+levels = ["publisher", "series"]
+item = "volume"
+template = "{publisher}/{series}/{series} v{volume:02}{ #issue:03?}{ - subtitle?}.{ext}"
+fallback = "_Unsorted/{original_path}"
+
+# Online look-ups listed for new comics libraries. Listing is not permission: each one
+# does nothing until this computer allows it (Settings › Look-ups) and its login or API
+# key is saved.
+[providers]
+enabled = ["metron", "comicvine"]
+
+[providers.metron]
+kind = "metron"
+
+[providers.comicvine]
+kind = "comicvine"
+
+# Seed vocabulary: known publishers and their aliases. Used only to recognize names
+# during analysis; a publisher shows up in the ontology once an item is suggested
+# under it.
+
+[[seed.publisher]]
+name = "Marvel"
+aliases = ["Marvel Comics", "Marvel Entertainment", "Marvel Worldwide", "Marvel Publishing"]
+
+[[seed.publisher]]
+name = "DC"
+aliases = ["DC Comics", "DC Entertainment", "DC Black Label", "National Periodical Publications"]
+
+[[seed.publisher]]
+name = "Image"
+aliases = ["Image Comics", "Skybound", "Top Cow", "Shadowline"]
+
+[[seed.publisher]]
+name = "Dark Horse"
+aliases = ["Dark Horse Comics", "Dark Horse Books", "Dark Horse Manga", "DarkHorse"]
+
+[[seed.publisher]]
+name = "IDW"
+aliases = ["IDW Publishing", "Idea and Design Works"]
+
+[[seed.publisher]]
+name = "Boom! Studios"
+aliases = ["Boom", "BOOM! Studios", "Boom Studios", "BOOM! Box", "Boom Box", "KaBOOM!"]
+
+[[seed.publisher]]
+name = "Dynamite"
+aliases = ["Dynamite Entertainment", "Dynamite Comics"]
+
+[[seed.publisher]]
+name = "Viz"
+aliases = ["Viz Media", "VIZ", "Viz Signature", "Shonen Jump"]
+
+[[seed.publisher]]
+name = "Kodansha"
+aliases = ["Kodansha Comics", "Kodansha USA", "Kodansha International"]
+
+[[seed.publisher]]
+name = "Yen Press"
+aliases = ["Yen On"]
+
+[[seed.publisher]]
+name = "Vertigo"
+aliases = ["Vertigo Comics", "DC Vertigo"]
+
+[[seed.publisher]]
+name = "Valiant"
+aliases = ["Valiant Comics", "Valiant Entertainment"]
+
+[[seed.publisher]]
+name = "Oni Press"
+aliases = ["Oni"]
+
+[[seed.publisher]]
+name = "Titan"
+aliases = ["Titan Comics", "Titan Books"]
+
+[[seed.publisher]]
+name = "Archie"
+aliases = ["Archie Comics"]
+
+[[seed.publisher]]
+name = "Fantagraphics"
+aliases = ["Fantagraphics Books"]
+
+[[seed.publisher]]
+name = "Drawn & Quarterly"
+aliases = ["D&Q", "Drawn and Quarterly"]
+
+[[seed.publisher]]
+name = "Top Shelf"
+aliases = ["Top Shelf Productions"]
+
+[[seed.publisher]]
+name = "Seven Seas"
+aliases = ["Seven Seas Entertainment"]
+
+[[seed.publisher]]
+name = "Tokyopop"
+aliases = ["TokyoPop"]
+
+[[seed.publisher]]
+name = "AfterShock"
+aliases = ["AfterShock Comics"]
+
+[[seed.publisher]]
+name = "Avatar Press"
+aliases = []
+
+[[seed.publisher]]
+name = "Humanoids"
+aliases = ["Les Humanoïdes Associés", "Humanoids Publishing"]
+
+[[seed.publisher]]
+name = "Mad Cave"
+aliases = ["Mad Cave Studios"]
+
+[[seed.publisher]]
+name = "Vault"
+aliases = ["Vault Comics"]
+
+[[seed.publisher]]
+name = "Zenescope"
+aliases = ["Zenescope Entertainment"]
+
+[[seed.publisher]]
+name = "Rebellion"
+aliases = ["2000 AD", "Rebellion Developments"]
+
+[[seed.publisher]]
+name = "Abstract Studio"
+aliases = []
+
+[[seed.publisher]]
+name = "Dargaud"
+aliases = []
+
+[[seed.publisher]]
+name = "Dupuis"
+aliases = []
+
+[[seed.publisher]]
+name = "Glénat"
+aliases = ["Glenat"]
+
+[[seed.publisher]]
+name = "Casterman"
+aliases = []
+
+[[seed.publisher]]
+name = "Delcourt"
+aliases = []
+
+[[seed.publisher]]
+name = "Carlsen"
+aliases = ["Carlsen Comics"]
+
+[[seed.publisher]]
+name = "Panini"
+aliases = ["Panini Comics"]
+
+[[seed.publisher]]
+name = "Egmont"
+aliases = ["Egmont Ehapa"]
+
+[[seed.publisher]]
+name = "Shueisha"
+aliases = []
+
+# ---------------------------------------------------------------------------------
+# Tags (design §4.2): groups of labels that describe items and filter the library
+# ("facets" in the code; the app says "tags" and shows the label as a heading). They
+# never decide folders unless a group is made a folder level. A group whose id is a
+# folder level (publisher here) only becomes a tag group when it stops being a level.
+# ---------------------------------------------------------------------------------
+[[facets]]
+id = "genre"
+label = "Genre"
+
+[[facets]]
+id = "universe"
+label = "Universe"
+
+[[facets]]
+id = "imprint"
+label = "Imprint"
+
+[[facets]]
+id = "writer"
+label = "Writer"
+
+[[facets]]
+id = "artist"
+label = "Artist"
+
+[[facets]]
+id = "story_arc"
+label = "Story arc"
+
+[[facets]]
+id = "characters"
+label = "Characters"
+
+[[facets]]
+id = "format"
+label = "Format"
+
+[[facets]]
+id = "age_rating"
+label = "Age rating"
+
+[[facets]]
+id = "language"
+label = "Language"
+
+[[facets]]
+id = "publisher"
+label = "Publisher"
+
+# Tag vocabulary: spellings that mean the same tag ("Sci-Fi" = "Science Fiction").
+# Matched after normalization (case, accents, punctuation, "&" = "and").
+
+[[seed.genre]]
+name = "Action"
+aliases = ["Action Adventure"]
+
+[[seed.genre]]
+name = "Adventure"
+aliases = []
+
+[[seed.genre]]
+name = "Anthology"
+aliases = []
+
+[[seed.genre]]
+name = "Biography"
+aliases = ["Biographical", "Autobiography"]
+
+[[seed.genre]]
+name = "Comedy"
+aliases = ["Humor", "Humour", "Funny"]
+
+[[seed.genre]]
+name = "Crime"
+aliases = ["Criminal"]
+
+[[seed.genre]]
+name = "Drama"
+aliases = []
+
+[[seed.genre]]
+name = "Espionage"
+aliases = ["Spy", "Spies"]
+
+[[seed.genre]]
+name = "Fantasy"
+aliases = ["High Fantasy", "Sword and Sorcery"]
+
+[[seed.genre]]
+name = "Historical"
+aliases = ["History"]
+
+[[seed.genre]]
+name = "Horror"
+aliases = ["Scary"]
+
+[[seed.genre]]
+name = "Martial Arts"
+aliases = ["Kung Fu"]
+
+[[seed.genre]]
+name = "Mystery"
+aliases = ["Detective", "Whodunit"]
+
+[[seed.genre]]
+name = "Noir"
+aliases = []
+
+[[seed.genre]]
+name = "Non-Fiction"
+aliases = ["Nonfiction", "Non Fiction"]
+
+[[seed.genre]]
+name = "Post-Apocalyptic"
+aliases = ["Post Apocalyptic", "Apocalyptic"]
+
+[[seed.genre]]
+name = "Romance"
+aliases = ["Romantic"]
+
+[[seed.genre]]
+name = "Science Fiction"
+aliases = ["Sci-Fi", "SciFi", "SF", "Science-Fiction", "Sci Fi"]
+
+[[seed.genre]]
+name = "Slice of Life"
+aliases = []
+
+[[seed.genre]]
+name = "Sports"
+aliases = ["Sport"]
+
+[[seed.genre]]
+name = "Superhero"
+aliases = ["Super-Hero", "Superheroes", "Super Hero", "Super-Heroes", "Superhéros"]
+
+[[seed.genre]]
+name = "Supernatural"
+aliases = ["Paranormal"]
+
+[[seed.genre]]
+name = "Teen"
+aliases = ["Young Adult", "YA"]
+
+[[seed.genre]]
+name = "Thriller"
+aliases = ["Suspense"]
+
+[[seed.genre]]
+name = "War"
+aliases = ["Military"]
+
+[[seed.genre]]
+name = "Western"
+aliases = ["Cowboy"]
+
+[[seed.genre]]
+name = "Kids"
+aliases = ["Children", "Childrens", "Children's", "All Ages", "Family"]
+
+[[seed.genre]]
+name = "Manga"
+aliases = []
+
+[[seed.genre]]
+name = "Satire"
+aliases = ["Parody"]
+
+[[seed.format]]
+name = "TPB"
+aliases = ["Trade Paperback", "Trade", "Paperback", "TP"]
+
+[[seed.format]]
+name = "Hardcover"
+aliases = ["HC", "Hardback", "HB"]
+
+[[seed.format]]
+name = "Omnibus"
+aliases = []
+
+[[seed.format]]
+name = "Issue"
+aliases = ["Single Issue", "Series", "Ongoing Series", "Limited Series", "Mini-Series", "Miniseries", "Maxi-Series"]
+
+[[seed.format]]
+name = "Annual"
+aliases = []
+
+[[seed.format]]
+name = "One-Shot"
+aliases = ["One Shot", "Oneshot"]
+
+[[seed.format]]
+name = "Graphic Novel"
+aliases = ["GN", "OGN"]
+
+[[seed.format]]
+name = "Digital"
+aliases = ["Digital Edition", "Web Comic", "Webcomic"]
+
+[[seed.format]]
+name = "Deluxe Edition"
+aliases = ["Deluxe"]
+
+[[seed.format]]
+name = "Absolute Edition"
+aliases = ["Absolute"]
+
+[[seed.format]]
+name = "Compendium"
+aliases = []
+
+[[seed.format]]
+name = "Box Set"
+aliases = ["Boxed Set", "Slipcase"]
+
+[[seed.format]]
+name = "Magazine"
+aliases = []
+
+[[seed.format]]
+name = "Special"
+aliases = []
+
+[[seed.imprint]]
+name = "Vertigo"
+aliases = ["DC Vertigo", "Vertigo Comics"]
+
+[[seed.imprint]]
+name = "Black Label"
+aliases = ["DC Black Label"]
+
+[[seed.imprint]]
+name = "Young Animal"
+aliases = ["DC Young Animal"]
+
+[[seed.imprint]]
+name = "Wildstorm"
+aliases = ["WildStorm"]
+
+[[seed.imprint]]
+name = "Max"
+aliases = ["Marvel MAX", "MAX Comics"]
+
+[[seed.imprint]]
+name = "Icon"
+aliases = ["Marvel Icon"]
+
+[[seed.imprint]]
+name = "Epic"
+aliases = ["Epic Comics"]
+
+[[seed.imprint]]
+name = "Skybound"
+aliases = ["Skybound Entertainment"]
+
+[[seed.imprint]]
+name = "Top Cow"
+aliases = ["Top Cow Productions"]
+
+[[seed.imprint]]
+name = "Berger Books"
+aliases = []
+
+[[seed.imprint]]
+name = "Archaia"
+aliases = ["Archaia Entertainment"]
+
+[[seed.imprint]]
+name = "BOOM! Box"
+aliases = ["Boom Box"]
+
+[[seed.imprint]]
+name = "Gallery 13"
+aliases = []
+
+[[seed.imprint]]
+name = "Hill House Comics"
+aliases = []

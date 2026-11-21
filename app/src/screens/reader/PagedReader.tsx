@@ -1,0 +1,529 @@
+import { ChevronLeft, ChevronRight, GalleryHorizontal, Minus, Plus } from "lucide-react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react";
+import { api, type ReaderBook, type ReaderPosition } from "../../api";
+
+import { IconButton, Segmented } from "../../ui";
+import { BottomBar, keyForControl, OptionRow, OptionsPanel, TopBar, useChrome } from "./Chrome";
+import { clickZone, displayOrder, keyMove, pageFromPosition, progressAt, renderWidth, step, viewOf, views, zoomStep, type Fit, type Layout, type Move } from "./nav";
+import { pagedPrefs, savePagedPrefs } from "./prefs";
+import { useUI } from "../../state/store";
+import { OpenElsewhere } from "./Reader";
+
+/** Width ÷ height assumed for a comic page until it has loaded. */
+const DEFAULT_ASPECT = 2 / 3;
+/** Space between the two pages of a spread. */
+const GAP = 4;
+/** A wheel turn of a page this soon after the last one is ignored (a trackpad sends many). */
+const WHEEL_COOLDOWN = 350;
+
+function useSize(ref: React.RefObject<HTMLElement | null>) {
+  const [size, setSize] = useState({ w: 0, h: 0 });
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    const measure = () => setSize({ w: el.clientWidth, h: el.clientHeight });
+    measure();
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [ref]);
+  return size;
+}
+
+/** CSS sizes of the pages of one view. */
+function layoutView(pages: number[], aspect: (p: number) => number, fit: Fit, zoom: number, stage: { w: number; h: number }) {
+  const gaps = GAP * (pages.length - 1);
+  const ratios = pages.map(aspect);
+  const sum = ratios.reduce((a, r) => a + r, 0) || 1;
+  let h: number;
+  if (fit === "width") {
+    h = (stage.w * zoom - gaps) / sum;
+  } else {
+    h = stage.h * zoom;
+    const width = h * sum + gaps;
+    const room = stage.w * zoom;
+    if (width > room) h = (room - gaps) / sum;
+  }
+  h = Math.max(40, h);
+  return ratios.map((r) => ({ w: Math.round(h * r), h: Math.round(h) }));
+}
+
+export function PagedReader({
+  book,
+  onProgress,
+  onClose,
+  onOpenElsewhere,
+}: {
+  book: ReaderBook;
+  onProgress: (p: ReaderPosition) => void;
+  onClose: () => void;
+  onOpenElsewhere: () => void;
+}) {
+  const kind = book.kind === "pdf" ? "pdf" : "comic";
+  // In a comics library a PDF is almost always a comic: it reads like one (single
+  // page, fit page, right-to-left option) and shares the comic layout choices.
+  const libraryKind = useUI((s) => s.library?.kind);
+  const look = kind === "pdf" && libraryKind !== "comics" ? "pdf" : "comic";
+  const single = book.kind === "image" || book.pages <= 1;
+  const [prefs, setPrefs] = useState(() => pagedPrefs(look));
+  const layout: Layout = single ? "single" : prefs.layout;
+  const fit = prefs.fit;
+  const [zoom, setZoom] = useState(1);
+  const [rtl, setRtl] = useState(book.rtl && look === "comic");
+  const [page, setPage] = useState(() => pageFromPosition(book.position, book.pages));
+  const [aspects, setAspects] = useState<Record<number, number>>(() =>
+    Object.fromEntries(book.sizes.map(([w, h], i) => [i, w > 0 && h > 0 ? w / h : DEFAULT_ASPECT])),
+  );
+  const [failed, setFailed] = useState<Record<number, true>>({});
+  const [optionsOpen, setOptionsOpen] = useState(false);
+  const [stripOpen, setStripOpen] = useState(false);
+  const chrome = useChrome();
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const stage = useSize(scrollRef);
+  const dpr = typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1;
+
+  const aspect = useCallback((p: number) => aspects[p] ?? DEFAULT_ASPECT, [aspects]);
+  // A landscape scan is a double page already: it stands alone in a spread.
+  const wide = useCallback((p: number) => (aspects[p] ?? 0) > 1.05, [aspects]);
+  const list = useMemo(() => views(book.pages, layout, wide), [book.pages, layout, wide]);
+  const at = viewOf(list, page);
+  const view = list[at] ?? [0];
+
+  const setPref = (p: Partial<typeof prefs>) => {
+    const next = { ...prefs, ...p };
+    setPrefs(next);
+    savePagedPrefs(look, next);
+  };
+
+  const learn = useCallback((p: number, ratio: number) => {
+    if (!Number.isFinite(ratio) || ratio <= 0) return;
+    setAspects((a) => (Math.abs((a[p] ?? 0) - ratio) < 0.01 ? a : { ...a, [p]: ratio }));
+  }, []);
+
+  const url = useCallback(
+    (p: number, cssWidth: number) => api.readerPageUrl(book, p, kind === "pdf" ? renderWidth(cssWidth, dpr) : undefined),
+    [book, kind, dpr],
+  );
+
+  // ---- Moving ------------------------------------------------------------------------------
+
+  const scrollToPage = useCallback((p: number, behavior: ScrollBehavior = "auto") => {
+    const el = scrollRef.current?.querySelector<HTMLElement>(`[data-page="${p}"]`);
+    if (el && scrollRef.current) scrollRef.current.scrollTo({ top: el.offsetTop, behavior });
+  }, []);
+
+  const go = useCallback(
+    (move: Move) => {
+      if (layout === "vertical") {
+        const el = scrollRef.current;
+        if (!el) return;
+        if (move === "first") return el.scrollTo({ top: 0 });
+        if (move === "last") return el.scrollTo({ top: el.scrollHeight });
+        el.scrollBy({ top: (move === "next" ? 1 : -1) * el.clientHeight * 0.9 });
+        return;
+      }
+      const next = step(at, move, list.length);
+      setPage(list[next]?.[0] ?? 0);
+    },
+    [layout, at, list],
+  );
+
+  const jump = useCallback(
+    (p: number) => {
+      const target = Math.max(0, Math.min(book.pages - 1, p));
+      setPage(target);
+      if (layout === "vertical") scrollToPage(target);
+    },
+    [book.pages, layout, scrollToPage],
+  );
+
+  // A new view starts at its top (and, zoomed in, at the side the reading starts from).
+  useLayoutEffect(() => {
+    if (layout === "vertical") return;
+    const el = scrollRef.current;
+    if (el) el.scrollTo({ top: 0, left: rtl ? el.scrollWidth : 0 });
+  }, [at, layout, rtl]);
+
+  // Where the strip starts: the page the reader left off at.
+  const restored = useRef(false);
+  useLayoutEffect(() => {
+    if (layout !== "vertical") {
+      restored.current = false;
+      return;
+    }
+    if (!restored.current && stage.h > 0) {
+      restored.current = true;
+      scrollToPage(page);
+    }
+  }, [layout, stage.h, page, scrollToPage]);
+
+  // In the strip, the page at the top third of the window is the current one.
+  const [stripEnd, setStripEnd] = useState(false);
+  useEffect(() => {
+    if (layout !== "vertical") return;
+    const el = scrollRef.current;
+    if (!el) return;
+    let frame = 0;
+    const onScroll = () => {
+      cancelAnimationFrame(frame);
+      frame = requestAnimationFrame(() => {
+        const line = el.scrollTop + el.clientHeight * 0.33;
+        const boxes = el.querySelectorAll<HTMLElement>("[data-page]");
+        let current = 0;
+        for (const box of boxes) {
+          if (box.offsetTop <= line) current = Number(box.dataset.page);
+          else break;
+        }
+        setPage(current);
+        setStripEnd(el.scrollTop + el.clientHeight >= el.scrollHeight - 4);
+      });
+    };
+    el.addEventListener("scroll", onScroll, { passive: true });
+    return () => {
+      el.removeEventListener("scroll", onScroll);
+      cancelAnimationFrame(frame);
+    };
+  }, [layout]);
+
+  // Tell the library where we are.
+  useEffect(() => {
+    if (layout === "vertical") {
+      const finished = stripEnd || page >= book.pages - 1;
+      onProgress({ position: String(page), page, pages: book.pages, fraction: finished ? 1 : (page + 1) / book.pages, finished });
+      return;
+    }
+    const p = progressAt(list, at, book.pages);
+    onProgress({ position: String(p.page), page: p.page, pages: book.pages, fraction: p.fraction, finished: p.finished });
+  }, [layout, list, at, page, stripEnd, book.pages, onProgress]);
+
+  // ---- Keys, wheel, clicks and dragging ------------------------------------------------------
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.altKey || e.metaKey || keyForControl(e)) return;
+      if (e.ctrlKey) {
+        if (e.key === "=" || e.key === "+") setZoom((z) => zoomStep(z, 1));
+        else if (e.key === "-") setZoom((z) => zoomStep(z, -1));
+        else if (e.key === "0") setZoom(1);
+        else return;
+        e.preventDefault();
+        return;
+      }
+      if (e.key === "+" || e.key === "=") return void (e.preventDefault(), setZoom((z) => zoomStep(z, 1)));
+      if (e.key === "-") return void (e.preventDefault(), setZoom((z) => zoomStep(z, -1)));
+      if (e.key === "0") return void (e.preventDefault(), setZoom(1));
+      if (layout === "vertical" && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
+        e.preventDefault();
+        scrollRef.current?.scrollBy({ top: e.key === "ArrowDown" ? 120 : -120 });
+        return;
+      }
+      const move = keyMove(e.key, { rtl, layout, shift: e.shiftKey });
+      if (!move) return;
+      e.preventDefault();
+      go(move);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [rtl, layout, go]);
+
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    let last = 0;
+    const onWheel = (e: WheelEvent) => {
+      if (e.ctrlKey) {
+        e.preventDefault();
+        setZoom((z) => zoomStep(z, e.deltaY < 0 ? 1 : -1));
+        return;
+      }
+      if (layout === "vertical" || Math.abs(e.deltaY) < Math.abs(e.deltaX)) return;
+      // Turn the page once the page itself can't scroll further that way.
+      const atTop = el.scrollTop <= 0;
+      const atBottom = el.scrollTop + el.clientHeight >= el.scrollHeight - 1;
+      const down = e.deltaY > 0;
+      if ((down && !atBottom) || (!down && !atTop)) return;
+      e.preventDefault();
+      const now = performance.now();
+      if (now - last < WHEEL_COOLDOWN) return;
+      last = now;
+      go(down ? "next" : "prev");
+    };
+    el.addEventListener("wheel", onWheel, { passive: false });
+    return () => el.removeEventListener("wheel", onWheel);
+  }, [layout, go]);
+
+  const drag = useRef<{ x: number; y: number; left: number; top: number; moved: boolean } | null>(null);
+  const onPointerDown = (e: React.PointerEvent) => {
+    if (e.button !== 0) return;
+    const el = scrollRef.current!;
+    drag.current = { x: e.clientX, y: e.clientY, left: el.scrollLeft, top: el.scrollTop, moved: false };
+  };
+  const onPointerMove = (e: React.PointerEvent) => {
+    chrome.show();
+    const d = drag.current;
+    const el = scrollRef.current;
+    if (!d || !el || !(e.buttons & 1)) return;
+    const dx = e.clientX - d.x;
+    const dy = e.clientY - d.y;
+    if (!d.moved && Math.hypot(dx, dy) < 5) return;
+    const pannable = el.scrollWidth > el.clientWidth + 1 || el.scrollHeight > el.clientHeight + 1;
+    if (!pannable) return;
+    d.moved = true;
+    el.scrollLeft = d.left - dx;
+    el.scrollTop = d.top - dy;
+  };
+  const onPointerUp = (e: React.PointerEvent) => {
+    const d = drag.current;
+    drag.current = null;
+    if (!d || d.moved || e.button !== 0) return;
+    if ((e.target as Element).closest("button, a, input")) return;
+    const rect = scrollRef.current!.getBoundingClientRect();
+    const zone = clickZone(e.clientX - rect.left, rect.width, rtl);
+    if (zone === "controls") chrome.toggle();
+    else go(zone);
+  };
+
+  // ---- Prefetch: the next views (and the one before) start loading now ----------------------
+
+  const sizes = layoutView(view, aspect, fit, zoom, stage);
+  useEffect(() => {
+    if (layout === "vertical" || !stage.w) return;
+    const near = [list[at + 1], list[at + 2], list[at - 1]].filter(Boolean) as number[][];
+    const width = sizes[0]?.w ?? stage.w;
+    for (const p of near.flat()) {
+      const img = new Image();
+      img.decoding = "async";
+      img.src = url(p, width);
+    }
+    // `sizes` is new every render; the first page's width is what matters.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [at, list, layout, url, stage.w, sizes[0]?.w]);
+
+  // ---- Rendering -------------------------------------------------------------------------
+
+  const where = layout === "vertical" || view.length === 1 ? `${page + 1} / ${book.pages}` : `${view[0] + 1}–${view[view.length - 1] + 1} / ${book.pages}`;
+  const pageLabel = (p: number) => `Page ${p + 1} of ${book.pages}`;
+  const fail = (p: number) => setFailed((f) => ({ ...f, [p]: true }));
+
+  const pageEl = (p: number, w: number, h: number, lazy: boolean) =>
+    failed[p] ? (
+      <div key={p} className="reader__page reader__page--failed" style={{ width: w, height: layout === "vertical" ? h : undefined, minHeight: Math.min(h, 360) }} data-page={layout === "vertical" ? p : undefined}>
+        <p>This page couldn’t be shown.</p>
+        {kind === "pdf" && <OpenElsewhere kind="pdf" onClick={onOpenElsewhere} />}
+      </div>
+    ) : (
+      <PageImage key={p} src={url(p, w)} w={w} h={h} label={pageLabel(p)} lazy={lazy} page={layout === "vertical" ? p : undefined} onRatio={(r) => learn(p, r)} onFail={() => fail(p)} />
+    );
+
+  let content;
+  if (layout === "vertical") {
+    const stripW = (p: number) => {
+      const r = aspect(p);
+      if (fit === "width") return Math.round(stage.w * zoom);
+      return Math.round(Math.min(stage.w * zoom, stage.h * zoom * r));
+    };
+    content = (
+      <div className="reader__strip">
+        {Array.from({ length: book.pages }, (_, p) => {
+          const w = stripW(p);
+          return pageEl(p, w, Math.round(w / aspect(p)), Math.abs(p - page) > 2);
+        })}
+      </div>
+    );
+  } else {
+    const order = displayOrder(view, rtl);
+    content = (
+      <div className="reader__spread" style={{ gap: GAP } as CSSProperties}>
+        {order.map((p) => {
+          const s = sizes[view.indexOf(p)] ?? { w: 0, h: 0 };
+          return pageEl(p, s.w, s.h, false);
+        })}
+      </div>
+    );
+  }
+
+  const leftMove: Move = rtl ? "next" : "prev";
+  const rightMove: Move = rtl ? "prev" : "next";
+  const moveLabel = (m: Move) => (m === "next" ? "Next page" : "Previous page");
+
+  return (
+    <div className={["reader__paged", `reader__paged--${layout}`, chrome.visible ? "" : "is-calm"].join(" ")} onMouseMove={chrome.show}>
+      <TopBar
+        chrome={chrome}
+        title={book.title}
+        where={where}
+        onClose={onClose}
+        optionsOpen={optionsOpen}
+        onOptions={() => {
+          setOptionsOpen((o) => !o);
+          chrome.pin("options", !optionsOpen);
+        }}
+      />
+      <OptionsPanel
+        open={optionsOpen}
+        label="View options"
+        onClose={() => {
+          setOptionsOpen(false);
+          chrome.pin("options", false);
+        }}
+      >
+        {!single && (
+          <OptionRow label="Pages">
+            <Segmented
+              label="Pages"
+              size="sm"
+              value={prefs.layout}
+              onChange={(v) => setPref({ layout: v })}
+              options={[
+                { value: "single", label: "One page" },
+                { value: "spread", label: "Two pages" },
+                { value: "vertical", label: "Scroll down" },
+              ]}
+            />
+          </OptionRow>
+        )}
+        <OptionRow label="Size">
+          <Segmented
+            label="Size"
+            size="sm"
+            value={fit}
+            onChange={(v) => setPref({ fit: v })}
+            options={[
+              { value: "page", label: "Fit page" },
+              { value: "width", label: "Fit width" },
+            ]}
+          />
+        </OptionRow>
+        <OptionRow label="Zoom">
+          <div className="reader__zoom">
+            <IconButton size="sm" label="Zoom out" shortcut="−" icon={<Minus size={14} />} disabled={zoom <= 1} onClick={() => setZoom((z) => zoomStep(z, -1))} />
+            <button type="button" className="reader__zoom-value" onClick={() => setZoom(1)} title="Back to 100%">
+              {Math.round(zoom * 100)}%
+            </button>
+            <IconButton size="sm" label="Zoom in" shortcut="+" icon={<Plus size={14} />} disabled={zoom >= 4} onClick={() => setZoom((z) => zoomStep(z, 1))} />
+          </div>
+        </OptionRow>
+        {look === "comic" && !single && (
+          <OptionRow label="Reading direction">
+            <Segmented
+              label="Reading direction"
+              size="sm"
+              value={rtl ? "rtl" : "ltr"}
+              onChange={(v) => {
+                const next = v === "rtl";
+                setRtl(next);
+                api.readerSetRtl(book.token, next).catch(() => undefined);
+              }}
+              options={[
+                { value: "ltr", label: "Left to right" },
+                { value: "rtl", label: "Right to left (manga)" },
+              ]}
+            />
+          </OptionRow>
+        )}
+      </OptionsPanel>
+
+      <div
+        ref={scrollRef}
+        className={["reader__stage", zoom > 1 && "is-zoomed"].filter(Boolean).join(" ")}
+        onPointerDown={onPointerDown}
+        onPointerMove={onPointerMove}
+        onPointerUp={onPointerUp}
+        aria-label={where}
+      >
+        {stage.w > 0 && content}
+      </div>
+
+      {!single && (
+        <BottomBar chrome={chrome}>
+          {stripOpen && <PageStrip book={book} page={page} rtl={rtl} url={url} onPick={jump} />}
+          <div className="reader__nav">
+            <IconButton label={moveLabel(leftMove)} icon={<ChevronLeft size={18} />} onClick={() => go(leftMove)} />
+            <input
+              type="range"
+              className="reader__scrubber"
+              min={1}
+              max={book.pages}
+              value={page + 1}
+              dir={rtl ? "rtl" : "ltr"}
+              aria-label="Page"
+              aria-valuetext={pageLabel(page)}
+              onChange={(e) => jump(Number(e.target.value) - 1)}
+            />
+            <IconButton label={moveLabel(rightMove)} icon={<ChevronRight size={18} />} onClick={() => go(rightMove)} />
+            <IconButton label={stripOpen ? "Hide pages" : "Show pages"} icon={<GalleryHorizontal size={17} />} active={stripOpen} onClick={() => setStripOpen((o) => !o)} />
+          </div>
+        </BottomBar>
+      )}
+    </div>
+  );
+}
+
+function PageImage({
+  src,
+  w,
+  h,
+  label,
+  lazy,
+  page,
+  onRatio,
+  onFail,
+}: {
+  src: string;
+  w: number;
+  h: number;
+  label: string;
+  lazy: boolean;
+  page?: number;
+  onRatio: (r: number) => void;
+  onFail: () => void;
+}) {
+  const [loaded, setLoaded] = useState(false);
+  return (
+    <img
+      className={["reader__page", loaded && "is-loaded"].filter(Boolean).join(" ")}
+      src={src}
+      alt={label}
+      width={w}
+      height={h}
+      style={{ width: w, height: h }}
+      loading={lazy ? "lazy" : "eager"}
+      decoding="async"
+      draggable={false}
+      data-page={page}
+      onLoad={(e) => {
+        const img = e.currentTarget;
+        if (img.naturalWidth && img.naturalHeight) onRatio(img.naturalWidth / img.naturalHeight);
+        setLoaded(true);
+      }}
+      onError={onFail}
+    />
+  );
+}
+
+/** Small pictures of every page, to jump to one. */
+function PageStrip({ book, page, rtl, url, onPick }: { book: ReaderBook; page: number; rtl: boolean; url: (p: number, w: number) => string; onPick: (p: number) => void }) {
+  const ref = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    ref.current?.querySelector<HTMLElement>(`[data-thumb="${page}"]`)?.scrollIntoView({ block: "nearest", inline: "center" });
+  }, [page]);
+  return (
+    <div ref={ref} className="reader__thumbs" dir={rtl ? "rtl" : "ltr"} role="list" aria-label="Pages">
+      {Array.from({ length: book.pages }, (_, p) => (
+        <button
+          key={p}
+          type="button"
+          role="listitem"
+          data-thumb={p}
+          className={["reader__thumb", p === page && "is-current"].filter(Boolean).join(" ")}
+          aria-current={p === page ? "page" : undefined}
+          aria-label={`Go to page ${p + 1}`}
+          onClick={() => onPick(p)}
+        >
+          <img src={url(p, 96)} alt="" loading="lazy" decoding="async" draggable={false} />
+          <span>{p + 1}</span>
+        </button>
+      ))}
+    </div>
+  );
+}

@@ -1,0 +1,37 @@
+[package]
+name = "archivist-app"
+description = "Archivist desktop app (Tauri shell)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[lib]
+name = "archivist_app_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+archivist-core.workspace = true
+globset = "0.4"
+serde.workspace = true
+serde_json.workspace = true
+toml_edit.workspace = true
+tauri = { version = "2", features = ["protocol-asset"] }
+tauri-plugin-dialog = "2"
+tauri-plugin-opener = "2"
+tauri-plugin-single-instance = "2"
+tauri-plugin-updater = "2"
+tauri-plugin-window-state = "2"
+uuid.workspace = true
+
+[dev-dependencies]
+image = { version = "0.25.10", default-features = false, features = ["png"] }
+tauri = { version = "2", features = ["test"] }
+tempfile.workspace = true
+zip = { version = "4.2.0", default-features = false, features = ["deflate"] }
+
+[lints]
+workspace = true

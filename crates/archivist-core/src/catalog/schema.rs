@@ -1,0 +1,229 @@
+//! Catalog schema migrations. Each entry is applied once, in order, inside a
+//! transaction; `PRAGMA user_version` records how many have been applied.
+//!
+//! Never edit a released migration: append a new one instead.
+
+/// All migrations, oldest first. `MIGRATIONS.len()` is the current schema version.
+pub const MIGRATIONS: &[&str] = &[V1, V2, V3, V4, V5];
+
+/// v5: the in-app reader (design §9.1). `reading_progress` is where the reader left
+/// off in an item: `position` is a page index (comics, images, PDFs) or an EPUB CFI,
+/// `page` / `pages` the page shown and the page count when known, `fraction` 0..1 for
+/// the progress bar on covers, `updated` unix seconds. `reading_prefs` keeps reader
+/// choices that belong to a group of items, e.g. `rtl:<series key>` = `1` for manga
+/// read right to left. `items.reading` (since v1) is `unmarked` | `reading` | `read`.
+const V5: &str = r#"
+CREATE TABLE reading_progress (
+  item_id  INTEGER PRIMARY KEY REFERENCES items ON DELETE CASCADE,
+  position TEXT NOT NULL,
+  page     INTEGER,
+  pages    INTEGER,
+  fraction REAL NOT NULL DEFAULT 0,
+  updated  INTEGER NOT NULL
+);
+CREATE TABLE reading_prefs (
+  key   TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+) WITHOUT ROWID;
+"#;
+
+/// v4: tags grouped by facet (design §4.2). `item_tags` records where a tag came from
+/// (`source`: `comicinfo` | `opf` | `pdfinfo` | `filename` | `provider:<id>` | `user`),
+/// whether the user removed it (`state`: `applied` | `removed`; a removed row is a
+/// tombstone that keeps re-analysis from adding the tag again) and when it was added
+/// (unix seconds; the first applied value of a facet is its primary one). Rows from
+/// before v4 were made by the user (merges, joins). `node_types.facet` marks the types
+/// that are tag groups, `position` orders them.
+const V4: &str = r#"
+ALTER TABLE item_tags ADD COLUMN source TEXT NOT NULL DEFAULT 'user';
+ALTER TABLE item_tags ADD COLUMN state  TEXT NOT NULL DEFAULT 'applied';
+ALTER TABLE item_tags ADD COLUMN added  INTEGER NOT NULL DEFAULT 0;
+CREATE INDEX item_tags_source ON item_tags(source, state);
+ALTER TABLE node_types ADD COLUMN facet    INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE node_types ADD COLUMN position INTEGER NOT NULL DEFAULT 0;
+"#;
+
+/// v3: placeholder items (design §4.1). `locations.item_id` links an online-only cloud
+/// file that was never read (`hash` NULL, state `pending` or `missing`) to the item
+/// that stands for it until its content arrives; it is NULL for every location with a
+/// hash. `placeholder_signals` keeps the user's decisions about such an item (its
+/// `user` signals: the chosen place, a rejected path) until the content arrives and
+/// they move to `signals`.
+const V3: &str = r#"
+ALTER TABLE locations ADD COLUMN item_id INTEGER REFERENCES items ON DELETE SET NULL;
+CREATE INDEX locations_item ON locations(item_id) WHERE item_id IS NOT NULL;
+CREATE TABLE placeholder_signals (
+  item_id INTEGER NOT NULL REFERENCES items ON DELETE CASCADE,
+  key     TEXT NOT NULL,
+  value   TEXT NOT NULL
+);
+CREATE INDEX placeholder_signals_item ON placeholder_signals(item_id);
+"#;
+
+/// v2: `suggestions.missing`, the first required level an incomplete suggestion has no
+/// value for (NULL = complete). Incomplete suggestions are never bulk-accepted.
+const V2: &str = r#"
+ALTER TABLE suggestions ADD COLUMN missing TEXT;
+"#;
+
+/// v1: the data model of design §4, with analysis (§6.5), filing (§8.1) and the tag
+/// provider cache (§7.3).
+const V1: &str = r#"
+CREATE TABLE meta (
+  key   TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+) WITHOUT ROWID;
+
+-- Ontology ------------------------------------------------------------
+CREATE TABLE node_types (
+  id           TEXT PRIMARY KEY,
+  label        TEXT NOT NULL,
+  parent_type  TEXT REFERENCES node_types,
+  hierarchical INTEGER NOT NULL
+);
+CREATE INDEX node_types_parent ON node_types(parent_type);
+
+CREATE TABLE nodes (
+  id        INTEGER PRIMARY KEY,
+  type_id   TEXT NOT NULL REFERENCES node_types,
+  parent_id INTEGER REFERENCES nodes,
+  name      TEXT NOT NULL,
+  sort_name TEXT NOT NULL,
+  status    TEXT NOT NULL DEFAULT 'confirmed',
+  UNIQUE(type_id, parent_id, name)
+);
+CREATE INDEX nodes_parent ON nodes(parent_id);
+-- UNIQUE(type_id, parent_id, name) does not cover top-level nodes (NULL parents are
+-- distinct in SQL).
+CREATE UNIQUE INDEX nodes_top_unique ON nodes(type_id, name) WHERE parent_id IS NULL;
+
+CREATE TABLE node_aliases (
+  node_id INTEGER NOT NULL REFERENCES nodes ON DELETE CASCADE,
+  alias   TEXT NOT NULL,
+  PRIMARY KEY(alias, node_id)
+);
+CREATE INDEX node_aliases_node ON node_aliases(node_id);
+
+-- Normalized names the user rejected per node type and parent; analysis never creates
+-- them there again. parent_id: the parent node, 0 = top level.
+CREATE TABLE node_rejections (
+  type_id   TEXT NOT NULL,
+  parent_id INTEGER NOT NULL,
+  alias     TEXT NOT NULL,
+  PRIMARY KEY(type_id, parent_id, alias)
+) WITHOUT ROWID;
+
+-- Items -----------------------------------------------------------------
+CREATE TABLE items (
+  id          INTEGER PRIMARY KEY,
+  uid         TEXT NOT NULL UNIQUE,
+  title       TEXT NOT NULL,
+  leaf_node   INTEGER REFERENCES nodes,
+  fields      TEXT NOT NULL DEFAULT '{}',
+  reading     TEXT NOT NULL DEFAULT 'unmarked',
+  status      TEXT NOT NULL DEFAULT 'inbox',
+  -- 'auto': analysis may join this item with others; 'user': grouping was set by hand.
+  grouping    TEXT NOT NULL DEFAULT 'auto',
+  -- NULL (not assigned) | 'accept' (suggestion accepted) | 'user' (assigned by hand).
+  assigned_by TEXT,
+  -- Natural sort key of the title, derived in Rust (`catalog::natural_sort_key`).
+  sort_title  TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX items_leaf_node ON items(leaf_node);
+CREATE INDEX items_title ON items(title COLLATE NOCASE, id);
+CREATE INDEX items_status_title ON items(status, title COLLATE NOCASE, id);
+CREATE INDEX items_sort_title ON items(sort_title, id);
+
+CREATE TABLE item_tags (
+  item_id INTEGER NOT NULL REFERENCES items ON DELETE CASCADE,
+  node_id INTEGER NOT NULL REFERENCES nodes,
+  PRIMARY KEY(item_id, node_id)
+);
+CREATE INDEX item_tags_node ON item_tags(node_id);
+
+-- Items deleted by joining them into another: their stale uids (UI state) resolve.
+CREATE TABLE item_redirects (
+  old_uid TEXT PRIMARY KEY,
+  new_uid TEXT NOT NULL
+) WITHOUT ROWID;
+CREATE INDEX item_redirects_new ON item_redirects(new_uid);
+
+-- One pending suggestion per item: where analysis thinks it belongs.
+CREATE TABLE suggestions (
+  item_id    INTEGER PRIMARY KEY REFERENCES items ON DELETE CASCADE,
+  leaf_node  INTEGER REFERENCES nodes ON DELETE SET NULL, -- deepest suggested node; the path is its ancestors
+  fields     TEXT NOT NULL DEFAULT '{}',                  -- JSON: title, volume, issue, year, product…
+  confidence REAL NOT NULL,                               -- 0..1, overall
+  reasons    TEXT NOT NULL DEFAULT '[]',                  -- JSON: [{level, value, source, confidence}]
+  created    INTEGER NOT NULL                             -- unix seconds
+);
+CREATE INDEX suggestions_leaf ON suggestions(leaf_node);
+CREATE INDEX suggestions_confidence ON suggestions(confidence DESC, item_id);
+
+-- Content (primary identity) --------------------------------------------
+CREATE TABLE blobs (
+  hash       BLOB PRIMARY KEY,
+  size       INTEGER NOT NULL,
+  media_type TEXT NOT NULL,
+  item_id    INTEGER REFERENCES items ON DELETE SET NULL,
+  role       TEXT NOT NULL DEFAULT 'main',
+  preferred  INTEGER NOT NULL DEFAULT 0,
+  supersedes BLOB REFERENCES blobs,
+  first_seen INTEGER NOT NULL
+) WITHOUT ROWID;
+CREATE INDEX blobs_item ON blobs(item_id);
+CREATE INDEX blobs_supersedes ON blobs(supersedes);
+CREATE UNIQUE INDEX blobs_one_preferred ON blobs(item_id) WHERE preferred = 1;
+
+-- Where content lives right now (a cache of the filesystem) -------------
+CREATE TABLE locations (
+  path      TEXT PRIMARY KEY,
+  hash      BLOB REFERENCES blobs,
+  size      INTEGER NOT NULL,
+  mtime     INTEGER NOT NULL,
+  file_key  TEXT,
+  state     TEXT NOT NULL DEFAULT 'present',
+  -- The path as found on disk when it differs from the NFC `path` (NTFS does not
+  -- equate NFC and NFD names, so files must be opened by their on-disk spelling).
+  disk_path TEXT
+) WITHOUT ROWID;
+CREATE INDEX locations_hash ON locations(hash);
+CREATE INDEX locations_state ON locations(state);
+
+-- Evidence ----------------------------------------------------------------
+CREATE TABLE signals (
+  hash       BLOB NOT NULL REFERENCES blobs ON DELETE CASCADE,
+  source     TEXT NOT NULL,
+  key        TEXT NOT NULL,
+  value      TEXT NOT NULL,
+  confidence REAL NOT NULL
+);
+CREATE INDEX signals_hash ON signals(hash);
+CREATE INDEX signals_hash_source ON signals(hash, source);
+
+-- Which extractors already ran for a blob. Content-derived signals are extracted once
+-- per (hash, version); path/filename signals are recomputed when `path_key` changes.
+CREATE TABLE extract_state (
+  hash        BLOB PRIMARY KEY REFERENCES blobs ON DELETE CASCADE,
+  content_ver INTEGER NOT NULL DEFAULT 0,
+  path_key    TEXT
+) WITHOUT ROWID;
+
+-- Tag providers (§7.3) ------------------------------------------------------
+CREATE TABLE provider_cache (
+  hash     BLOB NOT NULL,
+  provider TEXT NOT NULL,
+  version  TEXT NOT NULL,
+  config   TEXT NOT NULL,                     -- hash of the provider's config table
+  response TEXT NOT NULL,                     -- TagResponse JSON
+  created  INTEGER NOT NULL,
+  PRIMARY KEY(hash, provider, version, config)
+) WITHOUT ROWID;
+
+-- Search ------------------------------------------------------------------
+-- rowid = items.id. title_alt: squashed punctuated title words ("X-Men" → "xmen");
+-- nodes_text: names and aliases of the item's hierarchy path. Kept by
+-- `catalog::refresh_fts`.
+CREATE VIRTUAL TABLE items_fts USING fts5(title, title_alt, path_text, tags_text, nodes_text,
+  tokenize = 'unicode61 remove_diacritics 2');
+"#;

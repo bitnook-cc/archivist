@@ -1,0 +1,50 @@
+id = "custom"
+label = "Custom"
+description = "Define your own hierarchy"
+extensions = ["pdf", "epub", "cbz", "zip"]
+
+[schema]
+levels = ["category"]
+item = "item"
+template = "{category}/{file}"
+fallback = "_Unsorted/{original_path}"
+
+# ---------------------------------------------------------------------------------
+# Tags (design §4.2): groups of labels that describe items and filter the library
+# ("facets" in the code; the app says "tags" and shows the label as a heading). They
+# never decide folders unless a group is made a folder level.
+# ---------------------------------------------------------------------------------
+[[facets]]
+id = "genre"
+label = "Genre"
+
+# Tag vocabulary: spellings that mean the same tag ("Sci-Fi" = "Science Fiction").
+# Matched after normalization (case, accents, punctuation, "&" = "and").
+
+[[seed.genre]]
+name = "Fantasy"
+aliases = []
+
+[[seed.genre]]
+name = "Science Fiction"
+aliases = ["Sci-Fi", "SciFi", "SF"]
+
+[[seed.genre]]
+name = "Horror"
+aliases = []
+
+[[seed.genre]]
+name = "Mystery"
+aliases = []
+
+[[seed.genre]]
+name = "Romance"
+aliases = []
+
+[[seed.genre]]
+name = "Non-Fiction"
+aliases = ["Nonfiction", "Non Fiction"]
+
+[[seed.genre]]
+name = "Comedy"
+aliases = ["Humor", "Humour"]

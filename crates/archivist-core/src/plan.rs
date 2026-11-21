@@ -1,0 +1,978 @@
+//! Filing plans (design §8, step 1): where every file of the placed items should live
+//! according to the schema template, as a list of moves plus everything that blocks or
+//! is left alone. Building a plan never touches the disk except to check which target
+//! paths are already taken.
+//!
+//! Items in scope are `accepted` ones (and `filed` ones, so a changed template re-files
+//! them; files already in place are `unchanged`). Per blob one present location is
+//! planned (one already at its target if there is one, else the first path); further
+//! copies are reported as duplicates left in place. Placed items whose template cannot
+//! be rendered (a missing field) go into their place's folders keeping their file
+//! names (`{level}/…/{file}`); items without a place use the fallback template.
+
+use crate::{
+    catalog::Catalog,
+    filing::fsops,
+    hash::ContentHash,
+    library::{FilingMode, LibraryConfig},
+    ontology::PathNode,
+    schema::{path_key, Template},
+    Result,
+};
+use rusqlite::types::Value as SqlValue;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use std::{
+    collections::{BTreeSet, HashMap, HashSet},
+    path::Path,
+};
+use unicode_normalization::UnicodeNormalization;
+
+/// Which items a plan covers.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "kind", content = "uids")]
+pub enum PlanScope {
+    /// Every accepted (or filed) item.
+    #[default]
+    All,
+    /// Only these items (full uids).
+    Items(Vec<String>),
+}
+
+/// One file to move.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Move {
+    pub item_uid: String,
+    pub hash: ContentHash,
+    /// Catalog path (NFC).
+    pub from: String,
+    /// On-disk spelling of `from` when it differs (Unicode normalization).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_disk: Option<String>,
+    pub to: String,
+}
+
+/// Moves that cannot happen: their items are left out of the plan.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Collision {
+    /// The contested target path.
+    pub to: String,
+    /// Items that are blocked.
+    pub items: Vec<String>,
+    pub reason: String,
+}
+
+/// A file that stays where it is.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Placed {
+    pub item_uid: String,
+    pub hash: ContentHash,
+    pub path: String,
+}
+
+/// Something the plan leaves out, with the reason.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Skipped {
+    pub item_uid: String,
+    pub path: Option<String>,
+    pub reason: String,
+}
+
+/// An item covered by the plan.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanItem {
+    pub uid: String,
+    pub title: String,
+    /// Status before applying.
+    pub status: String,
+    /// Rendered with the fallback template.
+    pub fallback: bool,
+    /// Every file with content is present and planned: applying files the item.
+    pub complete: bool,
+    /// Excluded because of a collision.
+    pub blocked: bool,
+}
+
+/// A filing plan. Deterministic for the same catalog, config and disk state (apart
+/// from `id` and `created`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Plan {
+    pub id: String,
+    /// Unix seconds.
+    pub created: i64,
+    pub mode: FilingMode,
+    /// Sorted by target path.
+    pub moves: Vec<Move>,
+    /// Folders the moves will create (relative), sorted.
+    pub new_folders: Vec<String>,
+    pub collisions: Vec<Collision>,
+    /// Files already at their target.
+    pub unchanged: Vec<Placed>,
+    /// Further copies of planned content; they stay where they are.
+    pub duplicates: Vec<Placed>,
+    pub skipped: Vec<Skipped>,
+    pub items: Vec<PlanItem>,
+}
+
+impl Plan {
+    /// "Move 132 files into 14 folders".
+    pub fn summary(&self) -> String {
+        let folders: BTreeSet<&str> = self.moves.iter().map(|m| parent_of(&m.to)).collect();
+        match self.mode {
+            FilingMode::CatalogOnly => {
+                let n = self.items.iter().filter(|i| !i.blocked).count();
+                format!("File {n} {} (catalog only)", plural(n, "item", "items"))
+            }
+            FilingMode::Move => format!(
+                "Move {} {} into {} {}",
+                self.moves.len(),
+                plural(self.moves.len(), "file", "files"),
+                folders.len(),
+                plural(folders.len(), "folder", "folders")
+            ),
+        }
+    }
+
+    /// The plan without the given items (the user excluded them in the preview).
+    pub fn without_items(&self, uids: &[String]) -> Plan {
+        let mut plan = self.clone();
+        let keep = |uid: &String| !uids.contains(uid);
+        plan.moves.retain(|m| keep(&m.item_uid));
+        plan.items.retain(|i| keep(&i.uid));
+        plan.unchanged.retain(|p| keep(&p.item_uid));
+        plan.duplicates.retain(|p| keep(&p.item_uid));
+        plan.skipped.retain(|s| keep(&s.item_uid));
+        plan
+    }
+}
+
+pub(crate) fn plural<'a>(n: usize, one: &'a str, many: &'a str) -> &'a str {
+    if n == 1 {
+        one
+    } else {
+        many
+    }
+}
+
+/// Folder part of a relative path (`""` for the root).
+pub(crate) fn parent_of(path: &str) -> &str {
+    path.rfind('/').map_or("", |i| &path[..i])
+}
+
+fn file_name(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+
+/// One location of a blob.
+#[derive(Debug, Clone)]
+struct Loc {
+    path: String,
+    disk: Option<String>,
+    state: String,
+}
+
+/// A blob of an item with its locations.
+#[derive(Debug, Clone)]
+struct BlobRow {
+    hash: ContentHash,
+    locations: Vec<Loc>,
+}
+
+struct ItemRow {
+    id: i64,
+    uid: String,
+    title: String,
+    status: String,
+    fields: Map<String, Value>,
+    leaf: Option<i64>,
+}
+
+/// Field values of an item for rendering.
+struct Values<'a> {
+    item: &'a ItemRow,
+    path: &'a [PathNode],
+    product_level: Option<&'a str>,
+    /// Primary tags by (item id, facet) of the tag levels.
+    tags: &'a HashMap<(i64, String), String>,
+}
+
+fn json_text(value: &Value) -> Option<String> {
+    match value {
+        Value::String(s) => Some(s.clone()),
+        Value::Number(n) => Some(n.to_string()),
+        Value::Array(items) => {
+            let parts: Vec<String> = items.iter().filter_map(json_text).collect();
+            (!parts.is_empty()).then(|| parts.join(", "))
+        }
+        _ => None,
+    }
+}
+
+impl Values<'_> {
+    fn get(&self, name: &str, file: &str, original: &str) -> Option<String> {
+        match name {
+            "file" => return Some(file.to_owned()),
+            "original_path" => return Some(original.to_owned()),
+            "ext" => {
+                let name = file_name(file);
+                return match name.rfind('.') {
+                    Some(i) if i > 0 => Some(name[i + 1..].to_owned()),
+                    _ => None,
+                };
+            }
+            _ => {}
+        }
+        if let Some(node) = self.path.iter().rev().find(|n| n.type_id == name) {
+            return Some(node.name.clone());
+        }
+        if let Some(tag) = self.tags.get(&(self.item.id, name.to_owned())) {
+            return Some(tag.clone());
+        }
+        if let Some(value) = self.item.fields.get(name).and_then(json_text) {
+            return Some(value);
+        }
+        if name == crate::tags::DECADE {
+            let year: i64 = self
+                .item
+                .fields
+                .get("year")
+                .and_then(json_text)?
+                .parse()
+                .ok()?;
+            return (1800..2200)
+                .contains(&year)
+                .then(|| crate::tags::decade_name(year / 10 * 10));
+        }
+        if name == "title" || Some(name) == self.product_level {
+            return Some(self.item.title.clone());
+        }
+        None
+    }
+}
+
+/// An item in scope: the item, its blobs with their locations, and its online-only
+/// files that were never read (placeholder locations, no content yet).
+type Loaded = (ItemRow, Vec<BlobRow>, Vec<String>);
+
+/// [`Skipped::reason`] of an online-only cloud file (not on this computer).
+pub const CLOUD_REASON: &str = "cloud file not downloaded yet";
+
+/// Load the items in scope with their blobs and locations.
+fn load(catalog: &Catalog, scope: &PlanScope) -> Result<Vec<Loaded>> {
+    let conn = catalog.conn();
+    let (filter, args): (&str, Vec<SqlValue>) = match scope {
+        PlanScope::All => ("i.status IN ('accepted', 'filed')", Vec::new()),
+        PlanScope::Items(uids) => (
+            "i.status IN ('accepted', 'filed') AND i.uid IN (SELECT value FROM json_each(?1))",
+            vec![SqlValue::Text(
+                serde_json::to_string(uids).expect("uids serialize"),
+            )],
+        ),
+    };
+    let mut items: Vec<ItemRow> = conn
+        .prepare(&format!(
+            "SELECT i.id, i.uid, i.title, i.status, i.fields, i.leaf_node FROM items i
+             WHERE {filter} ORDER BY i.sort_title, i.id"
+        ))?
+        .query_map(rusqlite::params_from_iter(args.clone()), |r| {
+            let fields: String = r.get(4)?;
+            Ok(ItemRow {
+                id: r.get(0)?,
+                uid: r.get(1)?,
+                title: r.get(2)?,
+                status: r.get(3)?,
+                fields: match serde_json::from_str(&fields) {
+                    Ok(Value::Object(map)) => map,
+                    _ => Map::new(),
+                },
+                leaf: r.get(5)?,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut blobs: HashMap<i64, Vec<BlobRow>> = HashMap::new();
+    let mut stmt = conn.prepare(&format!(
+        "SELECT b.item_id, b.hash, l.path, l.disk_path, l.state
+         FROM items i JOIN blobs b ON b.item_id = i.id
+         JOIN locations l ON l.hash = b.hash
+         WHERE {filter}
+         ORDER BY b.item_id, b.preferred DESC, b.hash, l.path"
+    ))?;
+    let rows = stmt.query_map(rusqlite::params_from_iter(args.clone()), |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, ContentHash>(1)?,
+            Loc {
+                path: r.get(2)?,
+                disk: r.get(3)?,
+                state: r.get(4)?,
+            },
+        ))
+    })?;
+    for row in rows {
+        let (item, hash, loc) = row?;
+        let list = blobs.entry(item).or_default();
+        match list.last_mut() {
+            Some(blob) if blob.hash == hash => blob.locations.push(loc),
+            _ => list.push(BlobRow {
+                hash,
+                locations: vec![loc],
+            }),
+        }
+    }
+    drop(stmt);
+    let mut placeholders: HashMap<i64, Vec<String>> = HashMap::new();
+    let mut stmt = conn.prepare(&format!(
+        "SELECT l.item_id, l.path FROM items i JOIN locations l ON l.item_id = i.id
+         WHERE {filter} AND l.state = 'pending' ORDER BY l.item_id, l.path"
+    ))?;
+    for row in stmt.query_map(rusqlite::params_from_iter(args), |r| {
+        Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+    })? {
+        let (item, path) = row?;
+        placeholders.entry(item).or_default().push(path);
+    }
+    items.sort_by(|a, b| a.uid.cmp(&b.uid).then(a.id.cmp(&b.id)));
+    Ok(items
+        .into_iter()
+        .map(|item| {
+            let rows = blobs.remove(&item.id).unwrap_or_default();
+            let cloud = placeholders.remove(&item.id).unwrap_or_default();
+            (item, rows, cloud)
+        })
+        .collect())
+}
+
+/// Longest common folder of relative paths (`""` when they share none).
+fn common_folder<'a>(paths: impl IntoIterator<Item = &'a str>) -> String {
+    let mut common: Option<Vec<&str>> = None;
+    for path in paths {
+        let folders: Vec<&str> = parent_of(path)
+            .split('/')
+            .filter(|s| !s.is_empty())
+            .collect();
+        common = Some(match common {
+            None => folders,
+            Some(prev) => prev
+                .iter()
+                .zip(&folders)
+                .take_while(|(a, b)| a == b)
+                .map(|(a, _)| *a)
+                .collect(),
+        });
+    }
+    common.unwrap_or_default().join("/")
+}
+
+/// `{level}/…/{file}`: the folders of an item's place with its original file names,
+/// for placed items the template cannot render (a comic without a volume number).
+/// Levels the template marks optional stay optional.
+fn place_template(config: &LibraryConfig) -> Result<Template> {
+    let template = effective_template(&config.schema.template, &config.schema.tag_levels);
+    let mut text = String::new();
+    for level in &config.schema.levels {
+        let optional = template.contains(&format!("{{{level}?"));
+        text.push_str(&format!("{{{level}{}}}/", if optional { "?" } else { "" }));
+    }
+    text.push_str("{file}");
+    Template::parse(&text)
+}
+
+/// `template` with every tag level made optional (`{universe}` → `{universe?}`): an
+/// item without a tag of that group skips its folder.
+pub(crate) fn effective_template(template: &str, tag_levels: &[String]) -> String {
+    if tag_levels.is_empty() {
+        return template.to_owned();
+    }
+    let mut out = String::with_capacity(template.len() + 8);
+    let mut rest = template;
+    while let Some(open) = rest.find('{') {
+        out.push_str(&rest[..open]);
+        let after = &rest[open..];
+        if let Some(escaped) = after.strip_prefix("{{") {
+            out.push_str("{{");
+            rest = escaped;
+            continue;
+        }
+        let Some(close) = after.find('}') else {
+            out.push_str(after);
+            return out;
+        };
+        let inner = &after[1..close];
+        let name: String = inner
+            .trim_start_matches(|c: char| !c.is_alphanumeric() && c != '_')
+            .chars()
+            .take_while(|c| c.is_alphanumeric() || *c == '_')
+            .collect();
+        out.push('{');
+        out.push_str(inner);
+        if tag_levels.contains(&name) && !inner.ends_with('?') {
+            out.push('?');
+        }
+        out.push('}');
+        rest = &after[close + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// A move candidate before collision checks.
+struct Candidate {
+    mv: Move,
+    exists_on_disk: bool,
+}
+
+/// Build a filing plan for `scope` (see the module docs). `root` is the library folder.
+pub fn plan_build(
+    catalog: &Catalog,
+    config: &LibraryConfig,
+    root: &Path,
+    scope: &PlanScope,
+) -> Result<Plan> {
+    let tag_levels = &config.schema.tag_levels;
+    let template = Template::parse(&effective_template(&config.schema.template, tag_levels))?;
+    let fallback = Template::parse(&effective_template(&config.schema.fallback, tag_levels))?;
+    let fallback_prefix = fallback.literal_prefix();
+    let place = place_template(config)?;
+    let node_levels = config.schema.node_levels();
+    let product_level = node_levels
+        .last()
+        .filter(|l| **l == config.schema.item)
+        .map(String::as_str);
+    let primary = crate::tags::primary_tags(catalog.conn(), tag_levels)?;
+
+    let mut plan = Plan {
+        id: new_plan_id(),
+        created: crate::journal::unix_now(),
+        mode: config.filing.mode,
+        moves: Vec::new(),
+        new_folders: Vec::new(),
+        collisions: Vec::new(),
+        unchanged: Vec::new(),
+        duplicates: Vec::new(),
+        skipped: Vec::new(),
+        items: Vec::new(),
+    };
+    let mut node_paths: HashMap<i64, Vec<PathNode>> = HashMap::new();
+    let mut candidates: Vec<Candidate> = Vec::new();
+    let mut spelling = FolderSpelling::new(root);
+
+    for (item, blobs, cloud) in load(catalog, scope)? {
+        let path = match item.leaf {
+            Some(leaf) => match node_paths.get(&leaf) {
+                Some(path) => path.clone(),
+                None => {
+                    let path = catalog.node_path(leaf)?;
+                    node_paths.insert(leaf, path.clone());
+                    path
+                }
+            },
+            None => Vec::new(),
+        };
+        let values = Values {
+            item: &item,
+            path: &path,
+            product_level,
+            tags: &primary,
+        };
+        let mut complete = true;
+        // Online-only files never read are never moved (reading them would download
+        // them): the item waits until they are available offline.
+        for path in cloud {
+            complete = false;
+            plan.skipped.push(Skipped {
+                item_uid: item.uid.clone(),
+                path: Some(path),
+                reason: CLOUD_REASON.into(),
+            });
+        }
+        // One present location per blob: the first; a duplicate already at its target
+        // is preferred below.
+        let mut chosen: Vec<(&BlobRow, Vec<&Loc>)> = Vec::new();
+        for blob in &blobs {
+            let present: Vec<&Loc> = blob
+                .locations
+                .iter()
+                .filter(|l| l.state == "present")
+                .collect();
+            if present.is_empty() {
+                complete = false;
+                let pending = blob.locations.iter().find(|l| l.state == "pending");
+                plan.skipped.push(Skipped {
+                    item_uid: item.uid.clone(),
+                    path: blob.locations.first().map(|l| l.path.clone()),
+                    reason: if pending.is_some() {
+                        CLOUD_REASON.into()
+                    } else {
+                        "file is missing".into()
+                    },
+                });
+                continue;
+            }
+            chosen.push((blob, present));
+        }
+        let common = common_folder(chosen.iter().map(|(_, locs)| locs[0].path.as_str()));
+        let render = |template: &Template, loc: &Loc| {
+            let file = if common.is_empty() {
+                loc.path.clone()
+            } else {
+                loc.path[common.len() + 1..].to_owned()
+            };
+            let original = match loc.path.strip_prefix(&format!("{fallback_prefix}/")) {
+                Some(rest) if !fallback_prefix.is_empty() => rest.to_owned(),
+                _ => loc.path.clone(),
+            };
+            let file = if chosen.len() == 1 {
+                file_name(&loc.path).to_owned()
+            } else {
+                file
+            };
+            template.render(&|name| values.get(name, &file, &original))
+        };
+        // Template first. An item with a place whose template lacks a field goes into
+        // its place's folders keeping its file names; only items without a place (or
+        // whose place cannot render) use the fallback. Decided for the whole item.
+        let renders = |t: &Template| chosen.iter().all(|(_, locs)| render(t, locs[0]).is_ok());
+        let mut use_fallback = false;
+        let active = if renders(&template) {
+            &template
+        } else if !path.is_empty() && renders(&place) {
+            &place
+        } else {
+            use_fallback = true;
+            &fallback
+        };
+        let mut item_moves = Vec::new();
+        let mut failed = None;
+        for (blob, locs) in &chosen {
+            let targets: Vec<(&Loc, std::result::Result<String, Vec<String>>)> = locs
+                .iter()
+                .map(|l| (*l, render(active, l).map(|to| spelling.resolve(&to))))
+                .collect();
+            if let Some((loc, _)) = targets
+                .iter()
+                .find(|(loc, target)| target.as_deref() == Ok(loc.path.as_str()))
+            {
+                plan.unchanged.push(Placed {
+                    item_uid: item.uid.clone(),
+                    hash: blob.hash,
+                    path: loc.path.clone(),
+                });
+                for other in locs.iter().filter(|l| l.path != loc.path) {
+                    plan.duplicates.push(Placed {
+                        item_uid: item.uid.clone(),
+                        hash: blob.hash,
+                        path: other.path.clone(),
+                    });
+                }
+                continue;
+            }
+            let (loc, target) = &targets[0];
+            match target {
+                Ok(to) => {
+                    item_moves.push(Move {
+                        item_uid: item.uid.clone(),
+                        hash: blob.hash,
+                        from: loc.path.clone(),
+                        from_disk: loc.disk.clone(),
+                        to: to.clone(),
+                    });
+                    for other in locs.iter().skip(1) {
+                        plan.duplicates.push(Placed {
+                            item_uid: item.uid.clone(),
+                            hash: blob.hash,
+                            path: other.path.clone(),
+                        });
+                    }
+                }
+                Err(missing) => {
+                    failed = Some(format!(
+                        "the fallback template needs {}",
+                        missing.join(", ")
+                    ));
+                    break;
+                }
+            }
+        }
+        if let Some(reason) = failed {
+            plan.skipped.push(Skipped {
+                item_uid: item.uid.clone(),
+                path: None,
+                reason,
+            });
+            plan.unchanged.retain(|p| p.item_uid != item.uid);
+            plan.duplicates.retain(|p| p.item_uid != item.uid);
+            continue;
+        }
+        for mv in item_moves {
+            let exists_on_disk = path_taken(root, &mv.to);
+            candidates.push(Candidate { mv, exists_on_disk });
+        }
+        plan.items.push(PlanItem {
+            uid: item.uid.clone(),
+            title: item.title.clone(),
+            status: item.status.clone(),
+            fallback: use_fallback,
+            complete,
+            blocked: false,
+        });
+    }
+
+    let blocked = find_collisions(
+        &candidates,
+        &plan.unchanged,
+        &plan.duplicates,
+        &mut plan.collisions,
+    );
+    for item in &mut plan.items {
+        item.blocked = blocked.contains(&item.uid);
+    }
+    plan.moves = candidates
+        .into_iter()
+        .map(|c| c.mv)
+        .filter(|m| !blocked.contains(&m.item_uid))
+        .collect();
+    plan.moves
+        .sort_by(|a, b| path_key(&a.to).cmp(&path_key(&b.to)).then(a.to.cmp(&b.to)));
+    plan.unchanged.retain(|p| !blocked.contains(&p.item_uid));
+    plan.unchanged.sort_by(|a, b| a.path.cmp(&b.path));
+    plan.duplicates.sort_by(|a, b| a.path.cmp(&b.path));
+    plan.collisions.sort_by(|a, b| a.to.cmp(&b.to));
+
+    let mut folders = BTreeSet::new();
+    let mut seen = HashSet::new();
+    for mv in &plan.moves {
+        let mut dir = parent_of(&mv.to);
+        while !dir.is_empty() && seen.insert(path_key(dir)) {
+            if !fsops::long_path(&fsops::abs_path(root, dir)).is_dir() {
+                folders.insert(dir.to_owned());
+            }
+            dir = parent_of(dir);
+        }
+    }
+    plan.new_folders = folders.into_iter().collect();
+    Ok(plan)
+}
+
+/// Spells target folders the way they already exist on disk (or as an earlier move of
+/// the same plan spells them), matching case-insensitively after NFC like
+/// [`path_key`]. Without it a template saying `Image/Saga` next to an existing
+/// `image/saga` would file into `image/saga` on a case-insensitive volume while the
+/// catalog says `Image/Saga`, and the next plan would never settle.
+struct FolderSpelling<'a> {
+    root: &'a Path,
+    /// Listing of each resolved folder: `path_key(name)` → names (NFC) of subfolders.
+    listings: HashMap<String, HashMap<String, Vec<String>>>,
+    /// Folders this plan creates: `path_key(path)` → spelling.
+    planned: HashMap<String, String>,
+}
+
+impl<'a> FolderSpelling<'a> {
+    fn new(root: &'a Path) -> FolderSpelling<'a> {
+        FolderSpelling {
+            root,
+            listings: HashMap::new(),
+            planned: HashMap::new(),
+        }
+    }
+
+    fn subfolders(&mut self, dir: &str) -> &HashMap<String, Vec<String>> {
+        let root = self.root;
+        self.listings.entry(dir.to_owned()).or_insert_with(|| {
+            let mut out: HashMap<String, Vec<String>> = HashMap::new();
+            let abs = fsops::long_path(&fsops::abs_path(root, dir));
+            if let Ok(entries) = std::fs::read_dir(abs) {
+                for entry in entries.flatten() {
+                    if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+                        continue;
+                    }
+                    let name: String = entry.file_name().to_string_lossy().nfc().collect();
+                    out.entry(path_key(&name)).or_default().push(name);
+                }
+            }
+            for names in out.values_mut() {
+                names.sort();
+            }
+            out
+        })
+    }
+
+    /// `rel` with every folder segment spelled as on disk (or as planned).
+    fn resolve(&mut self, rel: &str) -> String {
+        let Some((dirs, file)) = rel.rsplit_once('/') else {
+            return rel.to_owned();
+        };
+        let mut resolved = String::new();
+        let mut on_disk = true;
+        for segment in dirs.split('/') {
+            let wanted: String = segment.nfc().collect();
+            let existing = if on_disk {
+                let names = self.subfolders(&resolved).get(&path_key(&wanted)).cloned();
+                names.map(|names| {
+                    if names.contains(&wanted) {
+                        wanted.clone()
+                    } else {
+                        names[0].clone()
+                    }
+                })
+            } else {
+                None
+            };
+            let next = |name: &str| {
+                if resolved.is_empty() {
+                    name.to_owned()
+                } else {
+                    format!("{resolved}/{name}")
+                }
+            };
+            resolved = match existing {
+                Some(name) => next(&name),
+                None => {
+                    on_disk = false;
+                    let path = next(&wanted);
+                    self.planned.entry(path_key(&path)).or_insert(path).clone()
+                }
+            };
+        }
+        format!("{resolved}/{file}")
+    }
+}
+
+/// Whether something already exists at `rel` on disk (case-insensitively on the usual
+/// filesystems, as the OS sees it).
+fn path_taken(root: &Path, rel: &str) -> bool {
+    std::fs::symlink_metadata(fsops::long_path(&fsops::abs_path(root, rel))).is_ok()
+}
+
+/// Mark items whose moves cannot happen; repeated until stable, since excluding an
+/// item keeps its files in place, which may block others.
+fn find_collisions(
+    candidates: &[Candidate],
+    unchanged: &[Placed],
+    duplicates: &[Placed],
+    collisions: &mut Vec<Collision>,
+) -> HashSet<String> {
+    let mut blocked: HashSet<String> = HashSet::new();
+    let staying: HashMap<String, &str> = unchanged
+        .iter()
+        .chain(duplicates)
+        .map(|p| (path_key(&p.path), p.item_uid.as_str()))
+        .collect();
+    let mut reported: HashSet<(String, String)> = HashSet::new();
+    let mut report =
+        |collisions: &mut Vec<Collision>, to: &str, items: Vec<String>, reason: &str| {
+            if reported.insert((path_key(to), reason.to_owned())) {
+                collisions.push(Collision {
+                    to: to.to_owned(),
+                    items,
+                    reason: reason.to_owned(),
+                });
+            }
+        };
+    loop {
+        let before = blocked.len();
+        let active: Vec<&Candidate> = candidates
+            .iter()
+            .filter(|c| !blocked.contains(&c.mv.item_uid))
+            .collect();
+        let leaving: HashSet<String> = active.iter().map(|c| path_key(&c.mv.from)).collect();
+        let mut by_target: HashMap<String, Vec<&Candidate>> = HashMap::new();
+        for c in &active {
+            by_target.entry(path_key(&c.mv.to)).or_default().push(c);
+        }
+        let mut keys: Vec<&String> = by_target.keys().collect();
+        keys.sort();
+        for key in keys {
+            let group = &by_target[key];
+            let to = group[0].mv.to.as_str();
+            if group.len() > 1 {
+                let mut items: Vec<String> = group.iter().map(|c| c.mv.item_uid.clone()).collect();
+                items.sort();
+                items.dedup();
+                blocked.extend(items.iter().cloned());
+                report(collisions, to, items, "several files would get this name");
+                continue;
+            }
+            let c = group[0];
+            let own = path_key(&c.mv.from) == *key;
+            if let Some(owner) = staying.get(key) {
+                blocked.insert(c.mv.item_uid.clone());
+                let mut items = vec![c.mv.item_uid.clone()];
+                if *owner != c.mv.item_uid {
+                    items.push((*owner).to_owned());
+                }
+                report(collisions, to, items, "another file stays at this path");
+            } else if c.exists_on_disk && !own && !leaving.contains(key) {
+                blocked.insert(c.mv.item_uid.clone());
+                report(
+                    collisions,
+                    to,
+                    vec![c.mv.item_uid.clone()],
+                    "a file already exists at this path",
+                );
+            }
+        }
+        if blocked.len() == before {
+            return blocked;
+        }
+    }
+}
+
+/// `20261121-153012-1a2b3c4d`: sortable by creation time, unique.
+fn new_plan_id() -> String {
+    let now = crate::journal::unix_now();
+    let (date, time) = crate::journal::utc_parts(now);
+    let random = uuid::Uuid::new_v4().simple().to_string();
+    format!("{date}-{time}-{}", &random[..8])
+}
+
+/// A step of applying a plan: a move, possibly to or from a temporary name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Step {
+    pub mv: Move,
+    pub temp: bool,
+}
+
+/// Order the moves so no move targets a path another pending move still has to vacate.
+/// Case-only renames and cycles (A↔B) go through a temporary name in the source folder.
+pub(crate) fn order_steps(plan_id: &str, moves: &[Move]) -> Vec<Step> {
+    let mut pending: Vec<Move> = moves.to_vec();
+    let mut sources: HashMap<String, usize> = HashMap::new();
+    for m in &pending {
+        *sources.entry(path_key(&m.from)).or_default() += 1;
+    }
+    let mut steps = Vec::new();
+    let mut temp_counter = 0usize;
+    let mut to_temp =
+        |m: &mut Move, steps: &mut Vec<Step>, sources: &mut HashMap<String, usize>| {
+            temp_counter += 1;
+            let short = plan_id.rsplit('-').next().unwrap_or(plan_id);
+            let dir = parent_of(&m.from);
+            let name = format!(".archivist-{short}-{temp_counter}.tmp");
+            let temp = if dir.is_empty() {
+                name
+            } else {
+                format!("{dir}/{name}")
+            };
+            steps.push(Step {
+                mv: Move {
+                    to: temp.clone(),
+                    ..m.clone()
+                },
+                temp: true,
+            });
+            if let Some(n) = sources.get_mut(&path_key(&m.from)) {
+                *n -= 1;
+            }
+            m.from = temp;
+            m.from_disk = None;
+            *sources.entry(path_key(&m.from)).or_default() += 1;
+        };
+    // Case-only renames: the target "exists" (it is the file itself). Each goes through
+    // a temporary name, and straight on to its target when nothing else still has to
+    // leave it, so the two halves are adjacent (cancel waits while a file is parked).
+    let mut done = vec![false; pending.len()];
+    let mut left = pending.len();
+    for (i, m) in pending.iter_mut().enumerate() {
+        if path_key(&m.from) == path_key(&m.to) {
+            to_temp(m, &mut steps, &mut sources);
+            if sources.get(&path_key(&m.to)).copied().unwrap_or(0) == 0 {
+                if let Some(n) = sources.get_mut(&path_key(&m.from)) {
+                    *n -= 1;
+                }
+                steps.push(Step {
+                    temp: true,
+                    mv: m.clone(),
+                });
+                done[i] = true;
+                left -= 1;
+            }
+        }
+    }
+    while left > 0 {
+        let mut progress = false;
+        for i in 0..pending.len() {
+            if done[i] {
+                continue;
+            }
+            let target = path_key(&pending[i].to);
+            if sources.get(&target).copied().unwrap_or(0) == 0 {
+                let m = pending[i].clone();
+                if let Some(n) = sources.get_mut(&path_key(&m.from)) {
+                    *n -= 1;
+                }
+                steps.push(Step {
+                    temp: crate::filing::is_temp_name(&m.from),
+                    mv: m,
+                });
+                done[i] = true;
+                left -= 1;
+                progress = true;
+            }
+        }
+        if !progress {
+            // A cycle: park the first pending move's file under a temporary name.
+            let i = done.iter().position(|d| !d).expect("something is pending");
+            to_temp(&mut pending[i], &mut steps, &mut sources);
+        }
+    }
+    steps
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mv(from: &str, to: &str) -> Move {
+        Move {
+            item_uid: from.into(),
+            hash: ContentHash([0; 32]),
+            from: from.into(),
+            from_disk: None,
+            to: to.into(),
+        }
+    }
+
+    fn pairs(steps: &[Step]) -> Vec<(String, String)> {
+        steps
+            .iter()
+            .map(|s| (s.mv.from.clone(), s.mv.to.clone()))
+            .collect()
+    }
+
+    #[test]
+    fn steps_vacate_targets_first() {
+        let steps = order_steps("x-y-abc", &[mv("a", "b"), mv("b", "c")]);
+        assert_eq!(
+            pairs(&steps),
+            [("b".into(), "c".into()), ("a".into(), "b".into())]
+        );
+    }
+
+    #[test]
+    fn case_only_renames_and_cycles_use_temp_names() {
+        let steps = order_steps("x-y-abc", &[mv("d/A.pdf", "d/a.pdf")]);
+        assert_eq!(
+            pairs(&steps),
+            [
+                ("d/A.pdf".into(), "d/.archivist-abc-1.tmp".into()),
+                ("d/.archivist-abc-1.tmp".into(), "d/a.pdf".into())
+            ]
+        );
+        assert!(steps.iter().all(|s| s.temp));
+        let steps = order_steps("x-y-abc", &[mv("a", "b"), mv("b", "a")]);
+        assert_eq!(steps.len(), 3);
+        assert_eq!(steps[0].mv.to, ".archivist-abc-1.tmp");
+        assert_eq!(pairs(&steps)[1], ("b".into(), "a".into()));
+        assert_eq!(
+            pairs(&steps)[2],
+            (".archivist-abc-1.tmp".into(), "b".into())
+        );
+    }
+
+    #[test]
+    fn common_folders() {
+        assert_eq!(common_folder(["a/b/c.pdf", "a/b/Maps/m.png"]), "a/b");
+        assert_eq!(common_folder(["a/x.pdf", "b/y.pdf"]), "");
+        assert_eq!(common_folder(["x.pdf"]), "");
+    }
+}

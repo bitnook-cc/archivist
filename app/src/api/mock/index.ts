@@ -1,0 +1,1680 @@
+// In-memory backend used when the UI runs outside Tauri (npm run dev in a browser).
+import { itemFormats, withFormat } from "./formats";
+import type { Backend, Unlisten } from "../backend";
+import type {
+  CloudAction,
+  CloudProgress,
+  CloudScope,
+  Facet,
+  FilingResult,
+  HistoryEntry,
+  Item,
+  ItemCloud,
+  ItemProposal,
+  ItemQuery,
+  ItemSummary,
+  LibraryInfo,
+  LibrarySettings,
+  Lookup,
+  LookupProgress,
+  LookupResult,
+  LookupScope,
+  Lookups,
+  NodeProposal,
+  NodeRef,
+  OntologyNode,
+  LibraryWarning,
+  PlanCollision,
+  PlanGroup,
+  PlanLeft,
+  PlanMove,
+  PlanPreview,
+  PlanProgress,
+  PresetInfo,
+  ReaderBook,
+  ReadingStatus,
+  RecentLibrary,
+  ScanProgress,
+  ThumbReady,
+} from "../types";
+import { coverArt } from "./covers";
+import { demoComicPage, demoEpub, demoPdfPage, kindOf } from "./reader";
+import { buildComics, buildTtrpg, emptyLibrary, fakeHash, markFreshNodes, rng, type MItem, type MLibrary } from "./data";
+import { applied, decorate, DECADE, facetCounts, itemDecade, matchesTags } from "./tags";
+
+/** Series read right to left (by series node, else item). */
+const rtlSeries = new Set<number | string>();
+
+const delay = (ms = 140) => new Promise((r) => setTimeout(r, ms + Math.random() * 80));
+
+const PRESETS: PresetInfo[] = [
+  { id: "comics", label: "Comics", description: "Publisher › Series › Volume" },
+  { id: "ttrpg", label: "Tabletop RPGs", description: "Game system › Edition › Category › Product › Files" },
+  { id: "books", label: "Books", description: "Author › Series › Book" },
+  { id: "custom", label: "Custom", description: "Define your own hierarchy" },
+];
+const PRESET_SCHEMA: Record<string, { levels: string[]; template: string }> = {
+  comics: { levels: ["publisher", "series"], template: "{publisher}/{series}/{series} v{volume:02}{ #issue:03?}{ - subtitle?}.{ext}" },
+  ttrpg: { levels: ["system", "edition", "category", "product"], template: "{system}/{edition}/{category}/{product}/{file}" },
+  books: { levels: ["author", "series"], template: "{author}/{series?}/{title}.{ext}" },
+  custom: { levels: ["category"], template: "{category}/{file}" },
+};
+const TYPE_LABELS: Record<string, string> = {
+  publisher: "Publisher", series: "Series", system: "Game system", edition: "Edition",
+  category: "Category", product: "Product", author: "Author", genre: "Genre",
+};
+
+/**
+ * Demo switches for checking flows by hand (`npm run dev`), e.g. `?demo=interrupted,vanish`:
+ * - interrupted: opening a library finds an organize that didn't finish
+ * - vanish: the next rescan finds most files gone (a drive not connected)
+ * - unreadable: the next rescan can't read a few files
+ * - parked: the next rescan finds a file an interrupted organize left under a temporary name
+ * - sync: libraries are in a sync folder (location warning)
+ * - cloud: scans report the online-only files they couldn't read (the greyed items with a cloud
+ *   badge, which every mock library has a few of): "N files are online-only … Show files", and the
+ *   library counts as being in a sync folder, so Details and a selection also offer "Free up space".
+ *   Downloads and freeing up run with simulated progress (about a second per file).
+ * - lowspace: little free space on the library's drive (the download confirmation says so)
+ * - elsewhere: opening a library finds it open on another computer ("Open anyway")
+ * - damaged: opening a library finds its catalog damaged ("Restore the latest backup")
+ * - update: a newer version is available ("Restart to update"; the daily check runs 8 s after start)
+ * - lookups: the library defines look-ups, so "Ask …" and Settings › Look-ups can be tried. A comics
+ *   library lists Metron (allowed, but its login isn't saved: a run skips it) and ComicVine (allowed,
+ *   key saved); other libraries Open Library (not allowed yet), a local AI model (allowed) and a
+ *   script (changed since it was allowed). Without it, comics libraries list Metron and ComicVine,
+ *   neither allowed, like a new library.
+ */
+const DEMO = new Set(
+  (typeof location !== "undefined" ? new URLSearchParams(location.search).get("demo") ?? "" : "")
+    .split(",")
+    .map((x) => x.trim())
+    .filter(Boolean),
+);
+
+const recent: RecentLibrary[] = [
+  { root: "D:\\Libraries\\Comics", name: "My Comics", kind: "comics", openedAt: new Date(Date.now() - 36e5 * 3).toISOString(), itemCount: 2003, available: true },
+  { root: "D:\\Libraries\\Tabletop RPGs", name: "Tabletop RPGs", kind: "ttrpg", openedAt: new Date(Date.now() - 864e5 * 2).toISOString(), itemCount: 112, available: true },
+  { root: "E:\\Old drive\\Manga", name: "Manga", kind: "comics", openedAt: new Date(Date.now() - 864e5 * 20).toISOString(), itemCount: 640, available: false },
+];
+
+function warningsFor(root: string): LibraryWarning[] {
+  const out: LibraryWarning[] = [];
+  if (DEMO.has("sync") || /dropbox|onedrive|icloud/i.test(root)) out.push({ kind: "sync-folder" });
+  else if (root.startsWith("\\\\")) out.push({ kind: "network-share" });
+  if (DEMO.has("took-over")) out.push({ kind: "took-over", host: "STUDIO-PC", since: Math.floor(Date.now() / 1000) - 3600 * 5 });
+  return out;
+}
+
+const backupsFor = () => [
+  { id: "20261121-081500-412", createdAt: new Date(Date.now() - 36e5 * 3).toISOString(), size: 18_350_080 },
+  { id: "20261119-190210-398", createdAt: new Date(Date.now() - 864e5 * 2).toISOString(), size: 18_120_704 },
+];
+
+/** A mock filing journal. */
+interface MJournal {
+  entry: HistoryEntry;
+  moves: { uid: string; hash: string; from: string; to: string; done: boolean }[];
+  /** Status of each item before. */
+  prev: Record<string, MItem["status"]>;
+}
+
+interface Session {
+  info: LibraryInfo;
+  lib: MLibrary;
+  settings: LibrarySettings;
+  journals: MJournal[];
+  plan: PlanPreview | null;
+}
+let session: Session | null = null;
+let scanTimer: ReturnType<typeof setInterval> | null = null;
+let lastScan: ScanProgress | null = null;
+let filingCancel = false;
+let filing = false;
+const scanListeners = new Set<(p: ScanProgress) => void>();
+const planListeners = new Set<(p: PlanProgress) => void>();
+const thumbListeners = new Set<(items: ThumbReady[]) => void>();
+
+// ---------------------------------------------------------------- covers
+// Like the app: covers already rendered are part of the item rows; the rest are rendered in the
+// background after a scan and announced in batches (`thumbs://ready`).
+
+/** uid → cover URL, for this session's library. */
+let covers = new Map<string, string>();
+let thumbTimer: ReturnType<typeof setInterval> | null = null;
+
+/** About one in eight files has no cover the app can read (a text-only PDF, an odd archive). */
+const hasCover = (uid: string) => [...uid].reduce((a, c) => a + c.charCodeAt(0), 0) % 8 !== 0;
+/** Online-only files were never read: no cover can be made. */
+const coverable = (it: MItem) => !it.onlineOnly && hasCover(it.uid);
+
+function artFor(lib: MLibrary, it: MItem) {
+  const series = it.fields.series ?? ancestors(lib, it.leaf ?? it.proposal?.leaf ?? null).pop()?.name ?? it.title;
+  return coverArt(it.title, series, lib.kind);
+}
+
+function stopThumbs() {
+  if (thumbTimer) clearInterval(thumbTimer);
+  thumbTimer = null;
+}
+
+/** Render the missing covers in the background, a batch at a time. */
+function generateThumbs() {
+  stopThumbs();
+  const s = session;
+  if (!s) return;
+  const todo = s.lib.items.filter((it) => !covers.has(it.uid) && coverable(it));
+  thumbTimer = setInterval(() => {
+    if (session !== s) return stopThumbs();
+    const batch = todo.splice(0, 36).map((it) => {
+      const url = artFor(s.lib, it);
+      covers.set(it.uid, url);
+      return { uid: it.uid, thumb: url, thumbLarge: url };
+    });
+    if (batch.length) emit(thumbListeners, batch);
+    if (!todo.length) stopThumbs();
+  }, 260);
+}
+
+function need(): Session {
+  if (!session) throw new Error("No library is open");
+  return session;
+}
+
+/** Like the real backend: review changes wait until scanning and sorting finish. */
+function needIdle(): Session {
+  const s = need();
+  if (scanTimer) throw new Error("Archivist is still sorting your files. You can make changes as soon as it's done.");
+  if (lookupTimer) throw new Error(LOOKING_UP);
+  if (filing) throw new Error("Archivist is organizing your files right now. Please wait until it's finished.");
+  return s;
+}
+
+// ---- Look-ups (tag providers) ----------------------------------------------------------
+
+const LOOKING_UP = "Archivist is checking your items with a look-up. You can do this as soon as it's done.";
+
+/** Like the app: look-up settings need no library lock, only no look-up run going on. */
+function needNoLookupRun(): Session {
+  const s = need();
+  if (lookupTimer) throw new Error(LOOKING_UP);
+  return s;
+}
+let lookups: Lookup[] = [];
+let lookupAuto = false;
+let lookupTimer: ReturnType<typeof setInterval> | null = null;
+let lastLookup: LookupProgress | null = null;
+let lookupCancel: (() => void) | null = null;
+/** Origins with a saved key or login: Metron's user name, if any (secrets are never kept, like the keychain). */
+const savedKeys = new Map<string, string | null>();
+const lookupListeners = new Set<(p: LookupProgress) => void>();
+const hash = () => `b3:${Math.random().toString(16).slice(2).padEnd(16, "0")}`;
+const isLocal = (origin: string) => /^https?:\/\/(localhost|127\.|\[::1\])/i.test(origin);
+const thousands = (n: number) => n.toLocaleString("en-US");
+
+const COMIC_ADDRESS = { metron: "https://metron.cloud", comicvine: "https://comicvine.gamespot.com" } as const;
+
+function makeLookup(id: string, kind: Lookup["kind"], opts: { address?: string; model?: string; textChars?: number; runs?: string; status?: Lookup["status"] }): Lookup {
+  const status = opts.status ?? "not-allowed";
+  const comic = kind === "metron" || kind === "comicvine";
+  const address = comic ? COMIC_ADDRESS[kind] : opts.address;
+  const origin = address ? new URL(address).origin : null;
+  const local = !!origin && isLocal(origin);
+  const place = origin ? `${origin}${local ? " (on this computer)" : ""}` : "";
+  const text = opts.textChars ? ` and the first ${thousands(opts.textChars)} characters of text` : "";
+  const summary =
+    kind === "llm"
+      ? `Sends file names${text} to ${place}.`
+      : kind === "openlibrary"
+        ? `Looks up books by their ISBN at ${place}.`
+        : comic
+          ? "" // depends on whether the login or key is saved, see named()
+          : `Runs ${opts.runs} in this library’s folder.`;
+  const sends =
+    kind === "llm"
+      ? ["The file name and its path inside the library", "Extracted metadata (title, author, series, …)", ...(opts.textChars ? [`Up to ${opts.textChars} characters of the file's text`] : []), "Names already in this library (for consistent answers)"]
+      : kind === "openlibrary"
+        ? ["The ISBN of books that have one"]
+        : comic
+          ? ["Series name, issue number, year and publisher"]
+          : ["The file's full path on this computer (the command can read the whole file)", "Its file name, folder and extracted metadata", "Names already in this library (for consistent answers)"];
+  return {
+    id, kind, name: id, title: id, status, problem: null, summary, sends,
+    runs: opts.runs ?? null, address: address ?? null, origin, local, model: opts.model ?? null,
+    credential: kind === "metron" ? "login" : kind === "comicvine" || kind === "llm" ? "api-key" : "none",
+    credentialRequired: comic, account: null, hasCredential: false, enabled: true,
+    ready: status === "allowed", configHash: hash(),
+  };
+}
+
+/** Names, titles and keychain state like the app's: "Open Library", "Metron", "Your AI model", "Your script “tagger”". */
+function named(list: Lookup[]): Lookup[] {
+  const models = list.filter((l) => l.kind === "llm").length;
+  return list.map((l) => {
+    const name =
+      l.kind === "openlibrary"
+        ? "Open Library"
+        : l.kind === "metron"
+          ? "Metron"
+          : l.kind === "comicvine"
+            ? "ComicVine"
+            : l.kind === "llm"
+              ? models <= 1
+                ? "Your AI model"
+                : `AI model “${l.model ?? l.id}”`
+              : `Your script “${l.id}”`;
+    const hasCredential = !!l.origin && savedKeys.has(l.origin);
+    const comic = l.kind === "metron" || l.kind === "comicvine";
+    const what = l.kind === "metron" ? "Metron login" : "ComicVine API key";
+    return {
+      ...l,
+      name,
+      title: l.kind === "openlibrary" ? `Book details from ${name}` : comic ? `Comic details from ${name}` : name,
+      hasCredential,
+      account: l.kind === "metron" && l.origin ? (savedKeys.get(l.origin) ?? null) : null,
+      summary: comic ? `Sends series name, issue number, year and publisher to ${l.origin?.replace(/^https?:\/\//, "")} (${hasCredential ? "with" : "needs"} your ${what}).` : l.summary,
+      ready: l.status === "allowed" && l.enabled && (!l.credentialRequired || hasCredential),
+    };
+  });
+}
+
+function seedLookups(kind: string) {
+  lookupAuto = false;
+  if (kind === "comics") {
+    // New comics libraries list both; the demo has ComicVine ready and Metron waiting for a login.
+    const demo = DEMO.has("lookups");
+    savedKeys.clear();
+    if (demo) savedKeys.set(COMIC_ADDRESS.comicvine, null);
+    lookups = named([makeLookup("metron", "metron", { status: demo ? "allowed" : undefined }), makeLookup("comicvine", "comicvine", { status: demo ? "allowed" : undefined })]);
+    return;
+  }
+  lookups = DEMO.has("lookups")
+    ? named([
+        makeLookup("openlibrary", "openlibrary", { address: "https://openlibrary.org" }),
+        makeLookup("ai-model", "llm", { address: "http://localhost:11434/v1", model: "qwen2.5:14b", textChars: 4000, status: "allowed" }),
+        makeLookup("tagger", "command", { runs: "python tools/tag.py", status: "changed" }),
+      ])
+    : [];
+}
+
+function lookupList(): Lookups {
+  return { lookups: named(lookups).map((l) => ({ ...l })), auto: lookupAuto, busy: !!lookupTimer };
+}
+
+function findLookup(id: string): Lookup {
+  const l = lookups.find((x) => x.id === id);
+  if (!l) throw new Error("That look-up isn't in this library any more. Try refreshing.");
+  return l;
+}
+
+function emitLookup(p: LookupProgress) {
+  lastLookup = ["done", "cancelled", "error"].includes(p.phase) ? null : p;
+  emit(lookupListeners, p);
+}
+
+/** A simulated look-up run: asks each allowed look-up about the items, then sorts again. */
+function startLookups(scope: LookupScope, automatic: boolean) {
+  const s = need();
+  if (filing) throw new Error("Archivist is organizing your files right now. Please wait until it's finished.");
+  if (scanTimer) throw new Error("Archivist is still looking through your files. You can ask as soon as it's done.");
+  if (lookupTimer) return;
+  const ready = named(lookups).filter((l) => l.ready);
+  if (!ready.length) {
+    if (named(lookups).some((l) => l.status === "allowed" && l.enabled))
+      throw new Error("The allowed look-ups still need your login or API key. You can add it in Settings › Look-ups.");
+    throw new Error("No look-up is allowed on this computer yet. You can allow one in Settings › Look-ups.");
+  }
+  const targets =
+    (scope.kind === "all" ? s.lib.items : scope.kind === "items" ? s.lib.items.filter((i) => scope.uids.includes(i.uid)) : s.lib.items.filter((i) => i.status === "inbox" || i.status === "proposed"))
+      // Like the core: online-only files were never read, so there is nothing to ask about.
+      .filter((i) => !i.onlineOnly);
+  const total = targets.length;
+  const leaves = s.lib.items.filter((i) => i.leaf != null && i.status === "filed").map((i) => i.leaf!);
+  const r = rng(total * 7 + 3);
+  let step = 0;
+  const per = Math.max(1, Math.ceil(total / 30));
+  const ticks = ready.length * Math.ceil(total / per);
+  const result: LookupResult = { items: total, answered: 0, touched: 0, failed: 0, reused: 0, asked: 0, askedLookups: ready.map((l) => l.name),
+    notAllowed: named(lookups).filter((l) => l.enabled && l.status !== "allowed").map((l) => l.name),
+    missingCredential: named(lookups)
+      .filter((l) => l.enabled && l.status === "allowed" && !l.ready)
+      .map((l) => ({ id: l.id, lookup: l.name, credential: l.credential === "login" ? ("login" as const) : ("api-key" as const) })),
+    failures: [] };
+  const answered = new Set<string>();
+  const finish = (phase: "done" | "cancelled") => {
+    result.answered = answered.size;
+    clearInterval(lookupTimer!);
+    lookupTimer = null;
+    lookupCancel = null;
+    emitLookup({ phase, lookup: null, done: total, total, currentPath: null, automatic, result });
+  };
+  lookupCancel = () => finish("cancelled");
+  emitLookup({ phase: "asking", lookup: ready[0].name, done: 0, total, currentPath: null, automatic });
+  lookupTimer = setInterval(() => {
+    if (step < ticks) {
+      const lookup = ready[Math.floor(step / Math.ceil(total / per))];
+      const from = (step % Math.ceil(total / per)) * per;
+      const batch = targets.slice(from, from + per);
+      for (const it of batch) {
+        result.asked++;
+        // A few files can't be checked (e.g. the model took too long).
+        if (result.failed < 3 && total > 8 && r.chance(0.08)) {
+          result.failed++;
+          result.failures.push({ lookup: lookup.name, path: it.files[0]?.path ?? it.title, message: "No answer within 120 seconds" });
+          continue;
+        }
+        // Asked before: the answer comes from the cache and changes nothing.
+        if (it.signals.some((x) => x.source === `provider:${lookup.id}`)) {
+          result.reused++;
+          answered.add(it.uid);
+          continue;
+        }
+        if (!r.chance(0.65) || !leaves.length) continue;
+        const leaf = it.proposal?.leaf ?? r.pick(leaves);
+        const crumbs = ancestors(s.lib, leaf);
+        const value = crumbs.map((n) => n.name).join(" › ");
+        const leafNode = crumbs[crumbs.length - 1];
+        const text =
+          lookup.kind === "openlibrary"
+            ? `Open Library says the ${leafNode.type} is “${leafNode.name}”`
+            : lookup.kind === "metron" || lookup.kind === "comicvine"
+              ? `${lookup.name} says the ${leafNode.type} is “${leafNode.name}”${crumbs.length > 1 ? ` (${crumbs[0].name})` : ""}`
+              : `${lookup.name} suggested “${value}”`;
+        it.signals = [...it.signals.filter((x) => x.source !== `provider:${lookup.id}`), { source: `provider:${lookup.id}`, key: crumbs[crumbs.length - 1].type, value, confidence: 0.7, text }];
+        if (it.status === "inbox") {
+          it.status = "proposed";
+          it.proposal = { id: s.lib.nextProposalId++, leaf, confidence: 0.62 + r.next() * 0.15 };
+        }
+        result.touched++;
+        answered.add(it.uid);
+      }
+      emitLookup({ phase: "asking", lookup: lookup.name, done: Math.min(total, from + per), total, currentPath: batch[batch.length - 1]?.files[0]?.path ?? null, automatic });
+    } else if (step < ticks + 6) {
+      emitLookup({ phase: "analyzing", lookup: null, done: step - ticks, total: 6, currentPath: null, automatic });
+    } else {
+      finish("done");
+      return;
+    }
+    step++;
+  }, 110);
+}
+
+const HIGH_CONFIDENCE = 0.8;
+
+function openSession(info: LibraryInfo, lib: MLibrary) {
+  const seeded = lib.items.length > 0;
+  decorate(lib);
+  stopThumbs();
+  // An existing library has most covers cached already.
+  covers = new Map(lib.items.filter((it, i) => i % 5 !== 0 && coverable(it)).map((it) => [it.uid, artFor(lib, it)]));
+  session = {
+    info,
+    lib,
+    plan: null,
+    settings: {
+      name: info.name,
+      kind: info.kind,
+      levels: [...info.levels],
+      tagLevels: [...info.tagLevels],
+      template: info.template,
+      fallback: "_Unsorted/{original_path}",
+      filingMode: "move",
+      ignore: ["**/Scans in progress/**", "**/*.part"],
+    },
+    journals: seeded ? seedJournals() : [],
+  };
+  if (seeded && DEMO.has("interrupted")) session.journals.unshift(interruptedJournal(lib));
+  seedLookups(info.kind);
+  const r = recent.find((x) => x.root === info.root);
+  if (r) r.openedAt = new Date().toISOString();
+  else recent.unshift({ root: info.root, name: info.name, kind: info.kind, openedAt: new Date().toISOString(), available: true });
+}
+
+const hist = (id: string, daysAgo: number, moves: number, folders: number, status: HistoryEntry["status"]): HistoryEntry => ({
+  id,
+  appliedAt: new Date(Date.now() - 864e5 * daysAgo).toISOString(),
+  moves,
+  failed: status === "partial" ? 2 : 0,
+  items: moves,
+  status,
+  interrupted: null,
+  catalogOnly: false,
+  summary: status === "undone" ? `Moved ${moves} files back` : `Moved ${moves} files into ${folders} folders${status === "partial" ? ", 2 failed" : ""}`,
+});
+
+function seedJournals(): MJournal[] {
+  return [hist("h3", 1, 48, 6, "applied"), hist("h2", 9, 312, 41, "partial"), hist("h1", 30, 1204, 98, "undone")].map((entry) => ({ entry, moves: [], prev: {} }));
+}
+
+/** An organize that stopped half-way (the app was closed while files moved). */
+function interruptedJournal(lib: MLibrary): MJournal {
+  const its = lib.items.filter((i) => i.status === "accepted" || i.status === "filed").slice(0, 6);
+  const moves = its.map((it, i) => ({ uid: it.uid, hash: it.files[0].hash, from: `Downloads/${it.files[0].path.split("/").pop()}`, to: it.files[0].path, done: i < 3 }));
+  return {
+    entry: { ...hist("h4", 0, 3, 2, "interrupted"), interrupted: "organize", items: its.length, summary: "Interrupted after moving 3 files" },
+    moves,
+    prev: Object.fromEntries(its.map((it) => [it.uid, "accepted" as const])),
+  };
+}
+
+/** Items of a list / node / search, before tag filters. */
+function baseList(lib: MLibrary, q: ItemQuery): MItem[] {
+  let list = lib.items;
+  switch (q.list ?? "all") {
+    case "review": list = list.filter((i) => i.status === "proposed"); break;
+    case "unsorted": list = list.filter((i) => i.status === "inbox"); break;
+    case "duplicates": list = list.filter((i) => i.duplicate); break;
+    case "missing": list = list.filter((i) => i.missing); break;
+  }
+  if (q.nodeId != null) {
+    const node = lib.nodes.get(q.nodeId);
+    if (node && (lib.facets ?? []).some((f) => f.id === node.type)) list = list.filter((i) => applied(i).some((t) => t.id === q.nodeId));
+    else list = list.filter((i) => isUnder(lib, i.leaf, q.nodeId!));
+  }
+  if (q.search?.trim()) {
+    const terms = q.search.toLowerCase().split(/\s+/).filter(Boolean);
+    list = list.filter((i) => {
+      const tags = applied(i).map((t) => lib.nodes.get(t.id)?.name ?? "").join(" ");
+      const hay = `${i.title} ${Object.values(i.fields).join(" ")} ${tags} ${i.files[0]?.path ?? ""}`.toLowerCase();
+      return terms.every((t) => hay.includes(t));
+    });
+  }
+  return list;
+}
+
+function facetInfo(s: Session, id: string, label: string): Facet {
+  const ids = new Set([...s.lib.nodes.values()].filter((n) => n.type === id).map((n) => n.id));
+  const values = new Set<number>();
+  let items = 0;
+  for (const it of s.lib.items) {
+    const mine = applied(it).filter((t) => ids.has(t.id));
+    mine.forEach((t) => values.add(t.id));
+    if (mine.length) items++;
+  }
+  return { id, label, values: values.size, items, folderLevel: s.settings.tagLevels.includes(id), derived: false };
+}
+
+function ancestors(lib: MLibrary, id: number | null): NodeRef[] {
+  const out: NodeRef[] = [];
+  let cur = id != null ? lib.nodes.get(id) : undefined;
+  while (cur) {
+    out.unshift({ id: cur.id, type: cur.type, name: cur.name });
+    cur = cur.parentId != null ? lib.nodes.get(cur.parentId) : undefined;
+  }
+  return out;
+}
+
+function summary(lib: MLibrary, it: MItem): ItemSummary {
+  return {
+    uid: it.uid,
+    title: it.title,
+    status: it.status,
+    path: ancestors(lib, it.leaf),
+    fields: it.fields,
+    thumb: covers.get(it.uid) ?? null,
+    thumbLarge: covers.get(it.uid) ?? null,
+    fileCount: it.files.length,
+    size: it.files.reduce((a, f) => a + f.size, 0),
+    duplicate: it.duplicate,
+    missing: it.missing,
+    onlineOnly: !!it.onlineOnly,
+    reading: it.reading ?? "unmarked",
+    progress: it.progress ?? null,
+    readKind: readFile(it) ? kindOf(readFile(it)!.path) : null,
+    formats: itemFormats(it.files),
+  };
+}
+
+/** The file the reader opens: the preferred one that can be read, else a main one, else any. */
+function readFile(it: MItem) {
+  const ok = it.files.filter((f) => f.state !== "missing" && kindOf(f.path));
+  return ok.find((f) => f.preferred) ?? ok.find((f) => f.role === "main") ?? ok[0] ?? null;
+}
+
+// ---- Reader ----------------------------------------------------------------------------
+
+/** Open books: token → item. */
+const books = new Map<string, { uid: string; title: string; kind: ReaderBook["kind"]; pages: number }>();
+let epubUrl: string | null = null;
+const COMIC_PAGES = 24;
+const PDF_PAGES = 14;
+const rank = (r: ReadingStatus) => (r === "read" ? 2 : r === "reading" ? 1 : 0);
+const forward = (from: ReadingStatus, to: ReadingStatus) => (rank(to) > rank(from) ? to : from);
+
+function isUnder(lib: MLibrary, leaf: number | null, nodeId: number) {
+  let cur = leaf != null ? lib.nodes.get(leaf) : undefined;
+  while (cur) {
+    if (cur.id === nodeId) return true;
+    cur = cur.parentId != null ? lib.nodes.get(cur.parentId) : undefined;
+  }
+  return false;
+}
+
+const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
+
+function renderTarget(s: Session, it: MItem, file: string): string {
+  const path = ancestors(s.lib, it.leaf);
+  const vals: Record<string, string> = { ...it.fields };
+  for (const n of path) vals[n.type] = n.name;
+  const base = file.split("/").pop()!;
+  const ext = base.split(".").pop()!;
+  if (s.info.kind === "comics") {
+    if (it.files[0]?.path !== file) return `${vals.publisher}/${vals.series}/${base}`;
+    return `${vals.publisher}/${vals.series}/${vals.series} v${String(vals.volume).padStart(2, "0")}.${ext}`;
+  }
+  return [...path.map((n) => n.name), base].join("/");
+}
+
+function emit<T>(set: Set<(p: T) => void>, p: T) {
+  set.forEach((cb) => cb(p));
+}
+
+function emitScan(p: ScanProgress) {
+  lastScan = ["done", "cancelled", "error"].includes(p.phase) ? null : p;
+  emit(scanListeners, p);
+}
+
+function nodeRefIsNew(s: Session, id: number) {
+  return s.lib.nodes.get(id)?.status === "proposed";
+}
+
+/** Place an item (accepted, not yet organized on disk) and confirm its path. */
+function acceptOne(lib: MLibrary, it: MItem, leaf: number) {
+  it.leaf = leaf;
+  it.status = "accepted";
+  it.placed = false;
+  it.proposal = null;
+  it.hint = null;
+  let cur = lib.nodes.get(leaf);
+  while (cur) {
+    cur.status = "confirmed";
+    cur = cur.parentId != null ? lib.nodes.get(cur.parentId) : undefined;
+  }
+  // Like the core's refresh after a placement: items of the same series follow.
+  const name = lib.nodes.get(leaf)?.name.toLowerCase();
+  for (const o of lib.items) {
+    if (o.hint && o.status === "inbox" && o.hint.series.toLowerCase() === name) {
+      o.proposal = { id: o.hint.id, leaf, confidence: 0.82 };
+      o.status = "proposed";
+      o.hint = null;
+    }
+  }
+}
+
+/** A simulated scan (+ sorting). `confirm`: the user confirmed that vanished files are gone. */
+/** Like the core: scans, assignments and new plans wait while an organize is interrupted. */
+function refuseWhileInterrupted(s: Session) {
+  if (s.journals.some((j) => j.entry.status === "interrupted"))
+    throw new Error("An earlier organize was interrupted. Finish it or put everything back first (you'll find it in History).");
+}
+
+async function runScan(confirm: boolean) {
+  const s = need();
+  if (scanTimer) return;
+  if (lookupTimer) throw new Error(LOOKING_UP);
+  if (filing) throw new Error("Archivist is organizing your files right now. Please wait until it's finished.");
+  refuseWhileInterrupted(s);
+
+    const fresh = s.lib.items.length === 0;
+    const total = fresh ? (s.info.kind === "ttrpg" ? 240 : 2400) : 5000;
+    let done = 0;
+    emitScan({ phase: "walking", done: 0, total, currentPath: null, newItems: 0, needsReview: 0 });
+    scanTimer = setInterval(() => {
+      done = Math.min(total, done + Math.ceil(total / 60));
+      const f = done / total;
+      const phase = f < 0.15 ? "walking" : f < 0.6 ? "hashing" : "analyzing";
+      const step = phase !== "analyzing" ? undefined : f < 0.75 ? "extracting" : f < 0.8 ? "grouping" : f < 0.97 ? "resolving" : "writing";
+      // Analysis counts files while extracting and items while resolving.
+      const [d, t] = step === "extracting" ? [Math.round(((f - 0.6) / 0.15) * total), total] : step === "resolving" ? [Math.round(((f - 0.8) / 0.17) * total * 0.9), Math.round(total * 0.9)] : [done, total];
+      emitScan({ phase, step, done: d, total: step === "grouping" || step === "writing" ? 0 : t, currentPath: `Downloads/file_${done}.cbz`, newItems: 0, needsReview: 0 });
+      if (done >= total) {
+        clearInterval(scanTimer!);
+        scanTimer = null;
+        let added = 0;
+        if (fresh) {
+          const lib = s.info.kind === "ttrpg" ? buildTtrpg(true, 23) : s.info.kind === "comics" ? buildComics(1200, true, 31) : buildComics(400, true, 31);
+          markFreshNodes(lib);
+          decorate(lib);
+          s.lib = lib;
+          added = lib.items.length;
+        } else {
+          const r = rng(Date.now() & 0xffff);
+          const leaves = s.lib.items.filter((i) => i.leaf != null).slice(0, 400);
+          for (let i = 0; i < 12; i++) {
+            const src = r.pick(leaves);
+            s.lib.items.push({
+              ...src,
+              uid: `itm_new${Date.now().toString(36)}${i}`,
+              status: "proposed",
+              placed: false,
+              leaf: null,
+              duplicate: false,
+              missing: false,
+              added: s.lib.items.length + 1,
+              title: `${src.title} (new scan)`,
+              itags: src.itags?.filter((t) => !t.removed).map((t) => ({ ...t })),
+              files: src.files.slice(0, 1).map((f) => ({ ...f, hash: fakeHash(r), path: `_Inbox/${f.path.split("/").pop()}` })),
+              proposal: { id: s.lib.nextProposalId++, leaf: src.leaf!, confidence: 0.6 + r.next() * 0.38 },
+            });
+          }
+          added = r.chance(0.5) ? 12 : 0;
+          if (!added) s.lib.items.splice(-12);
+        }
+        const needsReview = s.lib.items.filter((i) => i.status === "proposed").length;
+        const extra: Partial<ScanProgress> = {};
+        if (confirm) {
+          // The user confirmed: the vanished files are now missing.
+          for (const it of s.lib.items.slice(0, 40)) it.missing = true;
+        } else if (!fresh && DEMO.has("vanish")) {
+          DEMO.delete("vanish");
+          Object.assign(extra, { vanished: 3870, suspiciousVanish: true });
+        } else if (!fresh && DEMO.has("unreadable")) {
+          DEMO.delete("unreadable");
+          Object.assign(extra, { unreadable: 3, unreadablePaths: ["Downloads/broken.cbz", "Marvel/X-Men/X-Men 042.cbz", "Image/Saga/Saga v03.cbz"] });
+        } else if (!fresh && DEMO.has("parked")) {
+          DEMO.delete("parked");
+          extra.parked = ["Image/Saga/.archivist-20261121-101500-ab12-3.tmp"];
+        }
+        if (DEMO.has("cloud")) {
+          const cloud = s.lib.items.filter((i) => i.onlineOnly).flatMap((i) => i.files.map((f) => f.path)).sort();
+          Object.assign(extra, { onlineOnly: cloud.length, onlineOnlyPaths: cloud.slice(0, 50) });
+        }
+        if (s.settings.ignore.length > 2) extra.excluded = 12;
+        if (!fresh) extra.skippedEmpty = 3;
+        emitScan({ phase: "done", done: total, total, currentPath: null, newItems: added, needsReview, ...extra });
+        // Like the app: covers are rendered after the scan, off the library.
+        setTimeout(generateThumbs, 150);
+        // `[providers] auto`: the allowed look-ups are asked about the undecided items.
+        if (lookupAuto && lookups.some((l) => l.ready)) setTimeout(() => { try { startLookups({ kind: "inbox" }, true); } catch { /* nothing allowed */ } }, 300);
+      }
+    }, 90);
+}
+
+/**
+ * Run a journal forwards (`forward`: move files to their new place) or backwards, with
+ * progress events and cancel, like the core's apply / undo / resume / rollback.
+ */
+async function runJournal(s: Session, j: MJournal, phase: PlanProgress["phase"], forward: boolean): Promise<FilingResult> {
+  if (filing) throw new Error("Archivist is organizing your files right now. Please wait until it's finished.");
+  if (scanTimer) throw new Error("Archivist is still looking through your files. You can organize as soon as it's done.");
+  if (lookupTimer) throw new Error(LOOKING_UP);
+  filing = true;
+  filingCancel = false;
+  const todo = j.moves.filter((m) => m.done !== forward);
+  const total = todo.length;
+  let n = 0;
+  try {
+    for (const m of todo) {
+      if (filingCancel) break;
+      await delay(35);
+      const it = s.lib.items.find((i) => i.uid === m.uid);
+      if (it) it.files = it.files.map((f) => (f.path === (forward ? m.from : m.to) ? { ...f, path: forward ? m.to : m.from } : f));
+      m.done = forward;
+      n++;
+      if (n % 3 === 0 || n === total) emit(planListeners, { planId: j.entry.id, done: n, total, current: forward ? m.to : m.from, phase });
+    }
+    const finished = !filingCancel || n === total;
+    const uids = Object.keys(j.prev);
+    if (finished) {
+      for (const uid of uids) {
+        const it = s.lib.items.find((i) => i.uid === uid);
+        if (!it) continue;
+        it.status = forward ? "filed" : j.prev[uid];
+        it.placed = forward;
+      }
+    }
+    const moved = j.moves.filter((m) => m.done).length;
+    const folders = new Set(j.moves.filter((m) => m.done).map((m) => m.to.split("/").slice(0, -1).join("/"))).size;
+    j.entry = finished
+      ? forward
+        ? { ...j.entry, status: "applied", interrupted: null, moves: moved, summary: j.entry.catalogOnly ? `Sorted ${uids.length} items inside Archivist` : `Moved ${moved} files into ${folders} folders` }
+        : { ...j.entry, status: "undone", interrupted: null, summary: `Moved ${j.moves.length} files back` }
+      : { ...j.entry, status: "interrupted", interrupted: forward ? "organize" : "undo", moves: moved, summary: forward ? `Interrupted after moving ${moved} files` : "Interrupted while putting files back" };
+    emit(planListeners, { planId: j.entry.id, done: n, total: n, current: null, phase: finished ? "done" : "cancelled" });
+    return { entry: { ...j.entry }, moved: forward ? n : 0, restored: forward ? 0 : n, failed: [], cancelled: !finished };
+  } finally {
+    filing = false;
+    filingCancel = false;
+  }
+}
+
+/** Like the app: the scan held back on open runs once nothing is interrupted any more. */
+function afterRecovery(s: Session) {
+  if (!s.journals.some((j) => j.entry.status === "interrupted")) setTimeout(() => runScan(false).catch(() => undefined), 200);
+}
+
+// ---- Cloud files: download / free up space ---------------------------------------------
+// Like the app: one request at a time, with simulated progress; a rescan follows.
+
+let cloudTimer: ReturnType<typeof setInterval> | null = null;
+let cloudStop: (() => void) | null = null;
+let lastCloud: CloudProgress | null = null;
+const cloudListeners = new Set<(p: CloudProgress) => void>();
+const GB = 1024 ** 3;
+
+/** Freeing up is offered when the library is in a sync folder (`?demo=cloud` or `sync`). */
+const inSyncFolder = (s: Session) => DEMO.has("cloud") || s.info.warnings.some((w) => w.kind === "sync-folder");
+/** `?demo=lowspace`: little room left on the drive. */
+const freeSpace = () => (DEMO.has("lowspace") ? 0.35 * GB : 2.1 * GB);
+const fileBytes = (it: MItem) => it.files.filter((f) => f.state !== "missing").reduce((a, f) => a + f.size, 0);
+const canDownload = (it: MItem) => !!it.onlineOnly && !it.missing;
+const canFreeUp = (s: Session, it: MItem) => inSyncFolder(s) && !it.onlineOnly && !it.missing && it.files.some((f) => f.state === "present");
+
+function cloudItems(s: Session, action: CloudAction, scope: CloudScope): MItem[] {
+  const pool = scope.kind === "items" ? scope.uids.map((u) => s.lib.items.find((i) => i.uid === u)).filter((i): i is MItem => !!i) : s.lib.items.filter((i) => i.onlineOnly);
+  return pool.filter((it) => (action === "download" ? canDownload(it) : canFreeUp(s, it)));
+}
+
+function itemCloud(s: Session, it: MItem): ItemCloud {
+  return { download: canDownload(it) ? fileBytes(it) : null, freeUp: canFreeUp(s, it) ? fileBytes(it) : null, useFinder: false };
+}
+
+function emitCloud(p: CloudProgress) {
+  lastCloud = p.phase === "running" ? p : null;
+  emit(cloudListeners, p);
+}
+
+function startCloud(s: Session, action: CloudAction, scope: CloudScope) {
+  if (cloudTimer) throw new Error(lastCloud?.action === "free-up" ? "Archivist is already freeing up space. You can start another request as soon as it's done." : "Archivist is already downloading files. You can start another as soon as it's done, or stop it.");
+  const items = cloudItems(s, action, scope);
+  if (!items.length) throw new Error(action === "download" ? "These files are already on this computer." : "There's nothing here to free up.");
+  const sizes = items.map(fileBytes);
+  const total = sizes.reduce((a, b) => a + b, 0);
+  let i = 0;
+  let got = 0;
+  let doneBytes = 0;
+  const progress = (phase: CloudProgress["phase"]): CloudProgress => ({
+    action,
+    phase,
+    filesTotal: items.length,
+    filesDone: i,
+    bytesTotal: total,
+    bytesDone: doneBytes + (phase === "running" ? got : 0),
+    waiting: items.slice(i).map((it) => it.uid),
+    current: action === "download" && phase === "running" && items[i] ? { uid: items[i].uid, fraction: sizes[i] ? got / sizes[i] : 0 } : null,
+    failed: 0,
+    failedPaths: [],
+    notFinished: 0,
+  });
+  const finish = (phase: CloudProgress["phase"]) => {
+    clearInterval(cloudTimer!);
+    cloudTimer = null;
+    cloudStop = null;
+    emitCloud(progress(phase));
+    // Like the app: what changed on disk shows after a rescan.
+    if (i > 0) setTimeout(() => runScan(false).catch(() => undefined), 300);
+  };
+  emitCloud(progress("running"));
+  cloudStop = () => finish("cancelled");
+  cloudTimer = setInterval(() => {
+    const it = items[i];
+    // Each file takes about a second to download; freeing up is quicker.
+    got = action === "download" ? Math.min(sizes[i], got + Math.max(sizes[i] / 8, 1)) : sizes[i];
+    if (got >= sizes[i]) {
+      if (action === "download") {
+        it.onlineOnly = false;
+        it.files = it.files.map((f) => (f.state === "pending" ? { ...f, state: "present", hash: f.hash || fakeHash(rng(it.title.length)), mediaType: f.mediaType || "application/zip" } : f));
+      } else {
+        it.onlineOnly = true;
+        it.files = it.files.map((f) => (f.state === "present" ? { ...f, state: "pending" } : f));
+      }
+      doneBytes += sizes[i];
+      got = 0;
+      i++;
+    }
+    if (i >= items.length) finish("done");
+    else emitCloud(progress("running"));
+  }, action === "download" ? 120 : 260);
+}
+
+export const mockBackend: Backend = {
+  kind: "mock",
+
+  async coreVersion() {
+    return "0.1.0-mock";
+  },
+  async presets() {
+    await delay(60);
+    return PRESETS;
+  },
+  async pickFolder(title) {
+    await delay(200);
+    return title.toLowerCase().includes("open") ? recent[0].root : "D:\\Libraries\\Graphic Novels";
+  },
+
+  async libraryCreate(root, name, kind) {
+    await delay(300);
+    const schema = PRESET_SCHEMA[kind] ?? PRESET_SCHEMA.custom;
+    const info: LibraryInfo = { root, name, kind, ...schema, tagLevels: [], warnings: warningsFor(root) };
+    openSession(info, emptyLibrary(kind));
+    // Like the app: the first scan starts by itself.
+    setTimeout(() => mockBackend.scanStart().catch(() => undefined), 300);
+    return info;
+  },
+  async libraryOpen(root, force) {
+    await delay(250);
+    if (DEMO.has("elsewhere") && !force) return { kind: "open-elsewhere", host: "STUDIO-PC", since: new Date(Date.now() - 6e5).toISOString() };
+    if (DEMO.has("damaged")) return { kind: "catalog-damaged", wrongLibrary: false, backup: backupsFor()[0] };
+    if (force) DEMO.add("took-over");
+    const known = recent.find((r) => r.root === root);
+    const kind = known?.kind ?? (/rpg|tabletop/i.test(root) ? "ttrpg" : "comics");
+    const schema = PRESET_SCHEMA[kind] ?? PRESET_SCHEMA.custom;
+    if (known && !known.available) throw new Error("That folder can't be found. If it's on an external drive, check that the drive is connected.");
+    if (filing) throw new Error("Archivist is organizing your files right now. Please wait until it's finished.");
+    const info: LibraryInfo = { root, name: known?.name ?? root.split(/[\\/]/).pop() ?? "Library", kind, ...schema, tagLevels: [], warnings: warningsFor(root) };
+    DEMO.delete("took-over");
+    openSession(info, kind === "ttrpg" ? buildTtrpg(false) : buildComics(1950, false));
+    // Like the app: opening a library checks for changes and sorts anything new, unless
+    // an organize was interrupted (the user decides first).
+    if (!session!.journals.some((j) => j.entry.status === "interrupted")) setTimeout(() => mockBackend.scanStart().catch(() => undefined), 300);
+    return { kind: "opened", info };
+  },
+  async libraryRestoreBackup(root) {
+    await delay(600);
+    DEMO.delete("damaged");
+    return mockBackend.libraryOpen(root);
+  },
+  async libraryClose() {
+    if (filing) throw new Error("Archivist is organizing your files right now. Please wait until it's finished.");
+    if (cloudTimer) {
+      clearInterval(cloudTimer);
+      cloudTimer = null;
+      cloudStop = null;
+      lastCloud = null;
+    }
+    if (scanTimer) {
+      clearInterval(scanTimer);
+      scanTimer = null;
+      lastScan = null;
+    }
+    if (lookupTimer) {
+      clearInterval(lookupTimer);
+      lookupTimer = null;
+      lastLookup = null;
+    }
+    session = null;
+    stopThumbs();
+  },
+  async libraryRecentRemove(root) {
+    const i = recent.findIndex((r) => r.root === root);
+    if (i >= 0) recent.splice(i, 1);
+  },
+  async libraryRecent() {
+    await delay(80);
+    return [...recent].sort((a, b) => b.openedAt.localeCompare(a.openedAt));
+  },
+  async libraryStats() {
+    await delay(60);
+    const { lib } = need();
+    let review = 0, unsorted = 0, duplicates = 0, missing = 0, toOrganize = 0, accepted = 0;
+    for (const it of lib.items) {
+      if (it.status === "proposed") review++;
+      if (it.status === "inbox") unsorted++;
+      if (it.status === "accepted") accepted++;
+      if (it.duplicate) duplicates++;
+      if (it.missing) missing++;
+      if (it.status === "filed" && !it.placed) toOrganize++;
+    }
+    return { all: lib.items.length, review, unsorted, duplicates, missing, toOrganize, accepted };
+  },
+
+  async scanStart() {
+    return runScan(false);
+  },
+  async scanConfirmMissing() {
+    return runScan(true);
+  },
+  async scanStatus() {
+    return session && scanTimer ? lastScan : null;
+  },
+  async scanCancel() {
+    if (scanTimer) {
+      clearInterval(scanTimer);
+      scanTimer = null;
+      emitScan({ phase: "cancelled", done: 0, total: 0, currentPath: null, newItems: 0, needsReview: 0 });
+    }
+  },
+  async onScanProgress(cb): Promise<Unlisten> {
+    scanListeners.add(cb);
+    return () => scanListeners.delete(cb);
+  },
+  async onThumbsReady(cb): Promise<Unlisten> {
+    thumbListeners.add(cb);
+    return () => thumbListeners.delete(cb);
+  },
+
+  async itemsQuery(q) {
+    await delay(90);
+    const { lib } = need();
+    const list = baseList(lib, q).filter((i) => matchesTags(lib, i, q.tags));
+    const sorted = [...list].sort((a, b) =>
+      q.sort === "added" ? b.added - a.added : q.sort === "size" ? b.files[0].size - a.files[0].size : collator.compare(a.title, b.title),
+    );
+    const offset = q.cursor ? Number(q.cursor) : 0;
+    const limit = q.limit ?? 500;
+    const page = sorted.slice(offset, offset + limit);
+    return {
+      items: page.map((i) => summary(lib, i)),
+      total: sorted.length,
+      nextCursor: offset + limit < sorted.length ? String(offset + limit) : null,
+    };
+  },
+  async itemGet(uid) {
+    await delay(70);
+    const { lib } = need();
+    const it = lib.items.find((i) => i.uid === uid);
+    if (!it) throw new Error(`Item ${uid} not found`);
+    const item: Item = {
+      ...summary(lib, it),
+      files: it.files.map(withFormat),
+      signals: it.signals,
+      tags: applied(it)
+        .map((t) => ({ t, n: lib.nodes.get(t.id) }))
+        .filter((x) => !!x.n)
+        .map(({ t, n }) => ({ id: n!.id, facet: n!.type, name: n!.name, source: t.source })),
+      details: { ...(it.details ?? {}) },
+      cloud: itemCloud(need(), it),
+    };
+    if (it.status === "proposed" && it.proposal) item.path = ancestors(lib, it.proposal.leaf);
+    return item;
+  },
+
+  async ontologyTree() {
+    await delay(80);
+    const s = need();
+    const counts = new Map<number, number>();
+    for (const it of s.lib.items) {
+      for (const t of applied(it)) counts.set(t.id, (counts.get(t.id) ?? 0) + 1);
+      let cur = it.leaf != null ? s.lib.nodes.get(it.leaf) : undefined;
+      while (cur) {
+        counts.set(cur.id, (counts.get(cur.id) ?? 0) + 1);
+        cur = cur.parentId != null ? s.lib.nodes.get(cur.parentId) : undefined;
+      }
+    }
+    const types = [
+      ...s.info.levels.filter((id) => !s.info.tagLevels.includes(id)).map((id) => ({ id, label: TYPE_LABELS[id] ?? id, hierarchical: true })),
+      ...(s.lib.facets ?? []).map((f) => ({ id: f.id, label: f.label, hierarchical: false })),
+    ];
+    const nodes: OntologyNode[] = [...s.lib.nodes.values()].map((n) => ({ ...n, count: counts.get(n.id) ?? 0 }));
+    return { types, nodes };
+  },
+  async nodeCreate(type, name, parentId) {
+    await delay();
+    const { lib } = needIdle();
+    const id = lib.nextNodeId++;
+    const node = { id, type, name, parentId, status: "confirmed" as const };
+    lib.nodes.set(id, node);
+    return { ...node, count: 0 };
+  },
+  async nodeConfirm(id) {
+    await delay();
+    const n = needIdle().lib.nodes.get(id);
+    if (n) n.status = "confirmed";
+  },
+  async nodeRename(id, name) {
+    await delay();
+    const n = needIdle().lib.nodes.get(id);
+    if (n) { n.name = name; n.status = "confirmed"; }
+  },
+  async nodeMove(id, parentId) {
+    await delay();
+    const n = needIdle().lib.nodes.get(id);
+    if (n) { n.parentId = parentId; n.status = "confirmed"; }
+  },
+  async nodeMerge(id, intoId) {
+    await delay();
+    const { lib } = needIdle();
+    const merge = (from: number, into: number) => {
+      for (const it of lib.items) {
+        if (it.itags?.some((t) => t.id === from)) {
+          const had = it.itags.find((t) => t.id === into);
+          it.itags = had ? it.itags.filter((t) => t.id !== from) : it.itags.map((t) => (t.id === from ? { ...t, id: into } : t));
+        }
+        if (it.leaf === from) it.leaf = into;
+        if (it.proposal?.leaf === from) it.proposal.leaf = into;
+      }
+      for (const child of [...lib.nodes.values()].filter((n) => n.parentId === from)) {
+        // Children with the same name collapse into the existing child.
+        const twin = [...lib.nodes.values()].find((n) => n.parentId === into && n.type === child.type && n.name.toLowerCase() === child.name.toLowerCase());
+        if (twin) merge(child.id, twin.id);
+        else child.parentId = into;
+      }
+      lib.nodes.delete(from);
+    };
+    merge(id, intoId);
+    const into = lib.nodes.get(intoId);
+    if (into) into.status = "confirmed";
+  },
+  async nodeReject(id) {
+    await delay();
+    const { lib } = needIdle();
+    for (const it of lib.items) {
+      if (it.proposal && isUnder(lib, it.proposal.leaf, id)) { it.proposal = null; it.status = "inbox"; }
+    }
+    for (const n of [...lib.nodes.values()]) if (isUnder(lib, n.id, id)) lib.nodes.delete(n.id);
+  },
+
+  async proposalsList() {
+    await delay(120);
+    const s = need();
+    const { lib } = s;
+    const items: ItemProposal[] = lib.items
+      .filter((i) => i.status === "proposed" && i.proposal)
+      .map((i): ItemProposal => ({
+        id: i.proposal!.id,
+        item: { ...summary(lib, i), path: ancestors(lib, i.proposal!.leaf) },
+        suggestion: ancestors(lib, i.proposal!.leaf).map((n) => ({ ...n, isNew: nodeRefIsNew(s, n.id) })),
+        confidence: i.proposal!.confidence,
+        // Mock places are always complete; the core decides this for real.
+        confident: i.proposal!.confidence >= HIGH_CONFIDENCE,
+        missing: null,
+        signals: i.signals,
+        fileName: i.files[0]?.path.split("/").pop() ?? "",
+        // Like the core: an extracted name that matched nothing known may be taught.
+        teach: ancestors(lib, i.proposal!.leaf)
+          .filter((n) => nodeRefIsNew(s, n.id))
+          .map((n) => ({ level: n.type, value: n.name })),
+      }))
+      .concat(
+        lib.items
+          .filter((i) => i.status === "inbox" && i.hint)
+          .map((i) => ({
+            id: i.hint!.id,
+            item: summary(lib, i),
+            suggestion: [],
+            confidence: 0,
+            confident: false,
+            // A series without a publisher: the level above the deepest one.
+            missing: s.info.levels[s.info.levels.length - 2] ?? null,
+            signals: i.signals,
+            fileName: i.files[0]?.path.split("/").pop() ?? "",
+            teach: [],
+          })),
+      )
+      .sort((a, b) => b.confidence - a.confidence);
+    const nodes: NodeProposal[] = [...lib.nodes.values()]
+      .filter((n) => n.status === "proposed")
+      .map((n) => {
+        const users = lib.items.filter((i) => i.proposal && isUnder(lib, i.proposal.leaf, n.id));
+        const norm = (x: string) => x.toLowerCase().replace(/[^a-z0-9]/g, "").replace(/^the/, "").replace("dungeonsanddragons", "dd");
+        const similar = [...lib.nodes.values()]
+          .filter((o) => o.id !== n.id && o.type === n.type && o.parentId === n.parentId && o.status === "confirmed" && (norm(o.name) === norm(n.name) || norm(o.name).startsWith(norm(n.name).slice(0, 4))))
+          .slice(0, 3)
+          .map((o) => ({ id: o.id, type: o.type, name: o.name }));
+        return {
+          node: { ...n, count: 0, pending: users.length },
+          parentPath: ancestors(lib, n.parentId),
+          itemCount: users.length,
+          examples: users.slice(0, 3).map((u) => u.title),
+          similar,
+        };
+      })
+      .filter((n) => n.itemCount > 0)
+      .sort((a, b) => Number(b.similar.length > 0) - Number(a.similar.length > 0) || b.itemCount - a.itemCount);
+    return { items, nodes };
+  },
+  async proposalAccept(ids, nodeId) {
+    await delay(ids.length > 20 ? 400 : 120);
+    const { lib } = needIdle();
+    const set = new Set(ids);
+    let n = 0;
+    for (const it of lib.items) {
+      if (it.proposal && set.has(it.proposal.id)) {
+        acceptOne(lib, it, nodeId ?? it.proposal.leaf);
+        n++;
+      } else if (it.hint && nodeId != null && set.has(it.hint.id)) {
+        acceptOne(lib, it, nodeId);
+        n++;
+      }
+    }
+    return n;
+  },
+  async proposalAcceptAll(minConfidence = HIGH_CONFIDENCE) {
+    await delay(400);
+    const { lib } = needIdle();
+    let n = 0;
+    for (const it of lib.items) {
+      if (it.proposal && it.proposal.confidence >= minConfidence) {
+        acceptOne(lib, it, it.proposal.leaf);
+        n++;
+      }
+    }
+    return n;
+  },
+  async proposalReject(ids) {
+    await delay();
+    const set = new Set(ids);
+    let n = 0;
+    for (const it of needIdle().lib.items)
+      if (it.proposal && set.has(it.proposal.id)) {
+        it.proposal = null;
+        it.status = "inbox";
+        n++;
+      } else if (it.hint && set.has(it.hint.id)) {
+        it.hint = null;
+        n++;
+      }
+    return n;
+  },
+
+  async itemAssignPath(uid, names) {
+    await delay();
+    const s = needIdle();
+    refuseWhileInterrupted(s);
+    const { lib } = s;
+    const it = lib.items.find((i) => i.uid === uid);
+    if (!it) throw new Error("This item no longer exists. Try refreshing.");
+    const clean = names.map((n) => n.trim()).filter(Boolean);
+    if (!clean.length) throw new Error("Please type a name.");
+    let parent: number | null = null;
+    clean.slice(0, s.info.levels.length).forEach((name, depth) => {
+      const type = s.info.levels[depth];
+      let node = [...lib.nodes.values()].find((n) => n.parentId === parent && n.type === type && n.name.toLowerCase() === name.toLowerCase());
+      if (!node) {
+        node = { id: lib.nextNodeId++, type, name, parentId: parent, status: "confirmed" };
+        lib.nodes.set(node.id, node);
+      }
+      parent = node.id;
+    });
+    if (parent == null) return null;
+    acceptOne(lib, it, parent);
+    return parent;
+  },
+
+  async itemUnplace(uid) {
+    await delay();
+    const s = needIdle();
+    refuseWhileInterrupted(s);
+    const it = s.lib.items.find((i) => i.uid === uid);
+    if (!it) throw new Error("This item no longer exists. Try refreshing.");
+    if (it.status !== "accepted" || it.leaf == null) throw new Error("This item is not waiting to be organized.");
+    it.proposal = { id: s.lib.nextProposalId++, leaf: it.leaf, confidence: 0.9 };
+    it.status = "proposed";
+    it.leaf = null;
+  },
+
+  async facetsList() {
+    await delay(60);
+    const s = need();
+    const out: Facet[] = (s.lib.facets ?? []).map((f) => facetInfo(s, f.id, f.label));
+    const decades = s.lib.items.map(itemDecade).filter((d) => d != null);
+    out.push({ id: DECADE.id, label: DECADE.label, values: new Set(decades).size, items: decades.length, folderLevel: false, derived: true });
+    return out;
+  },
+  async facetAdd(label) {
+    await delay();
+    const s = needIdle();
+    const name = label.trim();
+    if (!name) throw new Error("Please give the group a name.");
+    const facets = (s.lib.facets ??= []);
+    if (facets.some((f) => f.label.toLowerCase() === name.toLowerCase())) throw new Error(`There is already a group called “${name}”.`);
+    const base = name.toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_|_$/g, "") || "tags";
+    let id = base;
+    for (let n = 2; facets.some((f) => f.id === id) || s.info.levels.includes(id) || id === DECADE.id; n++) id = `${base}_${n}`;
+    facets.push({ id, label: name });
+    return facetInfo(s, id, name);
+  },
+  async facetRename(id, label) {
+    await delay();
+    const f = needIdle().lib.facets?.find((x) => x.id === id);
+    if (!f) throw new Error("That group no longer exists. Try refreshing.");
+    if (!label.trim()) throw new Error("Please give the group a name.");
+    f.label = label.trim();
+  },
+  async facetRemove(id) {
+    await delay();
+    const s = needIdle();
+    if (s.settings.tagLevels.includes(id)) throw new Error("This group is used for folders. Take it out of Settings › Folder structure first.");
+    const ids = new Set([...s.lib.nodes.values()].filter((n) => n.type === id).map((n) => n.id));
+    let n = 0;
+    for (const it of s.lib.items) {
+      if (applied(it).some((t) => ids.has(t.id))) n++;
+      if (it.itags) it.itags = it.itags.filter((t) => !ids.has(t.id));
+      it.tags = it.tags.filter((t) => !ids.has(t));
+    }
+    for (const nid of ids) s.lib.nodes.delete(nid);
+    s.lib.facets = (s.lib.facets ?? []).filter((f) => f.id !== id);
+    return n;
+  },
+  async facetCounts(q, facet, limit) {
+    await delay(50);
+    const { lib } = need();
+    return facetCounts(lib, baseList(lib, q), q.tags, facet, limit ?? 8);
+  },
+  async tagValues(facet, search, limit = 8) {
+    await delay(40);
+    const { lib } = need();
+    const words = (search ?? "").toLowerCase().split(/\s+/).filter(Boolean);
+    const counts = new Map<number, number>();
+    for (const it of lib.items) for (const t of applied(it)) counts.set(t.id, (counts.get(t.id) ?? 0) + 1);
+    return [...lib.nodes.values()]
+      .filter((n) => n.type === facet && n.parentId == null)
+      .filter((n) => {
+        const nameWords = n.name.toLowerCase().split(/[^\p{L}\p{N}]+/u);
+        return words.every((w) => nameWords.some((x) => x.startsWith(w)));
+      })
+      .map((n) => ({ id: n.id, name: n.name, count: counts.get(n.id) ?? 0 }))
+      .sort((a, b) => b.count - a.count || collator.compare(a.name, b.name))
+      .slice(0, limit);
+  },
+  async itemTagAdd(uid, facet, name) {
+    await delay(80);
+    const s = needIdle();
+    const it = s.lib.items.find((i) => i.uid === uid);
+    if (!it) throw new Error("This item no longer exists. Try refreshing.");
+    const clean = name.trim().replace(/\s+/g, " ");
+    if (!clean) throw new Error("Please type a tag.");
+    if (!(s.lib.facets ?? []).some((f) => f.id === facet)) throw new Error("That tag group no longer exists. Try refreshing.");
+    let node = [...s.lib.nodes.values()].find((n) => n.type === facet && n.parentId == null && n.name.toLowerCase() === clean.toLowerCase());
+    if (!node) {
+      node = { id: s.lib.nextNodeId++, type: facet, name: clean, parentId: null, status: "confirmed" };
+      s.lib.nodes.set(node.id, node);
+    }
+    const tags = (it.itags ??= []);
+    const had = tags.find((t) => t.id === node!.id);
+    if (had) Object.assign(had, { removed: false, source: had.removed ? "user" : had.source });
+    else tags.push({ id: node.id, source: "user" });
+    return { id: node.id, facet, name: node.name, source: tags.find((t) => t.id === node!.id)!.source };
+  },
+  async itemTagRemove(uid, id) {
+    await delay(80);
+    const it = needIdle().lib.items.find((i) => i.uid === uid);
+    const t = it?.itags?.find((x) => x.id === id);
+    if (t) t.removed = true;
+  },
+  async tagsRemoveSource(source) {
+    await delay(200);
+    let n = 0;
+    for (const it of needIdle().lib.items)
+      for (const t of it.itags ?? [])
+        if (!t.removed && t.source === source) {
+          t.removed = true;
+          n++;
+        }
+    return n;
+  },
+  async tagSourceCounts() {
+    await delay(50);
+    const out: Record<string, number> = {};
+    for (const it of need().lib.items) for (const t of applied(it)) out[t.source] = (out[t.source] ?? 0) + 1;
+    return out;
+  },
+
+  async planBuild() {
+    await delay(500);
+    const s = need();
+    if (scanTimer) throw new Error("Archivist is still looking through your files. You can organize as soon as it's done.");
+    refuseWhileInterrupted(s);
+    const byTarget = new Map<string, { it: MItem; from: string; size: number }[]>();
+    const duplicates: PlanLeft[] = [];
+    const skipped: PlanLeft[] = [];
+    let ready = 0;
+    for (const it of s.lib.items) {
+      if (!(it.status === "accepted" || it.status === "filed") || it.placed) continue;
+      if (it.missing) {
+        skipped.push({ itemUid: it.uid, title: it.title, path: it.files[0]?.path ?? null, reason: "The file can't be found." });
+        continue;
+      }
+      if (it.onlineOnly) {
+        skipped.push({ itemUid: it.uid, title: it.title, path: it.files[0]?.path ?? null, reason: "Online only. Make it available offline to organize it." });
+        continue;
+      }
+      ready++;
+      it.files.forEach((f, i) => {
+        if (it.duplicate && i === 0) duplicates.push({ itemUid: it.uid, title: it.title, path: `Downloads/${f.path.split("/").pop()}`, reason: "" });
+        if (f.path.startsWith("Backup/")) return;
+        const to = renderTarget(s, it, f.path);
+        const key = to.toLowerCase();
+        if (!byTarget.has(key)) byTarget.set(key, []);
+        byTarget.get(key)!.push({ it, from: f.path, size: f.size });
+      });
+    }
+    const moves: PlanMove[] = [];
+    const collisions: PlanCollision[] = [];
+    for (const [, group] of byTarget) {
+      const to = renderTarget(s, group[0].it, group[0].from);
+      if (group.length > 1) {
+        collisions.push({ target: to, titles: group.map((g) => g.it.title), reason: "Two or more files would get the same name here." });
+        ready -= new Set(group.map((g) => g.it.uid)).size;
+        continue;
+      }
+      const g = group[0];
+      if (g.from === to) continue;
+      moves.push({ itemUid: g.it.uid, title: g.it.title, from: g.from, to, size: g.size });
+    }
+    moves.sort((a, b) => collator.compare(a.to, b.to));
+    const groups = new Map<string, PlanGroup>();
+    for (const m of moves) {
+      const folder = m.to.split("/").slice(0, -1).join("/");
+      if (!groups.has(folder)) groups.set(folder, { folder, new: groups.size % 3 === 0, moves: [] });
+      groups.get(folder)!.moves.push(m);
+    }
+    const plan: PlanPreview = {
+      id: `plan_${Date.now().toString(36)}`,
+      mode: s.settings.filingMode,
+      groups: [...groups.values()],
+      moveCount: moves.length,
+      bytes: moves.reduce((a, m) => a + m.size, 0),
+      newFolders: [...groups.values()].filter((g) => g.new).length,
+      ready: Math.max(0, ready),
+      collisions,
+      duplicates: duplicates.slice(0, 12),
+      skipped,
+    };
+    s.plan = plan;
+    return plan;
+  },
+  async planApply(planId, exclude = []) {
+    const s = need();
+    if (filing) throw new Error("Archivist is organizing your files right now. Please wait until it's finished.");
+    if (!s.plan || s.plan.id !== planId) throw new Error("This preview is out of date. Please review it again.");
+    const skip = new Set(exclude);
+    const plan = s.plan;
+    s.plan = null;
+    const moves = plan.groups.flatMap((g) => g.moves).filter((m) => !skip.has(m.itemUid));
+    const uids = [...new Set(moves.map((m) => m.itemUid))];
+    const j: MJournal = {
+      entry: { ...hist(`h_${Date.now().toString(36)}`, 0, 0, 0, "interrupted"), interrupted: "organize", items: uids.length, catalogOnly: plan.mode === "catalog-only" },
+      moves: moves.map((m) => ({ uid: m.itemUid, hash: "", from: m.from, to: m.to, done: false })),
+      prev: Object.fromEntries(uids.map((u) => [u, s.lib.items.find((i) => i.uid === u)?.status ?? "accepted"])),
+    };
+    s.journals.unshift(j);
+    return runJournal(s, j, "applying", true);
+  },
+  async planUndo(historyId) {
+    const s = need();
+    const j = s.journals.find((x) => x.entry.id === historyId);
+    if (!j) throw new Error("That organize run no longer exists. Try refreshing.");
+    if (j.entry.status === "undone" || j.entry.status === "interrupted") throw new Error("This organize can't be undone any more.");
+    return runJournal(s, j, "undoing", false);
+  },
+  async planCancel() {
+    filingCancel = true;
+  },
+  async onPlanProgress(cb): Promise<Unlisten> {
+    planListeners.add(cb);
+    return () => planListeners.delete(cb);
+  },
+  async historyList() {
+    await delay(90);
+    return need().journals.map((j) => ({ ...j.entry }));
+  },
+  async journalPending() {
+    await delay(60);
+    return need()
+      .journals.filter((j) => j.entry.status === "interrupted")
+      .map((j) => ({ ...j.entry }));
+  },
+  async journalResume(id) {
+    const s = need();
+    const j = s.journals.find((x) => x.entry.id === id && x.entry.status === "interrupted");
+    if (!j) throw new Error("This organize has already been finished. Try refreshing.");
+    const r = await runJournal(s, j, "resuming", j.entry.interrupted !== "undo");
+    afterRecovery(s);
+    return r;
+  },
+  async journalRollback(id) {
+    const s = need();
+    const j = s.journals.find((x) => x.entry.id === id && x.entry.status === "interrupted");
+    if (!j) throw new Error("This organize has already been finished. Try refreshing.");
+    const r = await runJournal(s, j, "rolling-back", j.entry.interrupted === "undo");
+    afterRecovery(s);
+    return r;
+  },
+
+  async backupsList() {
+    await delay(80);
+    need();
+    return backupsFor();
+  },
+  async backupRestore() {
+    const s = needIdle();
+    await delay(500);
+    return { kind: "opened" as const, info: s.info };
+  },
+  async settingsGet() {
+    await delay(80);
+    const s = need();
+    return JSON.parse(JSON.stringify(s.settings)) as LibrarySettings;
+  },
+  async settingsSave(settings) {
+    await delay(200);
+    const s = need();
+    s.settings = JSON.parse(JSON.stringify(settings)) as LibrarySettings;
+    s.info = { ...s.info, name: settings.name, levels: settings.levels, tagLevels: settings.tagLevels ?? [], template: settings.template };
+    const r = recent.find((x) => x.root === s.info.root);
+    if (r) r.name = settings.name;
+    return s.info;
+  },
+
+  async providersList() {
+    await delay(90);
+    need();
+    return lookupList();
+  },
+  async providerAllow(id, configHash) {
+    await delay(200);
+    needNoLookupRun();
+    const l = findLookup(id);
+    if (l.configHash !== configHash) throw new Error("This look-up was changed since you looked at it. Please check it again before allowing it.");
+    Object.assign(l, { status: "allowed", ready: true, enabled: true });
+    return lookupList();
+  },
+  async providerRevoke(id) {
+    await delay(150);
+    needNoLookupRun();
+    Object.assign(findLookup(id), { status: "not-allowed", ready: false, configHash: hash() });
+    return lookupList();
+  },
+  async providerSetKey(id, origin, key) {
+    await delay(200);
+    needNoLookupRun();
+    const l = findLookup(id);
+    if (!key.trim()) throw new Error("Please paste the key first.");
+    if (l.origin !== origin) throw new Error("The address of this look-up changed. Please check it again before saving a key.");
+    if (l.credential === "login" && key.includes(":"))
+      throw new Error("That doesn't look like a Metron API token. To use your user name and password, choose “Use your login instead”.");
+    savedKeys.set(origin, null);
+    return lookupList();
+  },
+  async providerSetLogin(id, origin, user, password) {
+    await delay(250);
+    needNoLookupRun();
+    const l = findLookup(id);
+    if (!user.trim()) throw new Error("Please enter your user name.");
+    if (user.includes(":")) throw new Error("A user name can't contain “:”. Please check it.");
+    if (!password.trim()) throw new Error("Please enter your password.");
+    if (l.origin !== origin) throw new Error("The address of this look-up changed. Please check it again before saving a key.");
+    if (l.credential !== "login") throw new Error("This look-up uses an API key, not a login.");
+    savedKeys.set(origin, user.trim());
+    return lookupList();
+  },
+  async openServicePage(page) {
+    console.info("[mock] open in the browser", page);
+  },
+  async providerClearKey(id, origin) {
+    await delay(150);
+    needNoLookupRun();
+    if (findLookup(id).origin !== origin) throw new Error("The address of this look-up changed. Please check it again before saving a key.");
+    savedKeys.delete(origin);
+    return lookupList();
+  },
+  async providerAdd(draft) {
+    await delay(250);
+    needNoLookupRun();
+    if (draft.kind === "openlibrary" || draft.kind === "metron" || draft.kind === "comicvine") {
+      const id = draft.kind;
+      if (!lookups.some((l) => l.id === id)) lookups.push(makeLookup(id, id, { address: id === "openlibrary" ? "https://openlibrary.org" : undefined }));
+      return { id, list: lookupList() };
+    }
+    try {
+      if (!/^https?:/.test(new URL(draft.address.trim()).origin)) throw new Error();
+    } catch {
+      throw new Error("That address doesn't look right. It should start with http:// or https://, for example http://localhost:11434/v1.");
+    }
+    if (!draft.model.trim()) throw new Error("Please enter the model's name, for example qwen2.5:14b.");
+    let id = "ai-model";
+    for (let n = 2; lookups.some((l) => l.id === id); n++) id = `ai-model-${n}`;
+    lookups.push(makeLookup(id, "llm", { address: draft.address.trim(), model: draft.model.trim(), textChars: draft.textChars }));
+    return { id, list: lookupList() };
+  },
+  async providerRemove(id) {
+    await delay(150);
+    needNoLookupRun();
+    findLookup(id);
+    lookups = lookups.filter((l) => l.id !== id);
+    return lookupList();
+  },
+  async providersSetAuto(auto) {
+    await delay(120);
+    needNoLookupRun();
+    lookupAuto = auto;
+    return lookupList();
+  },
+  async providersRun(scope) {
+    await delay(120);
+    if (scope.kind === "items" && !scope.uids.length) throw new Error("Please choose at least one item first.");
+    startLookups(scope, false);
+  },
+  async providersCancel() {
+    lookupCancel?.();
+  },
+  async providersStatus() {
+    return session && lookupTimer ? lastLookup : null;
+  },
+  async onProvidersProgress(cb): Promise<Unlisten> {
+    lookupListeners.add(cb);
+    return () => lookupListeners.delete(cb);
+  },
+
+  async updateCheck() {
+    await delay(400);
+    return DEMO.has("update") ? { version: "0.2.0", notes: "Covers for PDFs, and a faster first scan." } : null;
+  },
+  async updateDownload() {
+    await delay(1500);
+  },
+  async updateRestart() {
+    if (filing) throw new Error("Archivist is organizing your files right now. Please wait until it's finished.");
+    await delay(400);
+    location.reload();
+  },
+
+  async openPath(path) {
+    console.info("[mock] open", path);
+  },
+
+  async cloudPlan(action, scope) {
+    await delay(120);
+    const s = need();
+    const items = cloudItems(s, action, scope);
+    const inUse = action === "free-up" ? items.filter((it) => (it.reading === "reading" && (it.progress ?? 0) < 1) || [...books.values()].some((b) => b.uid === it.uid)) : [];
+    return {
+      action,
+      files: items.reduce((a, it) => a + it.files.filter((f) => f.state !== "missing").length, 0),
+      bytes: items.reduce((a, it) => a + fileBytes(it), 0),
+      items: items.length,
+      freeBytes: action === "download" ? freeSpace() : null,
+      inUse: inUse.slice(0, 5).map((it) => it.title),
+      inUseCount: inUse.length,
+      unsupported: 0,
+      useFinder: false,
+    };
+  },
+  async cloudStart(action, scope) {
+    await delay(80);
+    startCloud(need(), action, scope);
+  },
+  async cloudCancel() {
+    cloudStop?.();
+  },
+  async cloudStatus() {
+    return session && cloudTimer ? lastCloud : null;
+  },
+  async onCloudProgress(cb): Promise<Unlisten> {
+    cloudListeners.add(cb);
+    return () => cloudListeners.delete(cb);
+  },
+
+  async readerOpen(uid) {
+    await delay(DEMO.has("slowbook") ? 1200 : 160);
+    const { lib } = need();
+    const it = lib.items.find((i) => i.uid === uid);
+    if (!it) throw new Error("This item no longer exists. Try refreshing the list.");
+    const file = readFile(it);
+    if (it.onlineOnly || file?.state === "pending") throw new Error("Make it available offline to read it.");
+    if (!file) throw new Error("Archivist can't show this kind of file. Use Open to read it in another app.");
+    const kind = kindOf(file.path)!;
+    if (kind === "pdf" && DEMO.has("norender")) throw new Error("PDF pages can't be shown on this computer. Open it in your PDF app instead.");
+    if (kind === "pdf" && DEMO.has("bigpdf")) throw new Error("This PDF is too large to show here. Open it in your PDF app.");
+    const token = Math.random().toString(16).slice(2).padEnd(16, "0") + Math.random().toString(16).slice(2).padEnd(16, "0");
+    const pages = kind === "comic" ? COMIC_PAGES : kind === "pdf" ? PDF_PAGES : kind === "image" ? 1 : 0;
+    books.set(token, { uid, title: it.title, kind, pages });
+    it.reading = forward(it.reading ?? "unmarked", "reading");
+    const series = it.leaf ?? it.uid;
+    return {
+      token,
+      uid,
+      kind,
+      title: it.title,
+      pages,
+      sizes: kind === "pdf" ? Array.from({ length: pages }, (): [number, number] => [595, 842]) : [],
+      position: it.position ?? null,
+      reading: it.reading,
+      rtl: rtlSeries.has(series),
+      path: file.path,
+    };
+  },
+  async readerClose(token) {
+    books.delete(token);
+  },
+  async readerProgress(token, pos) {
+    const book = books.get(token);
+    if (!book) throw new Error("This book was closed. Please open it again.");
+    const it = need().lib.items.find((i) => i.uid === book.uid);
+    if (!it) throw new Error("This item no longer exists.");
+    it.position = pos.position;
+    it.progress = pos.finished ? 1 : Math.max(0, Math.min(1, pos.fraction));
+    it.reading = forward(it.reading ?? "unmarked", pos.finished ? "read" : "reading");
+    return { reading: it.reading };
+  },
+  async readerSetRtl(token, rtl) {
+    const book = books.get(token);
+    const it = book && need().lib.items.find((i) => i.uid === book.uid);
+    if (!it) return;
+    const series = it.leaf ?? it.uid;
+    if (rtl) rtlSeries.add(series);
+    else rtlSeries.delete(series);
+  },
+  readerPageUrl(book, page, width) {
+    void width;
+    if (!books.has(book.token)) return "data:,closed";
+    // ?demo=pagecrash: page 3 of a PDF can't be drawn (the helper "crashed").
+    if (book.kind === "pdf" && page === 2 && DEMO.has("pagecrash")) return "data:image/png;base64,AAAA";
+    if (book.kind === "pdf") return demoPdfPage(book.title, page);
+    return demoComicPage(book.title, page, book.pages);
+  },
+  readerBookUrl() {
+    if (!epubUrl) epubUrl = URL.createObjectURL(new Blob([demoEpub("A Quiet Library") as BlobPart], { type: "application/epub+zip" }));
+    return epubUrl;
+  },
+  async itemSetReading(uid, reading) {
+    await delay(60);
+    const it = need().lib.items.find((i) => i.uid === uid);
+    if (!it) throw new Error("This item no longer exists.");
+    it.reading = reading;
+    if (reading === "unmarked") {
+      it.progress = undefined;
+      it.position = undefined;
+    }
+    return { reading };
+  },
+  async revealPath(path) {
+    console.info("[mock] reveal", path);
+  },
+
+  async onMenu() {
+    // No native menu in the browser.
+    return () => undefined;
+  },
+};

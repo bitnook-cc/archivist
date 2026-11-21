@@ -1,0 +1,677 @@
+# Tauri command contract
+
+The frontend talks to the Rust core only through the commands and events below.
+`src/api/tauri.ts` is the single place that calls `invoke()`/`listen()`; `src/api/mock/` implements
+the same `Backend` interface (`src/api/backend.ts`) for running in a plain browser.
+
+Conventions
+
+- **Arguments** are passed as one JSON object. Tauri maps camelCase JS keys to snake_case Rust
+  parameters automatically (`planId` → `plan_id`).
+- **Return values** use camelCase field names: put `#[serde(rename_all = "camelCase")]` on every
+  returned struct. Enums are lowercase strings (`#[serde(rename_all = "kebab-case")]` where a value
+  contains a dash, e.g. `"alt-format"`, `"catalog-only"`, `"same-name"`).
+- **Errors**: return `Result<T, String>`; the string is shown to the user, so write it in plain language.
+- **Paths** inside a library are relative to the library root and `/`-separated. Only
+  `LibraryInfo.root` / `RecentLibrary.root` are absolute.
+- **Hashes** are `"b3:" + lowercase hex`.
+- All commands except `core_version`, `presets`, `folder_pick`, `library_create`, `library_open`,
+  `library_restore_backup`, `library_close`, `library_recent*`, `updater_enabled` and
+  `app_restart` act on the currently open library and should fail with
+  `"No library is open"` otherwise.
+- Types referenced below are defined in `src/api/types.ts` (source of truth for field lists).
+
+Status today: ✅ = implemented in `src-tauri/src/lib.rs`.
+
+## Library
+
+| Command | Args | Returns | |
+|---|---|---|---|
+| `core_version` | – | `string` | ✅ |
+| `presets` | – | `PresetInfo[]` `{ id, label, description }` | ✅ |
+| `folder_pick` | `{ title: string }` | `string \| null` — native folder dialog, shown by the core | ✅ |
+| `library_create` | `{ root: string, name: string, kind: string }` (`root` from `folder_pick`) | `LibraryInfo` `{ root, name, kind, levels: string[], tagLevels: string[], template, warnings: LibraryWarning[] }` | ✅ |
+| `library_open` | `{ root: string, force?: boolean }` (any folder inside the library; picked or on the recent list) | `OpenOutcome` | ✅ |
+| `library_restore_backup` | `{ root: string, id: string }` (library not open) | `OpenOutcome` — restores that snapshot, then opens | ✅ |
+| `library_close` | – | `null` (stops a running scan, releases the library lock); refused while organizing | ✅ |
+| `library_recent` | – | `RecentLibrary[]` `{ root, name, kind, openedAt: ISO string, itemCount?: number, available: boolean }`, most recent first | ✅ |
+| `library_recent_remove` | `{ root: string }` | `null` | ✅ |
+| `library_stats` | – | `LibraryStats` `{ all, review, unsorted, duplicates, missing, toOrganize, accepted }` (all numbers) | ✅ |
+
+**Which folders.** The webview has no filesystem access: `library_create` only accepts a folder
+returned by `folder_pick` in this session; `library_open` / `library_restore_backup` also accept a
+library on the recent list. Anything else fails with "Please choose the folder again."
+
+`library_create` and `library_open` make that library the "open" one and add it to the recent list.
+The **new library is opened first** and swapped in on success, so a failed open leaves the previous
+library open and working. Both start the first scan (followed by analysis) themselves — they are the
+only place that does; the UI does not call `scan_start` after them. The scan on open is held back
+while an organize run is interrupted (see `journal_pending`); it starts once the user finished or
+put back that run.
+
+```jsonc
+// OpenOutcome
+{ "kind": "opened", "info": LibraryInfo }
+{ "kind": "open-elsewhere", "host": "STUDIO-PC", "since": "ISO" }   // another computer has it open → offer "Open anyway" (force: true)
+{ "kind": "catalog-damaged", "wrongLibrary": false,
+  "backup": { "id": "…", "createdAt": "ISO", "size": 123 } | null } // offer "Restore the latest backup" (library_restore_backup)
+
+// LibraryWarning (LibraryInfo.warnings), found when the library was opened
+{ "kind": "sync-folder" } | { "kind": "network-share" } | { "kind": "conflict-copy", "file": "…" }
+| { "kind": "took-over", "host": "…", "since": 1795239572 /* unix s */ } | { "kind": "not-closed-cleanly" }
+```
+
+While a library is open the shell refreshes its machine stamp about once a minute through a
+`StampHandle` (no library lock, so it keeps going during long scans and Organize runs).
+
+The recent list keeps 10 entries. A folder that is there but no longer a library is dropped; one that
+can't be reached (unplugged drive) stays with `available: false` until removed. The list is the
+core's (`archivist_core::recent`), kept as `recent.json` in the per-user settings folder
+(`%APPDATA%\Archivist`, `~/Library/Application Support/Archivist`; design §3), so the CLI's
+`archivist recent` shows the same libraries.
+
+Smart-list definitions used by `library_stats` and `items_query.list`:
+
+- `review`: items with `status = "proposed"`
+- `accepted` (stat only): items with `status = "accepted"`: placed in the hierarchy in review, files
+  not moved yet (M3's plan picks them up)
+- `unsorted`: items with `status = "inbox"` (no suggestion)
+- `duplicates`: items with a blob that has more than one location
+- `missing`: items with content whose path is `missing` and that has no other present (or pending)
+  copy (a deleted duplicate copy does not make an item missing)
+- `toOrganize`: `status = "filed"` items whose files are not at their rendered template path (0 in
+  catalog-only mode); "ready to organize" in the UI is `accepted + toOrganize`
+
+## Scanning
+
+| Command | Args | Returns | |
+|---|---|---|---|
+| `scan_start` | – | `null` (returns immediately; work runs in the background) | ✅ |
+| `scan_confirm_missing` | – | `null` — rescan that marks vanished files missing after a `suspiciousVanish` | ✅ |
+| `scan_cancel` | – | `null` | ✅ |
+| `scan_status` | – | `ScanProgress \| null` — the running scan's latest progress (to catch up after a reload) | ✅ |
+
+Event **`scan://progress`**, payload `ScanProgress`:
+
+```jsonc
+{
+  "phase": "walking" | "hashing" | "analyzing" | "done" | "cancelled" | "error",
+  "step": "finishing" | "extracting" | "grouping" | "resolving" | "writing",  // only while "analyzing"
+  "done": 1240, "total": 5000,          // files (items while "resolving"); 0 = unknown;
+                                        // total may grow during "walking"
+  "currentPath": "Marvel/…/x.cbz",      // or null
+  "newItems": 12,                       // on "done": items added by this scan
+  "needsReview": 48,                    // on "done": items now in Needs review
+  "unreadable": 3, "unreadablePaths": ["…"],   // on "done", when > 0: files that couldn't be read
+  "detailsUnreadable": 2,               // on "done", when > 0: files whose details couldn't be read
+  "vanished": 4100, "suspiciousVanish": true,  // on "done": most files gone at once → nothing marked missing;
+                                        // the UI asks, then calls scan_confirm_missing
+  "excluded": 12,                       // on "done", when > 0: known files the skip rules now leave out
+  "skippedEmpty": 3,                    // on "done", when > 0: empty files left out
+  "parked": ["Image/.archivist-…-3.tmp"], // on "done", when any: files an interrupted organize left
+                                        // under a temporary name (shown in the scan notice)
+  "onlineOnly": 42,                     // on "done", when > 0: online-only cloud files (Dropbox,
+  "onlineOnlyPaths": ["Image/…/x.cbz"], // OneDrive, iCloud) never read, and the first 50 paths; they
+                                        // are greyed placeholder items. The UI shows a dismissible
+                                        // notice, again only when the count changed since it was
+                                        // dismissed (remembered per library). Nothing is downloaded.
+  "error": "…"                          // only on "error"
+}
+```
+
+A panic on the scan thread ends the scan with an `error` event (the library never stays "busy").
+Closing or switching libraries cancels a running scan quietly: no further events for it.
+
+Emit at most ~10 events per second (phase/step changes always go out). Exactly one terminal event
+(`done`, `cancelled` or `error`). `scan_start` while a scan runs is a no-op.
+
+`scan_start` (and `scan_confirm_missing`) is refused while an organize is interrupted, with the
+interrupted message below; the UI then shows the finish / put-everything-back prompt.
+
+Every successful scan is followed by analysis on the same background thread (`Library::analyze`):
+`analyzing` with `step` `finishing` (marking vanished files), then `extracting` (reading embedded
+metadata; done/total = files), `grouping`, `resolving` (done/total = items), `writing`. `scan_cancel`
+stops either part; a cancelled analysis ends with `cancelled` (the scan's results are kept). An
+analysis failure ends with `error`.
+
+**Writes while scanning.** The scan thread holds the library (write connection) for scan + analysis,
+and analysis would race with review decisions, so every ontology/review *write* command fails with
+"Archivist is still sorting your files. You can make changes as soon as it's done." while a scan
+runs. Reads keep working. The UI disables those buttons with that text as a tooltip.
+
+## Items
+
+| Command | Args | Returns | |
+|---|---|---|---|
+| `items_query` | `{ query: ItemQuery }` | `ItemPage` | ✅ |
+| `item_get` | `{ uid: string }` | `Item` (with `cloud`: what Details offers, see "Cloud files") | ✅ |
+
+```jsonc
+// ItemQuery (all optional)
+{ "list": "all" | "review" | "unsorted" | "duplicates" | "missing",
+  "nodeId": 42,                // hierarchy node (includes descendants) or free tag
+  "search": "saga 2012",       // FTS over title, path, places, tag names and aliases; terms are ANDed
+  "tags": ["t:12", "t:40", "d:1990", "f:PDF"],   // tag filters (FacetValue.key): values of one group ORed, groups ANDed
+  "sort": "title" | "added" | "size",   // default title (natural sort)
+  "cursor": null | "opaque",   // keyset cursor from the previous page
+  "limit": 400 }
+
+// ItemPage
+{ "items": ItemSummary[], "total": 2003, "nextCursor": "opaque" | null }
+
+// ItemSummary
+{ "uid": "itm_…", "title": "Saga v01", "status": "inbox" | "proposed" | "accepted" | "filed",
+  "path": [ { "id": 1, "type": "publisher", "name": "Image" }, { "id": 7, "type": "series", "name": "Saga" } ],
+  "fields": { "volume": "1", "year": "2012" },     // string values
+  "thumb": "/abs/…/.archivist/thumbs/ab/<hash>-256.jpg" | null,   // file path; the webview converts it
+  "thumbLarge": "/abs/…/<hash>-512.jpg" | null,
+  "fileCount": 1, "size": 123456789, "duplicate": false, "missing": false,
+  "onlineOnly": false,    // nothing of it is on this computer: online-only cloud files. Usually a
+                          // placeholder item (a file never read: titled and placed by its name only,
+                          // no cover, no look-ups, never moved by Organize); shown greyed with a
+                          // cloud badge ("Online only")
+  "reading": "unmarked" | "reading" | "read",   // see Reader below
+  "progress": 0.42 | null,                       // how far it was read in the app (0..1)
+  "readKind": "comic" | "image" | "pdf" | "epub" | null,    // the reader it opens in; null: open_path only
+  "formats": [ { "format": "CBZ", "namedAs": "cbr" }, { "format": "PDF", "namedAs": null } ] }
+          // file types of its main and alt-format files, preferred first, each once (may be [])
+
+// Item = ItemSummary + 
+{ "files": [ { "hash": "b3:…", "path": "Image/Saga/Saga v01.cbz", "size": 123, "role": "main" | "alt-format" | "supplement" | "extra",
+               "preferred": true, "mediaType": "application/zip", "state": "present" | "pending" | "missing",
+               "format": "CBZ" | null, "namedAs": "cbr" | null } ],
+               // "pending" = online-only. A file never read has "hash": "" and "mediaType": "".
+               // format: what the file is (below); namedAs: its extension when that names
+               // another type.
+               // open_path on it makes the cloud app download it ("Open (downloads it)");
+               // reveal_path doesn't.
+  "signals": [ { "source": "comicinfo", "key": "series", "value": "Saga", "confidence": 0.95,
+                 "text": "ComicInfo says series is “Saga”" } ],   // "Why here?" clues
+  "tags": [ { "id": 90, "facet": "genre", "name": "Science Fiction", "source": "comicinfo" } ],
+          // applied tags of the active tag groups, in group order; source: comicinfo | opf |
+          // pdfinfo | filename (read from the file) | provider:<id> (a look-up) | user
+  "details": { "year": "1988", "series_year": "1988", "issue": "1", "pages": "24" } }
+          // fields (one value each): the item's own over the suggested ones, strings
+```
+
+**File types** (`format`, design §9 "File types"): from the sniffed media type, so a file shows what it
+really is — `PDF`, `CBZ`, `CBR`, `CB7`, `EPUB`, `ZIP`, `RAR`, `7Z`, `MOBI`, `AZW3`, `JPG`, `PNG`, `GIF`,
+`WEBP`, `TIFF`, `TXT`, `HTML`… A `.cbr` that is really a ZIP is `{ "format": "CBZ", "namedAs": "cbr" }`
+(the UI: "Named .cbr, actually a ZIP comic"); `namedAs` is set only when the extension names another
+known type (`.jpeg` for a JPEG is not misnamed; `.bin` is not a type). Content that wasn't recognised
+(`application/octet-stream`) and online-only files never read (no media type) use the extension (1–5
+letters/digits, upper case; `jpeg` → `JPG`), else `null`. An item's `formats` are its main and
+alternative-format files' types, the preferred file first, each type once; extras and supplements count
+only when it has nothing else.
+
+For `status = "proposed"` items, `item_get` and `items_query` return the *suggested* breadcrumb in
+`path`; for placed items the node path of their leaf.
+
+`signals` are plain-language clues (`text`, plus the raw `source`/`key`/`value`/`confidence`): for
+proposed items the reasons behind the suggestion (`source` may also be `"filename tag"` or
+`"inferred"` = implied by an already known deeper node), otherwise what the main file's folder and
+name say. Confidence is never shown as a number: the UI maps it to words (`≥ 0.8` Sure, `≥ 0.5`
+Likely, else Unsure; clues: strong/good/weak).
+
+`sort: "title"` is natural (`v2` before `v10`), case- and accent-insensitive. `sort: "added"` is
+newest first, `"size"` largest first.
+
+## Tags
+
+Tag groups ("facets" in the code; the UI says "tags" and shows the group's label) and their tags,
+design §4.2. Tags read from the file itself (ComicInfo, EPUB OPF, PDF info, the file name) are applied
+by every analysis; look-up tags are applied when a look-up answers, labelled with their source. The
+user's own tags and removals always win: a removed tag is never added back by re-reading the file or
+asking a look-up again. Tag values are ontology nodes, so `node_rename` and `node_merge` rename and
+merge them (the old name stays an alias).
+
+| Command | Args | Returns | |
+|---|---|---|---|
+| `facets_list` | – | `Facet[]` `{ id, label, values, items, folderLevel, derived }`: all tag groups (empty ones too) in display order, then Decade (`derived: true`) | ✅ |
+| `facet_add` | `{ label: string }` | `Facet` (id made from the label, e.g. `story_arc`) | ✅ |
+| `facet_rename` | `{ id, label }` | `null` | ✅ |
+| `facet_remove` | `{ id }` | `number`: items that lost tags. Refused for a group used as a folder level | ✅ |
+| `facet_counts` | `{ query: ItemQuery, facet: string \| null, limit: number \| null }` | `FacetCounts[]` `{ id, label, total, values: { key, name, count }[] }` | ✅ |
+| `tag_values` | `{ facet, search: string \| null, limit: number \| null }` | `TagValue[]` `{ id, name, count }`, most used first | ✅ |
+| `item_tag_add` | `{ uid, facet, name }` | `ItemTag` (`source: "user"`): an existing value (by name, alias or known spelling), else a new one | ✅ |
+| `item_tag_remove` | `{ uid, id }` | `null`: removed for good (a tombstone) | ✅ |
+| `tags_remove_source` | `{ source }` (e.g. `"provider:comicvine"`) | `number` of tags removed (for good) | ✅ |
+| `tag_source_counts` | – | `{ [source]: number }` applied tags per source | ✅ |
+
+`facet_counts` ("Browse by") counts the items `query` lists (`list`, `nodeId`, `search` and its `tags`
+filters; `duplicates`/`missing` as the core defines them), except that a group's own selected values
+are left out for that group's counts, so its other values show what adding them (OR) would give. Only
+groups with values are returned; `limit` (default 8, at most 500) values per group, most items first,
+selected values always included; `total` is the number of distinct values. Keys: `t:<tag id>`,
+`d:<decade>` (`"d:1990"`, name `"1990s"`, from the release year), `f:<type>` (group `"filetype"`,
+label `"File type"`, name `"PDF"`: items with a file of that type, the `formats` rule above; returned
+only when the list has two types or more, or one is selected; not in `facets_list`, never a folder
+level). `tag_values.search` matches word
+starts of names and aliases (`"sci"` finds Science Fiction). Writes (`facet_add` … `tags_remove_source`)
+are refused while a scan, look-up run or organize is going on, like other changes. Errors are plain
+sentences ("'nope' is not a tag group of this library.", "Type a name for the tag.").
+
+## Ontology
+
+| Command | Args | Returns | |
+|---|---|---|---|
+| `ontology_tree` | – | `OntologyTree` | ✅ |
+| `node_create` | `{ type: string, name: string, parentId: number \| null }` | `OntologyNode` (status `confirmed`; an existing node with that name/alias there is returned instead) | ✅ |
+| `node_confirm` | `{ id: number }` | `null` (also confirms its ancestors) | ✅ |
+| `node_rename` | `{ id: number, name: string }` | `null` (also confirms; old name becomes an alias; fails if a sibling has that name → merge instead) | ✅ |
+| `node_merge` | `{ id: number, intoId: number }` | `null` (items, suggestions + children move to `intoId`, same-name children merge recursively, `id`'s name becomes an alias, `intoId` is confirmed; same type only) | ✅ |
+| `node_move` | `{ id: number, parentId: number \| null }` | `null` (with its subtree; confirms it) | ✅ |
+| `node_reject` | `{ id: number }` | `null` (node + descendants removed; affected items go back to `inbox`; the name is not proposed again) | ✅ |
+
+```jsonc
+// OntologyTree — flat list, the UI builds the tree
+{ "types": [ { "id": "publisher", "label": "Publisher", "hierarchical": true },
+             { "id": "genre", "label": "Genre", "hierarchical": false } ],   // hierarchical types in level order
+  "nodes": [ { "id": 1, "type": "publisher", "name": "Image", "parentId": null,
+               "count": 412,                 // items placed at or below this node (free tags: tagged items)
+               "pending": 12,                // items with a pending suggestion at or below this node
+               "status": "confirmed" | "proposed" } ] }
+```
+
+Analysis creates `proposed` nodes only for names some item is suggested under (unused seed
+vocabulary never appears). Accepting an item confirms the nodes on its path. Node types are the
+schema levels minus a last level that names the item itself (TTRPG `product` is a field).
+
+## Review
+
+| Command | Args | Returns | |
+|---|---|---|---|
+| `proposals_list` | – | `Proposals` | ✅ |
+| `proposal_accept` | `{ ids: number[], nodeId: number \| null, teach?: string[] }` | `number` (items placed) | ✅ |
+| `proposal_accept_all` | `{ minConfidence: number \| null }` (default 0.8 = "Sure") | `number` (items accepted; never an incomplete one, whose `missing` is set, at any threshold) | ✅ |
+| `proposal_reject` | `{ ids: number[] }` | `number` (items go back to `inbox`; the rejected path is remembered) | ✅ |
+| `item_assign_path` | `{ uid: string, names: string[], teach?: string[] }` | `number \| null` (leaf) — place any item under a path of names, creating missing places (confirmed) | ✅ |
+| `item_unplace` | `{ uid: string }` | `null` — take back a placement that waits for Organize (status `accepted`; the "Undo" after placing): the item is undecided again and gets a suggestion; places created for it stay | ✅ |
+
+Proposal ids are item ids (one pending suggestion per item). `proposal_accept` with `nodeId: null`
+accepts each item's suggestion (its leaf node and fields, e.g. the cleaned-up title and volume) and
+confirms the proposed nodes on the path. With `nodeId` it is a user correction: the item goes under
+that node with the suggested fields and a `user` signal is recorded. The correction applies to those
+items only, unless `teach` names extracted values (from `ItemProposal.teach`) the user ticked in
+"Always file “<value>” under <place>": those become another name of the chosen place. Either way the item's status becomes `"accepted"`; it does
+**not** move files, that is `plan_*`. Ids without a pending suggestion (already reviewed) are
+skipped; suggestions without any path are only accepted with a `nodeId`.
+
+**Siblings follow.** After `proposal_accept`, `proposal_accept_all`, `item_assign_path` and
+`item_unplace` placed anything, the core suggests again for every undecided item from the stored
+signals (`Library::refresh_suggestions`, no file is read), so the next `proposals_list` already
+shows "Black Cloak v02" under the "Image › Black Cloak" the user just created for v01. The UI
+refreshes the review queue after every change anyway.
+
+**A place without its top level.** When a required upper level is unknown (a comic series with no
+publisher anywhere: `The Invisibles v1 001.cbr`), the suggestion has no path (`suggestion: []`, the
+item stays Unsorted) but its `signals` still carry what was found for the deeper levels
+(`{ key: "series", value: "The Invisibles" }`). The review card then asks only for the missing
+level ("Choose a publisher"), and the picker creates `[publisher, "The Invisibles"]`; the other
+issues follow. `missing` names the first required level without a place (`"publisher"`; also set
+when a place stops early, `D&D › 5e` without a category); such items are never `confident`, never
+"look right" and never accepted in bulk. `confident` is the core's verdict (complete and ≥ 0.8):
+the review summary counts and "Accept N" use it, not `confidence` alone. A look-up's publisher fills
+the level when folders and file names name none (`Fishflies/` + ComicVine → `Image › Fishflies`).
+
+```jsonc
+// Proposals
+{ "items": [ { "id": 17, "item": ItemSummary,      // with the suggested title, fields and path
+               "confidence": 0.93,
+               "confident": true,                    // complete and sure: what "Accept N" takes
+               "missing": null | "publisher",        // first required level without a place
+               "suggestion": [ { "id": 1, "type": "system", "name": "D&D", "isNew": false }, … ],  // may be []
+               "signals": Signal[],                   // clues with `text`, strongest first
+               "fileName": "PHB.pdf",
+               "teach": [ { "level": "series", "value": "Marvel Masterworks" } ] } ],  // values a correction may teach
+  "nodes": [ { "node": OntologyNode,               // status "proposed"
+               "parentPath": NodeRef[], "itemCount": 4,
+               "examples": ["Battlecats v01", "…"],   // up to 3 item titles
+               "similar": NodeRef[] } ] }             // look-alike siblings (same type and parent) to merge into
+```
+
+`similar` uses the core's name similarity (normalized Levenshtein, word order ignored) or one name
+being the other plus words ("Sprocket Press" / "Sprocket Press Comics"); confirmed nodes come first,
+and between two proposed look-alikes only the smaller one gets the hint. Nodes with hints are listed
+first, then by item count.
+
+## Organize (plan → apply → undo)
+
+| Command | Args | Returns | |
+|---|---|---|---|
+| `plan_build` | – | `PlanPreview` (remembered for `plan_apply`) | ✅ |
+| `plan_apply` | `{ planId: string, exclude: string[] }` (item uids to leave out) | `FilingResult` (resolves when finished) | ✅ |
+| `plan_undo` | `{ historyId: string }` | `FilingResult` | ✅ |
+| `plan_cancel` | – | `null` — stops the running apply/undo after the current file | ✅ |
+| `history_list` | – | `HistoryEntry[]`, newest first | ✅ |
+| `journal_pending` | – | `HistoryEntry[]` — interrupted runs (offer on open) | ✅ |
+| `journal_resume` | `{ id: string }` | `FilingResult` — finish an interrupted run | ✅ |
+| `journal_rollback` | `{ id: string }` | `FilingResult` — put back what an interrupted run did | ✅ |
+
+```jsonc
+// PlanPreview
+{ "id": "20261121-…", "mode": "move" | "catalog-only",
+  "groups": [ { "folder": "Image/Saga", "new": false,          // moves grouped by destination folder, sorted
+                "moves": [ { "itemUid": "…", "title": "Saga v07", "from": "Downloads/x.cbz", "to": "Image/Saga/Saga v07.cbz", "size": 123 } ] } ],
+  "moveCount": 132, "bytes": 123456, "newFolders": 14,
+  "ready": 120,                                                // items organizing would file
+  "collisions": [ { "target": "…", "titles": ["…"], "reason": "A file with this name is already there." } ],  // left out
+  "duplicates": [ { "itemUid": "…", "title": "…", "path": "Downloads/copy.cbz", "reason": "" } ],  // extra copies stay (D4)
+  "skipped": [ { "itemUid": "…", "title": "…", "path": "…" | null, "reason": "The file can't be found." } ] }
+  // reasons include "Online only. Make it available offline to organize it." (cloud files)
+
+// HistoryEntry
+{ "id": "…", "appliedAt": "ISO", "moves": 132, "failed": 0, "items": 120,
+  "status": "applied" | "partial" | "undone" | "interrupted",
+  "interrupted": "organize" | "undo" | null, "catalogOnly": false,
+  "summary": "Moved 132 files into 14 folders" }
+
+// FilingResult
+{ "entry": HistoryEntry, "moved": 132, "restored": 0,
+  "failed": [ { "path": "…", "message": "…" } ], "cancelled": false }
+```
+
+Event **`plan://progress`**, payload `PlanProgress` (at most ~10/s, one terminal event per run):
+
+```jsonc
+{ "planId": "…" /* or the history id */, "done": 45, "total": 132, "current": "Image/Saga/…" | null,
+  "phase": "applying" | "undoing" | "resuming" | "rolling-back" | "done" | "cancelled" | "error", "error": "…" }
+```
+
+Rules: `plan_build` and `plan_apply` are refused while a scan runs ("You can organize as soon as it's
+done") and while a run is interrupted. **Interrupted.** While a run is interrupted the core refuses
+scans, `item_assign_path`, new plans and undos (`Error::OrganizePending`); the shell answers all of
+them with "An earlier organize was interrupted. Finish it or put everything back first (you'll find it
+in History)." The frontend recognizes that message (`isInterrupted` in `src/api/index.ts`, for
+command errors and `scan://progress` errors alike) and reopens the interrupted-organize prompt
+(finish / put everything back). A plan is used once and goes stale with any change
+(review, settings, scan): `plan_apply` then answers "This preview is out of date. Please review it
+again." While a run is going on, review/ontology writes, scans, settings, close/open/create are
+refused with "Archivist is organizing your files right now…". A cancelled or crashed run stays
+`interrupted` until resumed or rolled back. Journals are read from disk (`history_at`, no library lock), so
+`history_list` answers during a scan. `toOrganize` (stats) = filed items whose files are no longer at their
+template path (0 in catalog-only mode).
+
+## Settings
+
+| Command | Args | Returns | |
+|---|---|---|---|
+| `settings_get` | – | `LibrarySettings` | ✅ |
+| `settings_save` | `{ settings: LibrarySettings }` | `LibraryInfo` (updated) | ✅ |
+
+```jsonc
+// LibrarySettings (mirrors library.toml)
+{ "name": "My Comics", "kind": "comics",
+  "levels": ["publisher", "series"],      // folder levels, outermost first
+  "tagLevels": [],                        // levels that are tag groups, e.g. ["universe"]
+  "template": "{publisher}/{series}/{series} v{volume:02}.{ext}",
+  "fallback": "_Unsorted/{original_path}",
+  "filingMode": "move" | "catalog-only",
+  "ignore": ["**/Scans in progress/**"] }
+```
+
+Secrets (API keys) are never part of this payload; they live in the OS keychain.
+
+A tag group in `tagLevels` makes folders from each item's primary tag of that group (the strongest
+source, then the first added; design §8.1); items without one skip that folder (the level is always
+optional; the app writes it as `{universe?}`). Places (review, the tree) use only the other levels, so
+changing tag levels never changes where items are placed, only where Organize moves their files.
+
+`settings_save` validates (non-empty name, lowercase level ids, `tagLevels` among the levels and
+existing tag groups, at least one level that is not a tag group, valid templates and ignore globs,
+known filing mode) and applies the settings to the open library through `Library::save_config`
+(atomic, keeps unknown sections and comments; no reopen). It is refused while a scan or organize
+runs. `kind` is not changed. Tag providers ("look-ups") are not part of this payload: they have
+their own commands below, because each one also needs this computer's permission (decision D1).
+
+| `backups_list` | – | `BackupRef[]` `{ id, createdAt, size }`, newest first | ✅ |
+|---|---|---|---|
+| `backup_restore` | `{ id: string }` | `OpenOutcome` — closes the library, restores the snapshot, reopens | ✅ |
+
+## Look-ups (tag providers, M7)
+
+The UI calls tag providers **look-ups** ("Ask Open Library about 34 items"). Definitions live in
+`library.toml` (`[providers]`, design §7); a look-up runs only after *this computer* allowed it for
+exactly that definition (review D1). `[providers] enabled` is the order and an intent, never
+permission.
+
+Look-up tags (characters, story arcs, credits, genres…) are labelled `provider:<id>`; Settings ›
+Look-ups offers "Remove all tags from ComicVine" per library through `tags_remove_source` (see Tags),
+with the count from `tag_source_counts`.
+
+| Command | Args | Returns | |
+|---|---|---|---|
+| `providers_list` | – | `Lookups` | ✅ |
+| `provider_allow` | `{ id: string, configHash: string }` (the hash the user was shown) | `Lookups` — also adds it to `enabled`; refused when the definition changed meanwhile | ✅ |
+| `provider_revoke` | `{ id: string }` | `Lookups` — "Stop allowing" | ✅ |
+| `provider_set_key` | `{ id: string, origin: string, key: string }` | `Lookups` — an API key (AI models, ComicVine) or a Metron API token, trimmed, saved in the system keychain for that origin; refused when `origin` is no longer the look-up's origin, for look-ups without a credential, and for a Metron token containing `:` | ✅ |
+| `provider_set_login` | `{ id: string, origin: string, user: string, password: string }` | `Lookups` — Metron's user name and password (one keychain secret for that origin, sent only there as HTTP Basic auth); `user` is trimmed and may not be empty or contain `:`, an empty password is refused (a trailing line break from pasting is dropped, spaces are kept) | ✅ |
+| `provider_clear_key` | `{ id: string, origin: string }` | `Lookups` — removes the saved key, token or login | ✅ |
+| `open_service_page` | `{ page: "metron-signup" \| "comicvine-api" }` | `null` — opens https://metron.cloud/accounts/signup/ or https://comicvine.gamespot.com/api/ in the system browser (by name; the webview never passes a URL) | ✅ |
+| `provider_add` | `{ draft: LookupDraft }` | `{ id: string, list: Lookups }` — written to `library.toml` (enabled, **not** allowed) | ✅ |
+| `provider_remove` | `{ id: string }` | `Lookups` — removed from `library.toml`, permission withdrawn | ✅ |
+| `providers_set_auto` | `{ auto: boolean }` | `Lookups` — `[providers] auto` ("Ask automatically after each scan") | ✅ |
+| `providers_run` | `{ scope: { kind: "inbox" } \| { kind: "items", uids: string[] } \| { kind: "all" } }` | `null` (returns immediately; runs in the background) | ✅ |
+| `providers_cancel` | – | `null` — stops after the current file | ✅ |
+| `providers_status` | – | `LookupProgress \| null` — the running look-up's latest progress | ✅ |
+
+```jsonc
+// Lookups
+{ "lookups": Lookup[], "auto": false,
+  "busy": false }   // true while a look-up run is going on: changes are refused until it's done
+
+// Lookup
+{ "id": "ai-model", "kind": "llm" | "openlibrary" | "metron" | "comicvine" | "command" | "invalid",
+  "name": "Your AI model",            // in sentences: "Open Library", "Metron", "ComicVine", "AI model “x”" when there are several, "Your script “id”"
+  "title": "Your AI model",           // the row's heading: "Comic details from Metron", "Book details from Open Library", else the name
+  "status": "not-allowed" | "allowed" | "changed" | "problem", "problem": null | "…",
+  "summary": "Sends file names and the first 4,000 characters of text to http://localhost:11434 (on this computer).",
+  "sends": ["The file name and its path inside the library", "…"],   // shown before allowing
+  "runs": "python tools/tag.py" | null,  // command look-ups (run in the library folder)
+  "address": "http://localhost:11434/v1" | null, "origin": "http://localhost:11434" | null, "local": true,
+  "model": "qwen2.5:14b" | null,
+  "credential": "none" | "api-key" | "login",   // login: Metron (an API token works too)
+  "credentialRequired": false,          // Metron, ComicVine: runs only once it is saved
+  "account": "martin" | null,           // Metron: the saved user name (never the password)
+  "hasCredential": false,               // a key / login is saved; the secret itself never leaves Rust
+  "enabled": true, "ready": false,      // ready = allowed + enabled + required credential saved: it runs when asked
+  "configHash": "…" }
+
+// LookupDraft (command look-ups are added by editing library.toml)
+{ "kind": "llm", "address": "http://localhost:11434/v1", "model": "qwen2.5:14b", "textChars": 0 | 4000 | 12000 }
+{ "kind": "openlibrary" } | { "kind": "metron" } | { "kind": "comicvine" }
+```
+
+Comics libraries list Metron and ComicVine from the start (enabled, not allowed, no
+credential). The `summary` and `sends` of the comic look-ups are the core's ("Sends series name,
+issue number, year and publisher to metron.cloud (needs your Metron login)."). The UI shows one
+next step per look-up, in this order: a problem with the definition → "Needs your Metron login" /
+"Needs your ComicVine API key" (`credentialRequired && !hasCredential`) → "Not allowed on this
+computer" / "Changed since you allowed it" → "Allowed" (`nextStep` in `src/lib/lookups.ts`). A
+credential dialog shows `origin` and passes it back, so a login is only saved for the address the
+user saw (a library may point a comic look-up at another address; the dialog then warns).
+
+Event **`providers://progress`**, payload `LookupProgress` (at most ~10/s, one terminal event per run):
+
+```jsonc
+{ "phase": "asking" | "analyzing" | "done" | "cancelled" | "error",
+  "lookup": "Open Library" | null,      // while asking
+  "done": 12, "total": 34, "currentPath": "…" | null,
+  "automatic": false,                   // started by itself after a scan ([providers] auto)
+  "result": { "items": 34, "answered": 21 /* items a look-up had an answer for, cached ones included */,
+              "touched": 21 /* items with new suggestions */, "failed": 3, "reused": 0, "asked": 34,
+              "askedLookups": ["Open Library"], "notAllowed": ["Your script “tagger”"],
+              "missingCredential": [ { "id": "metron", "lookup": "Metron", "credential": "login" | "api-key" } ],  // allowed, but skipped: no login / key
+              "failures": [ { "lookup": "…", "path": "…", "message": "…" } ] },   // on done / cancelled (first 20 failures)
+  "error": "…" }                        // only on error
+```
+
+Listing and changing look-ups needs no library lock (the core's `providers::*_at` functions and
+`[providers]` writer take the library root and id), so `providers_list` is always current and
+`provider_allow` / `provider_revoke` / keys / add / remove / auto work during scans and organize runs;
+only a running look-up blocks changes. The result banner says "Found suggestions for `answered` of
+`items` items" (a repeat run whose answers come from the cache still reports them).
+
+Rules: `providers_run` is refused while a scan runs ("You can ask as soon as it's done"), while
+organizing, and when no look-up is ready: "No look-up is allowed on this computer yet. You can allow
+one in Settings › Look-ups.", or, when the allowed ones all lack their login or key, "The allowed
+look-ups still need your login or API key. You can add it in Settings › Look-ups."; during a run it is a no-op. The run holds the library: review/ontology
+writes, settings, scans and organize are refused with "Archivist is checking your items with a
+look-up. You can do this as soon as it's done." Afterwards analysis runs again, so answers reach the
+suggestions (never a direct assignment); the UI refreshes on the terminal event. After a successful
+scan, when `[providers] auto = true` and a look-up is allowed, the scan thread starts a run over the
+inbox (`automatic: true`) before the scan counts as finished. Closing or switching libraries cancels a
+run quietly. Look-up answers show in "Why here?" as plain clues ("Open Library says the series is
+“Discworld”", "Metron says it’s “Batman” from DC", "ComicVine matched issue #12 of “Saga”
+(2012) from Image" — the publisher it tagged, else the parent it named with the series; the "matched" form only when the suggestion has `series_year`, which only a comic look-up
+sets for a matched issue or volume; "Your AI model suggested “Pathfinder › 2e”"), `source`
+`provider:<id>`.
+
+`library.toml` edits go through the core's `[providers]` writer (`providers::{add, remove,
+set_enabled, set_auto}`: `toml_edit`, comments, formatting and unknown keys are kept; written
+atomically). The approval store (`provider-approvals.json` in the per-user settings folder) and
+keychain are only touched when the library defines look-ups.
+
+## Files
+
+| Command | Args | Returns | |
+|---|---|---|---|
+| `open_path` | `{ path: string }` (library-relative) | `null` — opens in the default app | ✅ |
+| `reveal_path` | `{ path: string }` (library-relative) | `null` — shows in Finder / Explorer | ✅ |
+
+Both refuse paths that escape the library root, point into a `.archivist` folder (any segment, any
+case), or are not a catalogued file (exact `Catalog::location_get` lookup). The file is opened by its
+on-disk spelling (`LocationInfo.disk_path`), which may differ from the catalog path in Unicode
+normalization. The webview has no opener permission; this is done in Rust.
+
+## Cloud files: download / free up space (design §3)
+
+| Command | Args | Returns | |
+|---|---|---|---|
+| `cloud_plan` | `{ action: "download" \| "free-up", scope: { kind: "items", uids: string[] } \| { kind: "online-only" } }` | `CloudPlan` — what it would do, for the confirmation | ✅ |
+| `cloud_start` | same as `cloud_plan` | `null` (returns immediately; runs in the background, then a rescan starts) | ✅ |
+| `cloud_cancel` | – | `null` — a download stops after the current piece (that file is made online-only again, finished ones stay); freeing up stops waiting | ✅ |
+| `cloud_status` | – | `CloudProgress \| null` — the running request's latest progress | ✅ |
+
+```jsonc
+// CloudPlan: only the files the action applies to (online-only ones for a download; files on this
+// computer inside a cloud folder that supports it for freeing up)
+{ "action": "download", "files": 42, "bytes": 4080218931, "items": 40,
+  "freeBytes": 2254857830 | null,     // download: free space on the library's drive
+  "inUse": ["Saga v01"], "inUseCount": 1,   // free up: items being read (status "reading", or open in the reader)
+  "unsupported": 0,                   // files in a cloud folder that can't be done from here
+  "useFinder": false }                // free up on macOS in Dropbox/OneDrive: "Remove Download" in Finder
+
+// Item.cloud (item_get): what Details offers
+{ "download": 251658240 | null, "freeUp": null | 251658240, "useFinder": false }
+```
+
+Event **`cloud://progress`**, payload `CloudProgress` (a few per second; a finished file always goes
+out; one terminal event per request):
+
+```jsonc
+{ "action": "download" | "free-up", "phase": "running" | "done" | "cancelled" | "error",
+  "filesTotal": 42, "filesDone": 11, "bytesTotal": 4080218931, "bytesDone": 1181116006,
+  "waiting": ["<uid>", …],            // items whose files aren't finished yet
+  "current": { "uid": "…", "fraction": 0.4 } | null,   // download: the item arriving
+  "failed": 0, "failedPaths": [],     // terminal: refused by the system (first 5 paths)
+  "notFinished": 0,                   // terminal: the cloud app hasn't got to them yet
+  "error": "…" }                      // only on error
+```
+
+Rules: one request at a time (a second `cloud_start` is refused: "Archivist is already downloading
+files…" / "…freeing up space…"); a request with nothing to do is refused ("These files are already on
+this computer." / "There's nothing here to free up."). Requests never take the library lock, so they
+run alongside scans, reviews and Organize; the rescan afterwards waits until the library is free.
+Closing or switching libraries stops a request quietly. On Windows a download pins the file and reads
+it through, freeing up unpins it; on macOS iCloud Drive files are downloaded / evicted through
+Foundation and File Provider files (Dropbox, OneDrive) are downloaded by reading them.
+
+## Reader (design §9.1)
+
+| Command | Args | Returns | |
+|---|---|---|---|
+| `reader_open` | `{ uid: string }` | `ReaderBook` — marks an `unmarked` item `reading` | ✅ |
+| `reader_close` | `{ token: string }` | `null` — the token stops working; a PDF's helper stops | ✅ |
+| `reader_progress` | `{ token: string, position: ReaderPosition }` | `{ "reading": … }` | ✅ |
+| `reader_set_rtl` | `{ token: string, rtl: boolean }` | `null` — kept for the book's series | ✅ |
+| `item_set_reading` | `{ uid: string, reading: "unmarked" \| "reading" \| "read" }` | `{ "reading": … }` | ✅ |
+
+```jsonc
+// ReaderBook
+{ "token": "9f0c…(32 hex)", "uid": "itm_…", "kind": "comic" | "image" | "pdf" | "epub",
+  "title": "Saga v01", "pages": 180,            // 0 for an EPUB (it paginates itself)
+  "sizes": [[595, 842], …],                      // PDF page sizes in points; [] otherwise
+  "position": "12" | "epubcfi(/6/4!/4/2/1:0)" | null,   // where the reader left off
+  "reading": "reading", "rtl": false,
+  "path": "Image/Saga/Saga v01.cbz" }            // for "Open in your PDF app" (open_path)
+
+// ReaderPosition
+{ "position": "12", "page": 12, "pages": 180, "fraction": 0.07, "finished": false }
+```
+
+`reader_open` reads the item's preferred readable file (else a main one, else any). Errors are
+plain sentences: `"Make it available offline to read it."` (online-only), `"PDF pages can't be shown
+on this computer. Open it in your PDF app instead."` (no renderer), `"This PDF is too large to show
+here. Open it in your PDF app."` (over the renderer's 4 GiB cap; PDFs over 200 MB open), `"Archivist
+can't show this kind of file. Use Open to read it in another app."`, `"This file can't be shown (…)."`.
+The reader offers **Open in your PDF app** (`open_path` on the item's preferred PDF from `item_get`)
+for the errors that say "Open it in your PDF app".
+
+**Pages** are not commands: the webview loads them from the **`archivist-page`** URI scheme,
+`convertFileSrc("<token>/<n>", "archivist-page")` → `archivist-page://localhost/<token>%2F<n>`
+(Windows: `http://archivist-page.localhost/<token>%2F<n>`). PDFs take `?w=<device pixels>`
+(16–4096, JPEG); comics and images answer the page's own bytes and type; an EPUB is
+`<token>/book` (`application/epub+zip`, the whole file, for the webview's renderer). Only `GET`,
+only from the main window; a token reaches only its own book, and dies with `reader_close`, when
+newer books push it out (4 open books, 2 PDFs) and when the library closes. `404` = no such page or
+book closed, `500` = the PDF helper crashed or stalled on that page (shown as "This page couldn't be
+shown"), `503` = no PDF renderer, `422` = the page can't be read. Responses carry `nosniff`,
+`Content-Security-Policy: default-src 'none'; sandbox` and `Access-Control-Allow-Origin: *` (the
+token is the secret; nothing but the webview can reach the scheme).
+
+Reading status moves forward by itself only: opening an unmarked item → `reading`, a position with
+`finished: true` → `read`; nothing automatic takes `read` back (`item_set_reading` can). While a
+scan, Organize or look-up holds the library, progress waits in memory and is written when it is
+free (at the latest when the library closes); the returned `reading` is what it will be.
+
+## Menu events
+
+The native menu emits **`menu://<id>`** (no payload) for: `new-library`, `open-library`,
+`close-library`, `rescan`, `settings`, `find`, `toggle-inspector`. Library-only items are disabled
+while no library is open. The frontend handles them in `src/state/useMenuEvents.ts` via
+`Backend.onMenu`.
+
+## Covers (thumbnails)
+
+`ItemSummary.thumb` / `thumbLarge` (in `items_query`, `item_get`, `proposals_list`) are absolute
+paths of cached thumbnails (`.archivist/thumbs/<2 hex>/<hash>-256.jpg` / `-512.jpg`), or `null`
+when none is cached yet or the file has no readable cover (the UI draws a generated cover).
+`src/api/tauri.ts` turns them into asset URLs with `convertFileSrc`; the asset protocol is scoped to
+`**/.archivist/thumbs/**` (and the open library's thumbs folder), and the CSP allows `asset:` /
+`http://asset.localhost` images. Commands only look the cache up; they never render.
+
+After every finished scan + analysis (and on open when the first scan is held back), a background
+thread renders the missing covers with `Thumbs::generate_all`, off the library lock, a few files at
+a time. Closing or switching libraries cancels it (no events afterwards).
+
+| Event | Payload |
+|---|---|
+| **`thumbs://ready`** | `{ "items": [ { "uid": "itm_…", "thumb": "/abs/…-256.jpg", "thumbLarge": "/abs/…-512.jpg" \| null } ] }` — batches (~4/s, or every 48 items); the UI swaps covers in without refetching |
+| **`thumbs://progress`** | `{ "done": 40, "total": 1200, "finished": false }` — the last one has `finished: true` (`total` 0 when everything was cached) |
+
+## Updates
+
+| Command | Args | Returns | |
+|---|---|---|---|
+| `updater_enabled` | – | `boolean` — false in builds without an update key (dev builds); the UI then never checks | ✅ |
+| `app_restart` | – | never returns; refused while organizing | ✅ |
+
+The check, download and install use `@tauri-apps/plugin-updater` from `src/api/tauri.ts`
+(`updater:default` permission), against GitHub Releases' `latest.json` (see `docs/RELEASING.md`).
+The UI checks quietly at most once a day, downloads in the background and then offers "Restart to
+update"; Settings has "Check for updates".
+
+## Not commands
+
+- Folder picking is the `folder_pick` command (the dialog plugin has no webview permission).

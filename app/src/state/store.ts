@@ -1,0 +1,343 @@
+// UI state + a tiny state-based router.
+import { create } from "zustand";
+import type { LibraryInfo, LookupProgress, OpenOutcome, ScanProgress, SmartList } from "../api";
+
+/** Opening a library hit something the user can resolve (another computer, a damaged catalog). */
+export type OpenProblem = { root: string; outcome: Exclude<OpenOutcome, { kind: "opened" }> };
+
+export type View =
+  | { kind: "list"; list: SmartList }
+  | { kind: "node"; id: number }
+  | { kind: "history" };
+
+/** A tag the item list is filtered by ("Browse by" value or a chip in the Details panel). */
+export interface ActiveFilter {
+  /** `FacetValue.key`: "t:<tag id>" or "d:<decade>". */
+  key: string;
+  /** The value, e.g. "Horror". */
+  label: string;
+  /** Tag group id, e.g. "genre". */
+  facet: string;
+  /** Tag group label, e.g. "Genre". */
+  facetLabel: string;
+}
+
+export type Sheet = null | "create" | "organize" | "settings" | "preview";
+
+const load = <T,>(key: string, fallback: T): T => {
+  try {
+    const v = localStorage.getItem(`archivist.${key}`);
+    return v ? (JSON.parse(v) as T) : fallback;
+  } catch {
+    return fallback;
+  }
+};
+const save = (key: string, v: unknown) => {
+  try {
+    localStorage.setItem(`archivist.${key}`, JSON.stringify(v));
+  } catch {
+    /* ignore */
+  }
+};
+
+interface UIState {
+  library: LibraryInfo | null;
+  view: View;
+  viewMode: "grid" | "list";
+  /** The Details panel is shown in the current view mode (see `inspectorByMode`). */
+  inspectorOpen: boolean;
+  /**
+   * Whether the user wants the Details panel, per view mode. When it fits beside the items it is always
+   * there (an empty "Nothing selected" panel when nothing is), so selecting never moves anything.
+   */
+  inspectorByMode: Record<"grid" | "list", boolean>;
+  selectedUid: string | null;
+  /**
+   * Several selected items (Ctrl/⌘-click, Shift-click, Ctrl/⌘+A), in the list's order; empty when one
+   * item (`selectedUid`) or none is selected. `selectedUid` is then the one shown in Details.
+   */
+  selection: string[];
+  /** Where a Shift-click range starts. */
+  anchorUid: string | null;
+  search: string;
+  sheet: Sheet;
+  expanded: Record<number, boolean>;
+  scan: ScanProgress | null;
+  /** The library was just created: when its first scan finishes, go straight to review. */
+  firstRun: boolean;
+  /** The open sheet can't be replaced or closed (e.g. while files are being moved). */
+  sheetLocked: boolean;
+  /** Something about the last scan the user should know (unreadable files, many files gone). */
+  scanNotice: ScanNotice | null;
+  openProblem: OpenProblem | null;
+  /** What the last finished scan left out (skip rules, empty files), for Settings › Skipped files. */
+  lastSkipped: SkippedCounts | null;
+  /** A look-up run in progress. */
+  lookup: LookupProgress | null;
+  /** How the last look-up run went (shown until dismissed). */
+  lookupDone: LookupProgress | null;
+  /** The settings section to show when the settings sheet opens next (then cleared). */
+  settingsSection: string | null;
+  /** Settings › Look-ups: the look-up whose login or key to ask for when it opens (then cleared). */
+  settingsLookup: string | null;
+  /** Tag filters on the current view: values of one group are ORed, groups ANDed. Cleared when the view changes. */
+  filters: ActiveFilter[];
+  /** "Browse by" groups the user collapsed (by group id), remembered. */
+  browseCollapsed: Record<string, boolean>;
+
+  openLibrary: (lib: LibraryInfo, opts?: { firstRun?: boolean }) => void;
+  closeLibrary: () => void;
+  setLibrary: (lib: LibraryInfo) => void;
+  go: (view: View) => void;
+  setViewMode: (m: "grid" | "list") => void;
+  toggleInspector: (open?: boolean) => void;
+  /** Select one item (or none); a multiple selection ends. */
+  select: (uid: string | null) => void;
+  /** Ctrl/⌘-click: add the item to the selection, or take it out. */
+  pickToggle: (uid: string) => void;
+  /** Shift-click: select everything from the anchor to `uid`, in `order` (the list's uids). */
+  pickRange: (uid: string, order: string[]) => void;
+  /** Ctrl/⌘+A: select all of `uids`. */
+  selectAll: (uids: string[]) => void;
+  setSearch: (s: string) => void;
+  openSheet: (s: Sheet) => void;
+  /** Open the settings sheet at `section` (e.g. "lookups"), optionally at one look-up's login or key. */
+  openSettings: (section: string, lookup?: string) => void;
+  toggleExpanded: (id: number, value?: boolean) => void;
+  setScan: (p: ScanProgress | null) => void;
+  setFirstRun: (v: boolean) => void;
+  lockSheet: (locked: boolean) => void;
+  setScanNotice: (n: ScanNotice | null) => void;
+  setOpenProblem: (p: OpenProblem | null) => void;
+  setLastSkipped: (c: SkippedCounts | null) => void;
+  setLookup: (p: LookupProgress | null) => void;
+  setLookupDone: (p: LookupProgress | null) => void;
+  /** Add the filter, or take it away when it is already on. On History, goes to All items first. */
+  toggleFilter: (f: ActiveFilter) => void;
+  removeFilter: (key: string) => void;
+  clearFilters: () => void;
+  toggleBrowseGroup: (id: string) => void;
+}
+
+export interface SkippedCounts {
+  /** Known files the skip rules now leave out. */
+  excluded: number;
+  /** Empty files that were ignored. */
+  skippedEmpty: number;
+}
+
+/** "12 files skipped by your rules, 3 empty files ignored", or null when there is nothing to say. */
+export function skippedText(c: SkippedCounts | null): string | null {
+  if (!c) return null;
+  const parts: string[] = [];
+  if (c.excluded) parts.push(`${c.excluded.toLocaleString()} ${c.excluded === 1 ? "file" : "files"} skipped by your rules`);
+  if (c.skippedEmpty) parts.push(`${c.skippedEmpty.toLocaleString()} empty ${c.skippedEmpty === 1 ? "file" : "files"} ignored`);
+  return parts.length ? parts.join(", ") : null;
+}
+
+export interface ScanNotice {
+  unreadable: number;
+  unreadablePaths: string[];
+  detailsUnreadable: number;
+  vanished: number;
+  suspiciousVanish: boolean;
+  /** Files an interrupted organize left under a temporary name. */
+  parked: string[];
+  /** Online-only cloud files that weren't read (0 when the user already dismissed this count). */
+  onlineOnly: number;
+  /** The first few of those paths. */
+  onlineOnlyPaths: string[];
+}
+
+const onlineOnlyKey = (root: string) => `archivist.onlineOnly.${root}`;
+
+/** The online-only count the user dismissed for this library, if any. */
+function dismissedOnlineOnly(root: string | undefined): number | null {
+  if (!root) return null;
+  try {
+    const v = localStorage.getItem(onlineOnlyKey(root));
+    return v == null ? null : Number(v);
+  } catch {
+    return null;
+  }
+}
+
+/** Don't nag: the online-only notice comes back only when the count changed since it was dismissed. */
+export function dismissOnlineOnly(root: string, count: number) {
+  try {
+    localStorage.setItem(onlineOnlyKey(root), String(count));
+  } catch {
+    /* ignore */
+  }
+}
+
+function forgetOnlineOnly(root: string) {
+  try {
+    localStorage.removeItem(onlineOnlyKey(root));
+  } catch {
+    /* ignore */
+  }
+}
+
+/** "42 files are online-only (Dropbox, OneDrive or iCloud) and weren't read. Download them to include them." */
+export function onlineOnlyText(n: number): { title: string; text: string } {
+  const one = n === 1;
+  return {
+    title: `${n.toLocaleString()} ${one ? "file is" : "files are"} online-only (Dropbox, OneDrive or iCloud) and ${one ? "wasn’t" : "weren’t"} read.`,
+    text: `Download ${one ? "it" : "them"} to include ${one ? "it" : "them"}. ${one ? "It stays" : "They stay"} in your cloud as well.`,
+  };
+}
+
+/** The notice a finished scan deserves, if any. `root` is the library the scan was for. */
+export function noticeFor(p: ScanProgress, root?: string): ScanNotice | null {
+  const cloud = p.onlineOnly ?? 0;
+  // Everything is offline again: a later batch of online-only files deserves a word.
+  if (!cloud && root && p.phase === "done") forgetOnlineOnly(root);
+  const n: ScanNotice = {
+    unreadable: p.unreadable ?? 0,
+    unreadablePaths: p.unreadablePaths ?? [],
+    detailsUnreadable: p.detailsUnreadable ?? 0,
+    vanished: p.vanished ?? 0,
+    suspiciousVanish: !!p.suspiciousVanish,
+    parked: p.parked ?? [],
+    onlineOnly: cloud && dismissedOnlineOnly(root) !== cloud ? cloud : 0,
+    onlineOnlyPaths: p.onlineOnlyPaths ?? [],
+  };
+  return n.unreadable || n.suspiciousVanish || n.parked.length || n.onlineOnly ? n : null;
+}
+
+const initialMode = load<"grid" | "list">("viewMode", "grid");
+// Older versions kept one switch for both modes.
+const initialInspector = load<Record<"grid" | "list", boolean>>("inspectorByMode", (() => {
+  const both = load("inspector", true);
+  return { grid: both, list: both };
+})());
+
+export const useUI = create<UIState>((set, get) => ({
+  library: null,
+  view: { kind: "list", list: "all" },
+  viewMode: initialMode,
+  inspectorOpen: initialInspector[initialMode],
+  inspectorByMode: initialInspector,
+  selectedUid: null,
+  selection: [],
+  anchorUid: null,
+  search: "",
+  sheet: null,
+  expanded: {},
+  scan: null,
+  firstRun: false,
+  sheetLocked: false,
+  scanNotice: null,
+  openProblem: null,
+  lastSkipped: null,
+  lookup: null,
+  lookupDone: null,
+  settingsSection: null,
+  settingsLookup: null,
+  filters: [],
+  browseCollapsed: load<Record<string, boolean>>("browseCollapsed", {}),
+
+  openLibrary: (library, opts) =>
+    set({
+      library,
+      view: { kind: "list", list: "all" },
+      selectedUid: null,
+      selection: [],
+      anchorUid: null,
+      search: "",
+      expanded: {},
+      sheet: null,
+      sheetLocked: false,
+      scan: null,
+      scanNotice: null,
+      lastSkipped: null,
+      lookup: null,
+      lookupDone: null,
+      filters: [],
+      firstRun: !!opts?.firstRun,
+    }),
+  closeLibrary: () =>
+    set({ library: null, sheet: null, sheetLocked: false, scan: null, scanNotice: null, selectedUid: null, selection: [], anchorUid: null, firstRun: false, lookup: null, lookupDone: null, filters: [] }),
+  setLibrary: (library) => set({ library }),
+  go: (view) => set({ view, selectedUid: null, selection: [], anchorUid: null, filters: [] }),
+  setViewMode: (viewMode) => {
+    save("viewMode", viewMode);
+    set({ viewMode, inspectorOpen: get().inspectorByMode[viewMode] });
+  },
+  toggleInspector: (open) => {
+    const v = open ?? !get().inspectorOpen;
+    const inspectorByMode = { ...get().inspectorByMode, [get().viewMode]: v };
+    save("inspectorByMode", inspectorByMode);
+    set({ inspectorOpen: v, inspectorByMode });
+  },
+  select: (selectedUid) => set({ selectedUid, selection: [], anchorUid: selectedUid }),
+  pickToggle: (uid) => {
+    const { selection, selectedUid } = get();
+    const current = selection.length ? selection : selectedUid ? [selectedUid] : [];
+    const next = current.includes(uid) ? current.filter((u) => u !== uid) : [...current, uid];
+    const shown = next.includes(uid) ? uid : (next[next.length - 1] ?? null);
+    set({ selection: next.length > 1 ? next : [], selectedUid: shown, anchorUid: uid });
+  },
+  pickRange: (uid, order) => {
+    const anchor = get().anchorUid ?? get().selectedUid;
+    const a = anchor ? order.indexOf(anchor) : -1;
+    const b = order.indexOf(uid);
+    if (a < 0 || b < 0) {
+      set({ selectedUid: uid, selection: [], anchorUid: uid });
+      return;
+    }
+    const range = order.slice(Math.min(a, b), Math.max(a, b) + 1);
+    set({ selection: range.length > 1 ? range : [], selectedUid: uid });
+  },
+  selectAll: (uids) => {
+    if (!uids.length) return;
+    const shown = get().selectedUid && uids.includes(get().selectedUid!) ? get().selectedUid : uids[0];
+    set({ selection: uids.length > 1 ? uids : [], selectedUid: shown });
+  },
+  setSearch: (search) => set({ search }),
+  openSheet: (sheet) => {
+    // A locked sheet (files being moved) stays until it unlocks itself (F5).
+    if (get().sheetLocked && sheet !== get().sheet) return;
+    set({ sheet });
+  },
+  openSettings: (settingsSection, settingsLookup) => {
+    if (get().sheetLocked) return;
+    set({ sheet: "settings", settingsSection, settingsLookup: settingsLookup ?? null });
+  },
+  toggleExpanded: (id, value) => set({ expanded: { ...get().expanded, [id]: value ?? !get().expanded[id] } }),
+  setScan: (scan) => set({ scan }),
+  setFirstRun: (firstRun) => set({ firstRun }),
+  lockSheet: (sheetLocked) => set({ sheetLocked }),
+  setScanNotice: (scanNotice) => set({ scanNotice }),
+  setOpenProblem: (openProblem) => set({ openProblem }),
+  setLastSkipped: (lastSkipped) => set({ lastSkipped }),
+  setLookup: (lookup) => set({ lookup }),
+  setLookupDone: (lookupDone) => set({ lookupDone }),
+  toggleFilter: (f) => {
+    const { filters, view } = get();
+    if (filters.some((x) => x.key === f.key)) {
+      set({ filters: filters.filter((x) => x.key !== f.key) });
+      return;
+    }
+    if (view.kind === "history") set({ view: { kind: "list", list: "all" }, selectedUid: null, selection: [], anchorUid: null, filters: [f] });
+    else set({ filters: [...filters, f] });
+  },
+  removeFilter: (key) => set({ filters: get().filters.filter((x) => x.key !== key) }),
+  clearFilters: () => set({ filters: [] }),
+  toggleBrowseGroup: (id) => {
+    const browseCollapsed = { ...get().browseCollapsed, [id]: !get().browseCollapsed[id] };
+    save("browseCollapsed", browseCollapsed);
+    set({ browseCollapsed });
+  },
+}));
+
+/** True while a scan (or the sorting after it) runs; review changes wait until it is done. */
+export const useBusy = () => useUI((s) => (!!s.scan && !["done", "cancelled", "error"].includes(s.scan.phase)) || !!s.lookup);
+export const BUSY_HINT = "Archivist is still sorting your files. This will be available in a moment.";
+export const ORGANIZING_HINT = "Archivist is organizing your files right now. Please wait until it's finished.";
+
+export const isMac = typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent);
+/** Modifier label for shortcuts: ⌘ on macOS, Ctrl elsewhere. */
+export const mod = isMac ? "⌘" : "Ctrl+";
+export const fileManager = isMac ? "Finder" : "Explorer";
