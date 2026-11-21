@@ -1,9 +1,11 @@
 # Releasing Archivist
 
-Releases are built by GitHub Actions (`.github/workflows/release.yml`) when a tag `v*` is
-pushed. The workflow builds on `macos-latest` (one universal app for Apple Silicon and
-Intel) and `windows-latest`, and uploads the installers to a **draft** GitHub release.
-Nothing is public until you publish the draft.
+Releases are only made from `main`. GitHub Actions (`.github/workflows/release.yml`) runs
+on every merge (push) to `main`: if the app version has no `v<version>` tag yet, it builds
+on `macos-latest` (one universal app for Apple Silicon and Intel) and `windows-latest`,
+and uploads the installers to a **draft** GitHub release tagged `v<version>` on that
+commit. Merges that don't change the version release nothing. Nothing is public until you
+publish the draft.
 
 What a release contains:
 
@@ -27,17 +29,17 @@ pages of the in-app PDF reader (`--serve`); without it, PDFs open in the system'
    - `Cargo.toml` → `[workspace.package] version` (all crates use it),
    - `app/src-tauri/tauri.conf.json` → keep `"version": "../package.json"`, which makes
      the app version follow `app/package.json`.
-2. Commit, then tag and push:
-   ```sh
-   git tag v0.2.0
-   git push origin v0.2.0
-   ```
-3. Wait for both jobs of the **Release** workflow to finish.
+2. Commit the version bump on your branch and merge it into `main` (via a pull request).
+   Don't create the tag yourself: the workflow tags the merge commit `v<version>` when it
+   creates the draft release.
+3. Wait for both build jobs of the **Release** workflow to finish.
 4. Open the draft release on GitHub, check the files, write the release notes, publish.
    Once published, `…/releases/latest/download/latest.json` points at it, and installed
    apps offer the update (they check quietly at most once a day).
 
-A tag on a commit that fails CI still builds: run the CI checks first.
+A merge that fails CI still builds: let CI pass on the pull request before merging. If a
+release build fails, fix it on a branch and merge again; nothing is released until the
+`v<version>` tag exists.
 
 ## Secrets
 
