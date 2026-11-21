@@ -14,7 +14,7 @@ references survive edits.
     run it.
 - "Done when" is what the re-review will check. Please add a regression test for every
   **Reproduced** finding; the repro is written so it can be turned into one.
-- Findings marked **Decided** (C6, D1–D4) record a decision Martin took on 2026-11-21.
+- Findings marked **Decided** (C6, C16, D1–D4) record a decision Martin took on 2026-11-21.
   Implement what the finding says under "Decision"; do not substitute another option.
   D5 is documentation fixes.
 - Tick the box when a finding is fixed and name the commit, or write why it was declined.
@@ -55,6 +55,7 @@ Build state at `bca5821`: `cargo test` passes for core, CLI and the app crate;
 | C13 | Low | macOS dataless placeholders are not detected | Read |
 | C14 | Low | All zero-length files become one item | Reproduced |
 | C15 | Low | The catalog's `library_id` is never compared with `library.toml` | Read |
+| C16 | Medium | Sidecars are not necessary and are dropped from v1 | **Decided** |
 | S1 | High | A failed open, create or settings reopen closes the open library and the UI keeps showing it | Read |
 | S2 | High | Open and Reveal refuse valid files (50-candidate search; NFD names on Windows) | Read |
 | S3 | Medium | Scan and analysis errors, and `suspicious_vanish`, never reach the user | Read |
@@ -78,7 +79,7 @@ Build state at `bca5821`: `cargo test` passes for core, CLI and the app crate;
 | F9 | Low | Smaller frontend defects | Reported |
 | D1 | High | Providers configured in `library.toml` are a code-execution and key-leak path | **Decided**: per-machine consent |
 | D2 | High | The sync story: per-machine lock, live SQLite in a synced folder | **Decided**: warn + machine stamp |
-| D3 | Medium | "The catalog is rebuildable" is only partly true | **Decided**: catalog backups |
+| D3 | Medium | "The catalog is rebuildable" is only partly true | **Decided**: catalog backups, no sidecars |
 | D4 | Low | One blob can belong to only one item | **Decided**: accept and document |
 | D5 | Low | Places where the document contradicts itself or the code | Doc fix |
 
@@ -105,7 +106,7 @@ Listed so the re-review has a baseline. All re-tested at `bca5821`.
 
 ### C1 — A rejected node name can never be used again (High, Reproduced)
 
-- [ ] Fixed in: 
+- [x] Fixed in: `eae8539`
 
 **Where:** `Vocab::match_text` (`analyze/vocab.rs:409`), `resolve_user_path`
 (`analyze/mod.rs:559`), `Catalog::node_reject` (`ontology/mod.rs:507`).
@@ -142,7 +143,7 @@ untouched (same confidence before and after); a user can re-create a rejected na
 
 ### C2 — Re-running analysis changes results and inflates confidence (High, Reproduced)
 
-- [ ] Fixed in: 
+- [x] Fixed in: `eae8539`
 
 **Where:** `analyze()` builds all evidence (`analyze/mod.rs:229`) before resolving
 (`analyze/mod.rs:265`); `Option_::score` counts any node already in the catalog as known
@@ -182,7 +183,7 @@ fixture does not have this shape.
 
 ### C3 — Analysis marks every item `proposed` (Medium, Reproduced)
 
-- [ ] Fixed in: 
+- [x] Fixed in: `eae8539`
 
 **Where:** the write loop in `analyze()` (`analyze/mod.rs:318`).
 
@@ -203,7 +204,7 @@ pre-filled fields for the others, but leave them `inbox`.
 
 ### C4 — `assign "D&D/5e/Adventures"` creates a category named `5e` (Medium, Reproduced)
 
-- [ ] Fixed in: 
+- [x] Fixed in: `eae8539`
 
 **Where:** `resolve_user_path` (`analyze/mod.rs:551`).
 
@@ -223,7 +224,7 @@ no product title invented; `D&D/Adventures/Curse of Strahd` still skips the edit
 
 ### C5 — Excluded files are marked `missing` (Medium, Reproduced)
 
-- [ ] Fixed in: 
+- [x] Fixed in: `eae8539`
 
 **Where:** `Recorder::mark_missing` (`scan/record.rs:331`).
 
@@ -243,7 +244,7 @@ ignore glob the same way.
 
 ### C6 — One correction re-routes every similar item (Medium, Reproduced, Decided)
 
-- [ ] Fixed in: 
+- [x] Fixed in: `eae8539` (core, CLI `--teach`) + `212ad2f` (picker checkbox)
 
 **Where:** `Catalog::item_assign` (`review.rs:480`).
 
@@ -276,7 +277,7 @@ test is rewritten to cover both cases.
 
 ### C7 — Normalisation strips all combining marks (Medium, Reproduced)
 
-- [ ] Fixed in: 
+- [x] Fixed in: `eae8539`
 
 **Where:** `normalize_text` (`ontology/normalize.rs:16`).
 
@@ -293,7 +294,7 @@ and treat any remaining mark as part of the word rather than as a separator.
 
 ### C8 — Search does not cover the assigned hierarchy (Medium, Reproduced)
 
-- [ ] Fixed in: 
+- [x] Fixed in: `eae8539`
 
 **Where:** `refresh_fts` (`catalog/mod.rs:229`).
 
@@ -312,7 +313,7 @@ new name.
 
 ### C9 — Late additions to an accepted product become separate items (Medium, Reproduced)
 
-- [ ] Fixed in: 
+- [x] Fixed in: `eae8539`: partial: items grouped by the user (`grouping = user`) are left alone; nothing is offered as a suggestion yet
 
 **Where:** `apply_group` (`analyze/mod.rs:381`).
 
@@ -333,7 +334,7 @@ it as a suggestion instead.
 
 ### C10 — PDF extraction memory and cancel latency (Medium, Read)
 
-- [ ] Fixed in: 
+- [x] Fixed in: `eae8539`: partial: the 256 MB concurrent-PDF budget is a constant, not a setting; per-file cap lowered to 200 MB
 
 **Where:** `pdf::extract` (`extract/pdf.rs:12`, 500 MB cap), `extract::run`
 (`extract/mod.rs:237-243`).
@@ -351,7 +352,7 @@ the batch completes.
 
 ### C11 — `Library::find` does not handle relative paths (Low, Reproduced)
 
-- [ ] Fixed in: 
+- [x] Fixed in: `eae8539`
 
 **Where:** `Library::find` (`library.rs:243`), used by the CLI's `open_library`.
 
@@ -364,7 +365,7 @@ there.
 
 ### C12 — Renamed or moved files are fully re-read (Low, Reproduced)
 
-- [ ] Fixed in: 
+- [x] Fixed in: `eae8539`
 
 **Where:** `scan::scan` and `Recorder::record_new_path`; `file_key` is `None` on Windows
 (`scan/platform.rs:18`).
@@ -379,7 +380,7 @@ dependency tree.
 
 ### C13 — macOS dataless placeholders are not detected (Low, Read)
 
-- [ ] Fixed in: 
+- [x] Fixed in: `eae8539`: not compiled on macOS locally; CI builds it
 
 **Where:** `is_placeholder` (`scan/platform.rs:54-60`).
 
@@ -391,7 +392,7 @@ can pull down a whole cloud library. The TODO says detection needs `libc`; it do
 
 ### C14 — All zero-length files become one item (Low, Reproduced)
 
-- [ ] Fixed in: 
+- [x] Fixed in: `eae8539`
 
 **Repro:** `A/one.pdf`, `B/two.pdf`, `C/three.pdf`, all empty: `items=1 blobs=1
 duplicate_groups=1`.
@@ -401,11 +402,37 @@ skipped. **Done when:** the repro yields no items and a skipped count of 3.
 
 ### C15 — The catalog's `library_id` is never checked (Low, Read)
 
-- [ ] Fixed in: 
+- [x] Fixed in: `eae8539`
 
 **Where:** `Library::finish_open` (`library.rs:222`). The id is written once and never
 compared with `library.toml`, so a catalog copied in from another library is used
 silently.
+
+### C16 — Sidecars are not necessary (Medium, Decided)
+
+- [x] Fixed in: `eae8539`
+
+**Decision (2026-11-21): drop sidecars from v1.** The catalog stays in the library
+folder (D2) and is protected by automatic backups (D3), and a filed item's path already
+records where it belongs. Sidecars add a file to every folder (not hidden on Windows), a
+second copy of the data to keep correct, and a file format to support, for little extra
+recovery.
+
+**Background:** sidecars are written only at the end of an Organize
+(`filing::finish`, `filing/mod.rs:521-528`) and read only by a brand-new catalog
+(`Library::scan`, `library.rs:321-326`), so they go stale after any later change.
+Reproduced: after a field change and after a node rename, the sidecar kept the old
+values until the next Organize.
+
+**What to do:**
+- Remove the sidecar module, the `[filing] sidecars` setting, the write at the end of
+  filing and the rebuild on a new catalog's first scan. A `library.toml` that still has
+  the key must keep loading.
+- Keep the sync-folder detection; the D2 warning uses it.
+- Remove sidecars from `design.md` (§1, §3, §4, §8.1 and open question 3).
+
+**Done when:** nothing writes or reads `.archivist.json`, and the design no longer
+describes sidecars.
 
 ---
 
@@ -413,7 +440,7 @@ silently.
 
 ### S1 — A failed open closes the library that was open (High, Read)
 
-- [ ] Fixed in: 
+- [x] Fixed in: `212ad2f`
 
 **Where:** `AppState::replace` (`app/src-tauri/src/state.rs:381-383`), called from
 `library_create`, `library_open` and the settings reopen (`lib.rs:79`, `110`, `205`);
@@ -440,7 +467,7 @@ open as "check what is open now".
 
 ### S2 — Open and Reveal refuse valid files (High, Read)
 
-- [ ] Fixed in: 
+- [x] Fixed in: `eae8539` (`LocationInfo.disk_path`, exact `location_get`) + `212ad2f`
 
 **Where:** `items::is_catalogued` (`items.rs:377-382`), `catalogued_path` (`lib.rs:221-227`),
 `files::resolve` (`files.rs:26-28`).
@@ -463,7 +490,7 @@ of it, and (on Windows) a file with an NFD name.
 
 ### S3 — Scan and analysis problems never reach the user (Medium, Read)
 
-- [ ] Fixed in: 
+- [x] Fixed in: `212ad2f`
 
 **Where:** `ScanJob::work` (`state.rs:274-294`). It reads counts and `cancelled` only.
 `ScanReport.errors`, `ScanReport.suspicious_vanish` and `AnalyzeReport.extract.errors`
@@ -475,7 +502,7 @@ them, and the user can confirm or dismiss a suspicious vanish.
 
 ### S4 — The state mutex is held while joining the worker thread (Medium, Read)
 
-- [ ] Fixed in: 
+- [x] Fixed in: `212ad2f`: cancel within a single file depends on C10
 
 **Where:** `ScanTask::stop` (`state.rs:66-70`), reached from `replace` (`:382`) and
 `close` (`:389-391`) with the guard held; `RunEvent::Exit` (`lib.rs:458-462`) joins on
@@ -491,7 +518,7 @@ cancel take effect within a file (see C10); bound the join on exit.
 
 ### S5 — A worker panic leaves the library "scanning" forever (Medium, Read)
 
-- [ ] Fixed in: 
+- [x] Fixed in: `212ad2f`
 
 **Where:** `ScanJob::run` sets `finished` only on the normal path (`state.rs:351`). After
 a panic, `scan_start` is a silent no-op, every write returns the busy error
@@ -502,7 +529,7 @@ a panic, `scan_start` is a silent no-op, every write returns the busy error
 
 ### S6 — Scan lifecycle (Medium, Reported)
 
-- [ ] Fixed in: 
+- [x] Fixed in: `212ad2f`
 
 - `library_create` (`lib.rs:92`) and `library_open` (`lib.rs:117`) start a scan
   themselves, and `CreateLibrarySheet.tsx:37` calls `scanStart()` as well. On a small
@@ -519,7 +546,7 @@ mounted at app level that syncs on mount.
 
 ### S7 — Plan, apply, undo and history are stubs (Medium, Read)
 
-- [ ] Fixed in: 
+- [x] Fixed in: `212ad2f`
 
 **Where:** `plan_build` returns an empty plan (`lib.rs:362-370`), `plan_apply` and
 `plan_undo` return "not available" (`:374-390`), `history_list` is empty (`:394-397`),
@@ -533,7 +560,7 @@ prompt on open (§8 step 5) and see F5.
 
 ### S8 — Provider settings report "saved" and are discarded (Medium, Read)
 
-- [ ] Fixed in: 
+- [x] Fixed in: `212ad2f`
 
 **Where:** `settings.rs:48` returns `providers: Vec::new()` and save never writes them;
 `SettingsSheet.tsx:39-43` toasts "Settings saved". Hide or disable the editor until M7,
@@ -541,7 +568,7 @@ or persist the values. See D1 before persisting anything.
 
 ### S9 — `library_create` and `library_open` take any path (Low, Read)
 
-- [ ] Fixed in: 
+- [x] Fixed in: `212ad2f`
 
 **Where:** `lib.rs:65`, `lib.rs:100`. §2 says the webview never gets filesystem access,
 but these accept an arbitrary `root` string, so that rule rests on the folder dialog
@@ -551,14 +578,14 @@ segment.
 
 ### S10 — The recent list forgets libraries on unplugged drives (Low, Read)
 
-- [ ] Fixed in: 
+- [x] Fixed in: `212ad2f`
 
 **Where:** `RecentStore::list` (`recent.rs:76-86`) rewrites the file without any entry
 whose `.archivist` is not currently a directory. Keep the entry and mark it unavailable.
 
 ### S11 — CSP origins (Low, Reported)
 
-- [ ] Fixed in: 
+- [x] Fixed in: `212ad2f`
 
 **Where:** `tauri.conf.json:24`. There is no `connect-src ipc: http://ipc.localhost`, so
 IPC falls back to `postMessage` (slower for 400-row pages). `img-src` has `asset:` but
@@ -566,7 +593,7 @@ not `http://asset.localhost`, which Windows will need once thumbnails exist. Not
 
 ### S12 — Weak spots in `tests/ipc.rs` (Low, Reported)
 
-- [ ] Fixed in: 
+- [x] Fixed in: `212ad2f`
 
 - The cancel test accepts `done` (`ipc.rs:321`), so it passes if cancel does nothing.
 - The busy check in `scan_analyze_review` is conditional (`ipc.rs:592-594`), so it passes
@@ -580,7 +607,7 @@ not `http://asset.localhost`, which Windows will need once thumbnails exist. Not
 
 ### F1 — Key handlers fire through open menus (High, Read)
 
-- [ ] Fixed in: 
+- [x] Fixed in: `212ad2f`
 
 **Where:** `ReviewScreen.tsx:195` (bulk accept), `ReviewScreen.tsx:337` (card accept),
 `LibraryScreen.tsx:57-63` (Space opens the preview).
@@ -605,7 +632,7 @@ nothing else.
 
 ### F2 — Optimistic accept loses its rollback (Medium, Read)
 
-- [ ] Fixed in: 
+- [x] Fixed in: `212ad2f`
 
 **Where:** `ReviewScreen.tsx:66-67` and `doLeave` (`:84-88`).
 
@@ -622,7 +649,7 @@ using its variables.
 
 ### F3 — Items without a suggestion cannot get a new place (Medium, Reported)
 
-- [ ] Fixed in: 
+- [x] Fixed in: `212ad2f`
 
 **Where:** `HierarchyPicker.tsx:46-47` and `choose()` (`:86-97`).
 
@@ -633,7 +660,7 @@ pending guard, so a double Enter picks twice.
 
 ### F4 — The query cache is not scoped per library (Medium, Read)
 
-- [ ] Fixed in: 
+- [x] Fixed in: `212ad2f`
 
 **Where:** `queries.ts:16-22` uses keys such as `["lib", "stats"]`; `Welcome.tsx:23-24`
 only invalidates and `LibrarySidebar.tsx:106-107` does nothing on close. Close A and open
@@ -643,7 +670,7 @@ queries on close and open.
 
 ### F5 — Organize dialog lock and recovery (Medium, Reported)
 
-- [ ] Fixed in: 
+- [x] Fixed in: `212ad2f`
 
 **Where:** `LibraryScreen.tsx:51-53`, `Dialog.tsx:25`, `OrganizeSheet.tsx:106-110`.
 
@@ -659,7 +686,7 @@ Mock-only today, real once S7 is wired:
 
 ### F6 — The mock backend ships in production (Low, Read)
 
-- [ ] Fixed in: 
+- [x] Fixed in: `212ad2f`
 
 **Where:** `api/index.ts:2,12` imports `mockBackend` statically and chooses at runtime, so
 the demo data is in `dist/assets/index-*.js`. Inside Tauri the real backend is always
@@ -667,7 +694,7 @@ chosen. Load the mock only in dev builds.
 
 ### F7 — Scroll position carries across views (Low, Reported)
 
-- [ ] Fixed in: 
+- [x] Fixed in: `212ad2f`
 
 **Where:** `BrowseView.tsx:73-77` renders the grid and table without a key and
 `queries.ts:50` keeps the previous data mounted, so a new view opens at the old scroll
@@ -675,7 +702,7 @@ offset and briefly shows the old rows under the new title.
 
 ### F8 — No frontend tests or lint (Low, Read)
 
-- [ ] Fixed in: 
+- [x] Fixed in: `212ad2f`
 
 `app/package.json` has `dev`, `build`, `typecheck` and `tauri`. §10 lists `npm test`. CI
 runs only `npm ci` and `npm run build` for the frontend, and only on pushes to `main` and
@@ -683,7 +710,7 @@ on pull requests.
 
 ### F9 — Smaller defects (Low, Reported)
 
-- [ ] Fixed in: 
+- [x] Fixed in: `212ad2f`
 
 - `QuickPreview.tsx:27`: `api.openPath` has no `catch`.
 - `queries.ts:56`: mutations invalidate only on success, so a failed undo leaves lists
@@ -706,7 +733,7 @@ on pull requests.
 
 ### D1 — Providers in `library.toml` (High, Decided, applies from M7)
 
-- [ ] Design doc updated in: 
+- [x] Design doc updated in: `eae8539`: design §3/§7 updated; implementation follows in M7
 
 §3 and §7 put the enabled list, the command to run and the LLM endpoint in
 `library.toml`, which lives in the portable library folder. Keys are "referenced by
@@ -737,7 +764,7 @@ not run, and that a key is not sent to a different endpoint.
 
 ### D2 — The sync story (High, Decided)
 
-- [ ] Fixed in: 
+- [x] Fixed in: `eae8539` (stamp, warnings, checkpoint) + `212ad2f` (open-anyway dialog, heartbeat, banners). Known gap: the heartbeat cannot run while a scan or Organize holds the library for more than 10 minutes
 
 Goal 1 says a library can be synced. §3 says the lock "prevents two writers".
 
@@ -776,7 +803,7 @@ the app and the CLI.
 
 ### D3 — "The catalog is rebuildable" (Medium, Decided)
 
-- [ ] Fixed in: 
+- [x] Fixed in: `eae8539` (snapshots, restore, CLI) + `212ad2f` (restore prompt, Settings › Advanced)
 
 §3 states this without qualification. Per §8.1, sidecars are written only for folders
 holding *filed* items, are off by default outside known sync folders, and hold item
@@ -784,8 +811,8 @@ decisions (uid, title, content hashes, hierarchy path, fields, reading status, t
 Not covered: items accepted but not yet filed, file roles, node aliases, merges, rejected
 names, confirmed status, and user signals.
 
-**Decision (2026-11-21): catalog backups, and a narrower claim.** Sidecars stay as they
-are.
+**Decision (2026-11-21): catalog backups.** Sidecars are not necessary and are dropped
+(C16); the backups are the recovery path.
 
 - Archivist keeps automatic snapshots of the catalog in `.archivist/backups/`: one when
   a library is opened, taken before any migration runs, skipped when nothing changed
@@ -795,9 +822,9 @@ are.
 - Restore: a CLI command to list and restore snapshots; in the app, when the catalog
   fails to open or fails an integrity check, offer the latest snapshot. A scan after a
   restore reconciles the files.
-- Reword §3: a sidecar rebuild restores the placement of filed items when sidecars are
-  on; everything else (aliases, merges, rejections, accepted items) is protected by the
-  snapshots. Deleting the whole `.archivist/` folder loses what sidecars do not hold.
+- Reword §3: the catalog is protected by the snapshots, not rebuilt from sidecars. If
+  the whole `.archivist/` folder is deleted, a new scan and analysis recover what the
+  folder structure shows; other decisions are lost.
 
 **Done when:** a test damages the catalog, restores the latest snapshot, and finds
 aliases, rejected names and accepted items intact; retention keeps the configured number;
@@ -805,7 +832,7 @@ aliases, rejected names and accepted items intact; retention keeps the configure
 
 ### D4 — One blob can belong to only one item (Low, Decided)
 
-- [ ] Fixed in: 
+- [x] Fixed in: `eae8539`
 
 `blobs.item_id` is a single reference. The same file shipped with two products belongs to
 one of them; per §8.1 the other copy is a "duplicate" left in place when its product is
@@ -822,7 +849,7 @@ filed. Zero-length files are the degenerate case (C14).
 
 ### D5 — Contradictions in the document (Low, doc fix)
 
-- [ ] Fixed in: 
+- [x] Fixed in: `eae8539`
 
 - §4.1 line 170 says hashing is "memory-mapped, multithreaded via `rayon`"; the M1 notes
   say files are streamed with no mmap.
