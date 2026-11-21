@@ -455,6 +455,17 @@ pub(crate) fn build(vocab: &Vocab, depth: &DepthMap, input: &ItemInput<'_>) -> E
     } else {
         first(signals, "opf", "title")
             .or_else(|| first(signals, "comicinfo", "title"))
+            .or_else(|| {
+                // A tag provider's title (Open Library), best first.
+                signals
+                    .iter()
+                    .filter(|s| {
+                        s.key == "title"
+                            && s.source.starts_with(super::resolve::PROVIDER_PREFIX)
+                            && !s.value.trim().is_empty()
+                    })
+                    .max_by(|a, b| a.confidence.total_cmp(&b.confidence))
+            })
             .map(|s| s.value.clone())
             .or_else(|| {
                 let c = cleaned.as_deref()?;

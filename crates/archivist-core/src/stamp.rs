@@ -85,7 +85,13 @@ pub fn machine_id() -> &'static str {
 }
 
 fn machine_id_path() -> Option<PathBuf> {
-    Some(dirs::data_local_dir()?.join("archivist").join("machine-id"))
+    Some(user_data_dir()?.join("machine-id"))
+}
+
+/// This user's Archivist data directory outside any library (`<data dir>/archivist`):
+/// the machine id, and the per-machine tag provider approvals (`crate::providers`).
+pub fn user_data_dir() -> Option<PathBuf> {
+    Some(dirs::data_local_dir()?.join("archivist"))
 }
 
 /// This machine's host name (for display), or `"this computer"` if unknown.

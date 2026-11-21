@@ -64,7 +64,7 @@ This keeps the core testable without a window and leaves the door open for nativ
 `rusqlite` (bundled, FTS5), `serde` + `toml`, `walkdir`/`ignore`, `blake3` (hashing),
 `zip` (CBZ/EPUB), `quick-xml` (OPF, ComicInfo), `lopdf` (PDF info, first-page images;
 no renderer), `image` (decode, resize, JPEG encode), `flate2` (PDF image streams), `thiserror`, `tracing`, `uuid`, `rayon` (parallel hashing),
-`notify` (inbox watcher), `reqwest` (providers), `keyring` (provider secrets).
+`notify` (inbox watcher), `ureq` (providers: blocking, rustls, no async runtime), `keyring` (provider secrets).
 
 ### Tauri boundary
 
@@ -163,17 +163,19 @@ extensions = ["cbz", "cbr", "cb7", "pdf", "epub"]
 ignore     = ["**/Scans in progress/**"]
 
 [providers]                  # tag providers (§7): definitions only. A provider runs only
-enabled = ["metron", "llm-local"]   # after *this machine* approved it (§7.3)
+enabled = ["openlibrary", "llm-local"]   # after *this machine* approved it (§7.3)
+auto    = false              # true: the app runs approved providers after a scan
 
 [providers.llm-local]
 kind     = "llm"
 endpoint = "http://localhost:11434/v1"   # any OpenAI-compatible API
 model    = "qwen2.5:14b"
-send     = { text_chars = 4000, page_image = false }
+send     = { text_chars = 4000 }         # first 4000 characters of text (PDFs)
 
 [providers.my-script]
 kind    = "command"
 command = ["python", "tools/tag.py"]      # TagRequest on stdin, TagResponse on stdout
+timeout = 60
 ```
 
 ### Thumbnails (M6)
@@ -588,16 +590,17 @@ What `archivist analyze` / `Library::analyze` actually does (modules `extract`,
 Anything beyond built-in extraction (online databases, LLMs, custom scripts) plugs in
 through **one generic interface: a file goes in, tags come out.** Providers produce
 *signals*, never decisions; their output flows through the normal resolution (§6.2)
-and review (§6.4) steps like any other evidence.
+and review (§6.4) steps like any other evidence. Code: `crates/archivist-core/src/providers/`.
 
 ### 7.1 Interface
 
 ```rust
-trait TagProvider {
-    fn id(&self) -> &str;                      // "metron", "openlibrary", "llm-local", …
+pub trait TagProvider: Send + Sync {
+    fn id(&self) -> &str;                      // "openlibrary", "llm-local", …
     fn version(&self) -> &str;                 // bump to invalidate cached results
     fn accepts(&self, media_type: &str) -> bool;
     fn tag(&self, req: &TagRequest) -> Result<TagResponse>;
+    fn wants(&self) -> Wants { … }             // absolute path? text chars? known names?
 }
 ```
 
@@ -605,14 +608,16 @@ trait TagProvider {
 // TagRequest
 {
   "hash": "b3:9f2c…",
-  "path": "/abs/path/to/file.pdf",            // command providers; HTTP providers get the relative path
+  "path": "D&D/5e/phb.pdf",                   // absolute for command providers only (D1)
+  "name": "phb.pdf",
   "media_type": "application/pdf",
   "library": {
     "type": "ttrpg",
     "levels": ["system", "edition", "category", "product"],
-    "known": { "system": ["D&D", "Pathfinder"], "edition": ["5e", "2e"] }  // optional hint, pruned
+    "known": { "system": ["D&D", "Pathfinder"], "edition": ["5e", "2e"] }  // ≤ 200 per level, ≤ 500 total
   },
-  "signals": [ { "key": "title", "value": "Player's Handbook", "source": "pdfinfo" } ]
+  "signals": [ { "key": "title", "value": "Player's Handbook", "source": "pdfinfo" } ],
+  "text": "…"                                 // only with send.text_chars > 0
 }
 
 // TagResponse
@@ -623,65 +628,137 @@ trait TagProvider {
     { "type": "category", "value": "Core Rulebook",   "confidence": 0.8 },
     { "type": "genre",    "value": "Fantasy",         "confidence": 0.7 }
   ],
-  "fields": { "product": "Player's Handbook", "year": "2014" }   // optional
+  "fields": { "product": "Player's Handbook", "year": "2014" }   // optional; numbers allowed
 }
 ```
 
-Tags whose `type` is a schema level feed the hierarchy; other types become free tags.
-Values are matched against existing nodes and aliases; unknown values become *proposed*
-nodes in review. Each tag is stored as a signal with `source = provider:<id>`.
+Answers are validated (`TagResponse::from_json`): at most 100 tags, confidences in
+0..=1 (missing = 0.5), values trimmed and clipped to 300 characters, empty tags dropped.
+
+Each tag becomes a signal with `source = provider:<id>` and `key = type` (confidence
+clamped to ≤ 0.95); a tag's `parent` also becomes a signal for the level above unless
+the answer tags that level itself; each field becomes a signal (confidence 0.6). Tags
+whose type is a schema level feed the hierarchy; fields like `year`, `isbn`,
+`series_index` fill the suggestion's fields; a provider's `title` is used for books
+without an OPF title. Other types are stored as signals only (free tags from providers
+are not assigned yet). Values are matched against existing nodes and aliases; unknown
+values become *proposed* nodes in review.
+
+**Capped confidence.** In resolution (`analyze/resolve.rs`) providers rank like folder
+evidence (between embedded metadata and file names), but a provider's confidence counts
+fully only when the value names a **confirmed or seeded** node. Otherwise it is capped
+at `PROVIDER_CAP = 0.7` for that level, and other items agreeing *only through
+providers* earn no "known" bonus. One capped level keeps the overall confidence
+(`0.7·min + 0.3·mean`) below `HIGH_CONFIDENCE` (0.8), so provider output alone never
+makes an item bulk-acceptable; corroborating built-in evidence (a file name, a folder)
+still adds up.
 
 ### 7.2 Provider kinds
 
-| Kind | How it runs | Examples |
-|------|-------------|----------|
-| **Built-in** | Rust implementation in `archivist-core` | Metron/ComicVine (comics), Open Library/Google Books (books) |
-| **Command** | any executable; `TagRequest` JSON on stdin, `TagResponse` JSON on stdout, timeout + exit code | user scripts, a Python classifier, a wrapper around any LLM CLI |
-| **LLM (HTTP)** | one built-in provider that sends extracted text (+ optional first-page image) and a prompt template to an **OpenAI-compatible** endpoint, asking for `TagResponse` as JSON | Ollama, LM Studio, OpenAI, OpenRouter, Claude via an OpenAI-compatible gateway |
+| Kind | How it runs | Status |
+|------|-------------|--------|
+| **command** | `command = [argv…]`, no shell, in the library folder (a relative program path with a separator is taken from the library). `TagRequest` JSON on stdin, `TagResponse` JSON on stdout. Timeout (default 60 s, then killed), stdout ≤ 4 MiB, a non-zero exit is an error with an excerpt of stderr. No console window on Windows. | done |
+| **llm** | OpenAI-compatible `POST {endpoint}/chat/completions` (`endpoint` usually ends in `/v1`), `model`, temperature 0, `response_format: json_object` (dropped automatically when the server answers 400; `json_mode = false` turns it off). System prompt: a built-in one per library type (comics, ttrpg, books, generic) or `prompt = "…"` (`{type}`, `{levels}` expand); the user message is the `TagRequest` JSON. The answer's JSON object is taken out of code fences/chatter and validated; an invalid one is retried once with the validation error, then reported. Default timeout 120 s, concurrency 1. | done |
+| **openlibrary** (built-in, books) | ISBN (10/13) from the signals → `GET {endpoint}/api/books?bibkeys=ISBN:…&format=json&jscmd=details` (default endpoint `https://openlibrary.org`, injectable for tests) → author, series (+ index), title, year, publisher. No key; files without an ISBN make no request. Can be enabled by id alone (`enabled = ["openlibrary"]`). | done |
+| Metron / ComicVine (comics), Google Books | need accounts/keys | TODO |
 
-The command kind is the escape hatch that makes *any* model or tool usable without
-Archivist knowing about it. The built-in LLM provider is a convenience for the common case.
-Its output is validated against the `TagResponse` schema; invalid JSON is retried once and
-then reported as a provider error.
+Text excerpts (`send.text_chars`, default 0, max 20000): the first 3 pages of a PDF
+via lopdf `extract_text` (PDFs ≤ 200 MB), the start of a plain-text file; other formats
+send file name and metadata only. `send.page_image` is accepted but not supported yet.
 
-### 7.3 Running providers
+HTTP uses `ureq` (blocking, rustls; no async runtime in core) with a global timeout,
+**no redirects** (a redirect could carry the request and its key elsewhere), and no
+proxy for loopback endpoints.
 
-- **Per-machine consent (review D1, implemented in M7).** Provider *definitions* may
-  live in `library.toml`, so a library still describes itself, but a provider runs only
-  after this machine approved it. Approvals live outside the library (app settings; the
-  CLI uses the same store and has a command to grant one), keyed by library id,
-  provider id and a hash of that provider's config table. A changed config is
-  unapproved and asks again, showing what will run (the command) or where data will go
-  (the endpoint). Core takes the set of approved providers as input and never treats
-  `[providers] enabled` in `library.toml` as permission. Opening a library someone
-  else made therefore never runs its commands or sends its data anywhere by itself.
-- **When:** per library, approved providers run on new inbox files, on "Re-tag" for a
-  selection, or as part of Analyze. Order is set in `library.toml`.
-- **Caching:** results are cached by `(hash, provider id, provider version, config
-  hash)`; the config hash covers model, prompt and endpoint, so a changed configuration
-  never reuses old answers. Content
-  addressing means a moved, renamed or duplicate file never triggers a second call, and a
-  rebuilt catalog keeps its cache if `provider_cache` is preserved.
-- **Limits:** concurrency limit and timeout per provider; failures never block a scan.
-- **Secrets:** API keys live in the OS keychain (macOS Keychain, Windows Credential
-  Manager), referenced from app settings, never stored in `library.toml`. A key is
-  bound to the endpoint it was entered for and is never sent to any other endpoint,
-  whatever a `library.toml` says.
-- **Privacy:** providers are off until approved on this machine; the approval screen
-  states what each provider receives (path, extracted text length, page image yes/no).
-  `TagRequest.path` is absolute only for command providers; HTTP providers get the
-  library-relative path.
+Common table keys: `kind`, `timeout` (s), `concurrency` (1–8; default 2, LLM 1),
+`media_types` (default all), `version` (bump to drop cached answers), `send = {
+text_chars, known }` (`known` = include the library's names, default true).
+
+### 7.3 Consent, secrets, running
+
+- **Per-machine consent (review D1).** Definitions live in `library.toml`, so a library
+  still describes itself, but a provider runs only after *this machine* approved it.
+  Approvals are stored outside every library in
+  `<data dir>/archivist/provider-approvals.json` (next to the machine id; `Approvals`
+  in `providers/consent.rs`), keyed by **library id, provider id and config hash**.
+  The config hash is blake3 over the provider id and its `[providers.<id>]` table in a
+  canonical form (key order and formatting do not matter) plus, for command providers,
+  the contents of every argument that names a file inside the library
+  (`tools/tag.py`), so a script changed by a sync needs approval again. A changed
+  config is unapproved (`ProviderInfo.changed`) and asks again, showing what will run
+  (`runs`) or where data goes (`origin`/`endpoint`) and what is sent (`sends`,
+  `summary`). `approve` takes the hash the user was shown and refuses if the config
+  changed meanwhile. `[providers] enabled` is the order and an intent, never
+  permission; `[providers]` is read straight from the file each time, so what is
+  checked is what runs. Opening a library someone else made never runs its commands or
+  sends its data anywhere by itself.
+- **Secrets.** API keys live in the OS keychain (`keyring`: macOS Keychain, Windows
+  Credential Manager), service `archivist`, account = the endpoint's **origin**
+  (`https://api.openai.com`; scheme + host + non-default port; URLs with user info are
+  refused). A provider looks up only the key of its own endpoint's origin and sends
+  requests only there, so a `library.toml` that points it elsewhere finds no key.
+  Never in `library.toml`. Behind a `SecretStore` trait (`KeychainSecrets`,
+  `MemorySecrets` for tests).
+- **Paths (D1).** `TagRequest.path` is absolute only for command providers; HTTP
+  providers get the library-relative path.
+- **When.** Never implicitly: analysis does not call providers. The app asks
+  explicitly (`Library::providers_run(scope)`, scope `Inbox | Items(uids) | All`, e.g.
+  "Ask llm-local about 34 unsorted items"), or after a scan when the library opts in
+  with `[providers] auto = true` (`providers::auto`; the CLI `scan` honours it).
+- **Running.** Approved, enabled, valid providers run in `enabled` order on each item's
+  main file (preferred, else role `main`; duplicate content once), after bringing
+  extracted signals up to date. Workers per provider = `concurrency`; each request has
+  the provider's timeout. Failures are counted and listed (first 50), never abort the
+  run, and are not cached. Answers replace the blob's `provider:<id>` signals; if any
+  item's provider signals changed, analysis runs again (the normal suggestion path; no
+  direct assignment). Cancel stops before the next file.
+- **Caching.** By `(hash, provider id, provider version, config hash)` (v5 migration),
+  so a changed model, prompt or endpoint never reuses old answers. Content addressing
+  means a moved, renamed or duplicate file never triggers a second call, and a rebuilt
+  catalog keeps its cache if `provider_cache` is preserved.
 
 ```sql
-CREATE TABLE provider_cache (               -- v1 table; M7 adds the config hash to the key
+CREATE TABLE provider_cache (               -- v5 (M7): the config hash joins the key
   hash     BLOB NOT NULL,
   provider TEXT NOT NULL,
   version  TEXT NOT NULL,
+  config   TEXT NOT NULL,                    -- config hash ('' for rows from before v5)
   response TEXT NOT NULL,                    -- TagResponse JSON
   created  INTEGER NOT NULL,
-  PRIMARY KEY(hash, provider, version)
+  PRIMARY KEY(hash, provider, version, config)
 ) WITHOUT ROWID;
 ```
+
+### 7.4 API and CLI (M7)
+
+```rust
+providers::configured(&Library) -> Result<Vec<ProviderInfo>>      // id, kind, enabled, approved,
+    // changed, config_hash, runs, endpoint, origin, sends, summary, has_key, error
+providers::approve(&Library, id, config_hash) -> Result<()>
+providers::revoke(&Library, id) -> Result<bool>
+providers::auto(&Library) -> bool
+providers::set_key(endpoint, key) / clear_key(endpoint) / has_key(endpoint)
+Library::providers_run(&mut self, &ProviderScope, &dyn ProviderSink, &AtomicBool)
+    -> Result<ProviderReport>    // items, providers[{id, asked, cached, failed, skipped, tags}],
+                                 // not_approved, invalid, touched, failures, analysis, cancelled
+// *_in / providers_run_with variants take a ProviderEnv { approvals, secrets } (tests, app settings)
+```
+
+Progress: `ProviderProgress { phase: asking | analyzing, provider, done, total,
+current_path }`.
+
+CLI: `archivist providers [dir]` (list: status, what runs / where data goes, key),
+`providers [dir] approve <id> [--yes]` (shows the summary, asks), `revoke <id>`,
+`set-key <id>` (reads the key without echo, or from piped stdin), `clear-key <id>`,
+`run [uid…] [--all]`.
+
+Tests (`crates/archivist-core/tests/providers.rs`, with a fake command provider binary
+`archivist-fake-provider` and a std `TcpListener` mock server): an unapproved or
+enabled-only provider does not run; approval is per library; a changed config needs a
+new approval; failures, garbage and timeouts are counted; command providers get the
+absolute path, HTTP providers the relative one; the LLM retry path; a key is not sent
+to a different endpoint; Open Library against a mock; a cache hit avoids a second call;
+provider tags end up as reviewable suggestions, capped unless they name confirmed nodes.
 
 ## 8. Filing: plan → preview → apply → undo
 
@@ -830,13 +907,32 @@ Platform polish: native menus and shortcuts, drag files in from Finder/Explorer,
 
 ## 10. Distribution
 
-- Tauri bundler: `.dmg` (universal binary, signed + notarized) and `.msi`/NSIS (signed).
-- Auto-update via Tauri updater plugin (GitHub Releases).
-- CI today: GitHub Actions matrix `macos-latest` + `windows-latest` on pushes to `main`
-  and on pull requests: `npm ci`, `npm run build` (includes the typecheck),
+- **Bundles** (`app/src-tauri/tauri.conf.json`): identifier `cc.bitnook.archivist`,
+  `.dmg` with one universal binary (macOS 11+), NSIS installer (per-user, no admin) and
+  `.msi` (per-machine) for Windows. Signing is optional: macOS signing + notarization via
+  secrets; Windows signing not set up yet.
+- **Version**: `app/package.json` is the app version (`tauri.conf.json` points at it);
+  the workspace `Cargo.toml` version must match. The release workflow checks both against
+  the tag.
+- **Release**: `.github/workflows/release.yml` on tags `v*`, matrix `macos-latest`
+  (`--target universal-apple-darwin`) + `windows-latest`, `tauri-apps/tauri-action`,
+  draft GitHub release with the installers and `latest.json`. How to cut one and which
+  secrets exist: `docs/RELEASING.md`.
+- **Auto-update**: Tauri updater plugin against
+  `releases/latest/download/latest.json`. The public key is injected by the release
+  workflow (`TAURI_UPDATER_PUBKEY`); the repository config has none, and without it the
+  plugin is not registered (dev builds never check). The app checks quietly at most once a
+  day, downloads in the background, and offers "Update ready · Restart to update" in the
+  sidebar (and Settings › Check for updates); never a blocking dialog, and not while files
+  are being organized. Windows installs through NSIS in passive mode.
+- **Webview security**: CSP `default-src 'self'`, IPC `connect-src`, images from `'self'`,
+  the asset protocol and `data:`. The asset protocol is scoped to
+  `**/.archivist/thumbs/**` (plus the open library's thumbnail folder at runtime): the
+  only files the webview can load are cover thumbnails.
+- **CI**: GitHub Actions matrix `macos-latest` + `windows-latest` on every push and pull
+  request: `npm ci`, `npm run build` (includes the typecheck), `npm test`, `npm run lint`,
   `cargo fmt --check`, `cargo clippy --workspace --all-targets -D warnings`,
-  `cargo test --workspace`. Planned, not in place: frontend tests and lint (`npm test`)
-  and a bundle step.
+  `cargo test --workspace`.
 
 ## 11. Migration from the prototype
 
@@ -890,7 +986,7 @@ then it is deleted.
 | M4 | App: library browser | open library, browse ontology tree, virtualized grid, inspector, search | done |
 | M5 | App: analyze + review + plan | full create → analyze → review → file → undo flow in the UI | done |
 | M6 | Polish + release | thumbnails, import from prototype, signed builds, updater | in progress: core done (thumbnails, import, stamp handle, `history_at`); app wiring, signed builds, updater open |
-| M7 | Tag providers | `TagProvider` trait, command + LLM (OpenAI-compatible) providers, Metron/Open Library, cache | not started |
+| M7 | Tag providers | `TagProvider` trait, command + LLM (OpenAI-compatible) providers, Metron/Open Library, cache | core done (§7.4): trait, command/LLM/Open Library, per-machine consent, keychain keys, cache, CLI; app UI and Metron/ComicVine open |
 
 ## 13. Open questions
 

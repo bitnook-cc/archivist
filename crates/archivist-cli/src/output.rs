@@ -100,6 +100,24 @@ impl ImportSink for StderrProgress {
     }
 }
 
+impl archivist_core::ProviderSink for StderrProgress {
+    fn progress(&self, update: archivist_core::ProviderProgress) {
+        let counts = match update.phase {
+            archivist_core::ProviderPhase::Asking => {
+                format!(
+                    "asking {} {}/{}",
+                    update.provider, update.done, update.total
+                )
+            }
+            archivist_core::ProviderPhase::Analyzing => {
+                format!("analyzing {}/{}", update.done, update.total)
+            }
+        };
+        let finished = update.total > 0 && update.done == update.total;
+        self.show(&counts, update.current_path.as_deref(), finished);
+    }
+}
+
 impl ThumbSink for StderrProgress {
     fn progress(&self, update: ThumbProgress) {
         let counts = format!("rendering {}/{}", update.done, update.total);
@@ -468,6 +486,90 @@ pub fn print_import_report(report: &ImportReport) {
         println!("  same content as another edition's file: {path}");
     }
     println!("Run `archivist plan` to see where the accepted items would go.");
+}
+
+pub fn print_providers(list: &[archivist_core::ProviderInfo], auto: bool) {
+    if list.is_empty() {
+        println!("No tag providers in library.toml ([providers.<id>]).");
+        return;
+    }
+    for p in list {
+        let status = if p.error.is_some() {
+            "invalid"
+        } else if p.approved {
+            "approved"
+        } else if p.changed {
+            "changed since approval"
+        } else {
+            "not approved"
+        };
+        let enabled = if p.enabled { "enabled" } else { "not enabled" };
+        println!(
+            "{} ({}, {enabled}, {status} on this computer)",
+            p.id, p.kind
+        );
+        if let Some(error) = &p.error {
+            println!("  error: {error}");
+        } else {
+            println!("  {}", p.summary);
+        }
+        if p.origin.is_some() && p.kind == "llm" {
+            println!(
+                "  API key: {}",
+                if p.has_key {
+                    "saved"
+                } else {
+                    "none (fine for local servers)"
+                }
+            );
+        }
+        println!(
+            "  config: {}",
+            p.config_hash.get(..19).unwrap_or(&p.config_hash)
+        );
+    }
+    if list
+        .iter()
+        .any(|p| p.enabled && !p.approved && p.error.is_none())
+    {
+        println!("Approve one with `archivist providers approve <id>`.");
+    }
+    if auto {
+        println!("Approved providers run after each scan ([providers] auto = true).");
+    }
+}
+
+pub fn print_provider_report(report: &archivist_core::ProviderReport) {
+    let status = if report.cancelled {
+        "cancelled"
+    } else {
+        "done"
+    };
+    println!("Tag providers {status}: {} items", report.items);
+    for p in &report.providers {
+        println!(
+            "  {:<12} {} asked, {} cached, {} failed, {} tags",
+            p.id, p.asked, p.cached, p.failed, p.tags
+        );
+    }
+    for id in &report.not_approved {
+        println!("  {id:<12} not approved on this computer (skipped)");
+    }
+    for (id, error) in &report.invalid {
+        println!("  {id:<12} invalid: {error}");
+    }
+    for failure in &report.failures {
+        println!(
+            "  failed {} ({}): {}",
+            failure.path, failure.provider, failure.message
+        );
+    }
+    if let Some(analysis) = &report.analysis {
+        println!(
+            "Re-analyzed: {} suggestions ({} confident). Review with `archivist suggestions`.",
+            analysis.suggestions, analysis.confident
+        );
+    }
 }
 
 #[cfg(test)]

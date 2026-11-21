@@ -10,6 +10,7 @@ use crate::{
     lock::LibraryLock,
     plan::{self, Plan, PlanScope},
     preset::Preset,
+    providers::{ProviderEnv, ProviderReport, ProviderScope, ProviderSink},
     review::AssignOptions,
     scan::{self, ProgressSink, ScanReport},
     stamp::{self, StampGuard, StampHandle},
@@ -700,6 +701,32 @@ impl Library {
             progress,
             cancel,
         )
+    }
+
+    /// Ask the enabled tag providers that *this machine* approved (design §7, review D1)
+    /// about the items in `scope`, in `[providers] enabled` order, using this user's
+    /// approval store and the OS keychain. Answers are cached and stored as
+    /// `provider:<id>` signals; analysis then runs again so they reach the
+    /// suggestions (never a direct assignment). Failures are counted in the report.
+    pub fn providers_run(
+        &mut self,
+        scope: &ProviderScope,
+        progress: &dyn ProviderSink,
+        cancel: &AtomicBool,
+    ) -> Result<ProviderReport> {
+        let env = ProviderEnv::system()?;
+        self.providers_run_with(&env, scope, progress, cancel)
+    }
+
+    /// [`Library::providers_run`] with the given approval store and key store.
+    pub fn providers_run_with(
+        &mut self,
+        env: &ProviderEnv,
+        scope: &ProviderScope,
+        progress: &dyn ProviderSink,
+        cancel: &AtomicBool,
+    ) -> Result<ProviderReport> {
+        crate::providers::run_providers(self, env, scope, progress, cancel)
     }
 
     /// Assign an item by a path of names, outermost first

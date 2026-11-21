@@ -16,6 +16,7 @@ pub mod lock;
 pub mod ontology;
 pub mod plan;
 pub mod preset;
+pub mod providers;
 pub mod review;
 pub mod scan;
 pub mod schema;
@@ -37,6 +38,10 @@ pub use library::{
 pub use ontology::{NodeInfo, PathNode, TreeNode};
 pub use plan::{Collision, Move, Plan, PlanScope};
 pub use preset::{Preset, SeedNode};
+pub use providers::{
+    ProviderEnv, ProviderInfo, ProviderPhase, ProviderProgress, ProviderReport, ProviderScope,
+    ProviderSink, TagProvider, TagRequest, TagResponse,
+};
 pub use review::{
     teach_candidates, AssignOptions, Suggestion, SuggestionCursor, SuggestionFilter,
     SuggestionPage, TeachCandidate,
@@ -122,6 +127,9 @@ pub enum Error {
     /// The Library Desk catalog cannot be imported.
     #[error("cannot import the Library Desk catalog: {0}")]
     Legacy(String),
+    /// A tag provider failed, or its configuration, approval or key is unusable.
+    #[error("{0}")]
+    Provider(String),
     #[error("catalog error: {0}")]
     Sqlite(#[from] rusqlite::Error),
     #[error(transparent)]

@@ -2,8 +2,8 @@ mod output;
 
 use anyhow::{Context, Result};
 use archivist_core::{
-    backup, import, teach_candidates, AssignOptions, ItemFilter, Library, OpenOptions, PlanScope,
-    Preset, SuggestionFilter, HIGH_CONFIDENCE,
+    backup, import, providers, teach_candidates, AssignOptions, ItemFilter, Library, OpenOptions,
+    PlanScope, Preset, ProviderScope, SuggestionFilter, HIGH_CONFIDENCE,
 };
 use clap::{Parser, Subcommand};
 use std::{
@@ -234,6 +234,25 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Tag providers (`[providers]` in library.toml): `providers [dir]` lists them with
+    /// what runs or where data goes, and whether this computer approved them;
+    /// `providers [dir] approve <id>` / `revoke <id>` grant or withdraw this computer's
+    /// consent; `set-key <id>` / `clear-key <id>` keep an API key in the OS keychain
+    /// (read from stdin); `run [uid…]` asks the approved providers about the inbox (or
+    /// the given items, or `--all`).
+    Providers {
+        /// Optional library folder, then an action and its arguments.
+        args: Vec<String>,
+        /// Approve without asking.
+        #[arg(long, short)]
+        yes: bool,
+        /// `run`: ask about every item, not only the inbox.
+        #[arg(long)]
+        all: bool,
+        /// Print JSON instead of text.
+        #[arg(long)]
+        json: bool,
+    },
     /// Finish (or with --rollback, reverse) interrupted plans.
     Resume {
         /// Any folder inside the library (defaults to the current directory).
@@ -396,6 +415,15 @@ fn main() -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
                 output::print_scan_report(&report, started.elapsed());
+            }
+            // `[providers] auto = true`: ask the providers this computer approved.
+            if providers::auto(&library) {
+                let progress = output::StderrProgress::new();
+                let report = library.providers_run(&ProviderScope::Inbox, &progress, &cancel)?;
+                progress.clear();
+                if !json && !report.providers.is_empty() {
+                    output::print_provider_report(&report);
+                }
             }
         }
         Command::Ls {
@@ -694,6 +722,12 @@ fn main() -> Result<()> {
                 output::print_history(&history);
             }
         }
+        Command::Providers {
+            args,
+            yes,
+            all,
+            json,
+        } => providers_command(args, yes, all, json)?,
         Command::Resume { dir, rollback } => {
             let mut library = open_library(dir)?;
             let pending = library.pending_journals()?;
@@ -819,4 +853,118 @@ fn node_command(library: &mut Library, args: &[String]) -> Result<()> {
         _ => anyhow::bail!(usage),
     }
     Ok(())
+}
+
+const PROVIDER_ACTIONS: &[&str] = &["list", "approve", "revoke", "set-key", "clear-key", "run"];
+
+fn providers_command(mut args: Vec<String>, yes: bool, all: bool, json: bool) -> Result<()> {
+    let usage = "usage: archivist providers [dir] [list | approve <id> | revoke <id> | \
+                 set-key <id> | clear-key <id> | run [uid…] [--all]]";
+    let is_action = |a: &String| PROVIDER_ACTIONS.contains(&a.as_str());
+    let dir = match args.first() {
+        Some(first) if !is_action(first) => Some(PathBuf::from(args.remove(0))),
+        _ => None,
+    };
+    let action = if args.is_empty() {
+        "list".to_owned()
+    } else {
+        args.remove(0)
+    };
+    let mut library = open_library(dir)?;
+    let find = |library: &Library, id: &str| -> Result<providers::ProviderInfo> {
+        providers::configured(library)?
+            .into_iter()
+            .find(|p| p.id == id)
+            .with_context(|| format!("no provider '{id}' in library.toml"))
+    };
+    match (action.as_str(), args.as_slice()) {
+        ("list", []) => {
+            let list = providers::configured(&library)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&list)?);
+            } else {
+                output::print_providers(&list, providers::auto(&library));
+            }
+        }
+        ("approve", [id]) => {
+            let info = find(&library, id)?;
+            if let Some(error) = &info.error {
+                anyhow::bail!("provider '{id}' is invalid: {error}");
+            }
+            if info.approved {
+                println!("'{id}' is already approved on this computer.");
+                return Ok(());
+            }
+            println!("{}", info.summary);
+            if !yes && !confirm(&format!("Allow '{id}' to run on this computer?"))? {
+                println!("Not approved.");
+                return Ok(());
+            }
+            providers::approve(&library, id, &info.config_hash)?;
+            println!("Approved '{id}' on this computer (until its configuration changes).");
+        }
+        ("revoke", [id]) => {
+            if providers::revoke(&library, id)? {
+                println!("'{id}' no longer runs on this computer.");
+            } else {
+                println!("'{id}' was not approved on this computer.");
+            }
+        }
+        ("set-key" | "clear-key", [id]) => {
+            let info = find(&library, id)?;
+            let (Some(endpoint), Some(origin)) = (&info.endpoint, &info.origin) else {
+                anyhow::bail!("provider '{id}' does not use an HTTP endpoint");
+            };
+            if action == "clear-key" {
+                providers::clear_key(endpoint)?;
+                println!("Removed the API key for {origin}.");
+                return Ok(());
+            }
+            let key = read_secret(&format!("API key for {origin} (only ever sent there): "))?;
+            providers::set_key(endpoint, &key)?;
+            println!("Saved the API key for {origin} in the system keychain.");
+        }
+        ("run", uids) => {
+            let scope = if all {
+                ProviderScope::All
+            } else if uids.is_empty() {
+                ProviderScope::Inbox
+            } else {
+                ProviderScope::Items(
+                    uids.iter()
+                        .map(|u| library.catalog().item_resolve_uid(u))
+                        .collect::<archivist_core::Result<_>>()?,
+                )
+            };
+            let progress = output::StderrProgress::new();
+            // TODO: wire Ctrl-C to this flag.
+            let cancel = AtomicBool::new(false);
+            let report = library.providers_run(&scope, &progress, &cancel)?;
+            progress.clear();
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                output::print_provider_report(&report);
+            }
+        }
+        _ => anyhow::bail!(usage),
+    }
+    Ok(())
+}
+
+/// A secret from the terminal without echo, or a line from piped stdin.
+fn read_secret(prompt: &str) -> Result<String> {
+    use std::io::{BufRead, IsTerminal};
+    let secret = if std::io::stdin().is_terminal() {
+        rpassword::prompt_password(prompt)?
+    } else {
+        let mut line = String::new();
+        std::io::stdin().lock().read_line(&mut line)?;
+        line
+    };
+    let secret = secret.trim().to_owned();
+    if secret.is_empty() {
+        anyhow::bail!("no key given");
+    }
+    Ok(secret)
 }

@@ -4,7 +4,7 @@
 //! Never edit a released migration: append a new one instead.
 
 /// All migrations, oldest first. `MIGRATIONS.len()` is the current schema version.
-pub const MIGRATIONS: &[&str] = &[V1, V2, V3, V4];
+pub const MIGRATIONS: &[&str] = &[V1, V2, V3, V4, V5];
 
 /// v1: the full data model from design §4 plus `provider_cache` (§7.3) and `meta`.
 const V1: &str = r#"
@@ -195,4 +195,24 @@ DROP TABLE items_fts;
 -- rowid = items.id
 CREATE VIRTUAL TABLE items_fts USING fts5(title, title_alt, path_text, tags_text, nodes_text,
   tokenize = 'unicode61 remove_diacritics 2');
+"#;
+
+/// v5 (M7, tag providers): the provider cache is keyed by the provider's config hash
+/// too (review D1), so a changed model, prompt or endpoint never reuses old answers.
+/// Rows from before v5 (none were written) keep an empty config hash, which no
+/// provider has.
+const V5: &str = r#"
+CREATE TABLE provider_cache_v5 (
+  hash     BLOB NOT NULL,
+  provider TEXT NOT NULL,
+  version  TEXT NOT NULL,
+  config   TEXT NOT NULL,                     -- hash of the provider's config table
+  response TEXT NOT NULL,                     -- TagResponse JSON
+  created  INTEGER NOT NULL,
+  PRIMARY KEY(hash, provider, version, config)
+) WITHOUT ROWID;
+INSERT INTO provider_cache_v5(hash, provider, version, config, response, created)
+  SELECT hash, provider, version, '', response, created FROM provider_cache;
+DROP TABLE provider_cache;
+ALTER TABLE provider_cache_v5 RENAME TO provider_cache;
 "#;

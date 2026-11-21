@@ -29,6 +29,12 @@ const INCOMPLETE_CAP: f64 = 0.3;
 const REJECTED_FACTOR: f64 = 0.3;
 /// Highest confidence of a level matched only fuzzily (never bulk-acceptable).
 const FUZZY_CAP: f64 = 0.7;
+/// Highest confidence a tag provider's value gets unless it names a confirmed or seeded
+/// node. With one level at 0.7, the overall confidence (`0.7 min + 0.3 mean`) stays
+/// below [`super::HIGH_CONFIDENCE`].
+pub(crate) const PROVIDER_CAP: f64 = 0.7;
+/// Signal source prefix of tag providers (`provider:<id>`).
+pub(crate) const PROVIDER_PREFIX: &str = "provider:";
 
 /// One piece of evidence behind a suggestion, shown in review as "why".
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -77,8 +83,8 @@ struct Option_ {
 }
 
 impl Option_ {
-    /// Strength class of the best source: user > embedded metadata > folders > file
-    /// names > PDF info and inferences.
+    /// Strength class of the best source: user > embedded metadata > folders and tag
+    /// providers > file names > PDF info and inferences.
     fn tier(&self) -> u8 {
         self.by_source
             .keys()
@@ -86,6 +92,8 @@ impl Option_ {
                 "user" => 4,
                 "comicinfo" | "opf" => 3,
                 "path" => 2,
+                // Tag providers (capped separately, see `ceiling`).
+                p if p.starts_with(PROVIDER_PREFIX) => 2,
                 "filename" | "filename tag" => 1,
                 _ => 0,
             })
@@ -93,21 +101,47 @@ impl Option_ {
             .unwrap_or(0)
     }
 
+    /// Strength of this option, for choosing between options.
     fn score(&self, vocab: &Vocab) -> f64 {
-        let combined = 1.0 - self.by_source.values().fold(1.0, |acc, c| acc * (1.0 - c));
-        let mut score = combined * self.quality;
-        // Confirmed and seeded nodes are known; a node analysis only proposed is not,
-        // even once it is in the catalog (review C2), unless other items of this run
-        // agree on it.
-        let known = match &self.key {
+        self.score_with(vocab, false)
+    }
+
+    /// The most confidence this option may get: a tag provider's word counts fully
+    /// only for a confirmed or seeded node; for anything else its confidence is
+    /// capped at [`PROVIDER_CAP`] and other items agreeing only through providers earn
+    /// no bonus, so provider output alone never makes a suggestion bulk-acceptable
+    /// (design §7.1). Ranking uses the uncapped [`Option_::score`].
+    fn ceiling(&self, vocab: &Vocab) -> f64 {
+        self.score_with(vocab, true)
+    }
+
+    fn score_with(&self, vocab: &Vocab, cap_providers: bool) -> f64 {
+        let vouched = match &self.key {
             Key::Node(n) => {
                 let node = &vocab.nodes[*n];
-                node.status == Status::Confirmed || node.seeded || node.uses > 0
+                node.status == Status::Confirmed || node.seeded
             }
             Key::Template(_) => true,
             Key::New(_) => false,
         };
-        if known {
+        let capped =
+            |source: &str| cap_providers && !vouched && source.starts_with(PROVIDER_PREFIX);
+        let combined = 1.0
+            - self.by_source.iter().fold(1.0, |acc, (source, c)| {
+                let c = if capped(source) {
+                    c.min(PROVIDER_CAP)
+                } else {
+                    *c
+                };
+                acc * (1.0 - c)
+            });
+        let mut score = combined * self.quality;
+        // Confirmed and seeded nodes are known; a node analysis only proposed is not,
+        // even once it is in the catalog (review C2), unless other items of this run
+        // agree on it.
+        let agreed = matches!(&self.key, Key::Node(n) if vocab.nodes[*n].uses > 0)
+            && self.by_source.keys().any(|source| !capped(source));
+        if vouched || agreed {
             score += (1.0 - score) * KNOWN_BONUS;
         }
         score
@@ -257,6 +291,7 @@ pub(crate) fn resolve(vocab: &mut Vocab, ev: &Evidence) -> Outcome {
         let mut conf = score * (1.0 - 0.5 * second * second);
 
         let option = &options[index];
+        conf = conf.min(option.ceiling(vocab));
         if option.quality < 1.0 {
             // Only similar, never equal, to a known name: let the user confirm it.
             conf = conf.min(FUZZY_CAP);

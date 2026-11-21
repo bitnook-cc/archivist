@@ -24,6 +24,7 @@ mod resolve;
 mod vocab;
 
 pub use resolve::Reason;
+pub(crate) use resolve::PROVIDER_PREFIX;
 
 use crate::{
     catalog::Catalog,

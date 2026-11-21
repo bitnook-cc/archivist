@@ -470,6 +470,36 @@ mod tests {
     }
 
     #[test]
+    fn v5_keys_the_provider_cache_by_config_hash() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        let tx = conn.transaction().unwrap();
+        for sql in &MIGRATIONS[..4] {
+            tx.execute_batch(sql).unwrap();
+        }
+        tx.execute(
+            "INSERT INTO provider_cache(hash, provider, version, response, created)
+             VALUES (x'00', 'p', '1', '{}', 1)",
+            [],
+        )
+        .unwrap();
+        tx.execute_batch(MIGRATIONS[4]).unwrap();
+        let (config, rows): (String, i64) = tx
+            .query_row(
+                "SELECT max(config), count(*) FROM provider_cache",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((config.as_str(), rows), ("", 1));
+        tx.execute(
+            "INSERT INTO provider_cache(hash, provider, version, config, response, created)
+             VALUES (x'00', 'p', '1', 'b3:x', '{}', 1)",
+            [],
+        )
+        .unwrap();
+    }
+
+    #[test]
     fn reopen_does_not_reapply_migrations() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(CATALOG_FILE);
