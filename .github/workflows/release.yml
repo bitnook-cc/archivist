@@ -17,12 +17,19 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # pdfium / helper-target: what scripts/fetch-pdfium.sh and
+          # scripts/build-render-helper.sh build for; the render config adds the
+          # helper sidecar and PDFium to the bundle.
           - platform: macos-latest
-            args: --target universal-apple-darwin
+            args: --target universal-apple-darwin --config src-tauri/tauri.render.macos.json
             rust-targets: aarch64-apple-darwin,x86_64-apple-darwin
+            pdfium: mac-univ
+            helper-target: universal-apple-darwin
           - platform: windows-latest
-            args: ""
+            args: --config src-tauri/tauri.render.windows.json
             rust-targets: ""
+            pdfium: win-x64
+            helper-target: x86_64-pc-windows-msvc
     runs-on: ${{ matrix.platform }}
     steps:
       - uses: actions/checkout@v4
@@ -59,6 +66,18 @@ jobs:
       - name: Install frontend dependencies
         working-directory: app
         run: npm ci
+
+      # PDF covers: the pinned PDFium build (SHA-256 checked) and the archivist-render
+      # helper, which the bundle carries as a sidecar (design §10).
+      - name: PDFium and the render helper
+        shell: bash
+        run: |
+          pdfium=$(bash scripts/fetch-pdfium.sh ${{ matrix.pdfium }} | tail -n 1)
+          helper=$(bash scripts/build-render-helper.sh ${{ matrix.helper-target }} | tail -n 1)
+          ls -l "$helper"
+          # The helper this runner can run loads the library: a broken download or a
+          # mismatched build fails here, not in users' hands.
+          "$helper" --pdfium "$pdfium" --probe
 
       # Updates: only when both halves of the update signing key are configured. The
       # public key goes into the app (plugins.updater.pubkey); the private key signs the

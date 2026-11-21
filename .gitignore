@@ -13,3 +13,9 @@ app/src-tauri/gen/
 
 # Local Python virtualenvs
 .venv/
+
+# PDFium and the render helper for bundles (scripts/fetch-pdfium.sh,
+# scripts/build-render-helper.sh); never committed
+app/src-tauri/resources/pdfium/
+app/src-tauri/resources/pdfium.fetched
+app/src-tauri/binaries/

@@ -1000,6 +1000,7 @@ pub fn run() {
         .plugin(tauri_plugin_window_state::Builder::default().build())
         .setup(|app| {
             updates::init(app)?;
+            thumbs::init_renderer(app.handle());
             app.manage(RecentStore::user());
             let menu = menu::build(app.handle())?;
             app.set_menu(menu)?;

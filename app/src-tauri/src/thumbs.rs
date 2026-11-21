@@ -12,14 +12,14 @@ use crate::dto::{ItemSummary, ThumbReady, ThumbsProgress, ThumbsReady};
 use crate::items::db_err;
 use archivist_core::{
     thumbs::{Cached, ThumbProgress},
-    Catalog, ContentHash, ItemFilter, Library, ThumbSize, ThumbSource, Thumbs,
+    Catalog, ContentHash, ItemFilter, Library, RenderConfig, ThumbSize, ThumbSource, Thumbs,
 };
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
     },
     thread::JoinHandle,
     time::{Duration, Instant},
@@ -32,6 +32,56 @@ pub const PROGRESS_EVENT: &str = "thumbs://progress";
 const EMIT_EVERY: Duration = Duration::from_millis(250);
 /// A ready batch is sent early once it holds this many items.
 const BATCH: usize = 48;
+
+/// The PDF page renderer, found once at start-up ([`init_renderer`]).
+static RENDERER: OnceLock<Option<RenderConfig>> = OnceLock::new();
+
+/// Find the page renderer: the `archivist-render` sidecar next to the app's executable
+/// and the PDFium library among the bundle's resources (Windows: `pdfium/pdfium.dll`;
+/// macOS: `Contents/Frameworks/libpdfium.dylib`). `ARCHIVIST_RENDER_HELPER` and
+/// `ARCHIVIST_PDFIUM` override both; in debug builds the library is also looked for
+/// where `scripts/fetch-pdfium.sh` puts it. When either is missing, PDF covers come from
+/// embedded images only: never an error.
+pub fn init_renderer<R: Runtime>(app: &AppHandle<R>) {
+    let _ = RENDERER.set(find_renderer(app));
+}
+
+fn find_renderer<R: Runtime>(app: &AppHandle<R>) -> Option<RenderConfig> {
+    use archivist_core::thumbs::render::{helper_file_name, PDFIUM_LIBRARY};
+    use tauri::Manager;
+    if let Some(config) = RenderConfig::from_env().filter(RenderConfig::is_available) {
+        return Some(config);
+    }
+    let exe_dir = std::env::current_exe().ok()?.parent()?.to_owned();
+    let helper = exe_dir.join(helper_file_name());
+    let mut libraries = Vec::new();
+    if let Ok(resources) = app.path().resource_dir() {
+        libraries.push(resources.join("pdfium").join(PDFIUM_LIBRARY));
+    }
+    libraries.push(exe_dir.join("../Frameworks").join(PDFIUM_LIBRARY));
+    if cfg!(debug_assertions) {
+        libraries.push(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("resources/pdfium")
+                .join(PDFIUM_LIBRARY),
+        );
+    }
+    let found = RenderConfig::find(libraries.into_iter().map(|lib| (helper.clone(), lib)));
+    match &found {
+        Some(config) => eprintln!(
+            "archivist: PDF pages are drawn by {} with {}",
+            config.helper().display(),
+            config.pdfium().display()
+        ),
+        None => eprintln!("archivist: no PDF page renderer; covers from embedded images"),
+    }
+    found
+}
+
+/// The page renderer found at start-up, if any.
+pub fn renderer() -> Option<RenderConfig> {
+    RENDERER.get().cloned().flatten()
+}
 
 /// The thumbnail cache of the library at `root`.
 pub fn cache(root: &Path) -> Thumbs {
@@ -108,7 +158,7 @@ impl ThumbJob {
         let mut sources = library.thumb_sources(&hashes).map_err(db_err)?;
         sources.sort_by_key(|s| order.get(&s.hash).copied().unwrap_or(usize::MAX));
         Ok(ThumbJob {
-            thumbs: library.thumbs(),
+            thumbs: library.thumbs().with_renderer(renderer()),
             sources,
             uids,
         })
