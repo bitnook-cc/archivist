@@ -146,6 +146,20 @@
   overflow: hidden;
   text-overflow: ellipsis;
 }
+.scan-banner__file {
+  padding: var(--space-1) var(--space-4) var(--space-2) calc(var(--space-4) + 14px + var(--space-3));
+  background: var(--surface-1);
+  border-bottom: 1px solid var(--border);
+  color: var(--text-3);
+  font-size: var(--text-sm);
+  font-family: var(--font-mono, ui-monospace, monospace);
+  white-space: nowrap;
+  overflow: hidden;
+  /* Long paths keep their end (the file name) visible. */
+  direction: rtl;
+  text-align: left;
+  text-overflow: ellipsis;
+}
 .scan-banner__bar {
   flex: 1;
   max-width: 280px;

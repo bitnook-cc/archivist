@@ -51,16 +51,32 @@ export function ScanBanner() {
 function ScanProgressBanner({ scan }: { scan: ScanProgress }) {
   const label = scanLabel(scan);
   const indeterminate = scan.phase === "walking" || !scan.total;
+  // Which file is being worked on, on request (it changes too fast to read by default).
+  const [showFile, setShowFile] = useState(false);
   return (
-    <div className="scan-banner" role="status" aria-live="polite">
-      <Spinner size={14} />
-      <span className="scan-banner__label">{label}</span>
-      <div className="scan-banner__bar">
-        <ProgressBar value={indeterminate ? undefined : scan.done} max={scan.total || 1} size="sm" label="Scan progress" />
+    <div className="scan-banner-wrap">
+      <div className="scan-banner" role="status" aria-live="polite">
+        <Spinner size={14} />
+        <span className="scan-banner__label">{label}</span>
+        <IconButton
+          size="sm"
+          label={showFile ? "Hide which file is being read" : "Show which file is being read"}
+          icon={<Info size={14} />}
+          aria-pressed={showFile}
+          onClick={() => setShowFile((v) => !v)}
+        />
+        <div className="scan-banner__bar">
+          <ProgressBar value={indeterminate ? undefined : scan.done} max={scan.total || 1} size="sm" label="Scan progress" />
+        </div>
+        <Button size="sm" variant="ghost" onClick={() => api.scanCancel()}>
+          Cancel
+        </Button>
       </div>
-      <Button size="sm" variant="ghost" onClick={() => api.scanCancel()}>
-        Cancel
-      </Button>
+      {showFile && (
+        <div className="scan-banner__file" title={scan.currentPath ?? undefined}>
+          {scan.currentPath ?? "Between files…"}
+        </div>
+      )}
     </div>
   );
 }
