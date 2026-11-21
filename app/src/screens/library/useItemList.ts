@@ -61,7 +61,8 @@ export function useListKeys(items: ItemSummary[], cols: number, scrollTo: (index
         case "ArrowRight": next = cols > 1 ? cur + 1 : cur; break;
         case "ArrowLeft": next = cols > 1 ? cur - 1 : cur; break;
         case "ArrowDown": next = cur < 0 ? 0 : cur + cols; break;
-        case "ArrowUp": next = cur - cols; break;
+        // In the top row, ArrowUp stays put rather than jumping to the first item (F9).
+        case "ArrowUp": next = cur - cols < 0 ? cur : cur - cols; break;
         case "Home": next = 0; break;
         case "End": next = items.length - 1; break;
         case "PageDown": next = cur + cols * 5; break;

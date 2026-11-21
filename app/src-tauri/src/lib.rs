@@ -8,19 +8,25 @@ mod dto;
 mod files;
 mod items;
 mod menu;
+mod organize;
 mod recent;
 mod review;
 mod settings;
 mod state;
 
-use archivist_core::{Library, Preset};
+use archivist_core::{Library, PlanScope, Preset};
 use dto::{
-    HistoryEntry, Item, ItemPage, ItemQuery, LibraryInfo, LibrarySettings, OntologyNode,
-    OntologyTree, PlanPreview, PresetInfo, Proposals, StatsOut,
+    BackupRef, FilingResult, HistoryEntry, Item, ItemPage, ItemQuery, LibraryInfo, LibrarySettings,
+    OntologyNode, OntologyTree, OpenOutcome, PlanPreview, PresetInfo, Proposals, ScanProgress,
+    StatsOut,
 };
+use organize::Progress;
 use recent::{RecentLibrary, RecentStore};
 use state::{open_error, AppState, OpenLibrary};
-use std::path::PathBuf;
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
 use tauri::{AppHandle, Manager, RunEvent, Runtime, State};
 use tauri_plugin_opener::OpenerExt;
 
@@ -47,15 +53,33 @@ fn presets() -> Vec<PresetInfo> {
         .collect()
 }
 
+/// Show the native folder dialog. The webview never gets filesystem access: library
+/// commands only accept folders picked here (or on the recent list).
+#[tauri::command(async)]
+fn folder_pick<R: Runtime>(
+    app: AppHandle<R>,
+    state: State<'_, AppState>,
+    title: String,
+) -> Option<String> {
+    use tauri_plugin_dialog::DialogExt;
+    let path = app
+        .dialog()
+        .file()
+        .set_title(title)
+        .blocking_pick_folder()?
+        .into_path()
+        .ok()?;
+    state.allow(path.clone());
+    Some(path.to_string_lossy().into_owned())
+}
+
+const NOT_PICKED: &str = "Please choose the folder again.";
+
 /// Bookkeeping after a library became the open one.
 fn opened<R: Runtime>(app: &AppHandle<R>, info: &LibraryInfo, item_count: Option<u64>) {
     app.state::<RecentStore>()
         .touch(&info.root, &info.name, &info.kind, item_count);
     menu::set_library_open(app, true);
-}
-
-fn item_count(open: &OpenLibrary) -> Option<u64> {
-    open.reader.stats().ok().map(|s| s.items)
 }
 
 #[tauri::command(async)]
@@ -70,69 +94,185 @@ fn library_create<R: Runtime>(
     if name.is_empty() {
         return Err("Please give the library a name.".into());
     }
+    if !state.picked(&root) {
+        return Err(NOT_PICKED.into());
+    }
     if let Some(outer) = Library::find(&root).filter(|outer| *outer != root) {
         return Err(format!(
             "This folder is inside the library at {}. Open that library instead, or pick another folder.",
             outer.display()
         ));
     }
-    let info = state.replace(|| {
-        let library = Library::create(&root, name, &kind).map_err(open_error)?;
-        OpenLibrary::new(library)
-    });
-    let info = match info {
-        Ok(info) => info,
-        Err(e) => {
-            menu::set_library_open(&app, false);
-            return Err(e);
-        }
-    };
+    state.ensure_replaceable()?;
+    // Open the new library first; the old one stays open if this fails (S1).
+    let new = OpenLibrary::new(Library::create(&root, name, &kind).map_err(open_error)?)?;
+    let info = state.install(new);
     opened(&app, &info, Some(0));
-    // First scan starts right away; the UI's own scan_start call is then a no-op.
-    state.with(|open| open.start_scan(&app))?;
+    // The first scan starts right away; this is the only place that starts it.
+    state.with(|open| open.start_first_scan(&app))?;
     Ok(info)
 }
 
+/// The newest snapshot of the library at `root`, if any.
+fn latest_backup(root: &Path) -> Option<BackupRef> {
+    archivist_core::backup::list(root)
+        .ok()?
+        .into_iter()
+        .next()
+        .map(backup_ref)
+}
+
+fn backup_ref(b: archivist_core::BackupInfo) -> BackupRef {
+    BackupRef {
+        id: b.id,
+        created_at: recent::iso_from_unix(u64::try_from(b.created).unwrap_or(0)),
+        size: b.size,
+    }
+}
+
+/// Open the library at `root` (already checked as allowed) and make it the open one.
+/// Problems the user can resolve come back as an outcome, not an error.
+fn open_root<R: Runtime>(
+    app: &AppHandle<R>,
+    state: &AppState,
+    root: PathBuf,
+    force: bool,
+) -> CmdResult<OpenOutcome> {
+    // Opening the library that is already open just returns it.
+    if let Some(info) = state.open_at(&root) {
+        return Ok(OpenOutcome::Opened { info });
+    }
+    state.ensure_replaceable()?;
+    if !root.is_dir() {
+        return Err(state::NOT_FOUND.into());
+    }
+    use archivist_core::Error as E;
+    // Open the new library first; the old one stays open if this fails (S1).
+    let library = match Library::open_with(&root, archivist_core::OpenOptions { force }) {
+        Ok(library) => library,
+        Err(E::OpenElsewhere { host, since }) => {
+            return Ok(OpenOutcome::OpenElsewhere {
+                host,
+                since: recent::iso_from_unix(u64::try_from(since).unwrap_or(0)),
+            })
+        }
+        Err(e @ (E::CatalogDamaged { .. } | E::WrongCatalog { .. })) => {
+            return Ok(OpenOutcome::CatalogDamaged {
+                wrong_library: matches!(e, E::WrongCatalog { .. }),
+                backup: latest_backup(&root),
+            })
+        }
+        Err(e) => return Err(open_error(e)),
+    };
+    let new = OpenLibrary::new(library)?;
+    let count = new.reader.stats().ok().map(|s| s.items);
+    let info = state.install(new);
+    opened(app, &info, count);
+    // Pick up changes made while the library was closed (fast with a warm stat
+    // cache), and sort anything new. Held back while an organize was interrupted.
+    state.with(|open| open.start_first_scan(app))?;
+    Ok(OpenOutcome::Opened { info })
+}
+
+/// The webview may only name folders picked in the dialog or on the recent list (S9).
+fn allowed_root<R: Runtime>(
+    app: &AppHandle<R>,
+    state: &AppState,
+    root: PathBuf,
+) -> CmdResult<PathBuf> {
+    let picked = state.picked(&root);
+    let root = Library::find(&root).unwrap_or(root);
+    if !picked && !app.state::<RecentStore>().contains(&root) {
+        return Err(NOT_PICKED.into());
+    }
+    Ok(root)
+}
+
+/// Open a library. `force`: open even though another computer seems to have it open
+/// (the user chose "Open anyway").
 #[tauri::command(async)]
 fn library_open<R: Runtime>(
     app: AppHandle<R>,
     state: State<'_, AppState>,
     root: PathBuf,
-) -> CmdResult<LibraryInfo> {
-    let root = Library::find(&root).unwrap_or(root);
-    {
-        // Opening the library that is already open just returns it.
-        let guard = state.guard();
-        if let Some(open) = guard.as_ref().filter(|o| o.root == root) {
-            return Ok(open.info());
-        }
+    force: Option<bool>,
+) -> CmdResult<OpenOutcome> {
+    let root = allowed_root(&app, &state, root)?;
+    open_root(&app, &state, root, force.unwrap_or(false))
+}
+
+/// Replace the catalog of a library that is not open with snapshot `id`, then open
+/// it (D3: offered when the catalog is damaged).
+#[tauri::command(async)]
+fn library_restore_backup<R: Runtime>(
+    app: AppHandle<R>,
+    state: State<'_, AppState>,
+    root: PathBuf,
+    id: String,
+) -> CmdResult<OpenOutcome> {
+    let root = allowed_root(&app, &state, root)?;
+    if state.open_at(&root).is_some() {
+        return Err("Please close this library first.".into());
     }
-    let result = state.replace(|| OpenLibrary::new(Library::open(&root).map_err(open_error)?));
-    match result {
-        Ok(info) => {
-            let count = state.with(|o| Ok(item_count(o))).ok().flatten();
-            opened(&app, &info, count);
-            // Pick up changes made while the library was closed (fast with a warm
-            // stat cache), and sort anything new.
-            state.with(|open| open.start_scan(&app))?;
-            Ok(info)
+    restore_backup(&root, &id)?;
+    open_root(&app, &state, root, false)
+}
+
+fn restore_backup(root: &Path, id: &str) -> CmdResult<()> {
+    archivist_core::backup::restore(root, id).map_err(|e| match e {
+        archivist_core::Error::BackupNotFound(_) => {
+            "That backup no longer exists. Try refreshing.".to_owned()
         }
-        Err(e) => {
-            menu::set_library_open(&app, false);
-            Err(e)
+        archivist_core::Error::Locked(_) => {
+            "This library is open in another Archivist window.".to_owned()
         }
-    }
+        other => format!("The backup couldn't be restored ({other})."),
+    })
+}
+
+/// Catalog snapshots of the open library, newest first.
+#[tauri::command(async)]
+fn backups_list(state: State<'_, AppState>) -> CmdResult<Vec<BackupRef>> {
+    let root = state.with(|open| Ok(open.root.clone()))?;
+    archivist_core::backup::list(&root)
+        .map(|l| l.into_iter().map(backup_ref).collect())
+        .map_err(|e| format!("Couldn't list the backups ({e})."))
+}
+
+/// Put the open library's catalog back to snapshot `id` (closes and reopens it).
+#[tauri::command(async)]
+fn backup_restore<R: Runtime>(
+    app: AppHandle<R>,
+    state: State<'_, AppState>,
+    id: String,
+) -> CmdResult<OpenOutcome> {
+    let root = state.with(|open| {
+        open.idle()?;
+        Ok(open.root.clone())
+    })?;
+    state.close()?;
+    menu::set_library_open(&app, false);
+    let restored = restore_backup(&root, &id);
+    // Reopen either way, so a failed restore leaves the library as it was.
+    let outcome = open_root(&app, &state, root, false)?;
+    restored.map(|()| outcome)
 }
 
 #[tauri::command(async)]
-fn library_close<R: Runtime>(app: AppHandle<R>, state: State<'_, AppState>) {
-    state.close();
+fn library_close<R: Runtime>(app: AppHandle<R>, state: State<'_, AppState>) -> CmdResult<()> {
+    state.close()?;
     menu::set_library_open(&app, false);
+    Ok(())
 }
 
 #[tauri::command(async)]
 fn library_recent<R: Runtime>(app: AppHandle<R>) -> Vec<RecentLibrary> {
     app.state::<RecentStore>().list()
+}
+
+#[tauri::command(async)]
+fn library_recent_remove<R: Runtime>(app: AppHandle<R>, root: PathBuf) {
+    app.state::<RecentStore>().remove(&root);
 }
 
 #[tauri::command(async)]
@@ -145,16 +285,25 @@ fn library_stats(state: State<'_, AppState>) -> CmdResult<StatsOut> {
                 ..Default::default()
             },
         )?;
-        Ok(StatsOut {
-            base: items::stats(&open.reader)?,
-            accepted,
-        })
+        let mut base = items::stats(&open.reader)?;
+        base.to_organize = organize::to_organize(&open.reader, &open.config, &open.root);
+        Ok(StatsOut { base, accepted })
     })
 }
 
 #[tauri::command(async)]
 fn scan_start<R: Runtime>(app: AppHandle<R>, state: State<'_, AppState>) -> CmdResult<()> {
-    state.with(|open| open.start_scan(&app))
+    state.with(|open| open.start_scan(&app, false))
+}
+
+/// Rescan and mark vanished files missing, after the user confirmed a suspicious
+/// vanish (most of the library disappeared at once).
+#[tauri::command(async)]
+fn scan_confirm_missing<R: Runtime>(
+    app: AppHandle<R>,
+    state: State<'_, AppState>,
+) -> CmdResult<()> {
+    state.with(|open| open.start_scan(&app, true))
 }
 
 #[tauri::command(async)]
@@ -163,6 +312,13 @@ fn scan_cancel(state: State<'_, AppState>) -> CmdResult<()> {
         open.cancel_scan();
         Ok(())
     })
+}
+
+/// The running scan's latest progress, or `null` when none runs (or no library is
+/// open). Lets the UI catch up after a reload or missed events.
+#[tauri::command(async)]
+fn scan_status(state: State<'_, AppState>) -> Option<ScanProgress> {
+    state.with(|open| Ok(open.scan_status())).ok().flatten()
 }
 
 #[tauri::command(async)]
@@ -185,7 +341,7 @@ fn item_get(state: State<'_, AppState>, uid: String) -> CmdResult<Item> {
 
 #[tauri::command(async)]
 fn settings_get(state: State<'_, AppState>) -> CmdResult<LibrarySettings> {
-    state.with(|open| settings::get(&open.root, &open.config))
+    state.with(|open| Ok(settings::get(&open.config)))
 }
 
 #[tauri::command(async)]
@@ -194,38 +350,57 @@ fn settings_save<R: Runtime>(
     state: State<'_, AppState>,
     settings: LibrarySettings,
 ) -> CmdResult<LibraryInfo> {
-    let root = state.with(|open| {
+    let info = state.with(|open| {
         if open.scanning() {
             return Err("Please wait for the scan to finish before changing settings.".into());
         }
-        settings::save(&open.root, &settings)?;
-        Ok(open.root.clone())
+        // Applied to the open library in place: no reopen, so nothing to lose on failure.
+        let config = open.write(|lib| {
+            settings::save(lib, &settings)?;
+            Ok(lib.config().clone())
+        })?;
+        open.config = config;
+        Ok(open.info())
     })?;
-    // Reopen so the core picks up the new config (and re-syncs node types).
-    let result = state.replace(|| OpenLibrary::new(Library::open(&root).map_err(open_error)?));
-    match result {
-        Ok(info) => {
-            app.state::<RecentStore>()
-                .update(&info.root, Some(&info.name), None);
-            Ok(info)
-        }
-        Err(e) => {
-            menu::set_library_open(&app, false);
-            Err(e)
-        }
-    }
+    app.state::<RecentStore>()
+        .update(&info.root, Some(&info.name), None);
+    Ok(info)
 }
 
-/// Resolve a library-relative path the webview sent, refusing anything that is not a
-/// catalogued file inside the open library.
+/// Resolve a library-relative path the webview sent to the file on disk, refusing
+/// anything that is not a catalogued file inside the open library. An exact catalog
+/// lookup; the on-disk spelling is used (it may differ in Unicode normalization).
 fn catalogued_path(state: &AppState, path: &str) -> CmdResult<PathBuf> {
     state.with(|open| {
-        let abs = files::resolve(&open.root, path)?;
-        if !items::is_catalogued(&open.reader, path)? {
-            return Err("That file isn't part of this library.".into());
+        files::check(path)?;
+        let loc = open
+            .reader
+            .location_get(path)
+            .map_err(items::db_err)?
+            .filter(|l| l.item_uid.is_some())
+            .ok_or(files::REFUSED)?;
+        if loc.state == "missing" {
+            return Err("That file can't be found. It may have been moved or deleted.".into());
         }
-        Ok(abs)
+        files::resolve(&open.root, &loc.disk_path)
     })
+}
+
+/// Open or reveal through the opener plugin (or the test log, see `testing`).
+fn open_with<R: Runtime>(app: &AppHandle<R>, abs: PathBuf, reveal: bool) -> CmdResult<()> {
+    if let Some(log) = app.try_state::<testing::OpenLog>() {
+        log.0.lock().unwrap().push((reveal, abs));
+        return Ok(());
+    }
+    if reveal {
+        app.opener()
+            .reveal_item_in_dir(abs)
+            .map_err(|e| format!("Couldn't show the file ({e})."))
+    } else {
+        app.opener()
+            .open_path(abs.to_string_lossy(), None::<&str>)
+            .map_err(|e| format!("Couldn't open the file ({e})."))
+    }
 }
 
 #[tauri::command(async)]
@@ -235,9 +410,7 @@ fn open_path<R: Runtime>(
     path: String,
 ) -> CmdResult<()> {
     let abs = catalogued_path(&state, &path)?;
-    app.opener()
-        .open_path(abs.to_string_lossy(), None::<&str>)
-        .map_err(|e| format!("Couldn't open the file ({e})."))
+    open_with(&app, abs, false)
 }
 
 #[tauri::command(async)]
@@ -247,9 +420,7 @@ fn reveal_path<R: Runtime>(
     path: String,
 ) -> CmdResult<()> {
     let abs = catalogued_path(&state, &path)?;
-    app.opener()
-        .reveal_item_in_dir(abs)
-        .map_err(|e| format!("Couldn't show the file ({e})."))
+    open_with(&app, abs, true)
 }
 
 // ---- Ontology and review ----------------------------------------------------------
@@ -320,14 +491,33 @@ fn proposals_list(state: State<'_, AppState>) -> CmdResult<Proposals> {
     state.with(|open| review::proposals_list(&open.reader))
 }
 
-/// Returns how many items were placed.
+/// Returns how many items were placed. `teach` (with `node_id`): extracted values the
+/// user asked to always file under the chosen place ("Always file … under …", C6);
+/// without it a correction applies to these items only.
 #[tauri::command(async)]
 fn proposal_accept(
     state: State<'_, AppState>,
     ids: Vec<i64>,
     node_id: Option<i64>,
+    teach: Option<Vec<String>>,
 ) -> CmdResult<usize> {
-    state.with(|open| open.write(|lib| review::proposal_accept(lib.catalog_mut(), &ids, node_id)))
+    let teach = teach.unwrap_or_default();
+    state.with(|open| {
+        open.write(|lib| review::proposal_accept(lib.catalog_mut(), &ids, node_id, &teach))
+    })
+}
+
+/// Place an item under a path of names (outermost first), creating the places that
+/// do not exist yet. Returns the leaf node id.
+#[tauri::command(async)]
+fn item_assign_path(
+    state: State<'_, AppState>,
+    uid: String,
+    names: Vec<String>,
+    teach: Option<Vec<String>>,
+) -> CmdResult<Option<i64>> {
+    let teach = teach.unwrap_or_default();
+    state.with(|open| open.write(|lib| review::item_assign_path(lib, &uid, &names, &teach)))
 }
 
 /// Accept every suggestion at or above `min_confidence` (default: the core's "sure"
@@ -348,52 +538,160 @@ fn proposal_reject(state: State<'_, AppState>, ids: Vec<i64>) -> CmdResult<usize
     state.with(|open| open.write(|lib| review::proposal_reject(lib.catalog_mut(), &ids)))
 }
 
-// ---- Not backed by the core yet: empty results so the UI shows empty states. -------
+// ---- Organize ---------------------------------------------------------------------
 
-/// Requires an open library, like the real commands will.
-fn need_library(state: &AppState) -> CmdResult<()> {
-    state.with(|_| Ok(()))
-}
-
-const NOT_YET: &str = "This isn't available in this version of Archivist yet.";
-
-// TODO(M3): build a real filing plan. An empty plan shows "nothing to organize".
+/// Build the filing plan and remember it for `plan_apply`.
 #[tauri::command(async)]
 fn plan_build(state: State<'_, AppState>) -> CmdResult<PlanPreview> {
-    need_library(&state)?;
-    Ok(PlanPreview {
-        id: "plan_empty".into(),
-        moves: Vec::new(),
-        collisions: Vec::new(),
-        new_folders: 0,
+    state.with(|open| {
+        if open.scanning() {
+            return Err(state::SCANNING_ORGANIZE.into());
+        }
+        if !open.pending().is_empty() {
+            return Err(organize::INTERRUPTED.into());
+        }
+        let plan =
+            open.with_library(|lib| lib.plan(&PlanScope::All).map_err(organize::filing_err))?;
+        let preview = organize::preview(&open.reader, &plan)?;
+        open.plan = Some(plan);
+        Ok(preview)
     })
 }
 
-// TODO(M3): apply with `plan://progress` events.
+/// Run one Organize operation outside the state mutex, with progress events, and
+/// turn its report into a `FilingResult`.
+fn run_filing<R: Runtime, T>(
+    app: &AppHandle<R>,
+    state: &AppState,
+    id: &str,
+    phase: &'static str,
+    start: impl FnOnce(&mut OpenLibrary) -> CmdResult<T>,
+    op: impl FnOnce(
+        &mut Library,
+        &Progress<R>,
+        &std::sync::atomic::AtomicBool,
+        T,
+    ) -> archivist_core::Result<archivist_core::FilingReport>,
+) -> CmdResult<FilingResult> {
+    let (run, input) = state.with(|open| {
+        let input = start(open)?;
+        Ok((open.begin_filing()?, input))
+    })?;
+    let progress = Progress::new(app, id, phase);
+    let outcome = run.run(|lib, cancel| {
+        let report = op(lib, &progress, cancel, input).map_err(organize::filing_err)?;
+        let history = lib.history_list().map_err(organize::filing_err)?;
+        organize::result(&report, &history)
+    });
+    drop(run);
+    progress.finish(&outcome);
+    // A scan held back on open (interrupted journal) can start now.
+    let _ = state.with(|open| open.start_deferred_scan(app));
+    outcome
+}
+
+fn sink<R: Runtime>(p: &Progress<R>) -> impl archivist_core::FilingSink + '_ {
+    move |u: archivist_core::FilingProgress| p.update(u)
+}
+
+/// Apply the previewed plan without the `exclude`d items. Resolves when finished.
 #[tauri::command(async)]
-fn plan_apply(
+fn plan_apply<R: Runtime>(
+    app: AppHandle<R>,
     state: State<'_, AppState>,
     plan_id: String,
     exclude: Vec<String>,
-) -> CmdResult<HistoryEntry> {
-    need_library(&state)?;
-    let _ = (plan_id, exclude);
-    Err(NOT_YET.into())
+) -> CmdResult<FilingResult> {
+    run_filing(
+        &app,
+        &state,
+        &plan_id,
+        "applying",
+        |open| {
+            if open.scanning() {
+                return Err(state::SCANNING_ORGANIZE.into());
+            }
+            let p = open
+                .plan
+                .as_ref()
+                .filter(|p| p.id == plan_id)
+                .ok_or(organize::STALE)?;
+            Ok(p.without_items(&exclude))
+        },
+        |lib, progress, cancel, plan| lib.apply(&plan, &sink(progress), cancel),
+    )
 }
 
-// TODO(M3)
+/// Undo an applied plan. Resolves when finished.
 #[tauri::command(async)]
-fn plan_undo(state: State<'_, AppState>, history_id: String) -> CmdResult<()> {
-    need_library(&state)?;
-    let _ = history_id;
-    Err(NOT_YET.into())
+fn plan_undo<R: Runtime>(
+    app: AppHandle<R>,
+    state: State<'_, AppState>,
+    history_id: String,
+) -> CmdResult<FilingResult> {
+    run_filing(
+        &app,
+        &state,
+        &history_id,
+        "undoing",
+        |_| Ok(()),
+        |lib, p, cancel, ()| lib.undo(&history_id, &sink(p), cancel),
+    )
 }
 
-// TODO(M3): applied plans from the journal.
+/// Stop the running apply/undo after the current file; it can be finished or put back.
+#[tauri::command(async)]
+fn plan_cancel(state: State<'_, AppState>) -> CmdResult<()> {
+    state.with(|open| {
+        open.cancel_filing();
+        Ok(())
+    })
+}
+
+/// Applied plans, newest first (interrupted ones included).
 #[tauri::command(async)]
 fn history_list(state: State<'_, AppState>) -> CmdResult<Vec<HistoryEntry>> {
-    need_library(&state)?;
-    Ok(Vec::new())
+    state.with(|open| Ok(open.history().iter().map(organize::history_entry).collect()))
+}
+
+/// Interrupted runs to offer for finishing or putting back (on open, §8 step 5).
+#[tauri::command(async)]
+fn journal_pending(state: State<'_, AppState>) -> CmdResult<Vec<HistoryEntry>> {
+    state.with(|open| Ok(open.pending().iter().map(organize::history_entry).collect()))
+}
+
+/// Finish an interrupted run.
+#[tauri::command(async)]
+fn journal_resume<R: Runtime>(
+    app: AppHandle<R>,
+    state: State<'_, AppState>,
+    id: String,
+) -> CmdResult<FilingResult> {
+    run_filing(
+        &app,
+        &state,
+        &id,
+        "resuming",
+        |_| Ok(()),
+        |lib, p, cancel, ()| lib.journal_resume(&id, &sink(p), cancel),
+    )
+}
+
+/// Put back what an interrupted run did.
+#[tauri::command(async)]
+fn journal_rollback<R: Runtime>(
+    app: AppHandle<R>,
+    state: State<'_, AppState>,
+    id: String,
+) -> CmdResult<FilingResult> {
+    run_filing(
+        &app,
+        &state,
+        &id,
+        "rolling-back",
+        |_| Ok(()),
+        |lib, p, cancel, ()| lib.journal_rollback(&id, &sink(p), cancel),
+    )
 }
 
 /// Commands and state, shared by the app and the IPC tests.
@@ -405,11 +703,16 @@ fn with_commands<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
             presets,
             library_create,
             library_open,
+            library_restore_backup,
             library_close,
             library_recent,
+            library_recent_remove,
             library_stats,
+            folder_pick,
             scan_start,
+            scan_confirm_missing,
             scan_cancel,
+            scan_status,
             items_query,
             item_get,
             ontology_tree,
@@ -423,12 +726,19 @@ fn with_commands<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
             proposal_accept,
             proposal_accept_all,
             proposal_reject,
+            item_assign_path,
             plan_build,
             plan_apply,
             plan_undo,
+            plan_cancel,
             history_list,
+            journal_pending,
+            journal_resume,
+            journal_rollback,
             settings_get,
             settings_save,
+            backups_list,
+            backup_restore,
             open_path,
             reveal_path,
         ])
@@ -457,8 +767,10 @@ pub fn run() {
 
     app.run(|app, event| {
         if let RunEvent::Exit = event {
-            // Stop a running scan cleanly and release the library lock.
-            app.state::<AppState>().close();
+            // Stop a running scan or organize cleanly and release the library lock, but
+            // never linger for long without a window. An interrupted organize is
+            // offered for finishing next time.
+            app.state::<AppState>().shutdown(Duration::from_secs(5));
         }
     });
 }
@@ -466,10 +778,28 @@ pub fn run() {
 /// Hooks for the IPC integration tests (`tests/ipc.rs`); not an API.
 #[doc(hidden)]
 pub mod testing {
+    pub use crate::organize::PLAN_EVENT;
     pub use crate::recent::RecentStore;
     pub use crate::state::{open_error, SCAN_EVENT};
+    use std::{path::PathBuf, sync::Mutex};
 
     pub fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
         crate::with_commands(builder)
+    }
+
+    /// When managed, `open_path` / `reveal_path` record `(reveal, path)` here instead
+    /// of opening anything.
+    #[derive(Default)]
+    pub struct OpenLog(pub Mutex<Vec<(bool, PathBuf)>>);
+
+    /// Treat `path` as picked in the folder dialog.
+    pub fn allow<R: tauri::Runtime>(app: &tauri::App<R>, path: PathBuf) {
+        use tauri::Manager;
+        app.state::<crate::state::AppState>().allow(path);
+    }
+
+    /// While set, scans wait before they start (so tests can act on a running scan).
+    pub fn hold_scans(hold: bool) {
+        crate::state::HOLD_SCANS.store(hold, std::sync::atomic::Ordering::Release);
     }
 }

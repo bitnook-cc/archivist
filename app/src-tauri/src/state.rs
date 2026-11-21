@@ -1,29 +1,34 @@
-//! App state: the open library and its background scan.
+//! App state: the open library and the background work on it.
 //!
 //! The `Library` (write connection + exclusive lock) lives behind an `Arc<Mutex<_>>`
-//! that the scan thread takes for the duration of a scan. Queries never touch it: they
-//! use a second, read-only-by-convention `Catalog` connection on the same file, which
-//! WAL lets read while the scan writes. Opening another library drops this one, which
-//! cancels and joins a running scan and releases the lock.
+//! that background work takes for its duration: a scan (followed by analysis) on its
+//! own thread, or an Organize run (apply, undo, resume, rollback) on the command's
+//! thread. Queries never touch it: they use a second, read-only `Catalog` connection
+//! on the same file, which WAL lets read while the scan writes.
 //!
-//! Every scan is followed by an analysis (`Library::analyze`) on the same thread, so
-//! new files get a suggested place without the user asking. Review and ontology
-//! changes go through [`OpenLibrary::write`] and are refused while that runs.
+//! The state mutex (`AppState::open`) is only held for short bookkeeping. Opening
+//! another library opens the new one first and swaps on success; the old one is dropped
+//! *outside* the mutex (dropping cancels and joins its scan and releases its lock), so
+//! a long file never blocks other commands.
+//!
+//! Review and ontology changes go through [`OpenLibrary::write`] and are refused while
+//! a scan or an Organize run is going on.
 
 use crate::{
     dto::{LibraryInfo, ScanProgress},
-    items,
+    items, organize,
     recent::RecentStore,
 };
 use archivist_core::{
     catalog::CATALOG_FILE, scan::ScanPhase, AnalysisPhase, AnalysisProgress, Catalog, ItemFilter,
-    Library, LibraryConfig, META_DIR,
+    Library, LibraryConfig, LibraryWarning, Plan, META_DIR,
 };
 use std::{
-    path::PathBuf,
+    panic::{catch_unwind, AssertUnwindSafe},
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Mutex, MutexGuard,
+        mpsc, Arc, Mutex, MutexGuard,
     },
     thread::JoinHandle,
     time::{Duration, Instant},
@@ -31,16 +36,39 @@ use std::{
 use tauri::{AppHandle, Emitter, Manager, Runtime};
 
 pub const SCAN_EVENT: &str = "scan://progress";
-const NO_LIBRARY: &str = "No library is open";
+pub const NO_LIBRARY: &str = "No library is open";
 /// Writes wait for the scan thread, which holds the library while it scans and sorts.
 pub const BUSY: &str =
     "Archivist is still sorting your files. You can make changes as soon as it's done.";
+/// Organize is refused while a scan runs.
+pub const SCANNING_ORGANIZE: &str =
+    "Archivist is still looking through your files. You can organize as soon as it's done.";
+/// Everything that would disturb an Organize run is refused while it runs.
+pub const ORGANIZING: &str =
+    "Archivist is organizing your files right now. Please wait until it's finished.";
+pub const NOT_FOUND: &str =
+    "That folder can't be found. If it's on an external drive, check that the drive is connected.";
 /// At most ~10 progress events per second.
 const EMIT_EVERY: Duration = Duration::from_millis(100);
+/// How many unreadable paths a `done` event names.
+const ERROR_PATHS: usize = 5;
+
+/// Test hook (see `testing::hold_scans`): scans wait at the start while this is set.
+pub static HOLD_SCANS: AtomicBool = AtomicBool::new(false);
 
 #[derive(Default)]
 pub struct AppState {
     open: Mutex<Option<OpenLibrary>>,
+    /// Folders the user chose in a native folder dialog this session. `library_create`
+    /// only accepts these, `library_open` these and the recent list (S9).
+    picked: Mutex<Vec<PathBuf>>,
+}
+
+/// An Organize run in progress (shared with the command that runs it).
+#[derive(Default)]
+pub struct FilingFlag {
+    running: AtomicBool,
+    pub cancel: AtomicBool,
 }
 
 pub struct OpenLibrary {
@@ -49,12 +77,30 @@ pub struct OpenLibrary {
     library: Arc<Mutex<Library>>,
     /// Query connection, independent of the scan's write connection.
     pub reader: Catalog,
+    pub warnings: Vec<LibraryWarning>,
     scan: Option<ScanTask>,
+    /// Keeps this machine's stamp fresh (D2) until the library is dropped.
+    heartbeat: Option<Heartbeat>,
+    filing: Arc<FilingFlag>,
+    /// The plan last shown in the preview; `plan_apply` must name it.
+    pub plan: Option<Plan>,
+    /// Applied plans (journals), newest first. Only Organize runs change journals, and
+    /// reading them needs the write side, so they are cached here (refreshed on open
+    /// and after every run) and readable while a scan holds the library.
+    history: Arc<Mutex<Vec<archivist_core::HistoryEntry>>>,
+    /// The scan on open was held back because a journal was interrupted; it starts once
+    /// the user resumed or rolled back.
+    scan_deferred: bool,
 }
 
 struct ScanTask {
     cancel: Arc<AtomicBool>,
     finished: Arc<AtomicBool>,
+    /// Set when the library is closed or replaced: the scan stops quietly (no events
+    /// that the next library's UI would mistake for its own).
+    detached: Arc<AtomicBool>,
+    /// The last progress event, for `scan_status`.
+    last: Arc<Mutex<Option<ScanProgress>>>,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -64,6 +110,7 @@ impl ScanTask {
     }
 
     fn stop(&mut self) {
+        self.detached.store(true, Ordering::Release);
         self.cancel.store(true, Ordering::Release);
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
@@ -73,10 +120,55 @@ impl ScanTask {
 
 impl Drop for OpenLibrary {
     fn drop(&mut self) {
+        self.filing.cancel.store(true, Ordering::Release);
         if let Some(scan) = &mut self.scan {
             scan.stop();
         }
+        if let Some(hb) = self.heartbeat.take() {
+            hb.stop.store(true, Ordering::Release);
+            if let Some(handle) = hb.handle {
+                let _ = handle.join();
+            }
+        }
     }
+}
+
+struct Heartbeat {
+    stop: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+/// Refresh the machine stamp about every `HEARTBEAT_EVERY` (D2). The library lock is
+/// only tried, never waited for; while a scan or Organize run holds it, the next try
+/// comes a few seconds later.
+fn start_heartbeat(library: Arc<Mutex<Library>>) -> Option<Heartbeat> {
+    let stop = Arc::new(AtomicBool::new(false));
+    let flag = stop.clone();
+    let handle = std::thread::Builder::new()
+        .name("archivist-heartbeat".into())
+        .spawn(move || {
+            let every = archivist_core::stamp::HEARTBEAT_EVERY;
+            let mut last = Instant::now();
+            while !flag.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(250));
+                if last.elapsed() < every {
+                    continue;
+                }
+                if let Ok(mut lib) = library.try_lock() {
+                    let _ = lib.heartbeat();
+                    last = Instant::now();
+                } else {
+                    // Busy (scan, organize): try again shortly.
+                    let retry = every.saturating_sub(Duration::from_secs(5));
+                    last = Instant::now().checked_sub(retry).unwrap_or(last);
+                }
+            }
+        })
+        .ok()?;
+    Some(Heartbeat {
+        stop,
+        handle: Some(handle),
+    })
 }
 
 /// Turn core errors from opening/creating into plain sentences.
@@ -100,7 +192,41 @@ pub fn open_error(e: archivist_core::Error) -> String {
         E::Io(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
             "Archivist doesn't have permission to write to this folder.".into()
         }
+        E::Io(err) if err.kind() == std::io::ErrorKind::NotFound => NOT_FOUND.into(),
         other => format!("The library couldn't be opened ({other})."),
+    }
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Releases the Organize flag when a run ends, however it ends.
+pub struct FilingRun {
+    library: Arc<Mutex<Library>>,
+    flag: Arc<FilingFlag>,
+    history: Arc<Mutex<Vec<archivist_core::HistoryEntry>>>,
+}
+
+impl FilingRun {
+    /// Run `f` with the library and the cancel flag, then refresh the history cache.
+    pub fn run<T>(
+        &self,
+        f: impl FnOnce(&mut Library, &AtomicBool) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let mut library = lock(&self.library);
+        let result = catch_unwind(AssertUnwindSafe(|| f(&mut library, &self.flag.cancel)))
+            .unwrap_or_else(|_| Err(organize::PANIC.into()));
+        if let Ok(history) = library.history_list() {
+            *lock(&self.history) = history;
+        }
+        result
+    }
+}
+
+impl Drop for FilingRun {
+    fn drop(&mut self) {
+        self.flag.running.store(false, Ordering::Release);
     }
 }
 
@@ -110,12 +236,22 @@ impl OpenLibrary {
         // Read-only: no migrations, and it can never take the write lock away from a scan.
         let reader =
             Catalog::open_readonly(&root.join(META_DIR).join(CATALOG_FILE)).map_err(open_error)?;
+        let history = library.history_list().unwrap_or_default();
+        let warnings = library.warnings().to_vec();
+        let config = library.config().clone();
+        let library = Arc::new(Mutex::new(library));
         Ok(OpenLibrary {
-            config: library.config().clone(),
+            config,
+            warnings,
             root,
-            library: Arc::new(Mutex::new(library)),
+            heartbeat: start_heartbeat(library.clone()),
+            library,
             reader,
             scan: None,
+            filing: Arc::default(),
+            plan: None,
+            history: Arc::new(Mutex::new(history)),
+            scan_deferred: false,
         })
     }
 
@@ -126,11 +262,24 @@ impl OpenLibrary {
             kind: self.config.kind.clone(),
             levels: self.config.schema.levels.clone(),
             template: self.config.schema.template.clone(),
+            warnings: self.warnings.clone(),
         }
     }
 
     pub fn scanning(&self) -> bool {
         self.scan.as_ref().is_some_and(ScanTask::running)
+    }
+
+    pub fn organizing(&self) -> bool {
+        self.filing.running.load(Ordering::Acquire)
+    }
+
+    /// The scan's latest progress, or `None` when no scan runs.
+    pub fn scan_status(&self) -> Option<ScanProgress> {
+        self.scan
+            .as_ref()
+            .filter(|s| s.running())
+            .and_then(|s| lock(&s.last).clone())
     }
 
     pub fn cancel_scan(&self) {
@@ -139,48 +288,139 @@ impl OpenLibrary {
         }
     }
 
-    /// Start a background scan; a no-op if one is already running.
-    pub fn start_scan<R: Runtime>(&mut self, app: &AppHandle<R>) -> Result<(), String> {
+    pub fn cancel_filing(&self) {
+        self.filing.cancel.store(true, Ordering::Release);
+    }
+
+    pub fn history(&self) -> Vec<archivist_core::HistoryEntry> {
+        lock(&self.history).clone()
+    }
+
+    pub fn pending(&self) -> Vec<archivist_core::HistoryEntry> {
+        lock(&self.history)
+            .iter()
+            .filter(|h| organize::is_pending(h))
+            .cloned()
+            .collect()
+    }
+
+    /// The first scan after opening: held back while a journal is interrupted, so the
+    /// scan does not record half-moved files before the user decided what to do.
+    pub fn start_first_scan<R: Runtime>(&mut self, app: &AppHandle<R>) -> Result<(), String> {
+        if self.pending().is_empty() {
+            self.start_scan(app, false)
+        } else {
+            self.scan_deferred = true;
+            Ok(())
+        }
+    }
+
+    /// Start the held-back scan once nothing is interrupted any more.
+    pub fn start_deferred_scan<R: Runtime>(&mut self, app: &AppHandle<R>) -> Result<(), String> {
+        if self.scan_deferred && self.pending().is_empty() {
+            self.scan_deferred = false;
+            self.start_scan(app, false)?;
+        }
+        Ok(())
+    }
+
+    /// Start a background scan; a no-op if one is already running. With
+    /// `confirm_missing`, vanished files are marked missing even when most of the
+    /// library vanished at once (the user confirmed it).
+    pub fn start_scan<R: Runtime>(
+        &mut self,
+        app: &AppHandle<R>,
+        confirm_missing: bool,
+    ) -> Result<(), String> {
         if self.scanning() {
             return Ok(());
+        }
+        if self.organizing() {
+            return Err(ORGANIZING.into());
         }
         if let Some(mut old) = self.scan.take() {
             old.stop(); // already finished; reap the thread
         }
+        self.plan = None;
         let cancel = Arc::new(AtomicBool::new(false));
         let finished = Arc::new(AtomicBool::new(false));
+        let detached = Arc::new(AtomicBool::new(false));
+        let last = Arc::new(Mutex::new(Some(ScanProgress::phase("walking"))));
         let job = ScanJob {
             app: app.clone(),
             library: self.library.clone(),
             root: self.root.clone(),
             cancel: cancel.clone(),
             finished: finished.clone(),
+            confirm_missing,
+        };
+        let throttle = Throttle {
+            app: app.clone(),
+            last_emit: Mutex::new((None, "", None)),
+            detached: detached.clone(),
+            last: last.clone(),
         };
         let handle = std::thread::Builder::new()
             .name("archivist-scan".into())
-            .spawn(move || job.run())
+            .spawn(move || job.run(&throttle))
             .map_err(|e| format!("Couldn't start the scan ({e})."))?;
         self.scan = Some(ScanTask {
             cancel,
             finished,
+            detached,
+            last,
             handle: Some(handle),
         });
         Ok(())
     }
 
-    /// Run a change through the library's write connection. Refused while a scan (or
-    /// the analysis after it) runs: it holds the library, and analysis would race
-    /// with review decisions.
-    pub fn write<T>(&self, f: impl FnOnce(&mut Library) -> Result<T, String>) -> Result<T, String> {
+    /// Refuse while background work holds the library.
+    pub fn idle(&self) -> Result<(), String> {
+        if self.organizing() {
+            return Err(ORGANIZING.into());
+        }
         if self.scanning() {
             return Err(BUSY.into());
         }
+        Ok(())
+    }
+
+    /// Run a change through the library's write connection. Refused while a scan (or
+    /// the analysis after it) or an Organize run is going on. Any change makes the
+    /// last Organize preview out of date.
+    pub fn write<T>(
+        &mut self,
+        f: impl FnOnce(&mut Library) -> Result<T, String>,
+    ) -> Result<T, String> {
+        self.idle()?;
+        self.plan = None;
         f(&mut lock(&self.library))
     }
 
-    /// Drop the library (stopping any scan), returning its root.
-    pub fn close(self) -> PathBuf {
-        self.root.clone()
+    /// Read through the write connection (e.g. building a plan); refused while busy.
+    pub fn with_library<T>(
+        &self,
+        f: impl FnOnce(&Library) -> Result<T, String>,
+    ) -> Result<T, String> {
+        self.idle()?;
+        f(&lock(&self.library))
+    }
+
+    /// Start an Organize run: refused during a scan or another run.
+    pub fn begin_filing(&mut self) -> Result<FilingRun, String> {
+        if self.scanning() {
+            return Err(SCANNING_ORGANIZE.into());
+        }
+        if self.filing.running.swap(true, Ordering::AcqRel) {
+            return Err(ORGANIZING.into());
+        }
+        self.filing.cancel.store(false, Ordering::Release);
+        self.plan = None;
+        Ok(FilingRun {
+            library: self.library.clone(),
+            flag: self.filing.clone(),
+            history: self.history.clone(),
+        })
     }
 }
 
@@ -190,22 +430,29 @@ struct ScanJob<R: Runtime> {
     root: PathBuf,
     cancel: Arc<AtomicBool>,
     finished: Arc<AtomicBool>,
+    confirm_missing: bool,
 }
 
 /// Rate-limits `scan://progress` events; phase (and step) changes always go out.
 struct Throttle<R: Runtime> {
     app: AppHandle<R>,
-    last: Mutex<(Option<Instant>, &'static str, Option<&'static str>)>,
+    last_emit: Mutex<(Option<Instant>, &'static str, Option<&'static str>)>,
+    detached: Arc<AtomicBool>,
+    last: Arc<Mutex<Option<ScanProgress>>>,
 }
 
 impl<R: Runtime> Throttle<R> {
     fn emit(&self, p: ScanProgress) {
-        let _ = self.app.emit(SCAN_EVENT, p);
+        let terminal = matches!(p.phase, "done" | "cancelled" | "error");
+        *lock(&self.last) = (!terminal).then(|| p.clone());
+        if !self.detached.load(Ordering::Acquire) {
+            let _ = self.app.emit(SCAN_EVENT, p);
+        }
     }
 
     /// Whether an update for `phase`/`step` should go out now.
     fn due(&self, phase: &'static str, step: Option<&'static str>) -> bool {
-        let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
+        let mut last = lock(&self.last_emit);
         let due = last.0.map_or(true, |t| t.elapsed() >= EMIT_EVERY);
         if !due && last.1 == phase && last.2 == step {
             return false;
@@ -258,30 +505,26 @@ impl<R: Runtime> Throttle<R> {
     }
 }
 
-/// How a scan (+ analysis) ended.
-enum Outcome {
-    Cancelled,
-    Done {
-        files: u64,
-        new_items: u64,
-        needs_review: u64,
-        items: u64,
-    },
-}
-
 impl<R: Runtime> ScanJob<R> {
-    /// Scan, then analyze, holding the library for both.
-    fn work(&self, throttle: &Throttle<R>) -> Result<Outcome, String> {
+    /// Scan, then analyze, holding the library for both. Returns the terminal event.
+    fn work(&self, throttle: &Throttle<R>) -> Result<ScanProgress, String> {
+        while HOLD_SCANS.load(Ordering::Acquire) && !self.cancel.load(Ordering::Acquire) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        if self.cancel.load(Ordering::Acquire) {
+            return Ok(ScanProgress::phase("cancelled"));
+        }
         let mut library = lock(&self.library);
         let before = library.catalog().stats().map(|s| s.items).unwrap_or(0);
-        let report = library
-            .scan(
-                &|p: archivist_core::ScanProgress| throttle.progress(p),
-                &self.cancel,
-            )
-            .map_err(|e| format!("The scan stopped because of an error ({e})."))?;
+        let sink = |p: archivist_core::ScanProgress| throttle.progress(p);
+        let report = if self.confirm_missing {
+            library.scan_confirm_missing(&sink, &self.cancel)
+        } else {
+            library.scan(&sink, &self.cancel)
+        }
+        .map_err(|e| format!("The scan stopped because of an error ({e})."))?;
         if report.cancelled {
-            return Ok(Outcome::Cancelled);
+            return Ok(ScanProgress::phase("cancelled"));
         }
         throttle.emit(ScanProgress {
             step: Some("extracting"),
@@ -293,7 +536,7 @@ impl<R: Runtime> ScanJob<R> {
                 format!("Your files were scanned, but Archivist couldn't sort them ({e}).")
             })?;
         if analysis.cancelled {
-            return Ok(Outcome::Cancelled);
+            return Ok(ScanProgress::phase("cancelled"));
         }
         let catalog = library.catalog();
         let after = catalog.stats().map_err(items::db_err)?.items;
@@ -310,59 +553,54 @@ impl<R: Runtime> ScanJob<R> {
             + report.unchanged
             + report.duplicates
             + report.pending) as u64;
-        Ok(Outcome::Done {
-            files,
+        if let Some(store) = self.app.try_state::<RecentStore>() {
+            store.update(&self.root, None, Some(after));
+        }
+        Ok(ScanProgress {
+            done: files,
+            total: files,
             new_items: after.saturating_sub(before),
             needs_review,
-            items: after,
+            unreadable: report.errors.len() as u64,
+            unreadable_paths: report
+                .errors
+                .iter()
+                .take(ERROR_PATHS)
+                .map(|(p, _)| p.clone())
+                .collect(),
+            details_unreadable: analysis.extract.errors.len() as u64,
+            vanished: report.vanished as u64,
+            suspicious_vanish: report.suspicious_vanish,
+            ..ScanProgress::phase("done")
         })
     }
 
-    fn run(self) {
-        let throttle = Throttle {
-            app: self.app.clone(),
-            last: Mutex::new((None, "", None)),
-        };
+    fn run(self, throttle: &Throttle<R>) {
         throttle.emit(ScanProgress::phase("walking"));
-        let event = match self.work(&throttle) {
-            Ok(Outcome::Cancelled) => ScanProgress::phase("cancelled"),
-            Ok(Outcome::Done {
-                files,
-                new_items,
-                needs_review,
-                items,
-            }) => {
-                if let Some(store) = self.app.try_state::<RecentStore>() {
-                    store.update(&self.root, None, Some(items));
-                }
-                ScanProgress {
-                    done: files,
-                    total: files,
-                    new_items,
-                    needs_review,
-                    ..ScanProgress::phase("done")
-                }
-            }
-            Err(error) => ScanProgress {
-                error: Some(error),
-                ..ScanProgress::phase("error")
-            },
-        };
+        // A panic must still end the scan (S5), or the library stays "busy" forever.
+        let result = catch_unwind(AssertUnwindSafe(|| self.work(throttle))).unwrap_or_else(|_| {
+            Err("Something went wrong while scanning. Please try again.".into())
+        });
+        let event = result.unwrap_or_else(|error| ScanProgress {
+            error: Some(error),
+            ..ScanProgress::phase("error")
+        });
         self.finished.store(true, Ordering::Release);
         throttle.emit(event);
     }
 }
 
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|e| e.into_inner())
+fn same_path(a: &Path, b: &Path) -> bool {
+    crate::recent::same_root(a, b)
 }
 
 impl AppState {
-    pub fn guard(&self) -> MutexGuard<'_, Option<OpenLibrary>> {
+    fn guard(&self) -> MutexGuard<'_, Option<OpenLibrary>> {
         lock(&self.open)
     }
 
-    /// Run `f` on the open library, or fail with "No library is open".
+    /// Run `f` on the open library, or fail with "No library is open". Keep `f` short:
+    /// it holds the state mutex.
     pub fn with<T>(
         &self,
         f: impl FnOnce(&mut OpenLibrary) -> Result<T, String>,
@@ -373,20 +611,85 @@ impl AppState {
         }
     }
 
-    /// Replace the open library (dropping the previous one first so its lock is free).
-    pub fn replace(
-        &self,
-        open: impl FnOnce() -> Result<OpenLibrary, String>,
-    ) -> Result<LibraryInfo, String> {
-        let mut guard = self.guard();
-        drop(guard.take());
-        let lib = open()?;
-        let info = lib.info();
-        *guard = Some(lib);
-        Ok(info)
+    /// Info of the open library if it lives at `root`.
+    pub fn open_at(&self, root: &Path) -> Option<LibraryInfo> {
+        self.guard()
+            .as_ref()
+            .filter(|o| same_path(&o.root, root))
+            .map(OpenLibrary::info)
     }
 
-    pub fn close(&self) -> Option<PathBuf> {
-        self.guard().take().map(OpenLibrary::close)
+    /// Refuse to close or replace the library while an Organize run is going on.
+    pub fn ensure_replaceable(&self) -> Result<(), String> {
+        match self.guard().as_ref() {
+            Some(open) if open.organizing() => Err(ORGANIZING.into()),
+            _ => Ok(()),
+        }
+    }
+
+    /// Make `new` the open library. The previous one is dropped after the state mutex
+    /// is released (stopping its scan may take a moment).
+    pub fn install(&self, new: OpenLibrary) -> LibraryInfo {
+        let info = new.info();
+        let old = self.guard().replace(new);
+        drop(old);
+        info
+    }
+
+    /// Close the open library (stopping any scan), outside the state mutex.
+    pub fn close(&self) -> Result<Option<PathBuf>, String> {
+        self.ensure_replaceable()?;
+        let old = self.guard().take();
+        Ok(old.map(|o| o.root.clone()))
+    }
+
+    /// On exit: stop the scan and any Organize run, waiting at most `timeout` so the
+    /// process never lingers without a window.
+    pub fn shutdown(&self, timeout: Duration) {
+        let Some(open) = self.guard().take() else {
+            return;
+        };
+        open.cancel_scan();
+        open.cancel_filing();
+        let filing = open.filing.clone();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            drop(open);
+            // An Organize run stops after the current move; wait for it too.
+            while filing.running.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let _ = tx.send(());
+        });
+        let _ = rx.recv_timeout(timeout);
+    }
+
+    /// Remember a folder the user picked in a native dialog.
+    pub fn allow(&self, path: PathBuf) {
+        let mut picked = lock(&self.picked);
+        if !picked.iter().any(|p| same_path(p, &path)) {
+            picked.push(path);
+        }
+    }
+
+    /// Whether the webview may name `path`: picked in a dialog this session.
+    pub fn picked(&self, path: &Path) -> bool {
+        lock(&self.picked).iter().any(|p| same_path(p, path))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn picked_paths() {
+        let state = AppState::default();
+        let p = PathBuf::from("/x/Lib");
+        assert!(!state.picked(&p));
+        state.allow(p.clone());
+        state.allow(p.clone());
+        assert!(state.picked(&p));
+        assert_eq!(lock(&state.picked).len(), 1);
     }
 }

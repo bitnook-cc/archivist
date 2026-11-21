@@ -288,3 +288,19 @@
 .type-card__example .sep {
   color: var(--text-3);
 }
+
+.recent-row {
+  position: relative;
+}
+.recent-row.is-unavailable .recent {
+  opacity: 0.7;
+}
+.recent-row.is-unavailable .recent__chevron {
+  visibility: hidden;
+}
+.recent__forget {
+  position: absolute;
+  right: var(--space-2);
+  top: 50%;
+  transform: translateY(-50%);
+}

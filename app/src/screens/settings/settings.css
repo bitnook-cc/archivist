@@ -225,75 +225,6 @@
   color: var(--warning);
 }
 
-/* providers */
-.providers {
-  list-style: none;
-  margin: 0;
-  padding: 0;
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-2);
-}
-.provider {
-  display: flex;
-  align-items: center;
-  gap: var(--space-3);
-  padding: var(--space-3) var(--space-4);
-}
-.provider__icon {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  width: 32px;
-  height: 32px;
-  border-radius: var(--radius-md);
-  background: var(--surface-2);
-  color: var(--text-2);
-  flex-shrink: 0;
-}
-.provider__main {
-  flex: 1;
-  min-width: 0;
-}
-.provider__title {
-  display: flex;
-  align-items: center;
-  gap: var(--space-2);
-}
-.provider__title strong {
-  font-weight: var(--weight-semibold);
-  font-size: var(--text-md);
-}
-.provider__sends,
-.provider__detail {
-  font-size: var(--text-sm);
-  color: var(--text-2);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.add-provider {
-  padding: var(--space-4);
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-3);
-  align-items: flex-start;
-}
-.add-provider > .field {
-  align-self: stretch;
-}
-.add-provider__row {
-  display: grid;
-  grid-template-columns: 1.4fr 1fr;
-  gap: var(--space-3);
-  align-self: stretch;
-}
-.add-provider__actions {
-  display: flex;
-  gap: var(--space-2);
-  align-self: flex-end;
-}
-
 /* ignore */
 .rules {
   list-style: none;
@@ -337,4 +268,9 @@
   .settings__pane {
     padding: var(--space-5);
   }
+}
+.backup__confirm {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
 }

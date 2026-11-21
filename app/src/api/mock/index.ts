@@ -1,6 +1,7 @@
 // In-memory backend used when the UI runs outside Tauri (npm run dev in a browser).
 import type { Backend, Unlisten } from "../backend";
 import type {
+  FilingResult,
   HistoryEntry,
   Item,
   ItemProposal,
@@ -10,7 +11,10 @@ import type {
   NodeProposal,
   NodeRef,
   OntologyNode,
+  LibraryWarning,
   PlanCollision,
+  PlanGroup,
+  PlanLeft,
   PlanMove,
   PlanPreview,
   PlanProgress,
@@ -39,20 +43,61 @@ const TYPE_LABELS: Record<string, string> = {
   category: "Category", product: "Product", author: "Author", genre: "Genre",
 };
 
+/**
+ * Demo switches for checking flows by hand (`npm run dev`), e.g. `?demo=interrupted,vanish`:
+ * - interrupted: opening a library finds an organize that didn't finish
+ * - vanish: the next rescan finds most files gone (a drive not connected)
+ * - unreadable: the next rescan can't read a few files
+ * - sync: libraries are in a sync folder (location warning)
+ * - elsewhere: opening a library finds it open on another computer ("Open anyway")
+ * - damaged: opening a library finds its catalog damaged ("Restore the latest backup")
+ */
+const DEMO = new Set(
+  (typeof location !== "undefined" ? new URLSearchParams(location.search).get("demo") ?? "" : "")
+    .split(",")
+    .map((x) => x.trim())
+    .filter(Boolean),
+);
+
 const recent: RecentLibrary[] = [
-  { root: "D:\\Libraries\\Comics", name: "My Comics", kind: "comics", openedAt: new Date(Date.now() - 36e5 * 3).toISOString(), itemCount: 2003 },
-  { root: "D:\\Libraries\\Tabletop RPGs", name: "Tabletop RPGs", kind: "ttrpg", openedAt: new Date(Date.now() - 864e5 * 2).toISOString(), itemCount: 112 },
+  { root: "D:\\Libraries\\Comics", name: "My Comics", kind: "comics", openedAt: new Date(Date.now() - 36e5 * 3).toISOString(), itemCount: 2003, available: true },
+  { root: "D:\\Libraries\\Tabletop RPGs", name: "Tabletop RPGs", kind: "ttrpg", openedAt: new Date(Date.now() - 864e5 * 2).toISOString(), itemCount: 112, available: true },
+  { root: "E:\\Old drive\\Manga", name: "Manga", kind: "comics", openedAt: new Date(Date.now() - 864e5 * 20).toISOString(), itemCount: 640, available: false },
 ];
+
+function warningsFor(root: string): LibraryWarning[] {
+  const out: LibraryWarning[] = [];
+  if (DEMO.has("sync") || /dropbox|onedrive|icloud/i.test(root)) out.push({ kind: "sync-folder" });
+  else if (root.startsWith("\\\\")) out.push({ kind: "network-share" });
+  if (DEMO.has("took-over")) out.push({ kind: "took-over", host: "STUDIO-PC", since: Math.floor(Date.now() / 1000) - 3600 * 5 });
+  return out;
+}
+
+const backupsFor = () => [
+  { id: "20261121-081500-412", createdAt: new Date(Date.now() - 36e5 * 3).toISOString(), size: 18_350_080 },
+  { id: "20261119-190210-398", createdAt: new Date(Date.now() - 864e5 * 2).toISOString(), size: 18_120_704 },
+];
+
+/** A mock filing journal. */
+interface MJournal {
+  entry: HistoryEntry;
+  moves: { uid: string; hash: string; from: string; to: string; done: boolean }[];
+  /** Status of each item before. */
+  prev: Record<string, MItem["status"]>;
+}
 
 interface Session {
   info: LibraryInfo;
   lib: MLibrary;
   settings: LibrarySettings;
-  history: (HistoryEntry & { undo?: { uid: string; paths: string[] }[] })[];
+  journals: MJournal[];
   plan: PlanPreview | null;
 }
 let session: Session | null = null;
 let scanTimer: ReturnType<typeof setInterval> | null = null;
+let lastScan: ScanProgress | null = null;
+let filingCancel = false;
+let filing = false;
 const scanListeners = new Set<(p: ScanProgress) => void>();
 const planListeners = new Set<(p: PlanProgress) => void>();
 
@@ -84,23 +129,40 @@ function openSession(info: LibraryInfo, lib: MLibrary) {
       fallback: "_Unsorted/{original_path}",
       filingMode: "move",
       ignore: ["**/Scans in progress/**", "**/*.part"],
-      providers: [
-        { id: "metron", kind: "builtin", label: "Metron", enabled: info.kind === "comics", sends: "Series name and volume number" },
-        { id: "openlibrary", kind: "builtin", label: "Open Library", enabled: false, sends: "Title, author and ISBN" },
-        { id: "llm-local", kind: "llm", label: "Local AI (Ollama)", enabled: true, endpoint: "http://localhost:11434/v1", model: "qwen2.5:14b", sends: "File name and the first 4,000 characters of text" },
-      ],
     },
-    history: seeded
-      ? [
-          { id: "h3", appliedAt: new Date(Date.now() - 864e5 * 1).toISOString(), moves: 48, folders: 6, status: "applied", summary: "Image, Marvel and 2 more" },
-          { id: "h2", appliedAt: new Date(Date.now() - 864e5 * 9).toISOString(), moves: 312, folders: 41, status: "applied", summary: "DC Comics, Vertigo and 6 more" },
-          { id: "h1", appliedAt: new Date(Date.now() - 864e5 * 30).toISOString(), moves: 1204, folders: 98, status: "undone", summary: "Everything" },
-        ]
-      : [],
+    journals: seeded ? seedJournals() : [],
   };
+  if (seeded && DEMO.has("interrupted")) session.journals.unshift(interruptedJournal(lib));
   const r = recent.find((x) => x.root === info.root);
   if (r) r.openedAt = new Date().toISOString();
-  else recent.unshift({ root: info.root, name: info.name, kind: info.kind, openedAt: new Date().toISOString() });
+  else recent.unshift({ root: info.root, name: info.name, kind: info.kind, openedAt: new Date().toISOString(), available: true });
+}
+
+const hist = (id: string, daysAgo: number, moves: number, folders: number, status: HistoryEntry["status"]): HistoryEntry => ({
+  id,
+  appliedAt: new Date(Date.now() - 864e5 * daysAgo).toISOString(),
+  moves,
+  failed: status === "partial" ? 2 : 0,
+  items: moves,
+  status,
+  interrupted: null,
+  catalogOnly: false,
+  summary: status === "undone" ? `Moved ${moves} files back` : `Moved ${moves} files into ${folders} folders${status === "partial" ? ", 2 failed" : ""}`,
+});
+
+function seedJournals(): MJournal[] {
+  return [hist("h3", 1, 48, 6, "applied"), hist("h2", 9, 312, 41, "partial"), hist("h1", 30, 1204, 98, "undone")].map((entry) => ({ entry, moves: [], prev: {} }));
+}
+
+/** An organize that stopped half-way (the app was closed while files moved). */
+function interruptedJournal(lib: MLibrary): MJournal {
+  const its = lib.items.filter((i) => i.status === "accepted" || i.status === "filed").slice(0, 6);
+  const moves = its.map((it, i) => ({ uid: it.uid, hash: it.files[0].hash, from: `Downloads/${it.files[0].path.split("/").pop()}`, to: it.files[0].path, done: i < 3 }));
+  return {
+    entry: { ...hist("h4", 0, 3, 2, "interrupted"), interrupted: "organize", items: its.length, summary: "Interrupted after moving 3 files" },
+    moves,
+    prev: Object.fromEntries(its.map((it) => [it.uid, "accepted" as const])),
+  };
 }
 
 function ancestors(lib: MLibrary, id: number | null): NodeRef[] {
@@ -156,6 +218,11 @@ function emit<T>(set: Set<(p: T) => void>, p: T) {
   set.forEach((cb) => cb(p));
 }
 
+function emitScan(p: ScanProgress) {
+  lastScan = ["done", "cancelled", "error"].includes(p.phase) ? null : p;
+  emit(scanListeners, p);
+}
+
 function nodeRefIsNew(s: Session, id: number) {
   return s.lib.nodes.get(id)?.status === "proposed";
 }
@@ -173,68 +240,16 @@ function acceptOne(lib: MLibrary, it: MItem, leaf: number) {
   }
 }
 
-export const mockBackend: Backend = {
-  kind: "mock",
+/** A simulated scan (+ sorting). `confirm`: the user confirmed that vanished files are gone. */
+async function runScan(confirm: boolean) {
+  const s = need();
+  if (scanTimer) return;
+  if (filing) throw new Error("Archivist is organizing your files right now. Please wait until it's finished.");
 
-  async coreVersion() {
-    return "0.1.0-mock";
-  },
-  async presets() {
-    await delay(60);
-    return PRESETS;
-  },
-  async pickFolder(title) {
-    await delay(200);
-    return title.toLowerCase().includes("open") ? recent[0].root : "D:\\Libraries\\Graphic Novels";
-  },
-
-  async libraryCreate(root, name, kind) {
-    await delay(300);
-    const schema = PRESET_SCHEMA[kind] ?? PRESET_SCHEMA.custom;
-    const info: LibraryInfo = { root, name, kind, ...schema };
-    openSession(info, emptyLibrary(kind));
-    return info;
-  },
-  async libraryOpen(root) {
-    await delay(250);
-    const known = recent.find((r) => r.root === root);
-    const kind = known?.kind ?? (/rpg|tabletop/i.test(root) ? "ttrpg" : "comics");
-    const schema = PRESET_SCHEMA[kind] ?? PRESET_SCHEMA.custom;
-    const info: LibraryInfo = { root, name: known?.name ?? root.split(/[\\/]/).pop() ?? "Library", kind, ...schema };
-    openSession(info, kind === "ttrpg" ? buildTtrpg(false) : buildComics(1950, false));
-    // Like the app: opening a library checks for changes and sorts anything new.
-    setTimeout(() => mockBackend.scanStart().catch(() => undefined), 300);
-    return info;
-  },
-  async libraryClose() {
-    // The mock keeps no locks.
-  },
-  async libraryRecent() {
-    await delay(80);
-    return [...recent].sort((a, b) => b.openedAt.localeCompare(a.openedAt));
-  },
-  async libraryStats() {
-    await delay(60);
-    const { lib } = need();
-    let review = 0, unsorted = 0, duplicates = 0, missing = 0, toOrganize = 0, accepted = 0;
-    for (const it of lib.items) {
-      if (it.status === "proposed") review++;
-      if (it.status === "inbox") unsorted++;
-      if (it.status === "accepted") accepted++;
-      if (it.duplicate) duplicates++;
-      if (it.missing) missing++;
-      if (it.status === "filed" && !it.placed) toOrganize++;
-    }
-    return { all: lib.items.length, review, unsorted, duplicates, missing, toOrganize, accepted };
-  },
-
-  async scanStart() {
-    const s = need();
-    if (scanTimer) return;
     const fresh = s.lib.items.length === 0;
     const total = fresh ? (s.info.kind === "ttrpg" ? 240 : 2400) : 5000;
     let done = 0;
-    emit(scanListeners, { phase: "walking", done: 0, total, currentPath: null, newItems: 0, needsReview: 0 });
+    emitScan({ phase: "walking", done: 0, total, currentPath: null, newItems: 0, needsReview: 0 });
     scanTimer = setInterval(() => {
       done = Math.min(total, done + Math.ceil(total / 60));
       const f = done / total;
@@ -242,7 +257,7 @@ export const mockBackend: Backend = {
       const step = phase !== "analyzing" ? undefined : f < 0.75 ? "extracting" : f < 0.8 ? "grouping" : f < 0.97 ? "resolving" : "writing";
       // Analysis counts files while extracting and items while resolving.
       const [d, t] = step === "extracting" ? [Math.round(((f - 0.6) / 0.15) * total), total] : step === "resolving" ? [Math.round(((f - 0.8) / 0.17) * total * 0.9), Math.round(total * 0.9)] : [done, total];
-      emit(scanListeners, { phase, step, done: d, total: step === "grouping" || step === "writing" ? 0 : t, currentPath: `Downloads/file_${done}.cbz`, newItems: 0, needsReview: 0 });
+      emitScan({ phase, step, done: d, total: step === "grouping" || step === "writing" ? 0 : t, currentPath: `Downloads/file_${done}.cbz`, newItems: 0, needsReview: 0 });
       if (done >= total) {
         clearInterval(scanTimer!);
         scanTimer = null;
@@ -275,22 +290,173 @@ export const mockBackend: Backend = {
           if (!added) s.lib.items.splice(-12);
         }
         const needsReview = s.lib.items.filter((i) => i.status === "proposed").length;
-        emit(scanListeners, { phase: "done", done: total, total, currentPath: null, newItems: added, needsReview });
+        const extra: Partial<ScanProgress> = {};
+        if (confirm) {
+          // The user confirmed: the vanished files are now missing.
+          for (const it of s.lib.items.slice(0, 40)) it.missing = true;
+        } else if (!fresh && DEMO.has("vanish")) {
+          DEMO.delete("vanish");
+          Object.assign(extra, { vanished: 3870, suspiciousVanish: true });
+        } else if (!fresh && DEMO.has("unreadable")) {
+          DEMO.delete("unreadable");
+          Object.assign(extra, { unreadable: 3, unreadablePaths: ["Downloads/broken.cbz", "Marvel/X-Men/X-Men 042.cbz", "Image/Saga/Saga v03.cbz"] });
+        }
+        emitScan({ phase: "done", done: total, total, currentPath: null, newItems: added, needsReview, ...extra });
       }
     }, 90);
+}
+
+/**
+ * Run a journal forwards (`forward`: move files to their new place) or backwards, with
+ * progress events and cancel, like the core's apply / undo / resume / rollback.
+ */
+async function runJournal(s: Session, j: MJournal, phase: PlanProgress["phase"], forward: boolean): Promise<FilingResult> {
+  if (filing) throw new Error("Archivist is organizing your files right now. Please wait until it's finished.");
+  if (scanTimer) throw new Error("Archivist is still looking through your files. You can organize as soon as it's done.");
+  filing = true;
+  filingCancel = false;
+  const todo = j.moves.filter((m) => m.done !== forward);
+  const total = todo.length;
+  let n = 0;
+  try {
+    for (const m of todo) {
+      if (filingCancel) break;
+      await delay(35);
+      const it = s.lib.items.find((i) => i.uid === m.uid);
+      if (it) it.files = it.files.map((f) => (f.path === (forward ? m.from : m.to) ? { ...f, path: forward ? m.to : m.from } : f));
+      m.done = forward;
+      n++;
+      if (n % 3 === 0 || n === total) emit(planListeners, { planId: j.entry.id, done: n, total, current: forward ? m.to : m.from, phase });
+    }
+    const finished = !filingCancel || n === total;
+    const uids = Object.keys(j.prev);
+    if (finished) {
+      for (const uid of uids) {
+        const it = s.lib.items.find((i) => i.uid === uid);
+        if (!it) continue;
+        it.status = forward ? "filed" : j.prev[uid];
+        it.placed = forward;
+      }
+    }
+    const moved = j.moves.filter((m) => m.done).length;
+    const folders = new Set(j.moves.filter((m) => m.done).map((m) => m.to.split("/").slice(0, -1).join("/"))).size;
+    j.entry = finished
+      ? forward
+        ? { ...j.entry, status: "applied", interrupted: null, moves: moved, summary: j.entry.catalogOnly ? `Sorted ${uids.length} items inside Archivist` : `Moved ${moved} files into ${folders} folders` }
+        : { ...j.entry, status: "undone", interrupted: null, summary: `Moved ${j.moves.length} files back` }
+      : { ...j.entry, status: "interrupted", interrupted: forward ? "organize" : "undo", moves: moved, summary: forward ? `Interrupted after moving ${moved} files` : "Interrupted while putting files back" };
+    emit(planListeners, { planId: j.entry.id, done: n, total: n, current: null, phase: finished ? "done" : "cancelled" });
+    return { entry: { ...j.entry }, moved: forward ? n : 0, restored: forward ? 0 : n, failed: [], cancelled: !finished };
+  } finally {
+    filing = false;
+    filingCancel = false;
+  }
+}
+
+/** Like the app: the scan held back on open runs once nothing is interrupted any more. */
+function afterRecovery(s: Session) {
+  if (!s.journals.some((j) => j.entry.status === "interrupted")) setTimeout(() => runScan(false).catch(() => undefined), 200);
+}
+
+export const mockBackend: Backend = {
+  kind: "mock",
+
+  async coreVersion() {
+    return "0.1.0-mock";
+  },
+  async presets() {
+    await delay(60);
+    return PRESETS;
+  },
+  async pickFolder(title) {
+    await delay(200);
+    return title.toLowerCase().includes("open") ? recent[0].root : "D:\\Libraries\\Graphic Novels";
+  },
+
+  async libraryCreate(root, name, kind) {
+    await delay(300);
+    const schema = PRESET_SCHEMA[kind] ?? PRESET_SCHEMA.custom;
+    const info: LibraryInfo = { root, name, kind, ...schema, warnings: warningsFor(root) };
+    openSession(info, emptyLibrary(kind));
+    // Like the app: the first scan starts by itself.
+    setTimeout(() => mockBackend.scanStart().catch(() => undefined), 300);
+    return info;
+  },
+  async libraryOpen(root, force) {
+    await delay(250);
+    if (DEMO.has("elsewhere") && !force) return { kind: "open-elsewhere", host: "STUDIO-PC", since: new Date(Date.now() - 6e5).toISOString() };
+    if (DEMO.has("damaged")) return { kind: "catalog-damaged", wrongLibrary: false, backup: backupsFor()[0] };
+    if (force) DEMO.add("took-over");
+    const known = recent.find((r) => r.root === root);
+    const kind = known?.kind ?? (/rpg|tabletop/i.test(root) ? "ttrpg" : "comics");
+    const schema = PRESET_SCHEMA[kind] ?? PRESET_SCHEMA.custom;
+    if (known && !known.available) throw new Error("That folder can't be found. If it's on an external drive, check that the drive is connected.");
+    if (filing) throw new Error("Archivist is organizing your files right now. Please wait until it's finished.");
+    const info: LibraryInfo = { root, name: known?.name ?? root.split(/[\\/]/).pop() ?? "Library", kind, ...schema, warnings: warningsFor(root) };
+    DEMO.delete("took-over");
+    openSession(info, kind === "ttrpg" ? buildTtrpg(false) : buildComics(1950, false));
+    // Like the app: opening a library checks for changes and sorts anything new, unless
+    // an organize was interrupted (the user decides first).
+    if (!session!.journals.some((j) => j.entry.status === "interrupted")) setTimeout(() => mockBackend.scanStart().catch(() => undefined), 300);
+    return { kind: "opened", info };
+  },
+  async libraryRestoreBackup(root) {
+    await delay(600);
+    DEMO.delete("damaged");
+    return mockBackend.libraryOpen(root);
+  },
+  async libraryClose() {
+    if (filing) throw new Error("Archivist is organizing your files right now. Please wait until it's finished.");
+    if (scanTimer) {
+      clearInterval(scanTimer);
+      scanTimer = null;
+      lastScan = null;
+    }
+    session = null;
+  },
+  async libraryRecentRemove(root) {
+    const i = recent.findIndex((r) => r.root === root);
+    if (i >= 0) recent.splice(i, 1);
+  },
+  async libraryRecent() {
+    await delay(80);
+    return [...recent].sort((a, b) => b.openedAt.localeCompare(a.openedAt));
+  },
+  async libraryStats() {
+    await delay(60);
+    const { lib } = need();
+    let review = 0, unsorted = 0, duplicates = 0, missing = 0, toOrganize = 0, accepted = 0;
+    for (const it of lib.items) {
+      if (it.status === "proposed") review++;
+      if (it.status === "inbox") unsorted++;
+      if (it.status === "accepted") accepted++;
+      if (it.duplicate) duplicates++;
+      if (it.missing) missing++;
+      if (it.status === "filed" && !it.placed) toOrganize++;
+    }
+    return { all: lib.items.length, review, unsorted, duplicates, missing, toOrganize, accepted };
+  },
+
+  async scanStart() {
+    return runScan(false);
+  },
+  async scanConfirmMissing() {
+    return runScan(true);
+  },
+  async scanStatus() {
+    return session && scanTimer ? lastScan : null;
   },
   async scanCancel() {
     if (scanTimer) {
       clearInterval(scanTimer);
       scanTimer = null;
-      emit(scanListeners, { phase: "cancelled", done: 0, total: 0, currentPath: null, newItems: 0, needsReview: 0 });
+      emitScan({ phase: "cancelled", done: 0, total: 0, currentPath: null, newItems: 0, needsReview: 0 });
     }
   },
   async onScanProgress(cb): Promise<Unlisten> {
     scanListeners.add(cb);
     return () => scanListeners.delete(cb);
   },
-
   async itemsQuery(q) {
     await delay(90);
     const s = need();
@@ -422,6 +588,10 @@ export const mockBackend: Backend = {
         confidence: i.proposal!.confidence,
         signals: i.signals,
         fileName: i.files[0]?.path.split("/").pop() ?? "",
+        // Like the core: an extracted name that matched nothing known may be taught.
+        teach: ancestors(lib, i.proposal!.leaf)
+          .filter((n) => nodeRefIsNew(s, n.id))
+          .map((n) => ({ level: n.type, value: n.name })),
       }))
       .sort((a, b) => b.confidence - a.confidence);
     const nodes: NodeProposal[] = [...lib.nodes.values()]
@@ -483,93 +653,116 @@ export const mockBackend: Backend = {
     return n;
   },
 
+  async itemAssignPath(uid, names) {
+    await delay();
+    const s = needIdle();
+    const { lib } = s;
+    const it = lib.items.find((i) => i.uid === uid);
+    if (!it) throw new Error("This item no longer exists. Try refreshing.");
+    const clean = names.map((n) => n.trim()).filter(Boolean);
+    if (!clean.length) throw new Error("Please type a name.");
+    let parent: number | null = null;
+    clean.slice(0, s.info.levels.length).forEach((name, depth) => {
+      const type = s.info.levels[depth];
+      let node = [...lib.nodes.values()].find((n) => n.parentId === parent && n.type === type && n.name.toLowerCase() === name.toLowerCase());
+      if (!node) {
+        node = { id: lib.nextNodeId++, type, name, parentId: parent, status: "confirmed" };
+        lib.nodes.set(node.id, node);
+      }
+      parent = node.id;
+    });
+    if (parent == null) return null;
+    acceptOne(lib, it, parent);
+    return parent;
+  },
+
   async planBuild() {
     await delay(500);
     const s = need();
-    const byTarget = new Map<string, { it: MItem; from: string; hash: string; size: number }[]>();
+    if (scanTimer) throw new Error("Archivist is still looking through your files. You can organize as soon as it's done.");
+    if (s.journals.some((j) => j.entry.status === "interrupted"))
+      throw new Error("An earlier organize was interrupted. Finish it or put everything back first (you'll find it in History).");
+    const byTarget = new Map<string, { it: MItem; from: string; size: number }[]>();
+    const duplicates: PlanLeft[] = [];
+    const skipped: PlanLeft[] = [];
+    let ready = 0;
     for (const it of s.lib.items) {
-      if (!(it.status === "accepted" || it.status === "filed") || it.placed || it.missing) continue;
-      for (const f of it.files) {
-        if (f.path.startsWith("Backup/")) continue;
+      if (!(it.status === "accepted" || it.status === "filed") || it.placed) continue;
+      if (it.missing) {
+        skipped.push({ itemUid: it.uid, title: it.title, path: it.files[0]?.path ?? null, reason: "The file can't be found." });
+        continue;
+      }
+      ready++;
+      it.files.forEach((f, i) => {
+        if (it.duplicate && i === 0) duplicates.push({ itemUid: it.uid, title: it.title, path: `Downloads/${f.path.split("/").pop()}`, reason: "" });
+        if (f.path.startsWith("Backup/")) return;
         const to = renderTarget(s, it, f.path);
         const key = to.toLowerCase();
         if (!byTarget.has(key)) byTarget.set(key, []);
-        byTarget.get(key)!.push({ it, from: f.path, hash: f.hash, size: f.size });
-      }
+        byTarget.get(key)!.push({ it, from: f.path, size: f.size });
+      });
     }
     const moves: PlanMove[] = [];
     const collisions: PlanCollision[] = [];
-    const folders = new Set<string>();
     for (const [, group] of byTarget) {
       const to = renderTarget(s, group[0].it, group[0].from);
       if (group.length > 1) {
-        collisions.push({ target: to, sources: group.map((g) => g.from), reason: "same-name" });
+        collisions.push({ target: to, titles: group.map((g) => g.it.title), reason: "Two or more files would get the same name here." });
+        ready -= new Set(group.map((g) => g.it.uid)).size;
         continue;
       }
       const g = group[0];
-      moves.push({ itemUid: g.it.uid, hash: g.hash, from: g.from, to, size: g.size });
-      folders.add(to.split("/").slice(0, -1).join("/"));
+      if (g.from === to) continue;
+      moves.push({ itemUid: g.it.uid, title: g.it.title, from: g.from, to, size: g.size });
     }
     moves.sort((a, b) => collator.compare(a.to, b.to));
-    const plan: PlanPreview = { id: `plan_${Date.now().toString(36)}`, moves, collisions, newFolders: folders.size };
+    const groups = new Map<string, PlanGroup>();
+    for (const m of moves) {
+      const folder = m.to.split("/").slice(0, -1).join("/");
+      if (!groups.has(folder)) groups.set(folder, { folder, new: groups.size % 3 === 0, moves: [] });
+      groups.get(folder)!.moves.push(m);
+    }
+    const plan: PlanPreview = {
+      id: `plan_${Date.now().toString(36)}`,
+      mode: s.settings.filingMode,
+      groups: [...groups.values()],
+      moveCount: moves.length,
+      bytes: moves.reduce((a, m) => a + m.size, 0),
+      newFolders: [...groups.values()].filter((g) => g.new).length,
+      ready: Math.max(0, ready),
+      collisions,
+      duplicates: duplicates.slice(0, 12),
+      skipped,
+    };
     s.plan = plan;
     return plan;
   },
   async planApply(planId, exclude = []) {
     const s = need();
+    if (filing) throw new Error("Archivist is organizing your files right now. Please wait until it's finished.");
     if (!s.plan || s.plan.id !== planId) throw new Error("This preview is out of date. Please review it again.");
     const skip = new Set(exclude);
-    const moves = s.plan.moves.filter((m) => !skip.has(m.itemUid));
-    const total = moves.length;
-    const undo = new Map<string, string[]>();
-    const step = Math.max(1, Math.ceil(total / 40));
-    for (let done = 0; done < total; done += step) {
-      await delay(40);
-      emit(planListeners, { planId, done, total, current: moves[done].to, phase: "applying" });
-    }
-    for (const m of moves) {
-      const it = s.lib.items.find((i) => i.uid === m.itemUid);
-      if (!it) continue;
-      if (!undo.has(it.uid)) undo.set(it.uid, it.files.map((f) => f.path));
-      it.files = it.files.map((f) => (f.hash === m.hash ? { ...f, path: m.to } : f));
-      it.placed = true;
-      it.status = "filed";
-    }
-    emit(planListeners, { planId, done: total, total, current: null, phase: "done" });
-    const pubs = new Set(moves.map((m) => m.to.split("/")[0]));
-    const names = [...pubs];
-    const entry = {
-      id: `h_${Date.now().toString(36)}`,
-      appliedAt: new Date().toISOString(),
-      moves: total,
-      folders: s.plan.newFolders,
-      status: "applied" as const,
-      summary: names.length <= 2 ? names.join(" and ") : `${names.slice(0, 2).join(", ")} and ${names.length - 2} more`,
-      undo: [...undo.entries()].map(([uid, paths]) => ({ uid, paths })),
-    };
-    s.history.unshift(entry);
+    const plan = s.plan;
     s.plan = null;
-    const { undo: _u, ...pub } = entry;
-    void _u;
-    return pub;
+    const moves = plan.groups.flatMap((g) => g.moves).filter((m) => !skip.has(m.itemUid));
+    const uids = [...new Set(moves.map((m) => m.itemUid))];
+    const j: MJournal = {
+      entry: { ...hist(`h_${Date.now().toString(36)}`, 0, 0, 0, "interrupted"), interrupted: "organize", items: uids.length, catalogOnly: plan.mode === "catalog-only" },
+      moves: moves.map((m) => ({ uid: m.itemUid, hash: "", from: m.from, to: m.to, done: false })),
+      prev: Object.fromEntries(uids.map((u) => [u, s.lib.items.find((i) => i.uid === u)?.status ?? "accepted"])),
+    };
+    s.journals.unshift(j);
+    return runJournal(s, j, "applying", true);
   },
   async planUndo(historyId) {
     const s = need();
-    const h = s.history.find((x) => x.id === historyId);
-    if (!h) throw new Error("Unknown history entry");
-    const total = h.moves;
-    for (let done = 0; done < total; done += Math.max(1, Math.ceil(total / 30))) {
-      await delay(30);
-      emit(planListeners, { planId: historyId, done, total, current: null, phase: "undoing" });
-    }
-    for (const u of h.undo ?? []) {
-      const it = s.lib.items.find((i) => i.uid === u.uid);
-      if (!it) continue;
-      it.files = it.files.map((f, idx) => ({ ...f, path: u.paths[idx] ?? f.path }));
-      it.placed = false;
-    }
-    h.status = "undone";
-    emit(planListeners, { planId: historyId, done: total, total, current: null, phase: "done" });
+    const j = s.journals.find((x) => x.entry.id === historyId);
+    if (!j) throw new Error("That organize run no longer exists. Try refreshing.");
+    if (j.entry.status === "undone" || j.entry.status === "interrupted") throw new Error("This organize can't be undone any more.");
+    return runJournal(s, j, "undoing", false);
+  },
+  async planCancel() {
+    filingCancel = true;
   },
   async onPlanProgress(cb): Promise<Unlisten> {
     planListeners.add(cb);
@@ -577,18 +770,50 @@ export const mockBackend: Backend = {
   },
   async historyList() {
     await delay(90);
-    return need().history.map(({ undo: _u, ...h }) => (void _u, h));
+    return need().journals.map((j) => ({ ...j.entry }));
+  },
+  async journalPending() {
+    await delay(60);
+    return need()
+      .journals.filter((j) => j.entry.status === "interrupted")
+      .map((j) => ({ ...j.entry }));
+  },
+  async journalResume(id) {
+    const s = need();
+    const j = s.journals.find((x) => x.entry.id === id && x.entry.status === "interrupted");
+    if (!j) throw new Error("This organize has already been finished. Try refreshing.");
+    const r = await runJournal(s, j, "resuming", j.entry.interrupted !== "undo");
+    afterRecovery(s);
+    return r;
+  },
+  async journalRollback(id) {
+    const s = need();
+    const j = s.journals.find((x) => x.entry.id === id && x.entry.status === "interrupted");
+    if (!j) throw new Error("This organize has already been finished. Try refreshing.");
+    const r = await runJournal(s, j, "rolling-back", j.entry.interrupted === "undo");
+    afterRecovery(s);
+    return r;
   },
 
+  async backupsList() {
+    await delay(80);
+    need();
+    return backupsFor();
+  },
+  async backupRestore() {
+    const s = needIdle();
+    await delay(500);
+    return { kind: "opened" as const, info: s.info };
+  },
   async settingsGet() {
     await delay(80);
     const s = need();
-    return structuredClone(s.settings);
+    return JSON.parse(JSON.stringify(s.settings)) as LibrarySettings;
   },
   async settingsSave(settings) {
     await delay(200);
     const s = need();
-    s.settings = structuredClone(settings);
+    s.settings = JSON.parse(JSON.stringify(settings)) as LibrarySettings;
     s.info = { ...s.info, name: settings.name, levels: settings.levels, template: settings.template };
     const r = recent.find((x) => x.root === s.info.root);
     if (r) r.name = settings.name;

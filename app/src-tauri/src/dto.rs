@@ -1,7 +1,6 @@
 //! Wire types returned to the webview. Field lists mirror `app/src/api/types.ts`
 //! (the source of truth); see `app/src/api/COMMANDS.md`.
 
-use archivist_core::Library;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, path::PathBuf};
 
@@ -13,19 +12,44 @@ pub struct LibraryInfo {
     pub kind: String,
     pub levels: Vec<String>,
     pub template: String,
+    /// What the user should know about this library (location, conflict copies, a
+    /// taken-over or uncleanly closed session), found when it was opened.
+    pub warnings: Vec<archivist_core::LibraryWarning>,
 }
 
-impl From<&Library> for LibraryInfo {
-    fn from(library: &Library) -> Self {
-        let config = library.config();
-        LibraryInfo {
-            root: library.root().to_owned(),
-            name: config.name.clone(),
-            kind: config.kind.clone(),
-            levels: config.schema.levels.clone(),
-            template: config.schema.template.clone(),
-        }
-    }
+/// A catalog snapshot (`.archivist/backups/`).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupRef {
+    pub id: String,
+    /// ISO 8601 (UTC).
+    pub created_at: String,
+    pub size: u64,
+}
+
+/// `library_open` / `library_restore_backup` result: opened, or a problem the user can
+/// resolve (D2: open on another computer; D3: the catalog is damaged).
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum OpenOutcome {
+    Opened {
+        info: LibraryInfo,
+    },
+    /// Another computer has the library open (fresh stamp). Retry with `force`.
+    #[serde(rename_all = "camelCase")]
+    OpenElsewhere {
+        host: String,
+        /// ISO 8601: that computer's last sign of life.
+        since: String,
+    },
+    /// The catalog can't be used: damaged, or it belongs to another library.
+    #[serde(rename_all = "camelCase")]
+    CatalogDamaged {
+        /// The catalog belongs to another library (rather than being damaged).
+        wrong_library: bool,
+        /// The newest snapshot, if there is one.
+        backup: Option<BackupRef>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -64,6 +88,26 @@ pub struct ScanProgress {
     pub step: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// On `done`: files that could not be read (they are skipped, not lost).
+    #[serde(skip_serializing_if = "is_zero")]
+    pub unreadable: u64,
+    /// On `done`: the first few of those paths.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unreadable_paths: Vec<String>,
+    /// On `done`: files whose details (embedded metadata) could not be read.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub details_unreadable: u64,
+    /// On `done`: known files not found by this scan.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub vanished: u64,
+    /// On `done`: most of the library vanished at once (a drive or share is probably
+    /// not connected), so nothing was marked missing. `scan_confirm_missing` marks them.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub suspicious_vanish: bool,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 impl ScanProgress {
@@ -77,6 +121,11 @@ impl ScanProgress {
             needs_review: 0,
             step: None,
             error: None,
+            unreadable: 0,
+            unreadable_paths: Vec::new(),
+            details_unreadable: 0,
+            vanished: 0,
+            suspicious_vanish: false,
         }
     }
 }
@@ -158,8 +207,8 @@ pub struct ItemPage {
     pub next_cursor: Option<String>,
 }
 
-/// Mirrors `library.toml` (minus secrets). Providers are passed through untouched until
-/// provider support lands (M7).
+/// The editable part of `library.toml`. Tag providers are not part of it until M7
+/// (decision D1: they need per-machine consent first).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LibrarySettings {
@@ -170,8 +219,6 @@ pub struct LibrarySettings {
     pub fallback: String,
     pub filing_mode: String,
     pub ignore: Vec<String>,
-    #[serde(default)]
-    pub providers: Vec<serde_json::Value>,
 }
 
 /// `library_stats` result: the item-list counts plus review progress.
@@ -236,6 +283,9 @@ pub struct ItemProposal {
     pub confidence: f64,
     pub signals: Vec<Signal>,
     pub file_name: String,
+    /// Extracted values that matched nothing known: a correction may teach them as
+    /// another name of the chosen place ("Always file … under …", review C6).
+    pub teach: Vec<archivist_core::TeachCandidate>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -255,24 +305,121 @@ pub struct Proposals {
     pub nodes: Vec<NodeProposal>,
 }
 
-// ---- Stubs for M3 (shapes only; always empty for now) ----------------------------
+// ---- Organize ---------------------------------------------------------------------
+
+/// One file move in the preview.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlanMove {
+    pub item_uid: String,
+    pub title: String,
+    pub from: String,
+    pub to: String,
+    pub size: u64,
+}
+
+/// Moves into one destination folder.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlanGroup {
+    /// Relative folder (`""` = the library folder itself).
+    pub folder: String,
+    /// The folder does not exist yet.
+    pub new: bool,
+    pub moves: Vec<PlanMove>,
+}
+
+/// Files that cannot move because of a name clash; their items are left out.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlanCollision {
+    pub target: String,
+    pub titles: Vec<String>,
+    /// Plain words.
+    pub reason: String,
+}
+
+/// A file that stays where it is (an extra copy, or something that can't be filed).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlanLeft {
+    pub item_uid: String,
+    pub title: String,
+    pub path: Option<String>,
+    /// Plain words (empty for duplicates).
+    pub reason: String,
+}
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PlanPreview {
     pub id: String,
-    pub moves: Vec<serde_json::Value>,
-    pub collisions: Vec<serde_json::Value>,
+    /// `move` | `catalog-only`
+    pub mode: &'static str,
+    /// Moves grouped by destination folder, sorted by folder.
+    pub groups: Vec<PlanGroup>,
+    pub move_count: u64,
+    pub bytes: u64,
     pub new_folders: u64,
+    /// Items applying would file (moved, or already in place and marked done).
+    pub ready: u64,
+    pub collisions: Vec<PlanCollision>,
+    /// Extra copies of planned files; they stay where they are (one file belongs to
+    /// one item).
+    pub duplicates: Vec<PlanLeft>,
+    /// Items left out: missing files, cloud files not downloaded, not enough details.
+    pub skipped: Vec<PlanLeft>,
 }
 
+/// One applied plan (a filing journal).
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HistoryEntry {
     pub id: String,
+    /// ISO 8601 (UTC).
     pub applied_at: String,
+    /// Files moved (and still moved, unless undone).
     pub moves: u64,
-    pub folders: u64,
-    pub status: String,
+    pub failed: u64,
+    pub items: u64,
+    /// `applied` | `partial` (some moves failed) | `undone` | `interrupted`
+    pub status: &'static str,
+    /// For `interrupted`: what was interrupted, `organize` or `undo`.
+    pub interrupted: Option<&'static str>,
+    pub catalog_only: bool,
+    /// Plain words: "Moved 132 files into 14 folders".
     pub summary: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FailedMove {
+    pub path: String,
+    pub message: String,
+}
+
+/// What an apply, undo, resume or rollback did.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FilingResult {
+    pub entry: HistoryEntry,
+    pub moved: u64,
+    pub restored: u64,
+    pub failed: Vec<FailedMove>,
+    /// Stopped early: the run is `interrupted` and can be finished or put back.
+    pub cancelled: bool,
+}
+
+/// Payload of the `plan://progress` event.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlanProgress {
+    pub plan_id: String,
+    pub done: u64,
+    pub total: u64,
+    pub current: Option<String>,
+    /// `applying` | `undoing` | `resuming` | `rolling-back` | `done` | `cancelled` | `error`
+    pub phase: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }

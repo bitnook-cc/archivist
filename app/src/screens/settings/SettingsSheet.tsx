@@ -1,19 +1,23 @@
-import { Bot, EyeOff, FolderTree, GripVertical, Plus, Settings2, Terminal, Trash2, X, Puzzle } from "lucide-react";
+import { Archive, EyeOff, FolderTree, GripVertical, Plus, Settings2, X } from "lucide-react";
 import { useEffect, useState, type DragEvent, type ReactNode } from "react";
-import type { LibrarySettings, ProviderConfig } from "../../api";
-import { usePresets, useSaveSettings, useSettings } from "../../api/queries";
-import { levelLabel } from "../../lib/format";
+import type { LibrarySettings } from "../../api";
+import { api } from "../../api";
+import { useBackups, usePresets, useSaveSettings, useSettings } from "../../api/queries";
+import { formatBytes, formatDate, levelLabel, relativeTime } from "../../lib/format";
+import { handleOutcome } from "../../state/openFlow";
+import { useBusy } from "../../state/store";
 import { presetMeta, renderTemplate } from "../../lib/presets";
 import { useUI } from "../../state/store";
-import { Badge, Button, Dialog, IconButton, Loading, Segmented, Switch, TextField, toast } from "../../ui";
+import { Button, Dialog, IconButton, Loading, Segmented, TextField, toast } from "../../ui";
 import "./settings.css";
 
-type Section = "general" | "folders" | "providers" | "ignore";
+// Tag providers are hidden until M7: they need per-machine consent first (D1, S8).
+type Section = "general" | "folders" | "ignore" | "advanced";
 const SECTIONS: { id: Section; label: string; icon: ReactNode }[] = [
   { id: "general", label: "General", icon: <Settings2 size={16} /> },
   { id: "folders", label: "Folder structure", icon: <FolderTree size={16} /> },
-  { id: "providers", label: "Tag providers", icon: <Puzzle size={16} /> },
   { id: "ignore", label: "Ignore rules", icon: <EyeOff size={16} /> },
+  { id: "advanced", label: "Advanced", icon: <Archive size={16} /> },
 ];
 
 export function SettingsSheet() {
@@ -27,7 +31,8 @@ export function SettingsSheet() {
   const [section, setSection] = useState<Section>("general");
 
   useEffect(() => {
-    if (open && settings.data) setDraft(structuredClone(settings.data));
+    // A JSON copy: structuredClone needs Safari 15.4, the build targets Safari 15 (F9).
+    if (open && settings.data) setDraft(JSON.parse(JSON.stringify(settings.data)) as LibrarySettings);
     if (!open) setDraft(null);
   }, [open, settings.data]);
 
@@ -87,8 +92,8 @@ export function SettingsSheet() {
           <div className="settings__pane">
             {section === "general" && <General draft={draft} update={update} />}
             {section === "folders" && <Folders draft={draft} update={update} />}
-            {section === "providers" && <Providers draft={draft} update={update} />}
             {section === "ignore" && <Ignore draft={draft} update={update} />}
+            {section === "advanced" && <Advanced />}
           </div>
         </div>
       )}
@@ -277,117 +282,6 @@ function Folders({ draft, update }: PaneProps) {
   );
 }
 
-const KIND_META: Record<string, { label: string; icon: ReactNode; tone: "neutral" | "primary" | "accent" }> = {
-  builtin: { label: "Built-in", icon: <Puzzle size={16} />, tone: "neutral" },
-  llm: { label: "AI model", icon: <Bot size={16} />, tone: "primary" },
-  command: { label: "Script", icon: <Terminal size={16} />, tone: "accent" },
-};
-
-function Providers({ draft, update }: PaneProps) {
-  const [adding, setAdding] = useState(false);
-  const set = (id: string, patch: Partial<ProviderConfig>) =>
-    update({ providers: draft.providers.map((p) => (p.id === id ? { ...p, ...patch } : p)) });
-
-  return (
-    <div className="pane">
-      <PaneHead title="Tag providers">
-        Optional helpers that look up extra details online or with an AI model. They are off unless you turn them on, and only receive what’s listed.
-      </PaneHead>
-      <ul role="list" className="providers">
-        {draft.providers.map((p) => {
-          const k = KIND_META[p.kind];
-          return (
-            <li key={p.id} className="provider card">
-              <span className="provider__icon">{k.icon}</span>
-              <div className="provider__main">
-                <div className="provider__title">
-                  <strong>{p.label}</strong>
-                  <Badge tone={k.tone}>{k.label}</Badge>
-                </div>
-                {p.sends && <p className="provider__sends">Receives: {p.sends}</p>}
-                {(p.endpoint || p.command) && (
-                  <p className="provider__detail mono">
-                    {p.endpoint ? `${p.endpoint}${p.model ? ` · ${p.model}` : ""}` : p.command?.join(" ")}
-                  </p>
-                )}
-              </div>
-              {p.kind !== "builtin" && (
-                <IconButton label={`Remove ${p.label}`} icon={<Trash2 size={15} />} size="sm" onClick={() => update({ providers: draft.providers.filter((x) => x.id !== p.id) })} />
-              )}
-              <Switch label={`Use ${p.label}`} checked={p.enabled} onChange={(v) => set(p.id, { enabled: v })} />
-            </li>
-          );
-        })}
-      </ul>
-      {adding ? (
-        <AddProvider
-          onCancel={() => setAdding(false)}
-          onAdd={(p) => {
-            update({ providers: [...draft.providers, p] });
-            setAdding(false);
-          }}
-        />
-      ) : (
-        <div>
-          <Button icon={<Plus size={15} />} onClick={() => setAdding(true)}>Add provider…</Button>
-        </div>
-      )}
-    </div>
-  );
-}
-
-function AddProvider({ onAdd, onCancel }: { onAdd: (p: ProviderConfig) => void; onCancel: () => void }) {
-  const [kind, setKind] = useState<"llm" | "command">("llm");
-  const [label, setLabel] = useState("");
-  const [endpoint, setEndpoint] = useState("http://localhost:11434/v1");
-  const [model, setModel] = useState("");
-  const [command, setCommand] = useState("");
-  const valid = label.trim() && (kind === "llm" ? endpoint.trim() && model.trim() : command.trim());
-  return (
-    <form
-      className="add-provider card"
-      onSubmit={(e) => {
-        e.preventDefault();
-        if (!valid) return;
-        const id = `${kind}-${label.trim().toLowerCase().replace(/[^a-z0-9]+/g, "-")}`;
-        onAdd(
-          kind === "llm"
-            ? { id, kind, label: label.trim(), enabled: true, endpoint: endpoint.trim(), model: model.trim(), sends: "File name and the first 4,000 characters of text" }
-            : { id, kind, label: label.trim(), enabled: true, command: command.trim().split(/\s+/), sends: "File path and what Archivist already knows about it" },
-        );
-      }}
-    >
-      <Segmented
-        label="Provider type"
-        value={kind}
-        onChange={setKind}
-        options={[
-          { value: "llm", label: "AI model", icon: <Bot size={14} /> },
-          { value: "command", label: "Script", icon: <Terminal size={14} /> },
-        ]}
-      />
-      <p className="field__hint">
-        {kind === "llm"
-          ? "Any OpenAI-compatible service, like Ollama or LM Studio on this computer, or a hosted API."
-          : "A program that reads a request on standard input and prints tags as JSON."}
-      </p>
-      <TextField label="Name" autoFocus value={label} onChange={(e) => setLabel(e.target.value)} placeholder={kind === "llm" ? "Local AI" : "My tagger"} />
-      {kind === "llm" ? (
-        <div className="add-provider__row">
-          <TextField label="Address" mono value={endpoint} onChange={(e) => setEndpoint(e.target.value)} />
-          <TextField label="Model" mono value={model} onChange={(e) => setModel(e.target.value)} placeholder="qwen2.5:14b" />
-        </div>
-      ) : (
-        <TextField label="Command" mono value={command} onChange={(e) => setCommand(e.target.value)} placeholder="python tools/tag.py" />
-      )}
-      <div className="add-provider__actions">
-        <Button variant="ghost" onClick={onCancel}>Cancel</Button>
-        <Button type="submit" variant="primary" disabled={!valid}>Add</Button>
-      </div>
-    </form>
-  );
-}
-
 function Ignore({ draft, update }: PaneProps) {
   const [rule, setRule] = useState("");
   const add = () => {
@@ -423,6 +317,71 @@ function Ignore({ draft, update }: PaneProps) {
       <p className="field__hint">
         <code>*</code> matches any name, <code>**</code> matches any number of folders.
       </p>
+    </div>
+  );
+}
+
+/** Catalog backups (D3): listed with dates, each can be restored. Out of the way on purpose. */
+function Advanced() {
+  const backups = useBackups();
+  const library = useUI((s) => s.library)!;
+  const openSheet = useUI((s) => s.openSheet);
+  const busy = useBusy();
+  const [restoring, setRestoring] = useState<string | null>(null);
+  const [confirm, setConfirm] = useState<string | null>(null);
+
+  async function restore(id: string) {
+    setConfirm(null);
+    setRestoring(id);
+    try {
+      const outcome = await api.backupRestore(id);
+      openSheet(null);
+      if (await handleOutcome(library.root, outcome)) toast({ tone: "success", title: "Backup restored", description: "Checking your files for anything newer…" });
+    } catch (e) {
+      toast({ tone: "error", title: "Couldn't restore the backup", description: String(e) });
+    } finally {
+      setRestoring(null);
+    }
+  }
+
+  return (
+    <div className="pane">
+      <PaneHead title="Backups">
+        Archivist keeps a copy of its catalog (your places, names and decisions) each time you open this library. Your files themselves are not part of it.
+      </PaneHead>
+      {backups.isLoading ? (
+        <Loading />
+      ) : backups.isError ? (
+        <p className="muted">Couldn’t list the backups: {String(backups.error)}</p>
+      ) : !backups.data?.length ? (
+        <p className="muted">No backups yet. One is made the next time you open this library.</p>
+      ) : (
+        <ul role="list" className="rules">
+          {backups.data.map((b) => (
+            <li key={b.id} className="rule">
+              <span title={formatDate(b.createdAt)}>
+                {relativeTime(b.createdAt)} <span className="muted">· {formatBytes(b.size)}</span>
+              </span>
+              {confirm === b.id ? (
+                <span className="backup__confirm">
+                  <span className="muted">Replace the current catalog?</span>
+                  <Button size="sm" variant="ghost" onClick={() => setConfirm(null)}>
+                    Cancel
+                  </Button>
+                  <Button size="sm" variant="primary" loading={restoring === b.id} onClick={() => restore(b.id)}>
+                    Restore
+                  </Button>
+                </span>
+              ) : (
+                <Button size="sm" variant="secondary" disabled={busy || !!restoring} onClick={() => setConfirm(b.id)}>
+                  Restore…
+                </Button>
+              )}
+            </li>
+          ))}
+        </ul>
+      )}
+      <p className="field__hint">Restoring puts back the catalog from that moment. The current one is set aside, not deleted, and a scan afterwards catches up with your files.</p>
     </div>
   );
 }

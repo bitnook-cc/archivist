@@ -659,3 +659,57 @@ button.chip:hover {
     min-width: 56px;
   }
 }
+
+/* ---------------------------------------------------------- notices (after a scan, location) */
+.notice {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-3);
+  padding: var(--space-3) var(--space-3) var(--space-3) var(--space-4);
+  border-bottom: 1px solid var(--border);
+  background: var(--surface-1);
+  color: var(--text-2);
+  font-size: var(--text-md);
+  flex-shrink: 0;
+  animation: fade-in var(--dur) var(--ease);
+}
+.notice--warning {
+  background: var(--warning-soft);
+}
+.notice__icon {
+  flex-shrink: 0;
+  margin-top: 2px;
+  color: var(--text-3);
+}
+.notice--warning .notice__icon {
+  color: var(--warning);
+}
+.notice__body {
+  flex: 1;
+  min-width: 0;
+}
+.notice__body strong {
+  color: var(--text);
+  font-weight: var(--weight-semibold);
+}
+.notice__body p {
+  margin: 2px 0 0;
+}
+.notice__actions {
+  display: flex;
+  gap: var(--space-2);
+  margin-top: var(--space-2);
+}
+.notice__details {
+  margin-top: var(--space-1);
+}
+.notice__details summary {
+  cursor: pointer;
+  color: var(--primary-fg);
+}
+.notice__details ul {
+  margin: var(--space-1) 0 0;
+  padding: 0;
+  list-style: none;
+  font-size: var(--text-sm);
+}

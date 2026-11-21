@@ -1,29 +1,32 @@
-import { useMutation } from "@tanstack/react-query";
-import { ChevronRight, FolderOpen, Plus } from "lucide-react";
-import { api, type LibraryInfo } from "../../api";
-import { invalidateLibrary, useRecent, useVersion } from "../../api/queries";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { ChevronRight, FolderOpen, Plus, Unplug, X } from "lucide-react";
+import { api } from "../../api";
+import { keys, useRecent, useVersion } from "../../api/queries";
+import { openLibraryAt } from "../../state/openFlow";
 import { relativeTime, plural } from "../../lib/format";
 import { presetMeta } from "../../lib/presets";
 import { useUI } from "../../state/store";
-import { Spinner, toast, Truncate } from "../../ui";
+import { Spinner, Truncate } from "../../ui";
 import { CreateLibrarySheet } from "./CreateLibrarySheet";
 import logo from "../../../app-icon.svg";
 import "./welcome.css";
 
 export function Welcome() {
-  const openLibrary = useUI((s) => s.openLibrary);
   const openSheet = useUI((s) => s.openSheet);
   const sheet = useUI((s) => s.sheet);
   const recent = useRecent();
   const version = useVersion();
+  const qc = useQueryClient();
+  const forget = (root: string) =>
+    api
+      .libraryRecentRemove(root)
+      .then(() => qc.invalidateQueries({ queryKey: keys.recent }))
+      .catch(() => undefined);
 
   const open = useMutation({
-    mutationFn: (root: string) => api.libraryOpen(root),
-    onSuccess: (lib: LibraryInfo) => {
-      invalidateLibrary();
-      openLibrary(lib);
-    },
-    onError: (e) => toast({ tone: "error", title: "Couldn't open that library", description: String(e) }),
+    mutationFn: (root: string) => openLibraryAt(root),
+    // A drive may have been unplugged meanwhile: refresh the list either way.
+    onSettled: () => qc.invalidateQueries({ queryKey: keys.recent }),
   });
 
   async function openExisting() {
@@ -66,12 +69,12 @@ export function Welcome() {
               {recents.map((r) => {
                 const Icon = presetMeta(r.kind).icon;
                 return (
-                  <li key={r.root}>
+                  <li key={r.root} className={["recent-row", !r.available && "is-unavailable"].filter(Boolean).join(" ")}>
                     <button type="button" className="recent" onClick={() => open.mutate(r.root)} disabled={open.isPending}>
-                      <span className="recent__icon"><Icon size={18} /></span>
+                      <span className="recent__icon">{r.available ? <Icon size={18} /> : <Unplug size={18} />}</span>
                       <span className="recent__text">
                         <Truncate className="recent__name">{r.name}</Truncate>
-                        <Truncate className="recent__path">{r.root}</Truncate>
+                        <Truncate className="recent__path">{r.available ? r.root : `Not connected · ${r.root}`}</Truncate>
                       </span>
                       <span className="recent__meta">
                         {r.itemCount != null && <span>{plural(r.itemCount, "item")}</span>}
@@ -79,6 +82,11 @@ export function Welcome() {
                       </span>
                       <ChevronRight size={16} className="recent__chevron" />
                     </button>
+                    {!r.available && (
+                      <button type="button" className="recent__forget icon-btn icon-btn--sm icon-btn--ghost" aria-label={`Remove ${r.name} from this list`} title="Remove from this list" onClick={() => forget(r.root)}>
+                        <X size={14} />
+                      </button>
+                    )}
                   </li>
                 );
               })}

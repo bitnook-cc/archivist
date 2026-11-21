@@ -2,16 +2,20 @@ import { useVirtualizer } from "@tanstack/react-virtual";
 import { ArrowLeft, Check, CheckCheck, ChevronRight, Inbox, LayoutList, ListChecks, PartyPopper, Pencil, RectangleVertical, SkipForward, Sparkles, TriangleAlert, Wand2 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type ReactElement } from "react";
 import type { ItemProposal } from "../../api";
-import { useAccept, useAcceptAll, useProposals, useReject, useStats } from "../../api/queries";
+import { useAccept, useAcceptAll, useAssignPath, useProposals, useReject, useStats } from "../../api/queries";
 import { clueStrength, clueText, confidenceLabel, coverSeed, HIGH_CONFIDENCE, plural } from "../../lib/format";
 import { BUSY_HINT, useBusy, useUI } from "../../state/store";
 import { Badge, Button, Count, Cover, EmptyState, IconButton, Loading, ProgressBar, Segmented, toast, Toolbar, Tooltip, Truncate } from "../../ui";
 import { ScanBanner, scanLabel } from "../library/ScanBanner";
-import { HierarchyPicker } from "./HierarchyPicker";
+import { isForControl } from "../../lib/keys";
+import { HierarchyPicker, type Pick } from "./HierarchyPicker";
+import { useOptimisticHide } from "./optimistic";
 import { NewTags } from "./NewTags";
 import "./review.css";
 
 type Tab = "items" | "tags";
+
+
 
 /** Wraps a control that is disabled while Archivist is busy, explaining why. */
 function BusyTip({ busy, children }: { busy: boolean; children: ReactElement }) {
@@ -30,11 +34,12 @@ export function ReviewScreen() {
   const accept = useAccept();
   const acceptAll = useAcceptAll();
   const reject = useReject();
+  const assignPath = useAssignPath();
   const busy = useBusy();
   const scan = useUI((s) => s.scan);
   const [tab, setTab] = useState<Tab>("items");
   const [mode, setMode] = useState<"cards" | "list">("cards");
-  const [handled, setHandled] = useState<Set<number>>(new Set());
+  const { hidden: handled, run } = useOptimisticHide();
   const [heroDismissed, setHeroDismissed] = useState(false);
   const [pickerFor, setPickerFor] = useState<ItemProposal | null>(null);
 
@@ -48,43 +53,39 @@ export function ReviewScreen() {
     if (proposals.isSuccess && items.length === 0 && nodes.length > 0 && tab === "items" && handled.size === 0) setTab("tags");
   }, [proposals.isSuccess, items.length, nodes.length, tab, handled.size]);
 
-  const hide = (ids: number[]) => setHandled((s) => new Set([...s, ...ids]));
-  const unhide = (ids: number[]) =>
-    setHandled((s) => {
-      const n = new Set(s);
-      ids.forEach((i) => n.delete(i));
-      return n;
-    });
-  const failed = (ids: number[]) => (e: unknown) => {
-    unhide(ids);
-    toast({ tone: "error", title: "Couldn't save that", description: String(e) });
-  };
+  const failed = (e: unknown) => toast({ tone: "error", title: "Couldn't save that", description: String(e) });
 
-  function doAccept(ps: ItemProposal[], nodeId?: number, path?: string[]) {
+  function doAccept(ps: ItemProposal[]) {
     if (busy) return toast({ title: BUSY_HINT });
     const ids = ps.map((p) => p.id);
-    hide(ids);
-    accept.mutate({ ids, nodeId }, { onError: failed(ids) });
-    if (path) toast({ tone: "success", title: "Moved to a new place", description: path.join(" › ") });
+    void run(ids, () => accept.mutateAsync({ ids }), failed);
+  }
+
+  /** "Change": an existing place, or a new one by path. */
+  function doPick(p: ItemProposal, pick: Pick) {
+    if (busy) return toast({ title: BUSY_HINT });
+    const call =
+      pick.kind === "node"
+        ? () => accept.mutateAsync({ ids: [p.id], nodeId: pick.nodeId, teach: pick.teach })
+        : () => assignPath.mutateAsync({ uid: p.item.uid, names: pick.path, teach: pick.teach });
+    void run([p.id], call, failed).then((r) => {
+      if (r !== undefined) toast({ tone: "success", title: "Moved to a new place", description: pick.path.join(" › ") });
+    });
   }
 
   function doAcceptSure() {
     if (busy) return toast({ title: BUSY_HINT });
     const ids = sure.map((p) => p.id);
-    hide(ids);
     setHeroDismissed(true);
-    acceptAll.mutate(HIGH_CONFIDENCE, {
-      onError: failed(ids),
-      onSuccess: (n) => toast({ tone: "success", title: `Accepted ${plural(n, "item")}`, description: items.length > ids.length ? "Now let’s look at the rest." : undefined }),
+    void run(ids, () => acceptAll.mutateAsync(HIGH_CONFIDENCE), failed).then((n) => {
+      if (n !== undefined) toast({ tone: "success", title: `Accepted ${plural(n, "item")}`, description: items.length > ids.length ? "Now let’s look at the rest." : undefined });
     });
   }
 
   function doLeave(p: ItemProposal) {
     if (busy) return toast({ title: BUSY_HINT });
-    hide([p.id]);
-    reject.mutate([p.id], {
-      onError: failed([p.id]),
-      onSuccess: () => toast({ title: `Left “${p.item.title}” unsorted`, description: "You can place it later from Unsorted." }),
+    void run([p.id], () => reject.mutateAsync([p.id]), failed).then((n) => {
+      if (n !== undefined) toast({ title: `Left “${p.item.title}” unsorted`, description: "You can place it later from Unsorted." });
     });
   }
 
@@ -160,9 +161,10 @@ export function ReviewScreen() {
         open={!!pickerFor}
         onOpenChange={(o) => !o && setPickerFor(null)}
         current={pickerFor?.suggestion ?? []}
+        teach={pickerFor?.teach}
         title={pickerFor ? `Where does “${pickerFor.item.title}” belong?` : undefined}
-        onPick={(nodeId, path) => {
-          if (pickerFor) doAccept([pickerFor], nodeId, path);
+        onPick={(pick) => {
+          if (pickerFor) doPick(pickerFor, pick);
           setPickerFor(null);
         }}
       />
@@ -191,8 +193,8 @@ function BulkHero({ items, sure, busy, onAccept, onReviewAll }: { items: ItemPro
   useEffect(() => {
     acceptRef.current?.focus({ preventScroll: true });
     const onKey = (e: KeyboardEvent) => {
-      const t = e.target as HTMLElement;
-      if (e.key !== "Enter" || t.closest("button, input, textarea, [role=dialog]") || useUI.getState().sheet) return;
+      // Never through a menu, button or dialog (F1): Enter there means that control.
+      if (e.key !== "Enter" || isForControl(e) || useUI.getState().sheet || document.querySelector("[role=dialog]")) return;
       e.preventDefault();
       onAccept();
     };
@@ -332,9 +334,10 @@ function CardFlow({
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (pickerOpen || useUI.getState().sheet || !p) return;
-      const t = e.target as HTMLElement;
-      if (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || e.metaKey || e.ctrlKey || e.altKey) return;
-      if (e.key === "Enter" && !t.closest("button")) {
+      // Keys pressed in a menu, button, field or dialog belong to it (F1).
+      if (isForControl(e, { buttons: false }) || document.querySelector("[role=dialog]") || e.metaKey || e.ctrlKey || e.altKey) return;
+      // Enter on a focused button is that button's click.
+      if (e.key === "Enter" && !isForControl(e)) {
         e.preventDefault();
         if (canAccept) onAccept(p);
         else onChange(p);

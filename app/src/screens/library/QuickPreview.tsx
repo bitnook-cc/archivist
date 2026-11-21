@@ -3,7 +3,7 @@ import { api } from "../../api";
 import { useItem } from "../../api/queries";
 import { coverSeed, formatBytes, itemSubtitle } from "../../lib/format";
 import { useUI } from "../../state/store";
-import { Button, Cover, Dialog, Loading } from "../../ui";
+import { Button, Cover, Dialog, Loading, toast } from "../../ui";
 
 /** Space-bar preview. Placeholder until first-page rendering lands in the core. */
 export function QuickPreview() {
@@ -24,7 +24,7 @@ export function QuickPreview() {
         <>
           <span className="preview__hint">Press <kbd>Space</kbd> to close</span>
           <div className="spacer" />
-          <Button variant="primary" icon={<ExternalLink size={15} />} disabled={!main} onClick={() => main && api.openPath(main.path)}>
+          <Button variant="primary" icon={<ExternalLink size={15} />} disabled={!main} onClick={() => main && api.openPath(main.path).catch((e) => toast({ tone: "error", title: "Couldn't open the file", description: String(e) }))}>
             Open
           </Button>
         </>

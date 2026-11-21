@@ -1,10 +1,11 @@
-import { ChevronRight, ExternalLink, FileText, FolderSearch, HelpCircle, PanelRightClose, TriangleAlert } from "lucide-react";
+import { ChevronRight, ExternalLink, FileText, FolderSearch, HelpCircle, PanelRightClose, Pencil, TriangleAlert } from "lucide-react";
 import { useState } from "react";
 import { api, type FileEntry, type Item } from "../../api";
-import { useItem } from "../../api/queries";
+import { useAssignPath, useItem } from "../../api/queries";
 import { basename, clueStrength, clueText, coverSeed, dirname, fieldLabel, formatBytes, itemSubtitle, sourceLabel, STATUS } from "../../lib/format";
-import { fileManager, useUI } from "../../state/store";
-import { Badge, Cover, EmptyState, IconButton, Loading, toast, Truncate } from "../../ui";
+import { BUSY_HINT, fileManager, useBusy, useUI } from "../../state/store";
+import { Badge, Button, Cover, EmptyState, IconButton, Loading, toast, Truncate } from "../../ui";
+import { HierarchyPicker } from "../review/HierarchyPicker";
 
 const ROLE_LABEL: Record<string, string> = { "alt-format": "Other format", supplement: "Extra", extra: "Extra" };
 
@@ -40,6 +41,9 @@ export function Inspector() {
 
 function InspectorBody({ item }: { item: Item }) {
   const go = useUI((s) => s.go);
+  const busy = useBusy();
+  const assign = useAssignPath();
+  const [picking, setPicking] = useState(false);
   const status = STATUS[item.status];
   const fields = Object.entries(item.fields).filter(([k, v]) => v && k !== "series" && k !== "publisher" && k !== "system" && k !== "edition" && k !== "category" && k !== "product");
 
@@ -72,9 +76,38 @@ function InspectorBody({ item }: { item: Item }) {
             ))}
           </div>
         ) : (
-          <p className="insp__muted">Not sorted yet.</p>
+          <>
+            <p className="insp__muted">Not sorted yet.</p>
+            {/* Items analysis couldn't place can still get a place (F3). */}
+            <Button
+              size="sm"
+              variant="secondary"
+              icon={<Pencil size={14} />}
+              disabled={busy || assign.isPending}
+              title={busy ? BUSY_HINT : undefined}
+              onClick={() => setPicking(true)}
+            >
+              Choose a place…
+            </Button>
+          </>
         )}
       </section>
+      <HierarchyPicker
+        open={picking}
+        onOpenChange={setPicking}
+        current={[]}
+        title={`Where does “${item.title}” belong?`}
+        onPick={(pick) => {
+          setPicking(false);
+          assign.mutate(
+            { uid: item.uid, names: pick.path },
+            {
+              onSuccess: () => toast({ tone: "success", title: "Moved to a new place", description: pick.path.join(" › ") }),
+              onError: (e) => toast({ tone: "error", title: "Couldn't save that", description: String(e) }),
+            },
+          );
+        }}
+      />
 
       {fields.length > 0 && (
         <section className="insp__section">

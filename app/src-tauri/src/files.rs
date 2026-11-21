@@ -2,26 +2,35 @@
 
 use std::path::{Component, Path, PathBuf};
 
-/// Resolve a `/`-separated library-relative path against `root`. Refuses absolute
-/// paths, `..`, anything inside `.archivist/`, and anything that (through links)
-/// ends up outside the library. The file must exist.
-pub fn resolve(root: &Path, rel: &str) -> Result<PathBuf, String> {
-    const REFUSED: &str = "That file isn't part of this library.";
+pub const REFUSED: &str = "That file isn't part of this library.";
+
+/// Check the shape of a `/`-separated library-relative path from the webview: no
+/// absolute paths, drive prefixes, `.`/`..`, empty segments, backslashes, and nothing
+/// inside a `.archivist` folder (any segment, any case).
+pub fn check(rel: &str) -> Result<(), String> {
     if rel.is_empty() || rel.contains('\\') || rel.contains('\0') {
         return Err(REFUSED.into());
     }
-    let mut path = root.to_owned();
-    for (i, part) in rel.split('/').enumerate() {
+    for part in rel.split('/') {
         let mut comps = Path::new(part).components();
         match (comps.next(), comps.next()) {
-            (Some(Component::Normal(c)), None) => {
-                if i == 0 && c == archivist_core::META_DIR {
-                    return Err(REFUSED.into());
-                }
-                path.push(c);
-            }
+            (Some(Component::Normal(c)), None)
+                if !c
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case(archivist_core::META_DIR) => {}
             _ => return Err(REFUSED.into()),
         }
+    }
+    Ok(())
+}
+
+/// Resolve a library-relative path (as spelled on disk) against `root`: [`check`]ed,
+/// and refused if it (through links) ends up outside the library. The file must exist.
+pub fn resolve(root: &Path, rel: &str) -> Result<PathBuf, String> {
+    check(rel)?;
+    let mut path = root.to_owned();
+    for part in rel.split('/') {
+        path.push(part);
     }
     let real = path
         .canonicalize()
@@ -62,6 +71,8 @@ mod tests {
             "C:/Windows/win.ini",
             "a\\x.pdf",
             ".archivist/lock",
+            ".Archivist/lock",
+            "a/.archivist/x",
             "a//x.pdf",
             "./a/x.pdf",
         ] {

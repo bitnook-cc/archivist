@@ -9,7 +9,8 @@ import { BrowseView } from "./BrowseView";
 import { Inspector } from "./Inspector";
 import { LibrarySidebar } from "./LibrarySidebar";
 import { QuickPreview } from "./QuickPreview";
-import { useScanEvents } from "./ScanBanner";
+import { PendingPrompt } from "../organize/PendingPrompt";
+import { isForControl } from "../../lib/keys";
 import "./library.css";
 
 function isTyping(el: EventTarget | null) {
@@ -36,7 +37,6 @@ export function LibraryScreen() {
   const selectedUid = useUI((s) => s.selectedUid);
   const narrow = useNarrow();
   const searchRef = useRef<HTMLInputElement>(null);
-  useScanEvents();
 
   const isBrowse = view.kind === "node" || (view.kind === "list" && view.list !== "review");
 
@@ -50,7 +50,7 @@ export function LibraryScreen() {
         setTimeout(() => searchRef.current?.focus(), 0);
       } else if (modKey && e.key === ",") {
         e.preventDefault();
-        s.openSheet("settings");
+        s.openSheet("settings"); // ignored while a locked sheet (organizing) is open
       } else if (modKey && e.key.toLowerCase() === "i" && isBrowse) {
         e.preventDefault();
         s.toggleInspector();
@@ -58,7 +58,7 @@ export function LibraryScreen() {
         if (s.sheet === "preview") {
           e.preventDefault();
           s.openSheet(null);
-        } else if (!s.sheet && s.selectedUid && !(e.target as HTMLElement).closest("button")) {
+        } else if (!s.sheet && s.selectedUid && !isForControl(e)) {
           e.preventDefault();
           s.openSheet("preview");
         }
@@ -76,6 +76,7 @@ export function LibraryScreen() {
       <OrganizeSheet />
       <SettingsSheet />
       <QuickPreview />
+      <PendingPrompt />
     </>
   );
 }

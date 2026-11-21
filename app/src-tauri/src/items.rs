@@ -366,31 +366,9 @@ pub fn stats(catalog: &Catalog) -> Res<LibraryStats> {
         unsorted: core.items_inbox,
         duplicates: duplicate_uids(catalog)?.len() as u64,
         missing,
-        // TODO(M3): items whose files are not at their rendered template path.
+        // Filled in by the caller from a filing plan (`organize::to_organize`).
         to_organize: 0,
     })
-}
-
-/// Whether `rel` is a known location of some item. Uses full-text search over paths to
-/// find candidates, then checks exact paths.
-/// TODO(core): a direct `location_get(path)` lookup.
-pub fn is_catalogued(catalog: &Catalog, rel: &str) -> Res<bool> {
-    let filter = ItemFilter {
-        text: Some(rel.to_owned()),
-        ..ItemFilter::default()
-    };
-    let page = catalog.items_query(&filter, None, 50).map_err(db_err)?;
-    for s in page.items {
-        if let Some(d) = catalog.item_get(&s.uid).map_err(db_err)? {
-            if d.blobs
-                .iter()
-                .any(|b| b.locations.iter().any(|l| l.path == rel))
-            {
-                return Ok(true);
-            }
-        }
-    }
-    Ok(false)
 }
 
 #[cfg(test)]
@@ -476,7 +454,5 @@ mod tests {
         let item = item_get(cat, &dups.items[0].uid).unwrap();
         assert_eq!(item.files.len(), 2);
         assert!(item.files[0].hash.starts_with("b3:"));
-        assert!(is_catalogued(cat, "Downloads/copy of v01.cbz").unwrap());
-        assert!(!is_catalogued(cat, "Downloads/nope.cbz").unwrap());
     }
 }

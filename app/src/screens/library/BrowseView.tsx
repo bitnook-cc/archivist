@@ -3,7 +3,7 @@ import { forwardRef, useCallback, useMemo } from "react";
 import { api, type ItemSummary } from "../../api";
 import { useStats, useTree } from "../../api/queries";
 import { plural } from "../../lib/format";
-import { mod, useUI, type View } from "../../state/store";
+import { mod, useBusy, useUI, type View } from "../../state/store";
 import { Button, DropdownMenu, EmptyState, IconButton, Loading, SearchField, Segmented, toast, Tooltip, Truncate, Toolbar } from "../../ui";
 import { ItemGrid } from "./ItemGrid";
 import { ItemTable } from "./ItemTable";
@@ -37,6 +37,7 @@ export const BrowseView = forwardRef<HTMLInputElement>(function BrowseView(_prop
   const go = useUI((s) => s.go);
   const scan = useUI((s) => s.scan);
   const stats = useStats();
+  const busy = useBusy();
   const title = useViewTitle(view);
   const list = useItemList();
 
@@ -50,7 +51,7 @@ export const BrowseView = forwardRef<HTMLInputElement>(function BrowseView(_prop
       .catch((e) => toast({ tone: "error", title: "Couldn't open the file", description: String(e) }));
   }, []);
 
-  const toOrganize = stats.data?.toOrganize ?? 0;
+  const ready = (stats.data?.toOrganize ?? 0) + (stats.data?.accepted ?? 0);
   const label = `${title}, ${plural(list.total, "item")}`;
 
   const body = useMemo(() => {
@@ -70,10 +71,12 @@ export const BrowseView = forwardRef<HTMLInputElement>(function BrowseView(_prop
         );
       return <ViewEmpty view={view} scanning={!!scan} />;
     }
+    // Keyed by the query: a new view or search starts at the top (F7).
+    const key = JSON.stringify(list.query);
     return viewMode === "grid" ? (
-      <ItemGrid items={list.items} onActivate={activate} loadMoreNear={list.loadMoreNear} label={label} />
+      <ItemGrid key={key} items={list.items} onActivate={activate} loadMoreNear={list.loadMoreNear} label={label} />
     ) : (
-      <ItemTable items={list.items} onActivate={activate} loadMoreNear={list.loadMoreNear} label={label} />
+      <ItemTable key={key} items={list.items} onActivate={activate} loadMoreNear={list.loadMoreNear} label={label} />
     );
   }, [list, search, viewMode, activate, label, view, scan, setSearch]);
 
@@ -110,10 +113,12 @@ export const BrowseView = forwardRef<HTMLInputElement>(function BrowseView(_prop
             { label: "Library settings…", icon: <Settings size={15} />, shortcut: `${mod},`, onSelect: () => openSheet("settings") },
           ]}
         />
-        <Tooltip content={toOrganize ? `${plural(toOrganize, "item")} ready to move into place` : "Everything is in place"}>
-          <Button variant="primary" icon={<Wand2 size={15} />} onClick={() => openSheet("organize")}>
-            Organize…
-          </Button>
+        <Tooltip content={busy ? "You can organize as soon as Archivist has finished looking through your files." : ready ? `${plural(ready, "item")} ready to move into place` : "Everything is in place"}>
+          <span>
+            <Button variant="primary" icon={<Wand2 size={15} />} disabled={busy} onClick={() => openSheet("organize")}>
+              Organize…
+            </Button>
+          </span>
         </Tooltip>
       </Toolbar>
       <ScanBanner />

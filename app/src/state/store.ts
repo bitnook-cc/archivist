@@ -1,6 +1,9 @@
 // UI state + a tiny state-based router.
 import { create } from "zustand";
-import type { LibraryInfo, ScanProgress, SmartList } from "../api";
+import type { LibraryInfo, OpenOutcome, ScanProgress, SmartList } from "../api";
+
+/** Opening a library hit something the user can resolve (another computer, a damaged catalog). */
+export type OpenProblem = { root: string; outcome: Exclude<OpenOutcome, { kind: "opened" }> };
 
 export type View =
   | { kind: "list"; list: SmartList }
@@ -37,6 +40,11 @@ interface UIState {
   scan: ScanProgress | null;
   /** The library was just created: when its first scan finishes, go straight to review. */
   firstRun: boolean;
+  /** The open sheet can't be replaced or closed (e.g. while files are being moved). */
+  sheetLocked: boolean;
+  /** Something about the last scan the user should know (unreadable files, many files gone). */
+  scanNotice: ScanNotice | null;
+  openProblem: OpenProblem | null;
 
   openLibrary: (lib: LibraryInfo, opts?: { firstRun?: boolean }) => void;
   closeLibrary: () => void;
@@ -50,6 +58,29 @@ interface UIState {
   toggleExpanded: (id: number, value?: boolean) => void;
   setScan: (p: ScanProgress | null) => void;
   setFirstRun: (v: boolean) => void;
+  lockSheet: (locked: boolean) => void;
+  setScanNotice: (n: ScanNotice | null) => void;
+  setOpenProblem: (p: OpenProblem | null) => void;
+}
+
+export interface ScanNotice {
+  unreadable: number;
+  unreadablePaths: string[];
+  detailsUnreadable: number;
+  vanished: number;
+  suspiciousVanish: boolean;
+}
+
+/** The notice a finished scan deserves, if any. */
+export function noticeFor(p: ScanProgress): ScanNotice | null {
+  const n: ScanNotice = {
+    unreadable: p.unreadable ?? 0,
+    unreadablePaths: p.unreadablePaths ?? [],
+    detailsUnreadable: p.detailsUnreadable ?? 0,
+    vanished: p.vanished ?? 0,
+    suspiciousVanish: !!p.suspiciousVanish,
+  };
+  return n.unreadable || n.suspiciousVanish ? n : null;
 }
 
 export const useUI = create<UIState>((set, get) => ({
@@ -63,10 +94,24 @@ export const useUI = create<UIState>((set, get) => ({
   expanded: {},
   scan: null,
   firstRun: false,
+  sheetLocked: false,
+  scanNotice: null,
+  openProblem: null,
 
   openLibrary: (library, opts) =>
-    set({ library, view: { kind: "list", list: "all" }, selectedUid: null, search: "", expanded: {}, sheet: null, scan: null, firstRun: !!opts?.firstRun }),
-  closeLibrary: () => set({ library: null, sheet: null, scan: null, selectedUid: null, firstRun: false }),
+    set({
+      library,
+      view: { kind: "list", list: "all" },
+      selectedUid: null,
+      search: "",
+      expanded: {},
+      sheet: null,
+      sheetLocked: false,
+      scan: null,
+      scanNotice: null,
+      firstRun: !!opts?.firstRun,
+    }),
+  closeLibrary: () => set({ library: null, sheet: null, sheetLocked: false, scan: null, scanNotice: null, selectedUid: null, firstRun: false }),
   setLibrary: (library) => set({ library }),
   go: (view) => set({ view, selectedUid: null }),
   setViewMode: (viewMode) => {
@@ -80,15 +125,23 @@ export const useUI = create<UIState>((set, get) => ({
   },
   select: (selectedUid) => set({ selectedUid }),
   setSearch: (search) => set({ search }),
-  openSheet: (sheet) => set({ sheet }),
+  openSheet: (sheet) => {
+    // A locked sheet (files being moved) stays until it unlocks itself (F5).
+    if (get().sheetLocked && sheet !== get().sheet) return;
+    set({ sheet });
+  },
   toggleExpanded: (id, value) => set({ expanded: { ...get().expanded, [id]: value ?? !get().expanded[id] } }),
   setScan: (scan) => set({ scan }),
   setFirstRun: (firstRun) => set({ firstRun }),
+  lockSheet: (sheetLocked) => set({ sheetLocked }),
+  setScanNotice: (scanNotice) => set({ scanNotice }),
+  setOpenProblem: (openProblem) => set({ openProblem }),
 }));
 
 /** True while a scan (or the sorting after it) runs; review changes wait until it is done. */
 export const useBusy = () => useUI((s) => !!s.scan && !["done", "cancelled", "error"].includes(s.scan.phase));
 export const BUSY_HINT = "Archivist is still sorting your files. This will be available in a moment.";
+export const ORGANIZING_HINT = "Archivist is organizing your files right now. Please wait until it's finished.";
 
 export const isMac = typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent);
 /** Modifier label for shortcuts: ⌘ on macOS, Ctrl elsewhere. */

@@ -1,36 +1,44 @@
 // Handles native menu items (Tauri `menu://<id>` events). A no-op with the mock backend.
 import { useEffect } from "react";
 import { api, type MenuId } from "../api";
-import { invalidateLibrary } from "../api/queries";
+import { openLibraryAt } from "./openFlow";
 import { toast } from "../ui";
-import { useUI } from "./store";
+import { ORGANIZING_HINT, useUI } from "./store";
 
-async function handle(id: MenuId) {
+/** Close the open library; false (with a toast) if that isn't possible right now. */
+async function closeOpen(): Promise<boolean> {
+  try {
+    await api.libraryClose();
+  } catch (e) {
+    toast({ title: "Not right now", description: String(e) });
+    return false;
+  }
+  useUI.getState().closeLibrary();
+  return true;
+}
+
+export async function handleMenu(id: MenuId) {
   const s = useUI.getState();
+  // While files are being moved, nothing may switch or close the library (F5).
+  if (s.sheetLocked && ["new-library", "open-library", "close-library", "rescan", "settings"].includes(id)) {
+    toast({ title: ORGANIZING_HINT });
+    return;
+  }
   switch (id) {
     case "new-library":
-      if (s.library) {
-        await api.libraryClose().catch(() => undefined);
-        s.closeLibrary();
-      }
+      if (s.library && !(await closeOpen())) return;
       useUI.getState().openSheet("create");
       break;
     case "open-library": {
       const dir = await api.pickFolder("Open a library folder");
       if (!dir) return;
-      try {
-        const lib = await api.libraryOpen(dir);
-        await invalidateLibrary();
-        useUI.getState().openLibrary(lib);
-      } catch (e) {
-        toast({ tone: "error", title: "Couldn't open that library", description: String(e) });
-      }
+      // A failed open leaves the library that was open as it was (the core opens the new one first).
+      await openLibraryAt(dir);
       break;
     }
     case "close-library":
       if (!s.library) return;
-      await api.libraryClose().catch(() => undefined);
-      s.closeLibrary();
+      await closeOpen();
       break;
     case "rescan":
       if (!s.library) return;
@@ -55,7 +63,7 @@ export function useMenuEvents() {
     let off: (() => void) | undefined;
     let cancelled = false;
     api
-      .onMenu((id) => void handle(id))
+      .onMenu((id) => void handleMenu(id))
       .then((u) => (cancelled ? u() : (off = u)))
       .catch(() => undefined);
     return () => {

@@ -11,7 +11,37 @@ export interface LibraryInfo {
   /** Hierarchy levels (node type ids), e.g. ["publisher", "series"]. */
   levels: string[];
   template: string;
+  /** What the user should know about this library, found when it was opened. */
+  warnings: LibraryWarning[];
 }
+
+/**
+ * sync-folder = inside Dropbox / OneDrive / iCloud Drive; network-share = on a network drive;
+ * conflict-copy = a sync client left a copy of the catalog; took-over = another computer had it
+ * open but went quiet; not-closed-cleanly = the last session here ended abruptly.
+ */
+export type LibraryWarning =
+  | { kind: "sync-folder" }
+  | { kind: "network-share" }
+  | { kind: "conflict-copy"; file: string }
+  | { kind: "took-over"; host: string; since: number }
+  | { kind: "not-closed-cleanly" };
+
+/** A catalog snapshot. */
+export interface BackupRef {
+  id: string;
+  /** ISO 8601 */
+  createdAt: string;
+  size: number;
+}
+
+/** Result of opening a library: opened, or a problem the user can resolve. */
+export type OpenOutcome =
+  | { kind: "opened"; info: LibraryInfo }
+  /** Another computer has it open. Retry with `force` ("Open anyway"). */
+  | { kind: "open-elsewhere"; host: string; since: string }
+  /** The catalog can't be used; `backup` is the newest snapshot, if any. */
+  | { kind: "catalog-damaged"; wrongLibrary: boolean; backup: BackupRef | null };
 
 export interface PresetInfo {
   id: string;
@@ -26,6 +56,8 @@ export interface RecentLibrary {
   /** ISO 8601 timestamp. */
   openedAt: string;
   itemCount?: number;
+  /** False when the folder can't be reached right now (e.g. an unplugged drive). */
+  available: boolean;
 }
 
 /**
@@ -160,6 +192,8 @@ export interface ItemProposal {
   signals: Signal[];
   /** Original file name of the main file. */
   fileName: string;
+  /** Extracted values that matched nothing known; a correction may teach them ("Always file … under …"). */
+  teach: { level: string; value: string }[];
 }
 
 /** A proposed new hierarchy node or tag waiting for confirmation. */
@@ -180,33 +214,62 @@ export interface Proposals {
 
 export interface PlanMove {
   itemUid: string;
-  hash: string;
+  title: string;
   from: string;
   to: string;
   size: number;
 }
 
+/** Moves into one destination folder. */
+export interface PlanGroup {
+  /** Relative folder ("" = the library folder itself). */
+  folder: string;
+  /** The folder will be created. */
+  new: boolean;
+  moves: PlanMove[];
+}
+
+/** Files that can't move because of a name clash; their items are left out. */
 export interface PlanCollision {
-  /** The target path several files would share. */
   target: string;
-  sources: string[];
-  reason: "same-name" | "case-only" | "exists";
+  titles: string[];
+  /** Plain words. */
+  reason: string;
+}
+
+/** A file that stays where it is. */
+export interface PlanLeft {
+  itemUid: string;
+  title: string;
+  path: string | null;
+  /** Plain words (empty for extra copies). */
+  reason: string;
 }
 
 export interface PlanPreview {
   id: string;
-  moves: PlanMove[];
-  collisions: PlanCollision[];
-  /** Number of folders that will be created. */
+  mode: "move" | "catalog-only";
+  /** Sorted by folder. */
+  groups: PlanGroup[];
+  moveCount: number;
+  bytes: number;
   newFolders: number;
+  /** Items organizing would file (moved, or already in place and marked done). */
+  ready: number;
+  collisions: PlanCollision[];
+  /** Extra copies of files that are organized; they stay where they are. */
+  duplicates: PlanLeft[];
+  /** Items left out (missing, not downloaded, not enough details). */
+  skipped: PlanLeft[];
 }
 
 export interface PlanProgress {
+  /** Plan id, or the history id when undoing / finishing / putting back. */
   planId: string;
   done: number;
   total: number;
   current: string | null;
-  phase: "applying" | "undoing" | "done" | "error";
+  phase: "applying" | "undoing" | "resuming" | "rolling-back" | "done" | "cancelled" | "error";
   error?: string;
 }
 
@@ -215,10 +278,25 @@ export interface HistoryEntry {
   /** ISO 8601 */
   appliedAt: string;
   moves: number;
-  folders: number;
-  status: "applied" | "undone" | "partial";
-  /** Short human summary, e.g. "Marvel, Image and 3 more". */
+  failed: number;
+  items: number;
+  /** partial = some files couldn't be moved; interrupted = stopped half-way (finish or put back). */
+  status: "applied" | "partial" | "undone" | "interrupted";
+  /** For "interrupted": what was interrupted. */
+  interrupted: "organize" | "undo" | null;
+  catalogOnly: boolean;
+  /** Plain words, e.g. "Moved 132 files into 14 folders". */
   summary: string;
+}
+
+/** What an organize, undo, finish or put-back did. */
+export interface FilingResult {
+  entry: HistoryEntry;
+  moved: number;
+  restored: number;
+  failed: { path: string; message: string }[];
+  /** Stopped early: the run is "interrupted" and can be finished or put back. */
+  cancelled: boolean;
 }
 
 export interface ScanProgress {
@@ -231,20 +309,16 @@ export interface ScanProgress {
   /** Finer stage while "analyzing": "finishing" | "extracting" | "grouping" | "resolving" | "writing". */
   step?: string;
   error?: string;
-}
-
-export type ProviderKind = "builtin" | "llm" | "command";
-
-export interface ProviderConfig {
-  id: string;
-  kind: ProviderKind;
-  label: string;
-  enabled: boolean;
-  endpoint?: string;
-  model?: string;
-  command?: string[];
-  /** Plain-language description of what the provider receives. */
-  sends?: string;
+  /** On "done": files that couldn't be read (skipped). */
+  unreadable?: number;
+  /** On "done": the first few of those paths. */
+  unreadablePaths?: string[];
+  /** On "done": files whose details couldn't be read. */
+  detailsUnreadable?: number;
+  /** On "done": known files not found by this scan. */
+  vanished?: number;
+  /** On "done": most of the library vanished at once (drive not connected?), so nothing was marked missing. */
+  suspiciousVanish?: boolean;
 }
 
 export interface LibrarySettings {
@@ -255,5 +329,4 @@ export interface LibrarySettings {
   fallback: string;
   filingMode: "move" | "catalog-only";
   ignore: string[];
-  providers: ProviderConfig[];
 }

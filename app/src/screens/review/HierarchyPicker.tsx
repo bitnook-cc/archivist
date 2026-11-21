@@ -1,9 +1,9 @@
 import { ChevronRight, CornerDownLeft, Plus } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { NodeRef, OntologyNode } from "../../api";
-import { useNodeCreate, useTree } from "../../api/queries";
+import { useTree } from "../../api/queries";
 import { levelLabel } from "../../lib/format";
-import { Dialog, Loading, SearchField, toast } from "../../ui";
+import { Dialog, Loading, SearchField } from "../../ui";
 
 interface Option {
   kind: "node" | "create";
@@ -12,31 +12,70 @@ interface Option {
   label: string;
 }
 
-/** Choose (or create) the destination node for an item, with type-ahead search. */
+/** What the user picked: an existing place, or a new one by its full path (created on save). */
+export type Pick =
+  | { kind: "node"; nodeId: number; path: string[]; teach: string[] }
+  | { kind: "path"; path: string[]; teach: string[] };
+
+export interface TeachCandidate {
+  level: string;
+  value: string;
+}
+
+/**
+ * The extracted values a correction to `path` may teach: those found for a level whose chosen
+ * name differs ("Marvel Masterworks" found as series, "X-Men" chosen). `levels` are the
+ * hierarchy's node types in order.
+ */
+export function teachOffers(candidates: TeachCandidate[], path: string[], levels: string[]): { value: string; under: string }[] {
+  const out: { value: string; under: string }[] = [];
+  for (const c of candidates) {
+    const at = levels.indexOf(c.level);
+    const under = at >= 0 ? path[at] : undefined;
+    if (under && under.toLowerCase() !== c.value.toLowerCase() && !out.some((o) => o.value === c.value)) out.push({ value: c.value, under });
+  }
+  return out;
+}
+
+/** "Image / Saga" or "Image › Saga" → ["Image", "Saga"]. */
+export function splitPath(text: string): string[] {
+  return text
+    .split(/\s*[/›>]\s*/)
+    .map((p) => p.trim())
+    .filter(Boolean);
+}
+
+/** Choose (or create) the destination for an item, with type-ahead search. */
 export function HierarchyPicker({
   open,
   onOpenChange,
   current,
+  teach = [],
   onPick,
   title = "Choose a place",
 }: {
   open: boolean;
   onOpenChange: (o: boolean) => void;
-  /** Current suggestion, used as context for creating a new node. */
+  /** Current suggestion, used as context for creating a new place. */
   current: NodeRef[];
-  onPick: (nodeId: number, path: string[]) => void;
+  /** Values analysis found that matched nothing known (offered as "Always file … under …", C6). */
+  teach?: TeachCandidate[];
+  onPick: (pick: Pick) => void;
   title?: string;
 }) {
   const tree = useTree();
-  const create = useNodeCreate();
   const [q, setQ] = useState("");
   const [active, setActive] = useState(0);
+  const [taught, setTaught] = useState<Set<string>>(() => new Set());
+  const picked = useRef(false);
   const listRef = useRef<HTMLUListElement>(null);
 
   useEffect(() => {
     if (open) {
       setQ("");
       setActive(0);
+      setTaught(new Set());
+      picked.current = false;
     }
   }, [open]);
 
@@ -64,14 +103,19 @@ export function HierarchyPicker({
       .sort((a, b) => a.path.join("/").localeCompare(b.path.join("/"), undefined, { numeric: true }));
   }, [tree.data, leafType]);
 
+  const depth = tree.data?.types.filter((t) => t.hierarchical).length ?? 1;
   const options: Option[] = useMemo(() => {
-    const terms = q.toLowerCase().split(/\s+/).filter(Boolean);
+    const terms = q.toLowerCase().replace(/[/›>]/g, " ").split(/\s+/).filter(Boolean);
     const matches = (terms.length ? all.filter((o) => terms.every((t) => o.hay.includes(t))) : all).slice(0, 80);
     const out: Option[] = matches.map((m) => ({ kind: "node", id: m.id, path: m.path, label: m.path[m.path.length - 1] }));
-    const name = q.trim();
-    if (name && leafType && !all.some((o) => o.path[o.path.length - 1].toLowerCase() === name.toLowerCase() && (!parent || o.path.includes(parent.name)))) {
-      const base = parent ? current.slice(0, current.findIndex((n) => n.id === parent.id) + 1).map((n) => n.name) : [];
-      out.push({ kind: "create", path: [...base, name], label: name });
+    const typed = splitPath(q);
+    if (typed.length && leafType) {
+      // A whole path ("Image / Saga") is taken as typed; a single name goes next to the
+      // suggested place (F3: items without a suggestion type the whole path).
+      const base = typed.length > 1 || !parent ? [] : current.slice(0, current.findIndex((n) => n.id === parent.id) + 1).map((n) => n.name);
+      const path = [...base, ...typed];
+      const key = path.join("/").toLowerCase();
+      if (!all.some((o) => o.path.join("/").toLowerCase() === key)) out.push({ kind: "create", path, label: path[path.length - 1] });
     }
     return out;
   }, [all, q, leafType, parent, current]);
@@ -83,21 +127,26 @@ export function HierarchyPicker({
     listRef.current?.querySelector<HTMLElement>(`[data-index="${active}"]`)?.scrollIntoView({ block: "nearest" });
   }, [active]);
 
-  async function choose(o: Option) {
-    if (o.kind === "node" && o.id != null) {
-      onPick(o.id, o.path);
-      return;
-    }
-    try {
-      const node = await create.mutateAsync({ type: leafType!, name: o.label, parentId: parent?.id ?? null });
-      onPick(node.id, o.path);
-    } catch (e) {
-      toast({ tone: "error", title: "Couldn't create that", description: String(e) });
-    }
+  const activeOpt = options[active];
+  const levels = useMemo(() => tree.data?.types.filter((t) => t.hierarchical).map((t) => t.id) ?? [], [tree.data]);
+  // Unchecked by default: a correction applies to this item only unless the user says otherwise.
+  const offers = activeOpt ? teachOffers(teach, activeOpt.path, levels) : [];
+  const chosenTeach = offers.filter((o) => taught.has(o.value)).map((o) => o.value);
+
+  function choose(o: Option) {
+    // Once per opening: a double Enter must not place the item twice (F3).
+    if (picked.current) return;
+    picked.current = true;
+    if (o.kind === "node" && o.id != null) onPick({ kind: "node", nodeId: o.id, path: o.path, teach: chosenTeach });
+    else onPick({ kind: "path", path: o.path, teach: chosenTeach });
   }
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange} title={title} description={`Pick a ${leafType ? levelLabel(leafType).toLowerCase() : "place"}, or type a new name to create one.`} size="md">
+    <Dialog open={open} onOpenChange={onOpenChange} title={title} description={
+        !parent && depth > 1
+          ? `Pick a ${leafType ? levelLabel(leafType).toLowerCase() : "place"}, or type a new place as a path, like “${exampleFor(tree.data?.types.filter((t) => t.hierarchical).map((t) => t.id) ?? [])}”.`
+          : `Pick a ${leafType ? levelLabel(leafType).toLowerCase() : "place"}, or type a new name to create one.`
+      } size="md">
       <div className="picker">
         <SearchField
           autoFocus
@@ -133,7 +182,7 @@ export function HierarchyPicker({
                     <Plus size={15} />
                     <span className="picker__path">
                       Create <strong>“{o.label}”</strong>
-                      {parent && <span className="picker__in"> in {parent.name}</span>}
+                      {o.path.length > 1 && <span className="picker__in"> in {o.path.slice(0, -1).join(" › ")}</span>}
                     </span>
                   </>
                 ) : (
@@ -152,7 +201,33 @@ export function HierarchyPicker({
             ))}
           </ul>
         )}
+        {offers.map((o) => (
+          <label key={o.value} className="picker__always">
+            <input
+              type="checkbox"
+              checked={taught.has(o.value)}
+              onChange={(e) =>
+                setTaught((t) => {
+                  const n = new Set(t);
+                  if (e.target.checked) n.add(o.value);
+                  else n.delete(o.value);
+                  return n;
+                })
+              }
+            />
+            <span>
+              Always file “{o.value}” under {o.under}
+            </span>
+          </label>
+        ))}
       </div>
     </Dialog>
   );
+}
+
+/** "Image / Saga" for comics, from the level names. */
+function exampleFor(levels: string[]) {
+  const samples: Record<string, string> = { publisher: "Image", series: "Saga", system: "D&D", edition: "5e", category: "Adventures", author: "Ursula K. Le Guin" };
+  const parts = levels.slice(0, 2).map((l) => samples[l] ?? levelLabel(l));
+  return parts.join(" / ");
 }

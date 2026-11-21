@@ -1,8 +1,9 @@
 name: CI
 
 on:
+  # Every push runs CI, on any branch.
   push:
-    branches: [main]
+    branches: ["**"]
   pull_request:
 
 jobs:
@@ -35,6 +36,14 @@ jobs:
       - name: Typecheck and build frontend
         working-directory: app
         run: npm run build
+
+      - name: Frontend tests
+        working-directory: app
+        run: npm test
+
+      - name: Frontend lint
+        working-directory: app
+        run: npm run lint
 
       - name: rustfmt
         run: cargo fmt --all --check

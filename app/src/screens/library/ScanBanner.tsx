@@ -1,10 +1,9 @@
-import { useEffect } from "react";
-import { api } from "../../api";
-import { invalidateLibrary } from "../../api/queries";
-import type { ScanProgress } from "../../api";
-import { plural } from "../../lib/format";
+import { CloudOff, Copy, FileWarning, Info, MonitorSmartphone, Network, X } from "lucide-react";
+import { useState } from "react";
+import { api, type LibraryWarning, type ScanProgress } from "../../api";
+import { plural, relativeTime } from "../../lib/format";
 import { useUI } from "../../state/store";
-import { Button, ProgressBar, Spinner, toast } from "../../ui";
+import { Button, IconButton, ProgressBar, Spinner, toast } from "../../ui";
 
 const of = (p: ScanProgress) => (p.total ? ` ${p.done.toLocaleString()} of ${p.total.toLocaleString()}` : "");
 
@@ -33,65 +32,21 @@ export function scanLabel(p: ScanProgress) {
   }
 }
 
-/** Subscribes to scan progress events for the open library. Mount once. */
-export function useScanEvents() {
-  const setScan = useUI((s) => s.setScan);
-  const go = useUI((s) => s.go);
-  useEffect(() => {
-    let unlisten: (() => void) | undefined;
-    let cancelled = false;
-    let lastRefresh = 0;
-    api
-      .onScanProgress((p) => {
-        if (p.phase === "done") {
-          setScan(null);
-          invalidateLibrary();
-          const { firstRun, setFirstRun, view } = useUI.getState();
-          if (firstRun) {
-            // First scan of a new library: lead straight to review.
-            setFirstRun(false);
-            if (p.needsReview) {
-              if (!(view.kind === "list" && view.list === "review")) go({ kind: "list", list: "review" });
-              return;
-            }
-          }
-          // Rescans that found nothing new stay quiet.
-          if (!p.newItems) return;
-          const onReview = view.kind === "list" && view.list === "review";
-          toast({
-            tone: "success",
-            title: `Found ${plural(p.newItems, "new item")}`,
-            description: p.needsReview && !onReview ? `${plural(p.needsReview, "item")} ${p.needsReview === 1 ? "is" : "are"} waiting for a quick look.` : undefined,
-            action: p.needsReview && !onReview ? { label: "Review", onClick: () => go({ kind: "list", list: "review" }) } : undefined,
-          });
-        } else if (p.phase === "cancelled") {
-          setScan(null);
-          invalidateLibrary();
-          toast({ title: "Scan stopped", description: "Anything already found has been kept." });
-        } else if (p.phase === "error") {
-          setScan(null);
-          toast({ tone: "error", title: "Scan failed", description: p.error });
-        } else {
-          setScan(p);
-          // Items appear as they are found: refresh lists now and then.
-          if (Date.now() - lastRefresh > 3000) {
-            lastRefresh = Date.now();
-            invalidateLibrary();
-          }
-        }
-      })
-      .then((u) => (cancelled ? u() : (unlisten = u)))
-      .catch(() => undefined);
-    return () => {
-      cancelled = true;
-      unlisten?.();
-    };
-  }, [setScan, go]);
-}
+const startScan = (confirm = false) =>
+  (confirm ? api.scanConfirmMissing() : api.scanStart()).catch((e) => toast({ tone: "error", title: "Couldn't start a scan", description: String(e) }));
 
+/** Scan progress, or what the last scan wants the user to know. */
 export function ScanBanner() {
   const scan = useUI((s) => s.scan);
-  if (!scan) return null;
+  return (
+    <>
+      {scan ? <ScanProgressBanner scan={scan} /> : <ScanNoticeBanner />}
+      <WarningsBanner />
+    </>
+  );
+}
+
+function ScanProgressBanner({ scan }: { scan: ScanProgress }) {
   const label = scanLabel(scan);
   const indeterminate = scan.phase === "walking" || !scan.total;
   return (
@@ -105,5 +60,133 @@ export function ScanBanner() {
         Cancel
       </Button>
     </div>
+  );
+}
+
+function ScanNoticeBanner() {
+  const notice = useUI((s) => s.scanNotice);
+  const setNotice = useUI((s) => s.setScanNotice);
+  if (!notice) return null;
+  const dismiss = () => setNotice(null);
+
+  if (notice.suspiciousVanish) {
+    return (
+      <div className="notice notice--warning" role="alert">
+        <CloudOff size={16} className="notice__icon" aria-hidden />
+        <div className="notice__body">
+          <strong>{plural(notice.vanished, "file")} seem to be gone</strong>
+          <p>
+            Usually this means a drive or sync folder isn’t connected, so Archivist left everything as it was. Connect it and scan again. If you removed these
+            files on purpose, mark them as missing.
+          </p>
+          <div className="notice__actions">
+            <Button size="sm" variant="secondary" onClick={() => (dismiss(), startScan())}>
+              Scan again
+            </Button>
+            <Button size="sm" variant="ghost" onClick={() => (dismiss(), startScan(true))}>
+              Mark them as missing
+            </Button>
+          </div>
+        </div>
+        <IconButton label="Dismiss" icon={<X size={14} />} size="sm" onClick={dismiss} />
+      </div>
+    );
+  }
+  return (
+    <div className="notice" role="status">
+      <FileWarning size={16} className="notice__icon" aria-hidden />
+      <div className="notice__body">
+        <strong>{plural(notice.unreadable, "file")} couldn’t be read</strong>
+        <p>They were skipped; everything else is up to date. They may be open in another app, or still downloading.</p>
+        {notice.unreadablePaths.length > 0 && (
+          <details className="notice__details">
+            <summary>Show {notice.unreadablePaths.length === notice.unreadable ? "them" : "some of them"}</summary>
+            <ul role="list">
+              {notice.unreadablePaths.map((p) => (
+                <li key={p} className="mono">
+                  {p}
+                </li>
+              ))}
+            </ul>
+          </details>
+        )}
+      </div>
+      <IconButton label="Dismiss" icon={<X size={14} />} size="sm" onClick={dismiss} />
+    </div>
+  );
+}
+
+function warningText(w: LibraryWarning): { icon: JSX.Element; title: string; text: string } {
+  const icon = (I: typeof CloudOff) => <I size={16} className="notice__icon" aria-hidden />;
+  switch (w.kind) {
+    case "sync-folder":
+      return {
+        icon: icon(CloudOff),
+        title: "This library is in a sync folder",
+        text: "That works, but open it on one computer at a time, and let syncing finish before you open it somewhere else.",
+      };
+    case "network-share":
+      return { icon: icon(Network), title: "This library is on a network drive", text: "Archivist is a little slower here. Open it from one computer at a time." };
+    case "conflict-copy":
+      return {
+        icon: icon(Copy),
+        title: "Your sync service made a second copy of the catalog",
+        text: `Archivist is using this computer’s copy. Changes made on another computer may be in .archivist/${w.file}.`,
+      };
+    case "took-over":
+      return {
+        icon: icon(MonitorSmartphone),
+        title: `${w.host} had this library open`,
+        text: `It was last active ${relativeTime(new Date(w.since * 1000).toISOString())}, so this computer took over. If ${w.host} is still using it, close it there.`,
+      };
+    case "not-closed-cleanly":
+      return { icon: icon(Info), title: "Archivist didn’t close properly last time", text: "Nothing was lost. Archivist is checking your files to make sure everything is in order." };
+  }
+}
+
+/** Location warnings are remembered per library once dismissed; the others are about this opening only. */
+const lasting = (w: LibraryWarning) => w.kind === "sync-folder" || w.kind === "network-share";
+const dismissKey = (root: string, kind: string) => `archivist.warning.${kind}.${root}`;
+
+/** Calm, dismissible notes about the library found when it was opened (D2). */
+function WarningsBanner() {
+  const library = useUI((s) => s.library);
+  const [dismissed, setDismissed] = useState<Set<string>>(() => {
+    const out = new Set<string>();
+    try {
+      for (const w of library?.warnings ?? []) if (lasting(w) && localStorage.getItem(dismissKey(library!.root, w.kind)) === "1") out.add(w.kind);
+    } catch {
+      /* ignore */
+    }
+    return out;
+  });
+  if (!library) return null;
+  const shown = library.warnings.filter((w) => !dismissed.has(w.kind));
+  if (!shown.length) return null;
+  const dismiss = (w: LibraryWarning) => {
+    if (lasting(w))
+      try {
+        localStorage.setItem(dismissKey(library.root, w.kind), "1");
+      } catch {
+        /* ignore */
+      }
+    setDismissed((d) => new Set([...d, w.kind]));
+  };
+  return (
+    <>
+      {shown.map((w) => {
+        const t = warningText(w);
+        return (
+          <div key={w.kind} className="notice" role="note">
+            {t.icon}
+            <div className="notice__body">
+              <strong>{t.title}</strong>
+              <p>{t.text}</p>
+            </div>
+            <IconButton label="Got it" icon={<X size={14} />} size="sm" onClick={() => dismiss(w)} />
+          </div>
+        );
+      })}
+    </>
   );
 }

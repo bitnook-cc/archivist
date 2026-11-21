@@ -20,9 +20,7 @@ Conventions
   `"No library is open"` otherwise.
 - Types referenced below are defined in `src/api/types.ts` (source of truth for field lists).
 
-Status today: ✅ = implemented in `src-tauri/src/lib.rs`, 🧩 = stub (returns empty results, or a
-"not available yet" error for actions) until the named core milestone lands, ⏳ = expected, not
-implemented yet.
+Status today: ✅ = implemented in `src-tauri/src/lib.rs`.
 
 ## Library
 
@@ -30,17 +28,42 @@ implemented yet.
 |---|---|---|---|
 | `core_version` | – | `string` | ✅ |
 | `presets` | – | `PresetInfo[]` `{ id, label, description }` | ✅ |
-| `library_create` | `{ root: string, name: string, kind: string }` | `LibraryInfo` `{ root, name, kind, levels: string[], template }` | ✅ |
-| `library_open` | `{ root: string }` (any folder inside the library works) | `LibraryInfo` | ✅ |
-| `library_close` | – | `null` (stops a running scan, releases the library lock) | ✅ |
-| `library_recent` | – | `RecentLibrary[]` `{ root, name, kind, openedAt: ISO string, itemCount?: number }`, most recent first | ✅ |
+| `folder_pick` | `{ title: string }` | `string \| null` — native folder dialog, shown by the core | ✅ |
+| `library_create` | `{ root: string, name: string, kind: string }` (`root` from `folder_pick`) | `LibraryInfo` `{ root, name, kind, levels: string[], template, warnings: LibraryWarning[] }` | ✅ |
+| `library_open` | `{ root: string, force?: boolean }` (any folder inside the library; picked or on the recent list) | `OpenOutcome` | ✅ |
+| `library_restore_backup` | `{ root: string, id: string }` (library not open) | `OpenOutcome` — restores that snapshot, then opens | ✅ |
+| `library_close` | – | `null` (stops a running scan, releases the library lock); refused while organizing | ✅ |
+| `library_recent` | – | `RecentLibrary[]` `{ root, name, kind, openedAt: ISO string, itemCount?: number, available: boolean }`, most recent first | ✅ |
+| `library_recent_remove` | `{ root: string }` | `null` | ✅ |
 | `library_stats` | – | `LibraryStats` `{ all, review, unsorted, duplicates, missing, toOrganize, accepted }` (all numbers) | ✅ |
 
-`library_create` and `library_open` should also make that library the "open" one and add it to the
-recent list. Both start a scan (followed by analysis) themselves, so new files get a suggested place
-without the user asking; the UI may also call `scan_start` right after, which is a no-op while a scan
-is running. Opening a library closes the previous one.
-The recent list keeps 10 entries and drops folders that no longer contain `.archivist/`.
+**Which folders.** The webview has no filesystem access: `library_create` only accepts a folder
+returned by `folder_pick` in this session; `library_open` / `library_restore_backup` also accept a
+library on the recent list. Anything else fails with "Please choose the folder again."
+
+`library_create` and `library_open` make that library the "open" one and add it to the recent list.
+The **new library is opened first** and swapped in on success, so a failed open leaves the previous
+library open and working. Both start the first scan (followed by analysis) themselves — they are the
+only place that does; the UI does not call `scan_start` after them. The scan on open is held back
+while an organize run is interrupted (see `journal_pending`); it starts once the user finished or
+put back that run.
+
+```jsonc
+// OpenOutcome
+{ "kind": "opened", "info": LibraryInfo }
+{ "kind": "open-elsewhere", "host": "STUDIO-PC", "since": "ISO" }   // another computer has it open → offer "Open anyway" (force: true)
+{ "kind": "catalog-damaged", "wrongLibrary": false,
+  "backup": { "id": "…", "createdAt": "ISO", "size": 123 } | null } // offer "Restore the latest backup" (library_restore_backup)
+
+// LibraryWarning (LibraryInfo.warnings), found when the library was opened
+{ "kind": "sync-folder" } | { "kind": "network-share" } | { "kind": "conflict-copy", "file": "…" }
+| { "kind": "took-over", "host": "…", "since": 1795239572 /* unix s */ } | { "kind": "not-closed-cleanly" }
+```
+
+While a library is open the shell refreshes its machine stamp about once a minute (`Library::heartbeat`).
+
+The recent list keeps 10 entries. A folder that is there but no longer a library is dropped; one that
+can't be reached (unplugged drive) stays with `available: false` until removed.
 
 Smart-list definitions used by `library_stats` and `items_query.list`:
 
@@ -51,14 +74,17 @@ Smart-list definitions used by `library_stats` and `items_query.list`:
 - `duplicates`: items with a blob that has more than one location
 - `missing`: items with content whose path is `missing` and that has no other present (or pending)
   copy (a deleted duplicate copy does not make an item missing)
-- `toOrganize`: `status = "filed"` items whose files are not at their rendered template path
+- `toOrganize`: `status = "filed"` items whose files are not at their rendered template path (0 in
+  catalog-only mode); "ready to organize" in the UI is `accepted + toOrganize`
 
 ## Scanning
 
 | Command | Args | Returns | |
 |---|---|---|---|
 | `scan_start` | – | `null` (returns immediately; work runs in the background) | ✅ |
+| `scan_confirm_missing` | – | `null` — rescan that marks vanished files missing after a `suspiciousVanish` | ✅ |
 | `scan_cancel` | – | `null` | ✅ |
+| `scan_status` | – | `ScanProgress \| null` — the running scan's latest progress (to catch up after a reload) | ✅ |
 
 Event **`scan://progress`**, payload `ScanProgress`:
 
@@ -71,9 +97,16 @@ Event **`scan://progress`**, payload `ScanProgress`:
   "currentPath": "Marvel/…/x.cbz",      // or null
   "newItems": 12,                       // on "done": items added by this scan
   "needsReview": 48,                    // on "done": items now in Needs review
+  "unreadable": 3, "unreadablePaths": ["…"],   // on "done", when > 0: files that couldn't be read
+  "detailsUnreadable": 2,               // on "done", when > 0: files whose details couldn't be read
+  "vanished": 4100, "suspiciousVanish": true,  // on "done": most files gone at once → nothing marked missing;
+                                        // the UI asks, then calls scan_confirm_missing
   "error": "…"                          // only on "error"
 }
 ```
+
+A panic on the scan thread ends the scan with an `error` event (the library never stays "busy").
+Closing or switching libraries cancels a running scan quietly: no further events for it.
 
 Emit at most ~10 events per second (phase/step changes always go out). Exactly one terminal event
 (`done`, `cancelled` or `error`). `scan_start` while a scan runs is a no-op.
@@ -167,15 +200,17 @@ schema levels minus a last level that names the item itself (TTRPG `product` is 
 | Command | Args | Returns | |
 |---|---|---|---|
 | `proposals_list` | – | `Proposals` | ✅ |
-| `proposal_accept` | `{ ids: number[], nodeId: number \| null }` | `number` (items placed) | ✅ |
+| `proposal_accept` | `{ ids: number[], nodeId: number \| null, teach?: string[] }` | `number` (items placed) | ✅ |
 | `proposal_accept_all` | `{ minConfidence: number \| null }` (default 0.8 = "Sure") | `number` (items accepted) | ✅ |
 | `proposal_reject` | `{ ids: number[] }` | `number` (items go back to `inbox`; the rejected path is remembered) | ✅ |
+| `item_assign_path` | `{ uid: string, names: string[], teach?: string[] }` | `number \| null` (leaf) — place any item under a path of names, creating missing places (confirmed) | ✅ |
 
 Proposal ids are item ids (one pending suggestion per item). `proposal_accept` with `nodeId: null`
 accepts each item's suggestion (its leaf node and fields, e.g. the cleaned-up title and volume) and
 confirms the proposed nodes on the path. With `nodeId` it is a user correction: the item goes under
-that node with the suggested fields, a `user` signal is recorded and the extracted names become
-aliases, so re-analysis learns from it. Either way the item's status becomes `"accepted"`; it does
+that node with the suggested fields and a `user` signal is recorded. The correction applies to those
+items only, unless `teach` names extracted values (from `ItemProposal.teach`) the user ticked in
+"Always file “<value>” under <place>": those become another name of the chosen place. Either way the item's status becomes `"accepted"`; it does
 **not** move files, that is `plan_*`. Ids without a pending suggestion (already reviewed) are
 skipped; suggestions without any path are only accepted with a `nodeId`.
 
@@ -185,7 +220,8 @@ skipped; suggestions without any path are only accepted with a `nodeId`.
                "confidence": 0.93,
                "suggestion": [ { "id": 1, "type": "system", "name": "D&D", "isNew": false }, … ],  // may be []
                "signals": Signal[],                   // clues with `text`, strongest first
-               "fileName": "PHB.pdf" } ],             // sorted by confidence desc
+               "fileName": "PHB.pdf",
+               "teach": [ { "level": "series", "value": "Marvel Masterworks" } ] } ],  // values a correction may teach
   "nodes": [ { "node": OntologyNode,               // status "proposed"
                "parentPath": NodeRef[], "itemCount": 4,
                "examples": ["Battlecats v01", "…"],   // up to 3 item titles
@@ -201,37 +237,52 @@ first, then by item count.
 
 | Command | Args | Returns | |
 |---|---|---|---|
-| `plan_build` | – | `PlanPreview` | 🧩 M3 |
-| `plan_apply` | `{ planId: string, exclude: string[] }` (item uids to skip) | `HistoryEntry` (resolves when finished) | 🧩 M3 |
-| `plan_undo` | `{ historyId: string }` | `null` (resolves when finished) | 🧩 M3 |
-| `history_list` | – | `HistoryEntry[]`, newest first | 🧩 M3 |
+| `plan_build` | – | `PlanPreview` (remembered for `plan_apply`) | ✅ |
+| `plan_apply` | `{ planId: string, exclude: string[] }` (item uids to leave out) | `FilingResult` (resolves when finished) | ✅ |
+| `plan_undo` | `{ historyId: string }` | `FilingResult` | ✅ |
+| `plan_cancel` | – | `null` — stops the running apply/undo after the current file | ✅ |
+| `history_list` | – | `HistoryEntry[]`, newest first | ✅ |
+| `journal_pending` | – | `HistoryEntry[]` — interrupted runs (offer on open) | ✅ |
+| `journal_resume` | `{ id: string }` | `FilingResult` — finish an interrupted run | ✅ |
+| `journal_rollback` | `{ id: string }` | `FilingResult` — put back what an interrupted run did | ✅ |
 
 ```jsonc
 // PlanPreview
-{ "id": "plan_…",
-  "moves": [ { "itemUid": "itm_…", "hash": "b3:…", "from": "Downloads/saga_v01.cbz", "to": "Image/Saga/Saga v01.cbz", "size": 123 } ],
-  "collisions": [ { "target": "Image/Invincible/Invincible v05.cbz",
-                    "sources": ["Downloads/a.cbz", "Old Drive/b.cbz"],
-                    "reason": "same-name" | "case-only" | "exists" } ],   // these files are NOT in moves
-  "newFolders": 14 }
+{ "id": "20261121-…", "mode": "move" | "catalog-only",
+  "groups": [ { "folder": "Image/Saga", "new": false,          // moves grouped by destination folder, sorted
+                "moves": [ { "itemUid": "…", "title": "Saga v07", "from": "Downloads/x.cbz", "to": "Image/Saga/Saga v07.cbz", "size": 123 } ] } ],
+  "moveCount": 132, "bytes": 123456, "newFolders": 14,
+  "ready": 120,                                                // items organizing would file
+  "collisions": [ { "target": "…", "titles": ["…"], "reason": "A file with this name is already there." } ],  // left out
+  "duplicates": [ { "itemUid": "…", "title": "…", "path": "Downloads/copy.cbz", "reason": "" } ],  // extra copies stay (D4)
+  "skipped": [ { "itemUid": "…", "title": "…", "path": "…" | null, "reason": "The file can't be found." } ] }
 
 // HistoryEntry
-{ "id": "…", "appliedAt": "2026-11-21T10:00:00Z", "moves": 132, "folders": 14,
-  "status": "applied" | "undone" | "partial", "summary": "Image, Marvel and 3 more" }
+{ "id": "…", "appliedAt": "ISO", "moves": 132, "failed": 0, "items": 120,
+  "status": "applied" | "partial" | "undone" | "interrupted",
+  "interrupted": "organize" | "undo" | null, "catalogOnly": false,
+  "summary": "Moved 132 files into 14 folders" }
+
+// FilingResult
+{ "entry": HistoryEntry, "moved": 132, "restored": 0,
+  "failed": [ { "path": "…", "message": "…" } ], "cancelled": false }
 ```
 
-Event **`plan://progress`**, payload `PlanProgress`, emitted during `plan_apply` and `plan_undo`:
+Event **`plan://progress`**, payload `PlanProgress` (at most ~10/s, one terminal event per run):
 
 ```jsonc
-{ "planId": "plan_…" /* or historyId when undoing */, "done": 45, "total": 132,
-  "current": "Image/Saga/Saga v01.cbz" | null,
-  "phase": "applying" | "undoing" | "done" | "error", "error": "…" }
+{ "planId": "…" /* or the history id */, "done": 45, "total": 132, "current": "Image/Saga/…" | null,
+  "phase": "applying" | "undoing" | "resuming" | "rolling-back" | "done" | "cancelled" | "error", "error": "…" }
 ```
 
-Until M3, `plan_build` returns an empty plan (`id: "plan_empty"`) and `history_list` an empty list.
-
-`plan_apply` should reject with a plain message if the plan is stale (e.g. "This preview is out of
-date. Please review it again.").
+Rules: `plan_build` and `plan_apply` are refused while a scan runs ("You can organize as soon as it's
+done") and while a run is interrupted. A plan is used once and goes stale with any change
+(review, settings, scan): `plan_apply` then answers "This preview is out of date. Please review it
+again." While a run is going on, review/ontology writes, scans, settings, close/open/create are
+refused with "Archivist is organizing your files right now…". A cancelled or crashed run stays
+`interrupted` until resumed or rolled back. Journals are cached by the shell, so `history_list`
+answers during a scan. `toOrganize` (stats) = filed items whose files are no longer at their
+template path (0 in catalog-only mode).
 
 ## Settings
 
@@ -247,19 +298,20 @@ date. Please review it again.").
   "template": "{publisher}/{series}/{series} v{volume:02}.{ext}",
   "fallback": "_Unsorted/{original_path}",
   "filingMode": "move" | "catalog-only",
-  "ignore": ["**/Scans in progress/**"],
-  "providers": [ { "id": "llm-local", "kind": "builtin" | "llm" | "command", "label": "Local AI",
-                   "enabled": true, "endpoint": "http://localhost:11434/v1", "model": "qwen2.5:14b",
-                   "command": ["python", "tools/tag.py"],
-                   "sends": "File name and the first 4,000 characters of text" } ] }
+  "ignore": ["**/Scans in progress/**"] }
 ```
 
 Secrets (API keys) are never part of this payload; they live in the OS keychain.
 
-`settings_save` validates (non-empty name, lowercase level ids, valid ignore globs, known filing
-mode), rewrites `library.toml` atomically keeping unknown sections and comments, and reopens the
-library. It is refused while a scan runs. `kind` is not changed. `providers` is ignored on save and
-returned as `[]` until M7.
+`settings_save` validates (non-empty name, lowercase level ids, valid templates and ignore globs,
+known filing mode) and applies the settings to the open library through `Library::save_config`
+(atomic, keeps unknown sections and comments; no reopen). It is refused while a scan or organize
+runs. `kind` is not changed. Tag providers are not part of the settings until M7 (decision D1: they
+need per-machine consent first); the UI does not show a provider editor.
+
+| `backups_list` | – | `BackupRef[]` `{ id, createdAt, size }`, newest first | ✅ |
+|---|---|---|---|
+| `backup_restore` | `{ id: string }` | `OpenOutcome` — closes the library, restores the snapshot, reopens | ✅ |
 
 ## Files
 
@@ -268,8 +320,10 @@ returned as `[]` until M7.
 | `open_path` | `{ path: string }` (library-relative) | `null` — opens in the default app | ✅ |
 | `reveal_path` | `{ path: string }` (library-relative) | `null` — shows in Finder / Explorer | ✅ |
 
-Both refuse paths that escape the library root, point into `.archivist/`, or are not a catalogued
-file. The webview has no opener permission; this is done in Rust.
+Both refuse paths that escape the library root, point into a `.archivist` folder (any segment, any
+case), or are not a catalogued file (exact `Catalog::location_get` lookup). The file is opened by its
+on-disk spelling (`LocationInfo.disk_path`), which may differ from the catalog path in Unicode
+normalization. The webview has no opener permission; this is done in Rust.
 
 ## Menu events
 
@@ -280,6 +334,6 @@ while no library is open. The frontend handles them in `src/state/useMenuEvents.
 
 ## Not commands
 
-- Folder picking uses `@tauri-apps/plugin-dialog` `open({ directory: true })` directly.
+- Folder picking is the `folder_pick` command (the dialog plugin has no webview permission).
 - Thumbnails: `ItemSummary.thumb` should be a URL the webview can load (e.g. `convertFileSrc()` of
   `.archivist/thumbs/<hash>.webp`, or a custom `thumb://` protocol); `null` shows a generated cover.

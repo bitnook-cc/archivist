@@ -35,7 +35,7 @@ export function renderTemplate(template: string, values: Record<string, string>)
   const missing: string[] = [];
   const segments = template.split("/").map((seg) => {
     let dropped = false;
-    const out = seg.replace(/\{([a-z_]+)(\?)?(?::(\d+))?\}/gi, (_m, key: string, opt: string | undefined, padN: string | undefined) => {
+    const out = seg.replace(/\{([a-z0-9_]+)(\?)?(?::(\d+))?\}/gi, (_m, key: string, opt: string | undefined, padN: string | undefined) => {
       const v = values[key];
       if (v == null || v === "") {
         if (opt) {

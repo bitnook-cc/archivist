@@ -103,8 +103,10 @@ export function LibrarySidebar() {
               label: "Close library",
               icon: <LogOut size={15} />,
               onSelect: () => {
-                api.libraryClose().catch(() => undefined);
-                closeLibrary();
+                api
+                  .libraryClose()
+                  .then(closeLibrary)
+                  .catch((e) => toast({ title: "Not right now", description: String(e) }));
               },
             },
           ]}

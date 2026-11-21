@@ -18,7 +18,8 @@ use archivist_core::{
         normalize::{normalize_name, similarity},
         CONFIRMED, PROPOSED,
     },
-    Catalog, LibraryConfig, Schema, Suggestion, SuggestionCursor, SuggestionFilter, TreeNode,
+    AssignOptions, Catalog, Library, LibraryConfig, Schema, Suggestion, SuggestionCursor,
+    SuggestionFilter, TreeNode,
 };
 use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
@@ -48,7 +49,7 @@ pub fn write_err(e: archivist_core::Error) -> String {
     }
 }
 
-fn sentence_case(msg: &str) -> String {
+pub fn sentence_case(msg: &str) -> String {
     // Core messages quote names with straight quotes; pair them up as curly ones.
     let mut open = true;
     let quoted: String = msg
@@ -217,6 +218,7 @@ pub fn proposals_list(catalog: &Catalog) -> Res<Proposals> {
                 .collect(),
             confidence: s.confidence,
             signals: clues::from_reasons(&s.reasons, &s.fields, &crumbs(&s.path)),
+            teach: archivist_core::teach_candidates(s),
             file_name: detail::main_file(&d)
                 .map(|p| p.rsplit('/').next().unwrap_or(p).to_owned())
                 .unwrap_or_default(),
@@ -363,7 +365,15 @@ fn suggestions_by_id(catalog: &Catalog, ids: &[i64]) -> Res<Vec<Suggestion>> {
 /// Accept suggestions (`node_id == None`) or place the items under `node_id` (a user
 /// correction that keeps the suggested fields). Items without a pending suggestion
 /// (already reviewed) are skipped. Returns the number placed.
-pub fn proposal_accept(catalog: &mut Catalog, ids: &[i64], node_id: Option<i64>) -> Res<usize> {
+pub fn proposal_accept(
+    catalog: &mut Catalog,
+    ids: &[i64],
+    node_id: Option<i64>,
+    teach: &[String],
+) -> Res<usize> {
+    let options = AssignOptions {
+        teach: teach.to_vec(),
+    };
     if let Some(node) = node_id {
         if catalog.node_get(node).map_err(db_err)?.is_none() {
             return Err("That place no longer exists. Please pick another one.".into());
@@ -384,13 +394,48 @@ pub fn proposal_accept(catalog: &mut Catalog, ids: &[i64], node_id: Option<i64>)
                     _ => Map::new(),
                 };
                 catalog
-                    .item_assign(&s.uid, Some(node), &fields)
+                    .item_assign_with(&s.uid, Some(node), &fields, &options)
                     .map_err(write_err)?;
             }
         }
         placed += 1;
     }
     Ok(placed)
+}
+
+/// Place an item by a path of names, outermost first, creating missing places
+/// (confirmed). Used by the place picker for new places, including items that have no
+/// suggestion to start from (F3). Keeps the suggested fields when there is a
+/// suggestion. Returns the leaf node.
+pub fn item_assign_path(
+    library: &mut Library,
+    uid: &str,
+    names: &[String],
+    teach: &[String],
+) -> Res<Option<i64>> {
+    let names: Vec<&str> = names
+        .iter()
+        .map(|n| n.trim())
+        .filter(|n| !n.is_empty())
+        .collect();
+    if names.is_empty() {
+        return Err("Please type a name.".into());
+    }
+    let fields: Map<String, Value> = match library
+        .catalog()
+        .suggestion_get(uid)
+        .map_err(db_err)?
+        .map(|s| s.fields)
+    {
+        Some(Value::Object(map)) => map,
+        _ => Map::new(),
+    };
+    let options = AssignOptions {
+        teach: teach.to_vec(),
+    };
+    library
+        .item_assign_path_with(uid, &names, fields, &options)
+        .map_err(write_err)
 }
 
 pub fn proposal_reject(catalog: &mut Catalog, ids: &[i64]) -> Res<usize> {

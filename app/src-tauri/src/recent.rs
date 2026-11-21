@@ -21,6 +21,14 @@ pub struct RecentLibrary {
     pub opened_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub item_count: Option<u64>,
+    /// The folder can't be reached right now (an unplugged drive, a share that is not
+    /// connected). Computed on every `list`; ignored when the file is read back.
+    #[serde(default = "yes", skip_deserializing)]
+    pub available: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 /// The recent list file; all access is serialized.
@@ -29,7 +37,7 @@ pub struct RecentStore {
     lock: Mutex<()>,
 }
 
-fn same_root(a: &Path, b: &Path) -> bool {
+pub fn same_root(a: &Path, b: &Path) -> bool {
     if cfg!(windows) {
         a.to_string_lossy()
             .eq_ignore_ascii_case(&b.to_string_lossy())
@@ -72,19 +80,41 @@ impl RecentStore {
         }
     }
 
-    /// Most recent first; folders that are no longer libraries are dropped.
+    /// Most recent first. A folder that exists but is no longer a library is dropped;
+    /// one that can't be reached (unplugged drive) is kept and marked unavailable.
     pub fn list(&self) -> Vec<RecentLibrary> {
         let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         let all = self.read();
-        let live: Vec<_> = all
-            .iter()
-            .filter(|r| r.root.join(META_DIR).is_dir())
-            .cloned()
-            .collect();
-        if live.len() != all.len() {
-            self.write(&live);
+        let mut kept = Vec::with_capacity(all.len());
+        for mut r in all.iter().cloned() {
+            let is_library = r.root.join(META_DIR).is_dir();
+            if !is_library && r.root.is_dir() {
+                continue; // the folder is there, the library is gone
+            }
+            r.available = is_library;
+            kept.push(r);
         }
-        live
+        if kept.len() != all.len() {
+            self.write(&kept);
+        }
+        kept
+    }
+
+    /// Whether `root` is on the list.
+    pub fn contains(&self, root: &Path) -> bool {
+        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.read().iter().any(|r| same_root(&r.root, root))
+    }
+
+    /// Forget `root`.
+    pub fn remove(&self, root: &Path) {
+        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut list = self.read();
+        let before = list.len();
+        list.retain(|r| !same_root(&r.root, root));
+        if list.len() != before {
+            self.write(&list);
+        }
     }
 
     /// Move `root` to the top (adding it if new).
@@ -103,6 +133,7 @@ impl RecentStore {
                 kind: kind.to_owned(),
                 opened_at: iso_now(),
                 item_count: item_count.or(previous.and_then(|p| p.item_count)),
+                available: true,
             },
         );
         list.truncate(MAX);
@@ -135,7 +166,7 @@ pub fn iso_now() -> String {
     iso_from_unix(secs)
 }
 
-fn iso_from_unix(secs: u64) -> String {
+pub fn iso_from_unix(secs: u64) -> String {
     let days = (secs / 86_400) as i64;
     let rem = secs % 86_400;
     // Civil-from-days (Howard Hinnant).
@@ -188,5 +219,14 @@ mod tests {
         assert_eq!(store.list()[0].item_count, Some(3));
         fs::remove_dir_all(libs[5].join(META_DIR)).unwrap();
         assert!(store.list().iter().all(|r| r.name != "L5"));
+        // An unreachable folder (unplugged drive) stays, marked unavailable.
+        fs::remove_dir_all(&libs[11]).unwrap();
+        let list = store.list();
+        let gone = list.iter().find(|r| r.name == "L11").unwrap();
+        assert!(!gone.available);
+        assert!(list.iter().filter(|r| r.name != "L11").all(|r| r.available));
+        assert!(store.contains(&libs[11]));
+        store.remove(&libs[11]);
+        assert!(!store.contains(&libs[11]));
     }
 }

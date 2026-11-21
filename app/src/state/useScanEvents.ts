@@ -1,0 +1,91 @@
+// Scan progress for the open library: one listener for the whole app (S6), mounted at the root
+// so no event is missed while screens change, and synced with `scan_status` whenever a library
+// opens (or the page reloads).
+import { useEffect } from "react";
+import { api, type ScanProgress } from "../api";
+import { invalidateLibrary } from "../api/queries";
+import { plural } from "../lib/format";
+import { toast } from "../ui";
+import { noticeFor, useUI } from "./store";
+
+const TERMINAL = ["done", "cancelled", "error"];
+
+/** Counts terminal events, so a slow `scan_status` answer can't undo a newer "done". */
+let terminalSeen = 0;
+
+export function handleScanEvent(p: ScanProgress, lastRefresh: { at: number }) {
+  const s = useUI.getState();
+  if (!s.library) return;
+  if (!TERMINAL.includes(p.phase)) {
+    s.setScan(p);
+    // Items appear as they are found: refresh lists now and then.
+    if (Date.now() - lastRefresh.at > 3000) {
+      lastRefresh.at = Date.now();
+      void invalidateLibrary();
+    }
+    return;
+  }
+  terminalSeen++;
+  s.setScan(null);
+  void invalidateLibrary();
+  const wasFirstRun = s.firstRun;
+  // The first scan is over however it ended; a later rescan must not jump to review.
+  if (wasFirstRun) s.setFirstRun(false);
+  if (p.phase === "cancelled") {
+    toast({ title: "Scan stopped", description: "Anything already found has been kept." });
+    return;
+  }
+  if (p.phase === "error") {
+    toast({ tone: "error", title: "The scan didn't finish", description: p.error, duration: 0 });
+    return;
+  }
+  s.setScanNotice(noticeFor(p));
+  const { view, go } = useUI.getState();
+  const onReview = view.kind === "list" && view.list === "review";
+  if (wasFirstRun && p.needsReview) {
+    // First scan of a new library: lead straight to review.
+    if (!onReview) go({ kind: "list", list: "review" });
+    return;
+  }
+  // Rescans that found nothing new stay quiet.
+  if (!p.newItems) return;
+  toast({
+    tone: "success",
+    title: `Found ${plural(p.newItems, "new item")}`,
+    description: p.needsReview && !onReview ? `${plural(p.needsReview, "item")} ${p.needsReview === 1 ? "is" : "are"} waiting for a quick look.` : undefined,
+    action: p.needsReview && !onReview ? { label: "Review", onClick: () => go({ kind: "list", list: "review" }) } : undefined,
+  });
+}
+
+/** Mount once, at the root. */
+export function useScanEvents() {
+  const root = useUI((s) => s.library?.root);
+
+  useEffect(() => {
+    let unlisten: (() => void) | undefined;
+    let cancelled = false;
+    const lastRefresh = { at: 0 };
+    api
+      .onScanProgress((p) => handleScanEvent(p, lastRefresh))
+      .then((u) => (cancelled ? u() : (unlisten = u)))
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, []);
+
+  // Catch up with a scan that started before we listened (or before a reload).
+  useEffect(() => {
+    if (!root) return;
+    const seen = terminalSeen;
+    api
+      .scanStatus()
+      .then((p) => {
+        const s = useUI.getState();
+        if (s.library?.root !== root || terminalSeen !== seen) return;
+        if (p) s.setScan(p);
+      })
+      .catch(() => undefined);
+  }, [root]);
+}

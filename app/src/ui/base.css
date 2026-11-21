@@ -179,3 +179,27 @@ kbd {
     transform: translateX(250%);
   }
 }
+
+/* Error boundary fallback */
+.crash {
+  max-width: 480px;
+  margin: 15vh auto 0;
+  padding: var(--space-6);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  align-items: flex-start;
+  color: var(--text);
+}
+.crash h1 {
+  font-size: var(--text-xl);
+}
+.crash p {
+  color: var(--text-2);
+}
+.crash__detail {
+  font-family: var(--font-mono);
+  font-size: var(--text-sm);
+  color: var(--text-3);
+  white-space: pre-wrap;
+}

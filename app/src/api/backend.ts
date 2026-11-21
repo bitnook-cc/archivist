@@ -1,4 +1,7 @@
 import type {
+  BackupRef,
+  FilingResult,
+  OpenOutcome,
   HistoryEntry,
   Item,
   ItemPage,
@@ -24,17 +27,26 @@ export interface Backend {
 
   coreVersion(): Promise<string>;
   presets(): Promise<PresetInfo[]>;
+  /** Native folder dialog (shown by the core; library commands only accept folders picked here or on the recent list). */
   pickFolder(title: string): Promise<string | null>;
 
   libraryCreate(root: string, name: string, kind: string): Promise<LibraryInfo>;
-  libraryOpen(root: string): Promise<LibraryInfo>;
+  /** `force`: open even though another computer seems to have it open. */
+  libraryOpen(root: string, force?: boolean): Promise<OpenOutcome>;
+  /** Restore the newest-or-chosen backup of a library that couldn't be opened, then open it. */
+  libraryRestoreBackup(root: string, id: string): Promise<OpenOutcome>;
   /** Release the open library (stops a running scan). */
   libraryClose(): Promise<void>;
   libraryRecent(): Promise<RecentLibrary[]>;
+  libraryRecentRemove(root: string): Promise<void>;
   libraryStats(): Promise<LibraryStats>;
 
   scanStart(): Promise<void>;
   scanCancel(): Promise<void>;
+  /** Rescan and mark vanished files missing (after the user confirmed a suspicious vanish). */
+  scanConfirmMissing(): Promise<void>;
+  /** The running scan's latest progress, or null. */
+  scanStatus(): Promise<ScanProgress | null>;
   onScanProgress(cb: (p: ScanProgress) => void): Promise<Unlisten>;
 
   itemsQuery(query: ItemQuery): Promise<ItemPage>;
@@ -49,21 +61,37 @@ export interface Backend {
   nodeReject(id: number): Promise<void>;
 
   proposalsList(): Promise<Proposals>;
-  /** Accept proposals, optionally placing them under a different leaf node. Resolves to the number placed. */
-  proposalAccept(ids: number[], nodeId?: number): Promise<number>;
+  /**
+   * Accept proposals, optionally placing them under a different leaf node. `teach`: extracted values the
+   * user asked to always file under that place. Resolves to the number placed.
+   */
+  proposalAccept(ids: number[], nodeId?: number, teach?: string[]): Promise<number>;
   /** Accept every suggestion at least this confident (default: "Sure"). Resolves to the number accepted. */
   proposalAcceptAll(minConfidence?: number): Promise<number>;
   /** Leave items unsorted. Resolves to the number changed. */
   proposalReject(ids: number[]): Promise<number>;
+  /** Place an item under a path of names (outermost first), creating missing places. Resolves to the leaf id. */
+  itemAssignPath(uid: string, names: string[], teach?: string[]): Promise<number | null>;
 
   planBuild(): Promise<PlanPreview>;
-  planApply(planId: string, exclude?: string[]): Promise<HistoryEntry>;
-  planUndo(historyId: string): Promise<void>;
+  /** Resolves when finished. `exclude`: item uids to leave out. */
+  planApply(planId: string, exclude?: string[]): Promise<FilingResult>;
+  planUndo(historyId: string): Promise<FilingResult>;
+  /** Stop the running organize/undo after the current file. */
+  planCancel(): Promise<void>;
   onPlanProgress(cb: (p: PlanProgress) => void): Promise<Unlisten>;
   historyList(): Promise<HistoryEntry[]>;
+  /** Interrupted runs to finish or put back. */
+  journalPending(): Promise<HistoryEntry[]>;
+  journalResume(id: string): Promise<FilingResult>;
+  journalRollback(id: string): Promise<FilingResult>;
 
   settingsGet(): Promise<LibrarySettings>;
   settingsSave(settings: LibrarySettings): Promise<LibraryInfo>;
+  /** Catalog snapshots of the open library, newest first. */
+  backupsList(): Promise<BackupRef[]>;
+  /** Put the open library's catalog back to a snapshot (closes and reopens it). */
+  backupRestore(id: string): Promise<OpenOutcome>;
 
   openPath(path: string): Promise<void>;
   revealPath(path: string): Promise<void>;

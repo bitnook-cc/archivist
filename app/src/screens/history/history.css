@@ -62,3 +62,13 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.hrow__actions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex-shrink: 0;
+}
+.hrow__icon.is-paused {
+  color: var(--warning);
+  background: var(--warning-soft);
+}

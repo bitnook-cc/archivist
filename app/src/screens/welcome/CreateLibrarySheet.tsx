@@ -25,16 +25,17 @@ export function CreateLibrarySheet({ open, onOpenChange }: { open: boolean; onOp
       setFolder(null);
       setName("");
       setKind("comics");
+      create.reset(); // no stale error from last time (F9)
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- reset only when the sheet opens
   }, [open]);
 
   const create = useMutation({
     mutationFn: () => api.libraryCreate(folder!, name.trim(), kind),
     onSuccess: async (lib) => {
       await invalidateLibrary();
+      // The first scan (and sorting) starts by itself in the core.
       openLibrary(lib, { firstRun: true });
-      // The first scan (and sorting) starts by itself; this is a no-op then.
-      api.scanStart().catch(() => undefined);
     },
   });
 
@@ -72,7 +73,7 @@ export function CreateLibrarySheet({ open, onOpenChange }: { open: boolean; onOp
             <Button variant="secondary" onClick={() => onOpenChange(false)} disabled={create.isPending}>
               Cancel
             </Button>
-            <Button variant="primary" onClick={() => create.mutate()} loading={create.isPending} disabled={!name.trim()}>
+            <Button variant="primary" onClick={() => !create.isPending && create.mutate()} loading={create.isPending} disabled={!name.trim()}>
               Create library
             </Button>
           </>
@@ -99,7 +100,8 @@ export function CreateLibrarySheet({ open, onOpenChange }: { open: boolean; onOp
           className="create__form"
           onSubmit={(e) => {
             e.preventDefault();
-            if (name.trim()) create.mutate();
+            // One create per click: a double Enter must not send it twice (S1).
+            if (name.trim() && !create.isPending) create.mutate();
           }}
         >
           <div className="create__folder">
