@@ -60,8 +60,11 @@ const TYPE_LABELS: Record<string, string> = {
  * - elsewhere: opening a library finds it open on another computer ("Open anyway")
  * - damaged: opening a library finds its catalog damaged ("Restore the latest backup")
  * - update: a newer version is available ("Restart to update"; the daily check runs 8 s after start)
- * - lookups: the library defines look-ups (Open Library not allowed yet, a local AI model allowed,
- *   a script changed since it was allowed), so "Ask …" and Settings › Look-ups can be tried
+ * - lookups: the library defines look-ups, so "Ask …" and Settings › Look-ups can be tried. A comics
+ *   library lists Metron (allowed, but its login isn't saved: a run skips it) and ComicVine (allowed,
+ *   key saved); other libraries Open Library (not allowed yet), a local AI model (allowed) and a
+ *   script (changed since it was allowed). Without it, comics libraries list Metron and ComicVine,
+ *   neither allowed, like a new library.
  */
 const DEMO = new Set(
   (typeof location !== "undefined" ? new URLSearchParams(location.search).get("demo") ?? "" : "")
@@ -181,47 +184,89 @@ let lookupAuto = false;
 let lookupTimer: ReturnType<typeof setInterval> | null = null;
 let lastLookup: LookupProgress | null = null;
 let lookupCancel: (() => void) | null = null;
-/** Origins with a saved key (the keys themselves are never kept, like the keychain). */
-const savedKeys = new Set<string>();
+/** Origins with a saved key or login: Metron's user name, if any (secrets are never kept, like the keychain). */
+const savedKeys = new Map<string, string | null>();
 const lookupListeners = new Set<(p: LookupProgress) => void>();
 const hash = () => `b3:${Math.random().toString(16).slice(2).padEnd(16, "0")}`;
 const isLocal = (origin: string) => /^https?:\/\/(localhost|127\.|\[::1\])/i.test(origin);
 const thousands = (n: number) => n.toLocaleString("en-US");
 
+const COMIC_ADDRESS = { metron: "https://metron.cloud", comicvine: "https://comicvine.gamespot.com" } as const;
+
 function makeLookup(id: string, kind: Lookup["kind"], opts: { address?: string; model?: string; textChars?: number; runs?: string; status?: Lookup["status"] }): Lookup {
   const status = opts.status ?? "not-allowed";
-  const origin = opts.address ? new URL(opts.address).origin : null;
+  const comic = kind === "metron" || kind === "comicvine";
+  const address = comic ? COMIC_ADDRESS[kind] : opts.address;
+  const origin = address ? new URL(address).origin : null;
   const local = !!origin && isLocal(origin);
   const place = origin ? `${origin}${local ? " (on this computer)" : ""}` : "";
   const text = opts.textChars ? ` and the first ${thousands(opts.textChars)} characters of text` : "";
   const summary =
-    kind === "llm" ? `Sends file names${text} to ${place}.` : kind === "openlibrary" ? `Looks up books by their ISBN at ${place}.` : `Runs ${opts.runs} in this library’s folder.`;
+    kind === "llm"
+      ? `Sends file names${text} to ${place}.`
+      : kind === "openlibrary"
+        ? `Looks up books by their ISBN at ${place}.`
+        : comic
+          ? "" // depends on whether the login or key is saved, see named()
+          : `Runs ${opts.runs} in this library’s folder.`;
   const sends =
     kind === "llm"
       ? ["The file name and its path inside the library", "Extracted metadata (title, author, series, …)", ...(opts.textChars ? [`Up to ${opts.textChars} characters of the file's text`] : []), "Names already in this library (for consistent answers)"]
       : kind === "openlibrary"
         ? ["The ISBN of books that have one"]
-        : ["The file's full path on this computer (the command can read the whole file)", "Its file name, folder and extracted metadata", "Names already in this library (for consistent answers)"];
+        : comic
+          ? ["Series name, issue number, year and publisher"]
+          : ["The file's full path on this computer (the command can read the whole file)", "Its file name, folder and extracted metadata", "Names already in this library (for consistent answers)"];
   return {
-    id, kind, name: id, status, problem: null, summary, sends,
-    runs: opts.runs ?? null, address: opts.address ?? null, origin, local, model: opts.model ?? null,
-    usesKey: kind === "llm", hasKey: !!origin && savedKeys.has(origin), enabled: true,
+    id, kind, name: id, title: id, status, problem: null, summary, sends,
+    runs: opts.runs ?? null, address: address ?? null, origin, local, model: opts.model ?? null,
+    credential: kind === "metron" ? "login" : kind === "comicvine" || kind === "llm" ? "api-key" : "none",
+    credentialRequired: comic, account: null, hasCredential: false, enabled: true,
     ready: status === "allowed", configHash: hash(),
   };
 }
 
-/** Names like the app's: "Open Library", "Your AI model", "Your script “tagger”". */
+/** Names, titles and keychain state like the app's: "Open Library", "Metron", "Your AI model", "Your script “tagger”". */
 function named(list: Lookup[]): Lookup[] {
   const models = list.filter((l) => l.kind === "llm").length;
-  return list.map((l) => ({
-    ...l,
-    hasKey: !!l.origin && savedKeys.has(l.origin),
-    name: l.kind === "openlibrary" ? "Open Library" : l.kind === "llm" ? (models <= 1 ? "Your AI model" : `AI model “${l.model ?? l.id}”`) : `Your script “${l.id}”`,
-  }));
+  return list.map((l) => {
+    const name =
+      l.kind === "openlibrary"
+        ? "Open Library"
+        : l.kind === "metron"
+          ? "Metron"
+          : l.kind === "comicvine"
+            ? "ComicVine"
+            : l.kind === "llm"
+              ? models <= 1
+                ? "Your AI model"
+                : `AI model “${l.model ?? l.id}”`
+              : `Your script “${l.id}”`;
+    const hasCredential = !!l.origin && savedKeys.has(l.origin);
+    const comic = l.kind === "metron" || l.kind === "comicvine";
+    const what = l.kind === "metron" ? "Metron login" : "ComicVine API key";
+    return {
+      ...l,
+      name,
+      title: l.kind === "openlibrary" ? `Book details from ${name}` : comic ? `Comic details from ${name}` : name,
+      hasCredential,
+      account: l.kind === "metron" && l.origin ? (savedKeys.get(l.origin) ?? null) : null,
+      summary: comic ? `Sends series name, issue number, year and publisher to ${l.origin?.replace(/^https?:\/\//, "")} (${hasCredential ? "with" : "needs"} your ${what}).` : l.summary,
+      ready: l.status === "allowed" && l.enabled && (!l.credentialRequired || hasCredential),
+    };
+  });
 }
 
-function seedLookups() {
+function seedLookups(kind: string) {
   lookupAuto = false;
+  if (kind === "comics") {
+    // New comics libraries list both; the demo has ComicVine ready and Metron waiting for a login.
+    const demo = DEMO.has("lookups");
+    savedKeys.clear();
+    if (demo) savedKeys.set(COMIC_ADDRESS.comicvine, null);
+    lookups = named([makeLookup("metron", "metron", { status: demo ? "allowed" : undefined }), makeLookup("comicvine", "comicvine", { status: demo ? "allowed" : undefined })]);
+    return;
+  }
   lookups = DEMO.has("lookups")
     ? named([
         makeLookup("openlibrary", "openlibrary", { address: "https://openlibrary.org" }),
@@ -253,7 +298,11 @@ function startLookups(scope: LookupScope, automatic: boolean) {
   if (scanTimer) throw new Error("Archivist is still looking through your files. You can ask as soon as it's done.");
   if (lookupTimer) return;
   const ready = named(lookups).filter((l) => l.ready);
-  if (!ready.length) throw new Error("No look-up is allowed on this computer yet. You can allow one in Settings › Look-ups.");
+  if (!ready.length) {
+    if (named(lookups).some((l) => l.status === "allowed" && l.enabled))
+      throw new Error("The allowed look-ups still need your login or API key. You can add it in Settings › Look-ups.");
+    throw new Error("No look-up is allowed on this computer yet. You can allow one in Settings › Look-ups.");
+  }
   const targets =
     scope.kind === "all" ? s.lib.items : scope.kind === "items" ? s.lib.items.filter((i) => scope.uids.includes(i.uid)) : s.lib.items.filter((i) => i.status === "inbox" || i.status === "proposed");
   const total = targets.length;
@@ -262,7 +311,12 @@ function startLookups(scope: LookupScope, automatic: boolean) {
   let step = 0;
   const per = Math.max(1, Math.ceil(total / 30));
   const ticks = ready.length * Math.ceil(total / per);
-  const result: LookupResult = { items: total, answered: 0, touched: 0, failed: 0, reused: 0, asked: 0, askedLookups: ready.map((l) => l.name), notAllowed: named(lookups).filter((l) => l.enabled && !l.ready).map((l) => l.name), failures: [] };
+  const result: LookupResult = { items: total, answered: 0, touched: 0, failed: 0, reused: 0, asked: 0, askedLookups: ready.map((l) => l.name),
+    notAllowed: named(lookups).filter((l) => l.enabled && l.status !== "allowed").map((l) => l.name),
+    missingCredential: named(lookups)
+      .filter((l) => l.enabled && l.status === "allowed" && !l.ready)
+      .map((l) => ({ id: l.id, lookup: l.name, credential: l.credential === "login" ? ("login" as const) : ("api-key" as const) })),
+    failures: [] };
   const answered = new Set<string>();
   const finish = (phase: "done" | "cancelled") => {
     result.answered = answered.size;
@@ -296,7 +350,13 @@ function startLookups(scope: LookupScope, automatic: boolean) {
         const leaf = it.proposal?.leaf ?? r.pick(leaves);
         const crumbs = ancestors(s.lib, leaf);
         const value = crumbs.map((n) => n.name).join(" › ");
-        const text = lookup.kind === "openlibrary" ? `Open Library says the ${crumbs[crumbs.length - 1].type} is “${crumbs[crumbs.length - 1].name}”` : `${lookup.name} suggested “${value}”`;
+        const leafNode = crumbs[crumbs.length - 1];
+        const text =
+          lookup.kind === "openlibrary"
+            ? `Open Library says the ${leafNode.type} is “${leafNode.name}”`
+            : lookup.kind === "metron" || lookup.kind === "comicvine"
+              ? `${lookup.name} says the ${leafNode.type} is “${leafNode.name}”${crumbs.length > 1 ? ` (${crumbs[0].name})` : ""}`
+              : `${lookup.name} suggested “${value}”`;
         it.signals = [...it.signals.filter((x) => x.source !== `provider:${lookup.id}`), { source: `provider:${lookup.id}`, key: crumbs[crumbs.length - 1].type, value, confidence: 0.7, text }];
         if (it.status === "inbox") {
           it.status = "proposed";
@@ -339,7 +399,7 @@ function openSession(info: LibraryInfo, lib: MLibrary) {
     journals: seeded ? seedJournals() : [],
   };
   if (seeded && DEMO.has("interrupted")) session.journals.unshift(interruptedJournal(lib));
-  seedLookups();
+  seedLookups(info.kind);
   const r = recent.find((x) => x.root === info.root);
   if (r) r.openedAt = new Date().toISOString();
   else recent.unshift({ root: info.root, name: info.name, kind: info.kind, openedAt: new Date().toISOString(), available: true });
@@ -1082,8 +1142,25 @@ export const mockBackend: Backend = {
     const l = findLookup(id);
     if (!key.trim()) throw new Error("Please paste the key first.");
     if (l.origin !== origin) throw new Error("The address of this look-up changed. Please check it again before saving a key.");
-    savedKeys.add(origin);
+    if (l.credential === "login" && key.includes(":"))
+      throw new Error("That doesn't look like a Metron API token. To use your user name and password, choose “Use your login instead”.");
+    savedKeys.set(origin, null);
     return lookupList();
+  },
+  async providerSetLogin(id, origin, user, password) {
+    await delay(250);
+    needNoLookupRun();
+    const l = findLookup(id);
+    if (!user.trim()) throw new Error("Please enter your user name.");
+    if (user.includes(":")) throw new Error("A user name can't contain “:”. Please check it.");
+    if (!password.trim()) throw new Error("Please enter your password.");
+    if (l.origin !== origin) throw new Error("The address of this look-up changed. Please check it again before saving a key.");
+    if (l.credential !== "login") throw new Error("This look-up uses an API key, not a login.");
+    savedKeys.set(origin, user.trim());
+    return lookupList();
+  },
+  async openServicePage(page) {
+    console.info("[mock] open in the browser", page);
   },
   async providerClearKey(id, origin) {
     await delay(150);
@@ -1095,9 +1172,10 @@ export const mockBackend: Backend = {
   async providerAdd(draft) {
     await delay(250);
     needNoLookupRun();
-    if (draft.kind === "openlibrary") {
-      if (!lookups.some((l) => l.id === "openlibrary")) lookups.push(makeLookup("openlibrary", "openlibrary", { address: "https://openlibrary.org" }));
-      return { id: "openlibrary", list: lookupList() };
+    if (draft.kind === "openlibrary" || draft.kind === "metron" || draft.kind === "comicvine") {
+      const id = draft.kind;
+      if (!lookups.some((l) => l.id === id)) lookups.push(makeLookup(id, id, { address: id === "openlibrary" ? "https://openlibrary.org" : undefined }));
+      return { id, list: lookupList() };
     }
     try {
       if (!/^https?:/.test(new URL(draft.address.trim()).origin)) throw new Error();

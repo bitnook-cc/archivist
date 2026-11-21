@@ -17,16 +17,18 @@
 //! Listing and changing look-ups needs only the library root and id, never the
 //! library lock, so it works while a scan or Organize run holds the library.
 //!
-//! API keys go straight from the command to the system keychain; they are never sent
-//! back to the webview.
+//! API keys and logins (Metron) go straight from the command to the system keychain;
+//! they are never sent back to the webview (only whether one is saved, and Metron's
+//! user name). The two sign-up pages open in the system browser through
+//! [`service_page`] (the webview has no opener permission).
 
 use crate::{
-    dto::{Lookup, LookupDraft, LookupFailure, LookupProgress, LookupResult},
+    dto::{Lookup, LookupDraft, LookupFailure, LookupProgress, LookupResult, LookupSkipped},
     state::lock,
 };
 use archivist_core::{
     library::CONFIG_FILE,
-    providers::{self, ProviderDraft, MAX_TEXT_CHARS},
+    providers::{self, Credential, ProviderDraft, MAX_TEXT_CHARS},
     Library, ProviderEnv, ProviderInfo, ProviderPhase, ProviderProgress, ProviderReport,
     ProviderScope, META_DIR,
 };
@@ -53,6 +55,9 @@ pub const SCANNING: &str =
     "Archivist is still looking through your files. You can ask as soon as it's done.";
 pub const NONE_READY: &str =
     "No look-up is allowed on this computer yet. You can allow one in Settings › Look-ups.";
+/// `providers_run` when the allowed look-ups all still need a login or key.
+const NEEDS_CREDENTIAL: &str =
+    "The allowed look-ups still need your login or API key. You can add it in Settings › Look-ups.";
 const CHANGED: &str =
     "This look-up was changed since you looked at it. Please check it again before allowing it.";
 const GONE: &str = "That look-up isn't in this library any more. Try refreshing.";
@@ -111,12 +116,11 @@ impl Defs {
         self.tables.is_empty() && self.enabled.is_empty()
     }
 
-    /// The kind of look-up `id` (`openlibrary` may be enabled without a table).
+    /// The kind of look-up `id` (a built-in may be enabled without a table).
     fn kind(&self, id: &str) -> &str {
         match self.tables.get(id).and_then(|d| d.kind.as_deref()) {
             Some(kind) => kind,
-            None if id == "openlibrary" => "openlibrary",
-            None => "",
+            None => BUILT_INS.iter().find(|b| **b == id).copied().unwrap_or(""),
         }
     }
 
@@ -182,11 +186,14 @@ pub fn read_defs(root: &Path) -> Defs {
     defs
 }
 
+/// The built-in look-ups, whose id is also their kind when no table names one.
+const BUILT_INS: [&str; 3] = ["openlibrary", "metron", "comicvine"];
+
 /// Look-up id → (kind, plain name).
 pub type Names = HashMap<String, (String, String)>;
 
-/// Plain names: "Open Library", "Your AI model" (or "AI model “x”" when there are
-/// several), "Your script “tag”".
+/// Plain names: "Open Library", "Metron", "ComicVine", "Your AI model" (or "AI model
+/// “x”" when there are several), "Your script “tag”".
 pub fn names(defs: &Defs) -> Names {
     let ids = defs.ids();
     let models = ids.iter().filter(|id| defs.kind(id) == "llm").count();
@@ -195,6 +202,8 @@ pub fn names(defs: &Defs) -> Names {
             let kind = defs.kind(id).to_owned();
             let name = match kind.as_str() {
                 "openlibrary" => "Open Library".to_owned(),
+                "metron" => "Metron".to_owned(),
+                "comicvine" => "ComicVine".to_owned(),
                 "llm" if models <= 1 => "Your AI model".to_owned(),
                 "llm" => {
                     let model = defs.tables.get(id).and_then(|d| d.model.clone());
@@ -218,6 +227,29 @@ fn name_of(names: &Names, id: &str) -> String {
         .get(id)
         .map(|n| n.1.clone())
         .unwrap_or_else(|| format!("“{id}”"))
+}
+
+/// The heading of a look-up's row: what the built-ins are for ("Comic details from
+/// Metron"); the name for everything else.
+fn title_of(kind: &str, name: &str) -> String {
+    match kind {
+        "openlibrary" => format!("Book details from {name}"),
+        "metron" | "comicvine" => format!("Comic details from {name}"),
+        _ => name.to_owned(),
+    }
+}
+
+fn credential_str(c: Credential) -> &'static str {
+    match c {
+        Credential::None => "none",
+        Credential::ApiKey => "api-key",
+        Credential::Login => "login",
+    }
+}
+
+/// Whether a look-up has what it needs from the keychain to run.
+fn has_needed_credential(info: &ProviderInfo) -> bool {
+    !info.credential_required || info.has_key
 }
 
 // ---- Describing ---------------------------------------------------------------------
@@ -297,10 +329,12 @@ fn lookup_of(info: &ProviderInfo, defs: &Defs, names: &Names) -> Lookup {
     } else {
         "not-allowed"
     };
+    let name = name_of(names, &info.id);
     Lookup {
         id: info.id.clone(),
         kind: info.kind.clone(),
-        name: name_of(names, &info.id),
+        title: title_of(&info.kind, &name),
+        name,
         status,
         problem: info.error.clone(),
         summary,
@@ -315,10 +349,12 @@ fn lookup_of(info: &ProviderInfo, defs: &Defs, names: &Names) -> Lookup {
         origin,
         local,
         model: def.model,
-        uses_key: info.kind == "llm",
-        has_key: info.has_key,
+        credential: credential_str(info.credential),
+        credential_required: info.credential_required,
+        account: info.account.clone(),
+        has_credential: info.has_key,
         enabled: info.enabled,
-        ready: info.approved && info.enabled && info.error.is_none(),
+        ready: info.approved && info.enabled && info.error.is_none() && has_needed_credential(info),
         config_hash: info.config_hash.clone(),
     }
 }
@@ -367,9 +403,23 @@ pub fn describe<R: Runtime>(app: &AppHandle<R>, lib: Lib) -> Res<Vec<Lookup>> {
         .collect())
 }
 
-/// How many look-ups would run when asked (allowed here, enabled, valid).
+/// How many look-ups would run when asked (allowed here, enabled, valid, with their
+/// login or key).
 pub fn ready_count<R: Runtime>(app: &AppHandle<R>, lib: Lib) -> Res<usize> {
     Ok(describe(app, lib)?.iter().filter(|l| l.ready).count())
+}
+
+/// Why nothing would run when asked, in plain words (`providers_run`).
+pub fn none_ready<R: Runtime>(app: &AppHandle<R>, lib: Lib) -> String {
+    let waiting_for_credential = describe(app, lib).is_ok_and(|list| {
+        list.iter()
+            .any(|l| l.status == "allowed" && l.enabled && !l.ready)
+    });
+    if waiting_for_credential {
+        NEEDS_CREDENTIAL.into()
+    } else {
+        NONE_READY.into()
+    }
 }
 
 /// After a scan: whether the library asks for its allowed look-ups to run.
@@ -412,14 +462,20 @@ pub fn revoke<R: Runtime>(app: &AppHandle<R>, lib: Lib, id: &str) -> Res<()> {
         .map_err(core_err)
 }
 
-/// The address of look-up `id`, checked against the origin the user was shown.
-fn key_endpoint(lib: Lib, env: &ProviderEnv, id: &str, origin: &str) -> Res<String> {
+/// Look-up `id` and its address, checked against the origin the user was shown (a key
+/// or login is only ever saved for, and sent to, that origin).
+fn key_endpoint(
+    lib: Lib,
+    env: &ProviderEnv,
+    id: &str,
+    origin: &str,
+) -> Res<(ProviderInfo, String)> {
     let info = find(lib, env, id)?;
-    if info.kind != "llm" {
+    if info.credential == Credential::None {
         return Err("This look-up doesn't use a key.".into());
     }
-    match (&info.endpoint, &info.origin) {
-        (Some(endpoint), Some(current)) if current == origin => Ok(endpoint.clone()),
+    match (info.endpoint.clone(), &info.origin) {
+        (Some(endpoint), Some(current)) if current == origin => Ok((info, endpoint)),
         _ => Err(ADDRESS_CHANGED.into()),
     }
 }
@@ -428,6 +484,7 @@ fn key_err(e: archivist_core::Error) -> String {
     format!("The key couldn't be saved in this computer's keychain ({e}).")
 }
 
+/// Save an API key (AI models, ComicVine) or a Metron API token.
 pub fn set_key<R: Runtime>(
     app: &AppHandle<R>,
     lib: Lib,
@@ -435,25 +492,73 @@ pub fn set_key<R: Runtime>(
     origin: &str,
     key: &str,
 ) -> Res<()> {
-    if key.trim().is_empty() {
+    let key = key.trim();
+    if key.is_empty() {
         return Err("Please paste the key first.".into());
     }
     let env = env(app)?;
-    let endpoint = key_endpoint(lib, &env, id, origin)?;
+    let (info, endpoint) = key_endpoint(lib, &env, id, origin)?;
+    // A secret with ':' is read as "user:password".
+    if info.credential == Credential::Login && key.contains(':') {
+        return Err("That doesn't look like a Metron API token. To use your user name and password, choose “Use your login instead”.".into());
+    }
     providers::set_key_in(env.secrets.as_ref(), &endpoint, key).map_err(key_err)
 }
 
+/// Save a user name and password (Metron) for the origin the user was shown.
+pub fn set_login<R: Runtime>(
+    app: &AppHandle<R>,
+    lib: Lib,
+    id: &str,
+    origin: &str,
+    user: &str,
+    password: &str,
+) -> Res<()> {
+    let user = user.trim();
+    if user.is_empty() {
+        return Err("Please enter your user name.".into());
+    }
+    if user.contains(':') {
+        return Err("A user name can't contain “:”. Please check it.".into());
+    }
+    // Spaces may belong to a password; only a stray line break from pasting is dropped.
+    let password = password.trim_end_matches(['\r', '\n']);
+    if password.trim().is_empty() {
+        return Err("Please enter your password.".into());
+    }
+    let env = env(app)?;
+    let (info, endpoint) = key_endpoint(lib, &env, id, origin)?;
+    if info.credential != Credential::Login {
+        return Err("This look-up uses an API key, not a login.".into());
+    }
+    providers::set_login_in(env.secrets.as_ref(), &endpoint, user, password)
+        .map_err(|e| format!("The login couldn't be saved in this computer's keychain ({e})."))
+}
+
+/// Remove the saved key or login.
 pub fn clear_key<R: Runtime>(app: &AppHandle<R>, lib: Lib, id: &str, origin: &str) -> Res<()> {
     let env = env(app)?;
-    let endpoint = key_endpoint(lib, &env, id, origin)?;
+    let (_, endpoint) = key_endpoint(lib, &env, id, origin)?;
     providers::clear_key_in(env.secrets.as_ref(), &endpoint)
         .map_err(|e| format!("The key couldn't be removed from this computer's keychain ({e})."))
+}
+
+/// The pages the app may open in the system browser (nothing else: the webview names
+/// one, never a URL).
+pub fn service_page(page: &str) -> Res<&'static str> {
+    match page {
+        "metron-signup" => Ok("https://metron.cloud/accounts/signup/"),
+        "comicvine-api" => Ok("https://comicvine.gamespot.com/api/"),
+        _ => Err("That page can't be opened from here.".into()),
+    }
 }
 
 /// Add a look-up to `library.toml` (enabled, not allowed yet). Returns its id.
 pub fn add(lib: Lib, draft: &LookupDraft) -> Res<String> {
     let draft = match draft {
         LookupDraft::Openlibrary => ProviderDraft::OpenLibrary,
+        LookupDraft::Metron => ProviderDraft::Metron,
+        LookupDraft::Comicvine => ProviderDraft::ComicVine,
         LookupDraft::Llm {
             address,
             model,
@@ -600,6 +705,18 @@ fn result_of(report: &ProviderReport, names: &Names) -> LookupResult {
             .not_approved
             .iter()
             .map(|id| name_of(names, id))
+            .collect(),
+        missing_credential: report
+            .missing_credential
+            .iter()
+            .map(|(id, _)| LookupSkipped {
+                id: id.clone(),
+                lookup: name_of(names, id),
+                credential: match names.get(id).map(|n| n.0.as_str()) {
+                    Some("metron") => "login",
+                    _ => "api-key",
+                },
+            })
             .collect(),
         failures: report
             .failures

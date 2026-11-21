@@ -342,8 +342,10 @@ permission.
 | `providers_list` | – | `Lookups` | ✅ |
 | `provider_allow` | `{ id: string, configHash: string }` (the hash the user was shown) | `Lookups` — also adds it to `enabled`; refused when the definition changed meanwhile | ✅ |
 | `provider_revoke` | `{ id: string }` | `Lookups` — "Stop allowing" | ✅ |
-| `provider_set_key` | `{ id: string, origin: string, key: string }` | `Lookups` — saved in the system keychain for that origin; refused when `origin` is no longer the look-up's origin | ✅ |
-| `provider_clear_key` | `{ id: string, origin: string }` | `Lookups` | ✅ |
+| `provider_set_key` | `{ id: string, origin: string, key: string }` | `Lookups` — an API key (AI models, ComicVine) or a Metron API token, trimmed, saved in the system keychain for that origin; refused when `origin` is no longer the look-up's origin, for look-ups without a credential, and for a Metron token containing `:` | ✅ |
+| `provider_set_login` | `{ id: string, origin: string, user: string, password: string }` | `Lookups` — Metron's user name and password (one keychain secret for that origin, sent only there as HTTP Basic auth); `user` is trimmed and may not be empty or contain `:`, an empty password is refused (a trailing line break from pasting is dropped, spaces are kept) | ✅ |
+| `provider_clear_key` | `{ id: string, origin: string }` | `Lookups` — removes the saved key, token or login | ✅ |
+| `open_service_page` | `{ page: "metron-signup" \| "comicvine-api" }` | `null` — opens https://metron.cloud/accounts/signup/ or https://comicvine.gamespot.com/api/ in the system browser (by name; the webview never passes a URL) | ✅ |
 | `provider_add` | `{ draft: LookupDraft }` | `{ id: string, list: Lookups }` — written to `library.toml` (enabled, **not** allowed) | ✅ |
 | `provider_remove` | `{ id: string }` | `Lookups` — removed from `library.toml`, permission withdrawn | ✅ |
 | `providers_set_auto` | `{ auto: boolean }` | `Lookups` — `[providers] auto` ("Ask automatically after each scan") | ✅ |
@@ -357,21 +359,35 @@ permission.
   "busy": false }   // true while a look-up run is going on: changes are refused until it's done
 
 // Lookup
-{ "id": "ai-model", "kind": "llm" | "openlibrary" | "command" | "invalid",
-  "name": "Your AI model",            // "Open Library", "AI model “x”" when there are several, "Your script “id”"
+{ "id": "ai-model", "kind": "llm" | "openlibrary" | "metron" | "comicvine" | "command" | "invalid",
+  "name": "Your AI model",            // in sentences: "Open Library", "Metron", "ComicVine", "AI model “x”" when there are several, "Your script “id”"
+  "title": "Your AI model",           // the row's heading: "Comic details from Metron", "Book details from Open Library", else the name
   "status": "not-allowed" | "allowed" | "changed" | "problem", "problem": null | "…",
   "summary": "Sends file names and the first 4,000 characters of text to http://localhost:11434 (on this computer).",
   "sends": ["The file name and its path inside the library", "…"],   // shown before allowing
   "runs": "python tools/tag.py" | null,  // command look-ups (run in the library folder)
   "address": "http://localhost:11434/v1" | null, "origin": "http://localhost:11434" | null, "local": true,
-  "model": "qwen2.5:14b" | null, "usesKey": true, "hasKey": false,   // the key itself never leaves Rust
-  "enabled": true, "ready": false,      // ready = allowed + enabled: it runs when asked
+  "model": "qwen2.5:14b" | null,
+  "credential": "none" | "api-key" | "login",   // login: Metron (an API token works too)
+  "credentialRequired": false,          // Metron, ComicVine: runs only once it is saved
+  "account": "martin" | null,           // Metron: the saved user name (never the password)
+  "hasCredential": false,               // a key / login is saved; the secret itself never leaves Rust
+  "enabled": true, "ready": false,      // ready = allowed + enabled + required credential saved: it runs when asked
   "configHash": "…" }
 
 // LookupDraft (command look-ups are added by editing library.toml)
 { "kind": "llm", "address": "http://localhost:11434/v1", "model": "qwen2.5:14b", "textChars": 0 | 4000 | 12000 }
-{ "kind": "openlibrary" }
+{ "kind": "openlibrary" } | { "kind": "metron" } | { "kind": "comicvine" }
 ```
+
+Comics libraries list Metron and ComicVine from the start (enabled, not allowed, no
+credential). The `summary` and `sends` of the comic look-ups are the core's ("Sends series name,
+issue number, year and publisher to metron.cloud (needs your Metron login)."). The UI shows one
+next step per look-up, in this order: a problem with the definition → "Needs your Metron login" /
+"Needs your ComicVine API key" (`credentialRequired && !hasCredential`) → "Not allowed on this
+computer" / "Changed since you allowed it" → "Allowed" (`nextStep` in `src/lib/lookups.ts`). A
+credential dialog shows `origin` and passes it back, so a login is only saved for the address the
+user saw (a library may point a comic look-up at another address; the dialog then warns).
 
 Event **`providers://progress`**, payload `LookupProgress` (at most ~10/s, one terminal event per run):
 
@@ -383,6 +399,7 @@ Event **`providers://progress`**, payload `LookupProgress` (at most ~10/s, one t
   "result": { "items": 34, "answered": 21 /* items a look-up had an answer for, cached ones included */,
               "touched": 21 /* items with new suggestions */, "failed": 3, "reused": 0, "asked": 34,
               "askedLookups": ["Open Library"], "notAllowed": ["Your script “tagger”"],
+              "missingCredential": [ { "id": "metron", "lookup": "Metron", "credential": "login" | "api-key" } ],  // allowed, but skipped: no login / key
               "failures": [ { "lookup": "…", "path": "…", "message": "…" } ] },   // on done / cancelled (first 20 failures)
   "error": "…" }                        // only on error
 ```
@@ -394,15 +411,19 @@ only a running look-up blocks changes. The result banner says "Found suggestions
 `items` items" (a repeat run whose answers come from the cache still reports them).
 
 Rules: `providers_run` is refused while a scan runs ("You can ask as soon as it's done"), while
-organizing, and when no look-up is allowed ("No look-up is allowed on this computer yet. You can allow
-one in Settings › Look-ups."); during a run it is a no-op. The run holds the library: review/ontology
+organizing, and when no look-up is ready: "No look-up is allowed on this computer yet. You can allow
+one in Settings › Look-ups.", or, when the allowed ones all lack their login or key, "The allowed
+look-ups still need your login or API key. You can add it in Settings › Look-ups."; during a run it is a no-op. The run holds the library: review/ontology
 writes, settings, scans and organize are refused with "Archivist is checking your items with a
 look-up. You can do this as soon as it's done." Afterwards analysis runs again, so answers reach the
 suggestions (never a direct assignment); the UI refreshes on the terminal event. After a successful
 scan, when `[providers] auto = true` and a look-up is allowed, the scan thread starts a run over the
 inbox (`automatic: true`) before the scan counts as finished. Closing or switching libraries cancels a
 run quietly. Look-up answers show in "Why here?" as plain clues ("Open Library says the series is
-“Discworld”", "Your AI model suggested “Pathfinder › 2e”"), `source` `provider:<id>`.
+“Discworld”", "Metron says the series is “Batman” (DC)", "ComicVine matched issue #12 of “Saga”
+(2012)" — the "matched" form only when the suggestion has `series_year`, which only a comic look-up
+sets for a matched issue or volume; "Your AI model suggested “Pathfinder › 2e”"), `source`
+`provider:<id>`.
 
 `library.toml` edits go through the core's `[providers]` writer (`providers::{add, remove,
 set_enabled, set_auto}`: `toml_edit`, comments, formatting and unknown keys are kept; written

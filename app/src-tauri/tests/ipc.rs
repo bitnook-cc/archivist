@@ -1508,7 +1508,7 @@ fn lookups_need_consent_and_run_in_the_background() {
         ai["summary"],
         "Sends file names and the first 4,000 characters of text to http://localhost:11434 (on this computer)."
     );
-    assert_eq!(ai["hasKey"], false);
+    assert_eq!(ai["hasCredential"], false);
     let text = fs::read_to_string(root.join(".archivist/library.toml")).unwrap();
     assert!(
         text.contains("[providers.fake]") && text.contains("timeout = 30"),
@@ -1525,13 +1525,13 @@ fn lookups_need_consent_and_run_in_the_background() {
         "provider_set_key",
         json!({ "id": id, "origin": "http://localhost:11434", "key": "sk-secret" }),
     );
-    assert_eq!(lookup(&list, &id)["hasKey"], true);
+    assert_eq!(lookup(&list, &id)["hasCredential"], true);
     assert!(!list.to_string().contains("sk-secret"));
     let list = h.ok(
         "provider_clear_key",
         json!({ "id": id, "origin": "http://localhost:11434" }),
     );
-    assert_eq!(lookup(&list, &id)["hasKey"], false);
+    assert_eq!(lookup(&list, &id)["hasCredential"], false);
 
     let list = h.ok("provider_remove", json!({ "id": id }));
     assert!(list["lookups"]
@@ -1539,4 +1539,183 @@ fn lookups_need_consent_and_run_in_the_background() {
         .unwrap()
         .iter()
         .all(|l| l["id"] != id.as_str()));
+}
+
+#[test]
+fn comic_lookups_need_a_login_or_key_and_are_skipped_without() {
+    use archivist_core::providers::{Approvals, MemorySecrets};
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("Comics");
+    fs::create_dir_all(&root).unwrap();
+    fixture(&root);
+    let h = Harness::new(&tmp.path().join("config"));
+    // Never this user's approval file or keychain.
+    provider_env(
+        &h.app,
+        archivist_core::ProviderEnv::new(
+            Approvals::at(tmp.path().join("approvals.json")),
+            Arc::new(MemorySecrets::new()),
+        ),
+    );
+    h.create(&root, "comics");
+
+    // Both are listed with what they need from the keychain.
+    let list = h.ok("providers_list", json!({}));
+    let metron = lookup(&list, "metron");
+    assert_eq!(metron["name"], "Metron", "{metron}");
+    assert_eq!(metron["title"], "Comic details from Metron");
+    assert_eq!(metron["kind"], "metron");
+    assert_eq!(metron["credential"], "login");
+    assert_eq!(metron["credentialRequired"], true);
+    assert_eq!(metron["hasCredential"], false);
+    assert_eq!(metron["account"], json!(null));
+    assert_eq!(metron["origin"], "https://metron.cloud");
+    assert_eq!(metron["ready"], false);
+    let summary = metron["summary"].as_str().unwrap();
+    assert!(summary.starts_with("Sends series name"), "{summary}");
+    assert!(
+        metron["sends"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|s| s.as_str().unwrap().starts_with(char::is_uppercase)),
+        "{metron}"
+    );
+    let cv = lookup(&list, "comicvine");
+    assert_eq!(cv["name"], "ComicVine");
+    assert_eq!(cv["title"], "Comic details from ComicVine");
+    assert_eq!(cv["credential"], "api-key");
+    assert_eq!(cv["credentialRequired"], true);
+    assert_eq!(cv["origin"], "https://comicvine.gamespot.com");
+
+    // A login: checked, trimmed, saved for the origin shown; never sent back.
+    let login = |user: &str, password: &str, origin: &str| {
+        h.call(
+            "provider_set_login",
+            json!({ "id": "metron", "origin": origin, "user": user, "password": password }),
+        )
+    };
+    let m = "https://metron.cloud";
+    assert_eq!(
+        login(" ", "pw", m).unwrap_err(),
+        json!("Please enter your user name.")
+    );
+    assert_eq!(
+        login("a:b", "pw", m).unwrap_err(),
+        json!("A user name can't contain “:”. Please check it.")
+    );
+    assert_eq!(
+        login("martin", "", m).unwrap_err(),
+        json!("Please enter your password.")
+    );
+    assert!(login("martin", "pw", "https://elsewhere.example")
+        .unwrap_err()
+        .as_str()
+        .unwrap()
+        .contains("address of this look-up changed"));
+    let list = login(" martin ", "s3cret pw", m).unwrap();
+    let metron = lookup(&list, "metron");
+    assert_eq!(metron["hasCredential"], true, "{metron}");
+    assert_eq!(metron["account"], "martin");
+    assert!(!list.to_string().contains("s3cret"), "{list}");
+    // ComicVine takes a key, not a login.
+    assert!(h
+        .call(
+            "provider_set_login",
+            json!({ "id": "comicvine", "origin": "https://comicvine.gamespot.com", "user": "a", "password": "b" }),
+        )
+        .is_err());
+
+    // Or a Metron API token instead (a secret without ':').
+    assert!(h
+        .call(
+            "provider_set_key",
+            json!({ "id": "metron", "origin": m, "key": "user:pw" }),
+        )
+        .is_err());
+    let list = h.ok(
+        "provider_set_key",
+        json!({ "id": "metron", "origin": m, "key": " tok-123 " }),
+    );
+    assert_eq!(lookup(&list, "metron")["hasCredential"], true);
+    assert_eq!(lookup(&list, "metron")["account"], json!(null));
+    let list = h.ok("provider_clear_key", json!({ "id": "metron", "origin": m }));
+    assert_eq!(lookup(&list, "metron")["hasCredential"], false);
+
+    // The sign-up pages open in the system browser, by name only.
+    h.ok("open_service_page", json!({ "page": "metron-signup" }));
+    h.ok("open_service_page", json!({ "page": "comicvine-api" }));
+    assert!(h
+        .call(
+            "open_service_page",
+            json!({ "page": "https://evil.example" })
+        )
+        .is_err());
+    let urls: Vec<String> = h
+        .opened()
+        .iter()
+        .map(|(_, p)| p.to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        urls,
+        [
+            "https://metron.cloud/accounts/signup/",
+            "https://comicvine.gamespot.com/api/"
+        ]
+    );
+
+    // Allowed without its key: not ready, and asking says what's missing.
+    let hash = lookup(&list, "comicvine")["configHash"].clone();
+    let list = h.ok(
+        "provider_allow",
+        json!({ "id": "comicvine", "configHash": hash }),
+    );
+    assert_eq!(lookup(&list, "comicvine")["status"], "allowed");
+    assert_eq!(lookup(&list, "comicvine")["ready"], false);
+    let refused = h
+        .call("providers_run", json!({ "scope": { "kind": "inbox" } }))
+        .unwrap_err();
+    assert!(
+        refused.as_str().unwrap().contains("login or API key"),
+        "{refused}"
+    );
+
+    // With another look-up ready, a run skips ComicVine and says so.
+    let response = tmp.path().join("response.json");
+    fs::write(&response, r#"{"tags":[]}"#).unwrap();
+    command_lookup(
+        &root,
+        &response,
+        "\n[providers.comicvine]\nkind = \"comicvine\"",
+    );
+    let list = h.ok("providers_list", json!({}));
+    assert_eq!(lookup(&list, "comicvine")["status"], "allowed", "{list}");
+    let hash = lookup(&list, "fake")["configHash"].clone();
+    h.ok(
+        "provider_allow",
+        json!({ "id": "fake", "configHash": hash }),
+    );
+    let hash = lookup(&list, "comicvine")["configHash"].clone();
+    h.ok(
+        "provider_allow",
+        json!({ "id": "comicvine", "configHash": hash }),
+    );
+    h.ok("providers_run", json!({ "scope": { "kind": "inbox" } }));
+    let events = h.wait_providers();
+    let done = events.last().unwrap();
+    assert_eq!(done["phase"], "done", "{events:?}");
+    assert_eq!(
+        done["result"]["missingCredential"],
+        json!([{ "id": "comicvine", "lookup": "ComicVine", "credential": "api-key" }]),
+        "{done}"
+    );
+    assert_eq!(
+        done["result"]["askedLookups"],
+        json!(["Your script “fake”"])
+    );
+
+    // Added through the app in any library.
+    let added = h.ok("provider_add", json!({ "draft": { "kind": "metron" } }));
+    assert_eq!(added["id"], "metron");
+    assert_eq!(lookup(&added["list"], "metron")["status"], "not-allowed");
 }

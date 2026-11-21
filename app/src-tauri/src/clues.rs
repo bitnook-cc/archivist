@@ -78,12 +78,20 @@ pub fn from_reasons(
 ) -> Vec<Signal> {
     let mut out = Vec::new();
     let mut suggested: Vec<(&str, Vec<&Reason>)> = Vec::new();
+    // Comic databases: one clue per look-up, from its series and publisher.
+    let mut comics: Vec<(&str, &str, Vec<&Reason>)> = Vec::new();
     for r in reasons {
         if r.value.trim().is_empty() {
             continue;
         }
         if let Some(id) = r.source.strip_prefix("provider:") {
             match names.get(id) {
+                Some((kind, name)) if kind == "metron" || kind == "comicvine" => {
+                    match comics.iter_mut().find(|(s, _, _)| *s == r.source) {
+                        Some((_, _, list)) => list.push(r),
+                        None => comics.push((&r.source, name, vec![r])),
+                    }
+                }
                 Some((kind, name)) if kind == "openlibrary" => {
                     let text = format!("{name} says the {} is “{}”", noun(&r.level), r.value);
                     push(
@@ -128,6 +136,11 @@ pub fn from_reasons(
         let text = format!("{name} suggested “{joined}”");
         push(&mut out, signal(source, key, &joined, confidence, text));
     }
+    for (source, name, list) in comics {
+        for s in comic_clues(source, name, &list, fields) {
+            push(&mut out, s);
+        }
+    }
     out.sort_by(|a, b| b.confidence.total_cmp(&a.confidence));
     for (key, phrase) in [
         ("volume", "Looks like volume"),
@@ -141,6 +154,44 @@ pub fn from_reasons(
             };
             push(&mut out, signal("filename", key, &v, 0.9, text));
         }
+    }
+    out
+}
+
+/// A comic database's answer: "Metron says the series is “Batman” (DC)", or, when it
+/// matched the issue, "ComicVine matched issue #12 of “Saga” (2012)". Only comic
+/// look-ups set `series_year` (the year the series began), and only with a matched
+/// issue or volume; other levels read like Open Library's clues.
+fn comic_clues(source: &str, name: &str, list: &[&Reason], fields: &Value) -> Vec<Signal> {
+    let level = |l: &str| list.iter().find(|r| r.level == l).copied();
+    let mut out = Vec::new();
+    let series = level("series");
+    let publisher = level("publisher");
+    if let Some(series) = series {
+        let number = field_text(fields, "series_year").and_then(|year| {
+            let number = field_text(fields, "issue")
+                .map(|n| format!("issue #{n}"))
+                .or_else(|| field_text(fields, "volume").map(|n| format!("volume {n}")))?;
+            Some((number, year))
+        });
+        let text = match (number, publisher) {
+            (Some((number, year)), _) => {
+                format!("{name} matched {number} of “{}” ({year})", series.value)
+            }
+            (None, Some(p)) => {
+                format!("{name} says the series is “{}” ({})", series.value, p.value)
+            }
+            (None, None) => format!("{name} says the series is “{}”", series.value),
+        };
+        let confidence = list.iter().map(|r| r.confidence).fold(0.0, f64::max);
+        out.push(signal(source, "series", &series.value, confidence, text));
+    }
+    for r in list {
+        if series.is_some() && (r.level == "series" || r.level == "publisher") {
+            continue;
+        }
+        let text = format!("{name} says the {} is “{}”", noun(&r.level), r.value);
+        out.push(signal(&r.source, &r.level, &r.value, r.confidence, text));
     }
     out
 }
@@ -245,6 +296,57 @@ mod tests {
             "{texts:?}"
         );
         assert!(texts.contains(&"A look-up suggested “Core”"), "{texts:?}");
+    }
+
+    #[test]
+    fn comic_lookups_say_what_they_matched() {
+        let names: Names = [
+            ("metron", "metron", "Metron"),
+            ("comicvine", "comicvine", "ComicVine"),
+        ]
+        .into_iter()
+        .map(|(id, kind, name)| (id.to_owned(), (kind.to_owned(), name.to_owned())))
+        .collect();
+        let path = [("publisher", "DC"), ("series", "Batman")];
+        let texts = |reasons: &[Reason], fields: Value| -> Vec<String> {
+            from_reasons(reasons, &fields, &path, &names)
+                .into_iter()
+                .map(|c| c.text)
+                .collect()
+        };
+        let series_only = texts(
+            &[
+                reason("publisher", "DC", "provider:metron", false),
+                reason("series", "Batman", "provider:metron", false),
+            ],
+            Value::Null,
+        );
+        assert_eq!(series_only, ["Metron says the series is “Batman” (DC)"]);
+        let matched = texts(
+            &[
+                reason("publisher", "Image", "provider:comicvine", false),
+                reason("series", "Saga", "provider:comicvine", false),
+            ],
+            serde_json::json!({ "issue": "12", "series_year": "2012" }),
+        );
+        assert!(
+            matched.contains(&"ComicVine matched issue #12 of “Saga” (2012)".to_owned()),
+            "{matched:?}"
+        );
+        // An issue number from the file name alone is no match.
+        let unmatched = texts(
+            &[reason("series", "Saga", "provider:comicvine", false)],
+            serde_json::json!({ "issue": "12" }),
+        );
+        assert!(
+            unmatched.contains(&"ComicVine says the series is “Saga”".to_owned()),
+            "{unmatched:?}"
+        );
+        let publisher_only = texts(
+            &[reason("publisher", "DC", "provider:metron", false)],
+            Value::Null,
+        );
+        assert_eq!(publisher_only, ["Metron says the publisher is “DC”"]);
     }
 
     #[test]

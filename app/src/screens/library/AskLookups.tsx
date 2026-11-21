@@ -22,8 +22,8 @@ function useNarrowToolbar() {
 }
 
 /**
- * "Ask Open Library about 34 items": shown only when at least one look-up is allowed on this
- * computer. The tooltip says what is sent where. In a narrow window the toolbar button is just
+ * "Ask Open Library about 34 items": shown only when at least one look-up is ready (allowed on this
+ * computer, with its login or key). The tooltip says what is sent where. In a narrow window the toolbar button is just
  * "Ask", with the full label in its tooltip.
  */
 export function AskLookupsButton({ scope, count, single, size = "md" }: { scope: LookupScope; count: number; single?: boolean; size?: "sm" | "md" }) {

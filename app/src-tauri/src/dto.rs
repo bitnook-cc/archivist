@@ -478,10 +478,13 @@ pub struct ThumbsProgress {
 #[serde(rename_all = "camelCase")]
 pub struct Lookup {
     pub id: String,
-    /// `openlibrary` | `llm` | `command` | `invalid`
+    /// `openlibrary` | `metron` | `comicvine` | `llm` | `command` | `invalid`
     pub kind: String,
-    /// "Open Library", "Your AI model", "Your script “tag”"
+    /// In sentences: "Open Library", "Metron", "Your AI model", "Your script “tag”"
     pub name: String,
+    /// The row's heading: "Comic details from Metron", "Book details from Open Library"
+    /// (the name for everything else).
+    pub title: String,
     /// `not-allowed` | `allowed` | `changed` | `problem`
     pub status: &'static str,
     /// Why it can't be used (status `problem`).
@@ -500,13 +503,20 @@ pub struct Lookup {
     pub local: bool,
     /// AI models: the model name.
     pub model: Option<String>,
-    /// A key can be saved for it (AI models).
-    pub uses_key: bool,
-    /// A key for `origin` is saved in the system keychain (never sent to the webview).
-    pub has_key: bool,
+    /// What it uses from the keychain: `none` | `api-key` | `login` (Metron; an API
+    /// token works too).
+    pub credential: &'static str,
+    /// It runs only once that credential is saved (Metron, ComicVine).
+    pub credential_required: bool,
+    /// Metron: the user name saved (never the password).
+    pub account: Option<String>,
+    /// A key or login for `origin` is saved in the system keychain (the secret itself is
+    /// never sent to the webview).
+    pub has_credential: bool,
     /// Listed in `[providers] enabled`.
     pub enabled: bool,
-    /// Allowed on this computer and enabled: it runs when asked.
+    /// Allowed on this computer, enabled, and its required credential is saved: it runs
+    /// when asked.
     pub ready: bool,
     /// Pass back to `provider_allow` (refused when the definition changed meanwhile).
     pub config_hash: String,
@@ -544,6 +554,19 @@ pub enum LookupDraft {
         text_chars: usize,
     },
     Openlibrary,
+    Metron,
+    Comicvine,
+}
+
+/// A look-up skipped by a run because its login or key isn't saved.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LookupSkipped {
+    pub id: String,
+    /// Its name ("Metron").
+    pub lookup: String,
+    /// `login` | `api-key`: what to add.
+    pub credential: &'static str,
 }
 
 /// One file a look-up couldn't check.
@@ -575,6 +598,8 @@ pub struct LookupResult {
     pub asked_lookups: Vec<String>,
     /// Enabled look-ups that are not allowed on this computer (did not run).
     pub not_allowed: Vec<String>,
+    /// Allowed look-ups that didn't run because their login or key isn't saved.
+    pub missing_credential: Vec<LookupSkipped>,
     /// The first failures, for "details".
     pub failures: Vec<LookupFailure>,
 }

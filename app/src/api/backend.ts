@@ -21,6 +21,7 @@ import type {
   LookupDraft,
   LookupProgress,
   LookupScope,
+  ServicePage,
   ThumbReady,
   UpdateInfo,
 } from "./types";
@@ -109,6 +110,10 @@ export interface Backend {
   /** Save a key in the system keychain for the address (origin) the user was shown. */
   providerSetKey(id: string, origin: string, key: string): Promise<Lookups>;
   providerClearKey(id: string, origin: string): Promise<Lookups>;
+  /** Save a Metron user name and password in the system keychain (for `origin` as shown). Removed with `providerClearKey`. */
+  providerSetLogin(id: string, origin: string, user: string, password: string): Promise<Lookups>;
+  /** Open a look-up service's sign-up page in the system browser. */
+  openServicePage(page: ServicePage): Promise<void>;
   /** Add an AI model or Open Library (still needs "Allow on this computer"). */
   providerAdd(draft: LookupDraft): Promise<{ id: string; list: Lookups }>;
   providerRemove(id: string): Promise<Lookups>;

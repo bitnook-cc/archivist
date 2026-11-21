@@ -318,7 +318,7 @@ impl OpenLibrary {
             return Ok(());
         }
         if lookups::ready_count(app, self.lib())? == 0 {
-            return Err(lookups::NONE_READY.into());
+            return Err(lookups::none_ready(app, self.lib()));
         }
         if !self.lookups.claim() {
             return Ok(());

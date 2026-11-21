@@ -770,6 +770,39 @@ fn provider_set_key<R: Runtime>(
     })
 }
 
+/// Save a Metron user name and password (for `origin` as shown) in the system keychain.
+#[tauri::command(async)]
+fn provider_set_login<R: Runtime>(
+    app: AppHandle<R>,
+    state: State<'_, AppState>,
+    id: String,
+    origin: String,
+    user: String,
+    password: String,
+) -> CmdResult<Lookups> {
+    state.with(|open| {
+        open.lookups_change(&app, |lib| {
+            lookups::set_login(&app, lib, &id, &origin, &user, &password)
+        })
+        .map(|(_, list)| list)
+    })
+}
+
+/// Open one of the look-up services' sign-up pages in the system browser (by name, never
+/// a URL from the webview).
+#[tauri::command(async)]
+fn open_service_page<R: Runtime>(app: AppHandle<R>, page: String) -> CmdResult<()> {
+    let url = lookups::service_page(&page)?;
+    if let Some(log) = app.try_state::<testing::OpenLog>() {
+        log.0.lock().unwrap().push((false, PathBuf::from(url)));
+        return Ok(());
+    }
+    app.opener()
+        .open_url(url, None::<&str>)
+        .map_err(|e| format!("Couldn't open the page ({e})."))
+}
+
+/// Remove a saved key or login.
 #[tauri::command(async)]
 fn provider_clear_key<R: Runtime>(
     app: AppHandle<R>,
@@ -783,7 +816,7 @@ fn provider_clear_key<R: Runtime>(
     })
 }
 
-/// Add an AI model or Open Library to `library.toml` (not allowed yet).
+/// Add an AI model or a built-in look-up to `library.toml` (not allowed yet).
 #[tauri::command(async)]
 fn provider_add<R: Runtime>(
     app: AppHandle<R>,
@@ -905,6 +938,8 @@ fn with_commands<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
             provider_revoke,
             provider_set_key,
             provider_clear_key,
+            provider_set_login,
+            open_service_page,
             provider_add,
             provider_remove,
             providers_set_auto,
@@ -958,7 +993,7 @@ pub mod testing {
     }
 
     /// When managed, `open_path` / `reveal_path` record `(reveal, path)` here instead
-    /// of opening anything.
+    /// of opening anything (`open_service_page` records `(false, url)`).
     #[derive(Default)]
     pub struct OpenLog(pub Mutex<Vec<(bool, PathBuf)>>);
 

@@ -357,9 +357,11 @@ export interface LibrarySettings {
 /** A look-up defined in the library (`[providers.<id>]` in library.toml), with this computer's permission. */
 export interface Lookup {
   id: string;
-  kind: "openlibrary" | "llm" | "command" | "invalid";
-  /** "Open Library", "Your AI model", "Your script “tag”". */
+  kind: "openlibrary" | "metron" | "comicvine" | "llm" | "command" | "invalid";
+  /** In sentences: "Open Library", "Metron", "Your AI model", "Your script “tag”". */
   name: string;
+  /** The row's heading: "Comic details from Metron", "Book details from Open Library" (else the name). */
+  title: string;
   status: "not-allowed" | "allowed" | "changed" | "problem";
   /** Why it can't be used (status "problem"). */
   problem: string | null;
@@ -376,12 +378,16 @@ export interface Lookup {
   /** The address is on this computer. */
   local: boolean;
   model: string | null;
-  /** A key can be saved for it. */
-  usesKey: boolean;
-  /** A key is saved in the system keychain (the key itself is never sent to the UI). */
-  hasKey: boolean;
+  /** What it uses from the keychain: an API key (AI models, ComicVine) or a login (Metron; an API token works too). */
+  credential: "none" | "api-key" | "login";
+  /** It only runs once that credential is saved (Metron, ComicVine). */
+  credentialRequired: boolean;
+  /** Metron: the user name saved (never the password). */
+  account: string | null;
+  /** A key or login is saved in the system keychain (the secret itself is never sent to the UI). */
+  hasCredential: boolean;
   enabled: boolean;
-  /** Allowed on this computer and enabled: it runs when asked. */
+  /** Allowed on this computer, enabled, and its login or key is saved: it runs when asked. */
   ready: boolean;
   /** Pass back to `providerAllow`: a definition changed in between is refused. */
   configHash: string;
@@ -395,7 +401,10 @@ export interface Lookups {
   busy: boolean;
 }
 
-export type LookupDraft = { kind: "llm"; address: string; model: string; textChars: number } | { kind: "openlibrary" };
+export type LookupDraft = { kind: "llm"; address: string; model: string; textChars: number } | { kind: "openlibrary" } | { kind: "metron" } | { kind: "comicvine" };
+
+/** Sign-up pages the app can open in the system browser (by name; the shell knows the URLs). */
+export type ServicePage = "metron-signup" | "comicvine-api";
 
 export type LookupScope = { kind: "inbox" } | { kind: "items"; uids: string[] } | { kind: "all" };
 
@@ -412,6 +421,8 @@ export interface LookupResult {
   asked: number;
   askedLookups: string[];
   notAllowed: string[];
+  /** Allowed look-ups that were skipped because their login or key isn't saved. */
+  missingCredential: { id: string; lookup: string; credential: "login" | "api-key" }[];
   failures: { lookup: string; path: string; message: string }[];
 }
 

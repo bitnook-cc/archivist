@@ -53,6 +53,8 @@ interface UIState {
   lookupDone: LookupProgress | null;
   /** The settings section to show when the settings sheet opens next (then cleared). */
   settingsSection: string | null;
+  /** Settings › Look-ups: the look-up whose login or key to ask for when it opens (then cleared). */
+  settingsLookup: string | null;
 
   openLibrary: (lib: LibraryInfo, opts?: { firstRun?: boolean }) => void;
   closeLibrary: () => void;
@@ -63,8 +65,8 @@ interface UIState {
   select: (uid: string | null) => void;
   setSearch: (s: string) => void;
   openSheet: (s: Sheet) => void;
-  /** Open the settings sheet at `section` (e.g. "lookups"). */
-  openSettings: (section: string) => void;
+  /** Open the settings sheet at `section` (e.g. "lookups"), optionally at one look-up's login or key. */
+  openSettings: (section: string, lookup?: string) => void;
   toggleExpanded: (id: number, value?: boolean) => void;
   setScan: (p: ScanProgress | null) => void;
   setFirstRun: (v: boolean) => void;
@@ -133,6 +135,7 @@ export const useUI = create<UIState>((set, get) => ({
   lookup: null,
   lookupDone: null,
   settingsSection: null,
+  settingsLookup: null,
 
   openLibrary: (library, opts) =>
     set({
@@ -169,9 +172,9 @@ export const useUI = create<UIState>((set, get) => ({
     if (get().sheetLocked && sheet !== get().sheet) return;
     set({ sheet });
   },
-  openSettings: (settingsSection) => {
+  openSettings: (settingsSection, settingsLookup) => {
     if (get().sheetLocked) return;
-    set({ sheet: "settings", settingsSection });
+    set({ sheet: "settings", settingsSection, settingsLookup: settingsLookup ?? null });
   },
   toggleExpanded: (id, value) => set({ expanded: { ...get().expanded, [id]: value ?? !get().expanded[id] } }),
   setScan: (scan) => set({ scan }),

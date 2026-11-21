@@ -2,8 +2,7 @@ import { Sparkles, X } from "lucide-react";
 import { useState } from "react";
 import { api, type LookupProgress } from "../../api";
 import { useProviders } from "../../api/queries";
-import { plural } from "../../lib/format";
-import { inSentence, resultText } from "../../lib/lookups";
+import { inSentence, resultText, setupHint, skippedText, waitingForSetup } from "../../lib/lookups";
 import { useUI } from "../../state/store";
 import { Button, IconButton, ProgressBar, Spinner } from "../../ui";
 
@@ -40,6 +39,7 @@ function LookupResultBanner() {
   const setDone = useUI((s) => s.setLookupDone);
   const go = useUI((s) => s.go);
   const view = useUI((s) => s.view);
+  const openSettings = useUI((s) => s.openSettings);
   if (!done?.result) return null;
   const r = done.result;
   const onReview = view.kind === "list" && view.list === "review";
@@ -50,6 +50,14 @@ function LookupResultBanner() {
       <div className="notice__body">
         <strong>{done.automatic ? "Looked up the new items after the scan" : `Asked ${r.askedLookups.map(inSentence).join(" and ") || "the look-ups"}`}</strong>
         <p>{resultText(r, done.phase === "cancelled")}</p>
+        {(r.missingCredential ?? []).map((m) => (
+          <div key={m.id} className="notice__skipped">
+            <span>{skippedText(m)}</span>
+            <Button size="sm" variant="secondary" onClick={() => openSettings("lookups", m.id)}>
+              {m.credential === "login" ? "Add login…" : "Add API key…"}
+            </Button>
+          </div>
+        ))}
         {hasDetails && (
           <details className="notice__details">
             <summary>Details</summary>
@@ -88,8 +96,9 @@ function hintDismissed(root: string) {
 }
 
 /**
- * A calm, one-time note when the library defines look-ups this computer hasn't allowed yet
- * (they never run until allowed, review D1). Dismissed per library.
+ * A calm, one-time note when the library defines look-ups that aren't set up on this computer yet
+ * (a login or key missing, or not allowed: they never run until allowed, review D1). Dismissed per
+ * library. The toolbar's "Ask …" stays hidden until one is ready, so this is the pointer to Settings.
  */
 export function LookupHint() {
   const root = useUI((s) => s.library?.root ?? "");
@@ -97,7 +106,7 @@ export function LookupHint() {
   const providers = useProviders(!!root);
   const [dismissed, setDismissed] = useState<string | null>(null);
   if (!root || dismissed === root || hintDismissed(root)) return null;
-  const waiting = (providers.data?.lookups ?? []).filter((l) => l.status === "not-allowed" || l.status === "changed");
+  const waiting = waitingForSetup(providers.data?.lookups ?? []);
   if (!waiting.length) return null;
   const dismiss = () => {
     try {
@@ -111,13 +120,11 @@ export function LookupHint() {
     <div className="notice" role="note">
       <Sparkles size={16} className="notice__icon" aria-hidden />
       <div className="notice__body">
-        <strong>
-          This library suggests {waiting.length === 1 ? "a look-up" : plural(waiting.length, "look-up")}. Review {waiting.length === 1 ? "it" : "them"} in Settings.
-        </strong>
-        <p>Look-ups ask a book catalog, an AI model or a script about your files. They only run once you allow them on this computer.</p>
+        <strong>{setupHint(waiting.map((l) => l.name))}</strong>
+        <p>Look-ups ask an online catalog, an AI model or a script about your files. They only run once you set them up and allow them on this computer.</p>
         <div className="notice__actions">
           <Button size="sm" variant="secondary" onClick={() => (dismiss(), openSettings("lookups"))}>
-            Review look-ups
+            Set up look-ups
           </Button>
         </div>
       </div>

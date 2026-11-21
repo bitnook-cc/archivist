@@ -704,6 +704,13 @@ button.chip:hover {
   gap: var(--space-2);
   margin-top: var(--space-2);
 }
+.notice__skipped {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  margin-top: var(--space-2);
+}
 .notice__details {
   margin-top: var(--space-1);
 }
