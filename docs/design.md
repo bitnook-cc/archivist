@@ -55,6 +55,7 @@ This keeps the core testable without a window and leaves the door open for nativ
 | `plan`      | compute a filing plan (list of moves) from assignments + template |
 | `journal`   | apply/undo/resume plans crash-safely |
 | `thumbs`    | cover extraction and cache (§3, Thumbnails) |
+| `reader`    | the in-app reader's file side: comic pages, PDF pages through the helper's serve mode, EPUB bytes (§9.1) |
 | `tags`      | tag groups (facets), tags with provenance from signals, user edits, facet counts (§4.2) |
 | `providers` | `TagProvider` trait, built-in/command/LLM providers, consent, `[providers]` writer, result cache (§7) |
 | `home`      | the per-user settings folder (§3, Per-user settings) |
@@ -67,8 +68,8 @@ This keeps the core testable without a window and leaves the door open for nativ
 with the platform's default compiler; its licence allows extraction only, see
 `crates/archivist-core/THIRD-PARTY.md`), `sevenz-rust2` (CB7, pure Rust, no AES),
 `quick-xml` (OPF, ComicInfo), `lopdf` (PDF info, first-page images),
-`pdfium-render` (in the separate `archivist-render` helper only: PDF page covers with
-PDFium, §3), `image` (decode, resize, JPEG encode), `flate2` (PDF image streams), `thiserror`, `tracing`, `uuid`, `rayon` (parallel hashing),
+`pdfium-render` (in the separate `archivist-render` helper only: PDF page covers and
+reader pages with PDFium, §3, §9.1), `foliate-js` (the app's EPUB reader, §9.1), `image` (decode, resize, JPEG encode), `flate2` (PDF image streams), `thiserror`, `tracing`, `uuid`, `rayon` (parallel hashing),
 `notify` (inbox watcher), `ureq` (providers: blocking, rustls, no async runtime), `keyring` (provider secrets).
 
 ### Tauri boundary
@@ -267,7 +268,8 @@ not synced: the folder is disposable (`Thumbs::clear`, CLI `archivist thumbs --c
   at most 2048 px a side) and writes a PNG; exit 0 = written, 3 no pages, 4 needs a
   password, 5 PDFium cannot read it, 6 over `--max-bytes`, 7 its own watchdog fired
   (it exits after `--timeout` even if nobody waits), 8 PDFium not loadable, 2 bad
-  arguments. Core checks the size cap and the nesting pre-scan (§6.5) before starting
+  arguments (`--version` says `protocol 2`: version 2 added the reader's long-lived
+  `--serve` mode, §9.1). Core checks the size cap and the nesting pre-scan (§6.5) before starting
   it, runs at most 2 helpers at once (in an empty temp folder, no console window, in
   the providers' process tree: a Job Object / process group), kills the tree 2 s after
   the timeout, accepts at most 32 MB of PNG and decodes it within the usual limits; the
@@ -1402,6 +1404,127 @@ ticked files and their folders.
 Platform polish: one instance per user (`tauri-plugin-single-instance`: launching Archivist again unminimizes and focuses the open window and exits), native menus and shortcuts, drag files in from Finder/Explorer,
 "Reveal in Finder/Explorer", open in default app, Quick Look (macOS) on space.
 
+### 9.1 Reader
+
+Comics (CBZ / CBR / CB7 and other ZIP / RAR / 7z archives of images), single pictures,
+PDFs and EPUBs open in the app. Everything else still opens in its own app.
+
+**UI.** **Read** (or **Continue reading** with "42% read") in the Details panel, and
+double-click or Enter on a cover, open a full-window reader *over* the library: the grid
+underneath is never unmounted, so Esc returns to exactly the same scroll position,
+selection and focus. The controls (title, "12 / 180", view options and close at the top;
+previous / next, a page scrubber and a page strip at the bottom) come with the mouse and
+fade after ~2.6 s at rest, and stay while the pointer or keyboard focus is on them or a
+panel is open; the cursor hides with them. Online-only items show "This item is online
+only · Make it available offline to read it" (the Details button is disabled with the
+same words); anything that can't be opened gets one calm sentence and "Back to the
+library". Light and dark follow the app.
+
+- **Comics, pictures and PDFs** (`PagedReader`): *One page*, *Two pages* (the cover
+  alone, then 1–2, 3–4…; a landscape page — a double-page scan — stands alone and pairing
+  starts again after it; a last page without a partner is alone) or *Scroll down* (one
+  continuous strip, for webtoons and long PDFs); *Fit page* or *Fit width*; zoom
+  100–400 % (+ / −, Ctrl/⌘ + wheel or + / − / 0, buttons) with drag to pan; *Right to left
+  (manga)* for comics, kept per series in the catalog. Arrow keys follow the reading
+  direction, PageUp / PageDown / Space (Shift+Space back) / Home / End, clicks on the left
+  and right thirds turn pages (the middle shows or hides the controls), the wheel turns
+  the page once the page itself can't scroll further. Layout and fit are remembered per
+  kind on this computer (comics default to one page fitted, PDFs to the strip fitted to
+  the width). PDF pages are asked for at the width they are shown × the device pixel
+  ratio, rounded up to 128 px steps (so sizes share the cache), at most 4096; the next
+  two views and the previous one are fetched ahead. A page that can't be drawn shows
+  "This page couldn't be shown" and, for a PDF, **Open in your PDF app**. The navigation
+  rules are pure functions (`app/src/screens/reader/nav.ts`, unit tested).
+- **EPUB** (`EpubReader`): foliate-js 1.0.1 (MIT, `crates/archivist-core/THIRD-PARTY.md`)
+  paginates the book (two columns on wide windows, at most 720 px a column), with text
+  size 80–200 %, page colour *Like the app* / Light / Sepia / Dark, a contents panel, a
+  position scrubber and "Chapter · 34%". Keys, clicks and the wheel inside the book's
+  frames are forwarded to the same navigation.
+
+**Reading status and progress.** `items.reading` is `unmarked` ("Not started"),
+`reading` or `read`, and Details has a three-way control for it. The reader moves it
+forwards only: opening an unmarked item makes it *Reading*; showing the last page (in a
+spread: the view with the last page; in the strip: the bottom; an EPUB: the end) makes
+it *Read*; nothing automatic ever takes *Read* back. Where the reader is goes to the
+catalog (`reading_progress`, v5): the first page shown as text (or the EPUB CFI), page,
+page count and a 0..1 fraction, sent at most every 0.7 s and once more on close. Covers
+in the grid and list carry a thin bar (blue while reading, green when read; hidden when
+"Not started"), patched into the cached lists without a refetch. Joining items keeps the
+target's progress, else takes the source's. While a scan, Organize or look-up holds the
+library, these changes wait in memory (`OpenLibrary::reading_write`) and are written
+when it is free, at the latest when the library closes; the command answers with the
+status it will have.
+
+**Serving pages.** The webview gets no file access for the reader either. `reader_open`
+chooses the file (preferred readable, else main, else any), opens it in Rust and returns
+a **token**: 128 random bits. Pages are then plain `<img>` URLs on the custom
+**`archivist-page`** scheme (`register_asynchronous_uri_scheme_protocol`, answered on
+their own thread): `archivist-page://localhost/<token>/<n>` (Windows:
+`http://archivist-page.localhost/…`, the `/` percent-encoded by `convertFileSrc`),
+`?w=<px>` for PDFs, `<token>/book` for an EPUB's file. A request reaches only the book its
+token names; tokens die on `reader_close`, when newer books push old ones out (at most 4
+open books, of them 2 PDFs) and when the library closes. Only `GET`, only the main
+window; responses carry `nosniff`, `default-src 'none'; sandbox` and `private,
+max-age=3600` (a token's pages never change). If the file moved meanwhile (Organize), the
+book is found again by its hash and read from there.
+
+**Comic pages** (`archivist_core::reader::ComicBook`): the archive's images in natural
+order without `__MACOSX/` and hidden entries (the cover rules, minus the `cover*`
+preference), up to 20 000 pages; each page read when asked, through the same limits as
+covers (64 MB per entry, directory limits, encrypted entries refused) and within a
+256 MB reader byte budget for what is being read at once. Pages are kept in a 96 MB LRU
+per book. A **solid** RAR or 7z can only reach a page by decompressing what comes before
+it, so a miss there decodes a *run* — that page and up to 15 more, at most 48 MB — in one
+pass (`extract::archive::read_run`, still capped at 256 MB skipped) and keeps them:
+paging forward re-reads the archive once per run, not once per page.
+
+**PDF pages** (`reader::PdfBook`): one long-lived `archivist-render --serve` helper per
+open PDF (protocol 2, `crates/archivist-render/src/serve.rs`): it loads PDFium and the
+document once and answers line-delimited JSON on stdin — `{"op":"render","page":i,
+"width":w}` → a header line `{"ok":true,"width":W,"height":H,"len":L}` and `L` bytes of
+JPEG (quality 88) on stdout; `{"op":"count"}`; `{"op":"quit"}` / end of stdin.
+Out-of-range pages and bad requests get `{"ok":false,"error":…}` and the helper carries
+on. Before it starts: the 200 MB cap and the nesting pre-scan (§6.5); at start a hello
+line with the page count and page sizes, or the one-shot exit codes (password, unreadable,
+too large, no PDFium). The helper's own watchdog ends it after `--timeout` (15 s) on one
+page and after `--idle` (300 s) without a request; this side waits timeout + 2 s, caps
+answers at 64 MB and lines at 1 MB, and kills the helper's process tree (Job Object /
+process group, so the helper also dies with the app). A crash, a stall or an answer that
+breaks the protocol fails *that* page (`Crashed`, never tried again) and the next page
+starts a fresh helper, at most 3 times per document; an idle exit restarts quietly.
+Drawn pages are kept in a 64 MB LRU per (page, width).
+
+**EPUB sandboxing.** The EPUB file is fetched whole through its token and unpacked by
+foliate-js in the webview (zip.js without workers); its chapters render in iframes from
+`blob:` URLs, which inherit the app's CSP. Three locks: (1) the CSP allows scripts only
+from the app (`script-src 'self'`, no `blob:`, no inline), so book scripts never run —
+foliate-js needs `allow-scripts` on its frames (WebKit bug 218086), which is exactly why
+the CSP matters; (2) before a chapter or stylesheet is handed to the renderer
+(foliate's `transformTarget` `data` hook) `<script>`, frames, `<object>`/`<embed>`,
+forms, `<base>`, `meta refresh`, `on*` attributes and every URL that leaves the book
+(`https:`, `//`, `javascript:`, `file:`…) are removed, also from CSS `@import` / `url()`
+(`app/src/screens/reader/sanitize.ts`, tested) — this also covers `npm run dev`, where
+the CSP is not applied; (3) nothing in the CSP allows a remote host (`connect-src`,
+`img-src`, `font-src` and `style-src` name only the app, IPC, the asset and page schemes,
+`data:` and `blob:`), and links out of the book (`external-link`) are cancelled instead of
+opening a window. Styles in the book stay. The CFI of the current location is the stored
+position.
+
+**Mock.** `npm run dev` without Tauri reads demo books: generated comic pages (24, SVG),
+pre-drawn PDF text pages (14) and a three-chapter EPUB built in memory (one chapter
+carries a script that must not run). `?demo=pagecrash` makes page 3 of a PDF fail,
+`?demo=norender` pretends there is no PDF renderer, `?demo=slowbook` slows opening.
+
+**Checking the real app.** Debug builds only: `ARCHIVIST_READER_SMOKE=<folder>` (with
+`ARCHIVIST_PDFIUM` and `ARCHIVIST_RENDER_HELPER`) opens or creates that library at
+start-up, opens every readable item and lets the webview itself load pages through the
+scheme as `<img>` and `fetch`; results are printed as `[reader smoke] …`
+(`app/src-tauri/src/smoke.rs`).
+
+**Not yet.** No search inside books, no bookmarks or highlights, no fixed-layout tuning
+for comics made as EPUB, no reading of PDFs without the renderer (they open in the
+PDF app), no per-book zoom memory, and no touch gestures beyond the mouse equivalents.
+
 ## 10. Distribution
 
 - **Bundles** (`app/src-tauri/tauri.conf.json`): identifier `cc.bitnook.archivist`,
@@ -1446,10 +1569,14 @@ Platform polish: one instance per user (`tauri-plugin-single-instance`: launchin
   day, downloads in the background, and offers "Update ready · Restart to update" in the
   sidebar (and Settings › Check for updates); never a blocking dialog, and not while files
   are being organized. Windows installs through NSIS in passive mode.
-- **Webview security**: CSP `default-src 'self'`, IPC `connect-src`, images from `'self'`,
-  the asset protocol and `data:`. The asset protocol is scoped to
+- **Webview security**: CSP `default-src 'self'; script-src 'self'`, `connect-src` IPC
+  and the reader's page scheme, images from `'self'`, the asset protocol, the page
+  scheme, `data:` and `blob:`, styles `'self' 'unsafe-inline' blob:`, fonts `'self'
+  data: blob:`, frames only `blob:` (the EPUB renderer), no workers, no objects, no
+  forms; no remote host anywhere. The asset protocol is scoped to
   `**/.archivist/thumbs/**` (plus the open library's thumbnail folder at runtime): the
-  only files the webview can load are cover thumbnails.
+  only files the webview can load are cover thumbnails, and the pages of a book open in
+  the reader through its token on the `archivist-page` scheme (§9.1).
 - **CI**: GitHub Actions matrix `macos-latest` + `windows-latest` on every push and pull
   request: `npm ci`, `npm run build` (includes the typecheck), `npm test`, `npm run lint`,
   `scripts/fetch-pdfium.sh` (sets `ARCHIVIST_PDFIUM`, so the real-PDFium tests in

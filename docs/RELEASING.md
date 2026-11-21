@@ -15,7 +15,8 @@ What a release contains:
 | `latest.json`, `*.sig`, `Archivist.app.tar.gz` | Auto-update (only when update signing is set up) |
 
 Each installer includes the PDF page renderer (the `archivist-render` helper and the
-PDFium library; see [PDF page covers](#pdf-page-covers-pdfium)).
+PDFium library; see [PDF page covers](#pdf-page-covers-pdfium)). The same helper draws the
+pages of the in-app PDF reader (`--serve`); without it, PDFs open in the system's PDF app.
 
 ## Cutting a release
 

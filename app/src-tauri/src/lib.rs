@@ -14,6 +14,7 @@ mod reader;
 mod recent;
 mod review;
 mod settings;
+mod smoke;
 mod state;
 mod tags;
 mod thumbs;
@@ -1119,6 +1120,7 @@ fn with_commands<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
             reader_progress,
             reader_set_rtl,
             item_set_reading,
+            smoke::dev_log,
             providers_list,
             provider_allow,
             provider_revoke,
@@ -1154,6 +1156,7 @@ pub fn run() {
         .setup(|app| {
             updates::init(app)?;
             thumbs::init_renderer(app.handle());
+            smoke::start(app.handle());
             app.manage(RecentStore::user());
             let menu = menu::build(app.handle())?;
             app.set_menu(menu)?;

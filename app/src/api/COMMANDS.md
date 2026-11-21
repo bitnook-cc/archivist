@@ -166,10 +166,13 @@ runs. Reads keep working. The UI disables those buttons with that text as a tool
   "thumb": "/abs/…/.archivist/thumbs/ab/<hash>-256.jpg" | null,   // file path; the webview converts it
   "thumbLarge": "/abs/…/<hash>-512.jpg" | null,
   "fileCount": 1, "size": 123456789, "duplicate": false, "missing": false,
-  "onlineOnly": false }   // nothing of it is on this computer: online-only cloud files. Usually a
+  "onlineOnly": false,    // nothing of it is on this computer: online-only cloud files. Usually a
                           // placeholder item (a file never read: titled and placed by its name only,
                           // no cover, no look-ups, never moved by Organize); shown greyed with a
                           // cloud badge ("Online only")
+  "reading": "unmarked" | "reading" | "read",   // see Reader below
+  "progress": 0.42 | null,                       // how far it was read in the app (0..1)
+  "readKind": "comic" | "image" | "pdf" | "epub" | null }   // the reader it opens in; null: open_path only
 
 // Item = ItemSummary + 
 { "files": [ { "hash": "b3:…", "path": "Image/Saga/Saga v01.cbz", "size": 123, "role": "main" | "alt-format" | "supplement" | "extra",
@@ -522,6 +525,51 @@ Both refuse paths that escape the library root, point into a `.archivist` folder
 case), or are not a catalogued file (exact `Catalog::location_get` lookup). The file is opened by its
 on-disk spelling (`LocationInfo.disk_path`), which may differ from the catalog path in Unicode
 normalization. The webview has no opener permission; this is done in Rust.
+
+## Reader (design §9.1)
+
+| Command | Args | Returns | |
+|---|---|---|---|
+| `reader_open` | `{ uid: string }` | `ReaderBook` — marks an `unmarked` item `reading` | ✅ |
+| `reader_close` | `{ token: string }` | `null` — the token stops working; a PDF's helper stops | ✅ |
+| `reader_progress` | `{ token: string, position: ReaderPosition }` | `{ "reading": … }` | ✅ |
+| `reader_set_rtl` | `{ token: string, rtl: boolean }` | `null` — kept for the book's series | ✅ |
+| `item_set_reading` | `{ uid: string, reading: "unmarked" \| "reading" \| "read" }` | `{ "reading": … }` | ✅ |
+
+```jsonc
+// ReaderBook
+{ "token": "9f0c…(32 hex)", "uid": "itm_…", "kind": "comic" | "image" | "pdf" | "epub",
+  "title": "Saga v01", "pages": 180,            // 0 for an EPUB (it paginates itself)
+  "sizes": [[595, 842], …],                      // PDF page sizes in points; [] otherwise
+  "position": "12" | "epubcfi(/6/4!/4/2/1:0)" | null,   // where the reader left off
+  "reading": "reading", "rtl": false,
+  "path": "Image/Saga/Saga v01.cbz" }            // for "Open in your PDF app" (open_path)
+
+// ReaderPosition
+{ "position": "12", "page": 12, "pages": 180, "fraction": 0.07, "finished": false }
+```
+
+`reader_open` reads the item's preferred readable file (else a main one, else any). Errors are
+plain sentences: `"Make it available offline to read it."` (online-only), `"PDF pages can't be shown
+on this computer. Open it in your PDF app instead."` (no renderer), `"Archivist can't show this kind
+of file. Use Open to read it in another app."`, `"This file can't be shown (…)."`.
+
+**Pages** are not commands: the webview loads them from the **`archivist-page`** URI scheme,
+`convertFileSrc("<token>/<n>", "archivist-page")` → `archivist-page://localhost/<token>%2F<n>`
+(Windows: `http://archivist-page.localhost/<token>%2F<n>`). PDFs take `?w=<device pixels>`
+(16–4096, JPEG); comics and images answer the page's own bytes and type; an EPUB is
+`<token>/book` (`application/epub+zip`, the whole file, for the webview's renderer). Only `GET`,
+only from the main window; a token reaches only its own book, and dies with `reader_close`, when
+newer books push it out (4 open books, 2 PDFs) and when the library closes. `404` = no such page or
+book closed, `500` = the PDF helper crashed or stalled on that page (shown as "This page couldn't be
+shown"), `503` = no PDF renderer, `422` = the page can't be read. Responses carry `nosniff`,
+`Content-Security-Policy: default-src 'none'; sandbox` and `Access-Control-Allow-Origin: *` (the
+token is the secret; nothing but the webview can reach the scheme).
+
+Reading status moves forward by itself only: opening an unmarked item → `reading`, a position with
+`finished: true` → `read`; nothing automatic takes `read` back (`item_set_reading` can). While a
+scan, Organize or look-up holds the library, progress waits in memory and is written when it is
+free (at the latest when the library closes); the returned `reading` is what it will be.
 
 ## Menu events
 

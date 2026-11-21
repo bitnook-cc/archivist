@@ -49,6 +49,20 @@ the bundles carry them: `pdfium\LICENSE` and `pdfium\licenses\` in the Windows i
 folder, `Contents/Resources/pdfium/` in the macOS app. Keep them when changing the
 packaging.
 
+PDFium also draws the pages of the in-app reader (`archivist-render --serve`, same library,
+same process isolation).
+
+## foliate-js (the EPUB reader in the app)
+
+The app's EPUB reader is foliate-js by John Factotum, <https://github.com/johnfactotum/foliate-js>,
+npm package `foliate-js` **1.0.1** (pinned exactly in `app/package.json`), MIT licence
+(`Copyright (c) 2022 John Factotum`). It is bundled into the app's JavaScript with the parts it
+loads: `vendor/zip.js` (zip.js by Gildas Lormeau, BSD-3-Clause) and `vendor/fflate.js` (MIT), and
+its dependency `construct-style-sheets-polyfill` (MIT). The MIT and BSD notices travel with the
+app's licence notices; keep them when changing the packaging. Updating it: pin the new version,
+check `view.js` / `paginator.js` still use the `transformTarget` `data` hook and the
+`external-link` event the reader relies on (`app/src/screens/reader/EpubReader.tsx`).
+
 ## Online look-ups
 
 Metron (<https://metron.cloud>) and ComicVine (<https://comicvine.gamespot.com>) are
