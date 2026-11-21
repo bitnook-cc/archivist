@@ -2,6 +2,7 @@
 //! All filesystem access happens here in Rust; the webview has none.
 //! The command contract is `app/src/api/COMMANDS.md`.
 
+mod cloud;
 mod clues;
 mod detail;
 mod dto;
@@ -22,10 +23,11 @@ mod updates;
 
 use archivist_core::{Library, PlanScope, Preset};
 use dto::{
-    BackupRef, Facet, FacetCounts, FilingResult, HistoryEntry, Item, ItemPage, ItemQuery, ItemTag,
-    LibraryInfo, LibrarySettings, LookupAdded, LookupDraft, LookupProgress, Lookups, OntologyNode,
-    OntologyTree, OpenOutcome, PlanPreview, PresetInfo, Proposals, ReaderBook, ReaderPosition,
-    ReaderState, ScanProgress, StatsOut, TagValue,
+    BackupRef, CloudPlan, CloudProgress, CloudScope, Facet, FacetCounts, FilingResult,
+    HistoryEntry, Item, ItemPage, ItemQuery, ItemTag, LibraryInfo, LibrarySettings, LookupAdded,
+    LookupDraft, LookupProgress, Lookups, OntologyNode, OntologyTree, OpenOutcome, PlanPreview,
+    PresetInfo, Proposals, ReaderBook, ReaderPosition, ReaderState, ScanProgress, StatsOut,
+    TagValue,
 };
 use organize::Progress;
 use recent::{RecentLibrary, RecentStore};
@@ -357,9 +359,14 @@ fn items_query(state: State<'_, AppState>, query: ItemQuery) -> CmdResult<ItemPa
 }
 
 #[tauri::command(async)]
-fn item_get(state: State<'_, AppState>, uid: String) -> CmdResult<Item> {
+fn item_get<R: Runtime>(
+    app: AppHandle<R>,
+    state: State<'_, AppState>,
+    uid: String,
+) -> CmdResult<Item> {
     state.with(|open| {
         let mut item = items::item_get(&open.reader, &uid)?;
+        item.cloud = cloud::item_cloud(&app, open, &uid);
         detail::enrich(&open.reader, &mut item, &lookups::names_at(&open.root))?;
         thumbs::fill(
             &open.reader,
@@ -453,6 +460,47 @@ fn reveal_path<R: Runtime>(
 ) -> CmdResult<()> {
     let abs = catalogued_path(&state, &path)?;
     open_with(&app, abs, true)
+}
+
+// ---- Cloud files: download / free up space (design §3) ----------------------------
+
+/// What downloading (or freeing up) the files of `scope` would do, for the confirmation.
+#[tauri::command(async)]
+fn cloud_plan<R: Runtime>(
+    app: AppHandle<R>,
+    state: State<'_, AppState>,
+    action: archivist_core::cloud::CloudAction,
+    scope: CloudScope,
+) -> CmdResult<CloudPlan> {
+    state.with(|open| cloud::plan_for(&app, open, action, &scope))
+}
+
+/// Download (or free up) the files of `scope` in the background (`cloud://progress`);
+/// a rescan follows.
+#[tauri::command(async)]
+fn cloud_start<R: Runtime>(
+    app: AppHandle<R>,
+    state: State<'_, AppState>,
+    action: archivist_core::cloud::CloudAction,
+    scope: CloudScope,
+) -> CmdResult<()> {
+    state.with(|open| cloud::start(&app, open, action, &scope))
+}
+
+/// Stop the running request: a download stops after the current piece (that file goes
+/// back to online-only); freeing up stops waiting.
+#[tauri::command(async)]
+fn cloud_cancel(state: State<'_, AppState>) -> CmdResult<()> {
+    state.with(|open| {
+        open.cloud.cancel();
+        Ok(())
+    })
+}
+
+/// The running request's latest progress, or `null`.
+#[tauri::command(async)]
+fn cloud_status(state: State<'_, AppState>) -> Option<CloudProgress> {
+    state.with(|open| Ok(open.cloud.status())).ok().flatten()
 }
 
 // ---- Reader (design §9.1) -----------------------------------------------------------
@@ -1115,6 +1163,10 @@ fn with_commands<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
             backup_restore,
             open_path,
             reveal_path,
+            cloud_plan,
+            cloud_start,
+            cloud_cancel,
+            cloud_status,
             reader_open,
             reader_close,
             reader_progress,
@@ -1180,6 +1232,7 @@ pub fn run() {
 /// Hooks for the IPC integration tests (`tests/ipc.rs`); not an API.
 #[doc(hidden)]
 pub mod testing {
+    pub use crate::cloud::PROGRESS_EVENT as CLOUD_EVENT;
     pub use crate::lookups::PROGRESS_EVENT as PROVIDERS_EVENT;
     pub use crate::organize::PLAN_EVENT;
     pub use crate::recent::RecentStore;
@@ -1223,6 +1276,16 @@ pub mod testing {
             .unwrap_or_default()
             .to_owned();
         (response.status().as_u16(), mime, response.into_body())
+    }
+
+    /// Use this cloud client (a fake) and timing for downloads and freeing up space.
+    pub fn cloud_backend<R: tauri::Runtime>(
+        app: &tauri::App<R>,
+        backend: std::sync::Arc<dyn archivist_core::cloud::CloudBackend>,
+        options: archivist_core::cloud::CloudOptions,
+    ) {
+        use tauri::Manager;
+        app.manage(crate::cloud::Override { backend, options });
     }
 
     /// While set, scans wait before they start (so tests can act on a running scan).

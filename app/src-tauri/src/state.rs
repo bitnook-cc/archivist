@@ -18,11 +18,14 @@
 //! library, started by `providers_run` or by the scan thread after a scan when the library asks
 //! for it (`[providers] auto`). Writes, scans and Organize are refused meanwhile.
 //!
-//! Two helpers never take the library lock: the heartbeat (a `StampHandle`), so the
-//! machine stamp stays fresh during long scans and Organize runs, and the thumbnail
-//! worker (`thumbs::ThumbWorker`), which renders covers after each scan.
+//! Three helpers never take the library lock: the heartbeat (a `StampHandle`), so the
+//! machine stamp stays fresh during long scans and Organize runs, the thumbnail
+//! worker (`thumbs::ThumbWorker`), which renders covers after each scan, and cloud
+//! requests (`cloud::CloudTask`: downloads and freeing up space), which only wait for
+//! the cloud app and then ask for a rescan.
 
 use crate::{
+    cloud::CloudTask,
     dto::{LibraryInfo, Lookups, ScanProgress},
     items,
     lookups::{self, LookupTask},
@@ -107,6 +110,8 @@ pub struct OpenLibrary {
     pub books: Books,
     /// Reading changes waiting for the library (busy with a scan, Organize or look-ups).
     reading_pending: Vec<ReadingOp>,
+    /// A download or "free up space" request (it needs no library lock).
+    pub cloud: Arc<CloudTask>,
 }
 
 struct ScanTask {
@@ -138,6 +143,7 @@ impl Drop for OpenLibrary {
     fn drop(&mut self) {
         self.filing.cancel.store(true, Ordering::Release);
         self.lookups.cancel();
+        self.cloud.detach();
         if let Some(scan) = &mut self.scan {
             scan.stop();
         }
@@ -335,6 +341,7 @@ impl OpenLibrary {
             lookups: Arc::default(),
             books: Books::default(),
             reading_pending: Vec::new(),
+            cloud: Arc::default(),
         })
     }
 

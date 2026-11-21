@@ -256,6 +256,7 @@ pub fn to_item(d: &ItemDetail) -> Item {
             })
             .collect(),
         details,
+        cloud: Default::default(),
     }
 }
 

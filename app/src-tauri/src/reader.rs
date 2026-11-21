@@ -134,6 +134,11 @@ impl Books {
     pub fn remove(&self, token: &str) -> Option<Arc<Session>> {
         lock(&self.open).remove(token)
     }
+
+    /// Whether item `uid` is open in the reader.
+    pub fn is_open(&self, uid: &str) -> bool {
+        lock(&self.open).values().any(|s| s.uid == uid)
+    }
 }
 
 /// A token nobody can guess: 128 random bits.

@@ -296,6 +296,8 @@ pub struct Item {
     pub tags: Vec<ItemTag>,
     /// Details (one value per item): the item's fields over the suggested ones.
     pub details: BTreeMap<String, String>,
+    /// Download / free up space for its files (filled in by `item_get`).
+    pub cloud: ItemCloud,
 }
 
 /// A tag on an item.
@@ -775,4 +777,85 @@ impl LookupProgress {
             error: None,
         }
     }
+}
+
+// ---- Cloud files (download / free up space) -------------------------------------
+
+/// What a download or "free up space" request is about.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum CloudScope {
+    /// The files of these items.
+    Items { uids: Vec<String> },
+    /// Every online-only file of the library (the notice's "Download all").
+    OnlineOnly,
+}
+
+/// `cloud_plan`: what a request would do, for its confirmation.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudPlan {
+    pub action: archivist_core::cloud::CloudAction,
+    /// Files it would download or free up.
+    pub files: u64,
+    /// Their total size.
+    pub bytes: u64,
+    /// Items they belong to.
+    pub items: u64,
+    /// Download: bytes free on the library's drive, if known.
+    pub free_bytes: Option<u64>,
+    /// Free up: titles of the items among them that are being read (started and not
+    /// finished, or open in the reader), the first few.
+    pub in_use: Vec<String>,
+    pub in_use_count: u64,
+    /// Files in a cloud folder that can't be done from here.
+    pub unsupported: u64,
+    /// Free up: some files are in a Dropbox or OneDrive folder on macOS, where only
+    /// Finder can free up space ("Remove Download").
+    pub use_finder: bool,
+}
+
+/// What Details offers for an item's files.
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ItemCloud {
+    /// Bytes to download, when some of its files are online-only and can be downloaded.
+    pub download: Option<u64>,
+    /// Bytes to free up, when its files are on this computer in a folder that supports it.
+    pub free_up: Option<u64>,
+    /// Its files are in a Dropbox or OneDrive folder on macOS: "Remove Download" in Finder.
+    pub use_finder: bool,
+}
+
+/// The item being downloaded and how far.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudCurrent {
+    pub uid: String,
+    /// 0..1
+    pub fraction: f64,
+}
+
+/// Payload of the `cloud://progress` event.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudProgress {
+    pub action: archivist_core::cloud::CloudAction,
+    /// running | done | cancelled | error
+    pub phase: &'static str,
+    pub files_total: u64,
+    pub files_done: u64,
+    pub bytes_total: u64,
+    pub bytes_done: u64,
+    /// Items whose files are not finished yet (each once).
+    pub waiting: Vec<String>,
+    /// Download: the item whose file is arriving.
+    pub current: Option<CloudCurrent>,
+    /// On the terminal event: files the system refused, and the first few paths.
+    pub failed: u64,
+    pub failed_paths: Vec<String>,
+    /// On the terminal event: files the cloud app hasn't got to yet (it may still).
+    pub not_finished: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
