@@ -1071,3 +1071,4 @@ button.chip:hover {
 .filter-bar__clear {
   font-size: var(--text-sm);
 }
+.insp__read { display: flex; align-items: center; gap: var(--space-3); flex-wrap: wrap; }

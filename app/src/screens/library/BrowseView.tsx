@@ -11,6 +11,7 @@ import { ScanBanner } from "./ScanBanner";
 import { AskLookupsButton } from "./AskLookups";
 import { LookupHint } from "./LookupBanner";
 import { useItemList } from "./useItemList";
+import { canRead, useReader } from "../../state/reader";
 
 const LIST_TITLES: Record<string, string> = {
   all: "All items",
@@ -47,6 +48,11 @@ export const BrowseView = forwardRef<HTMLInputElement>(function BrowseView(_prop
   const clearFilters = useUI((s) => s.clearFilters);
 
   const activate = useCallback((it: ItemSummary) => {
+    // Books, comics, PDFs and pictures open in the reader; anything else in its own app.
+    if (canRead(it)) {
+      useReader.getState().open(it);
+      return;
+    }
     api
       .itemGet(it.uid)
       .then((full) => {

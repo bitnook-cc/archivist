@@ -1,10 +1,11 @@
-import { ChevronRight, Cloud, ExternalLink, FileText, FolderSearch, HelpCircle, PanelRightClose, Pencil, TriangleAlert } from "lucide-react";
+import { BookOpen, ChevronRight, Cloud, ExternalLink, FileText, FolderSearch, HelpCircle, PanelRightClose, Pencil, TriangleAlert } from "lucide-react";
 import { useState } from "react";
-import { api, type FileEntry, type Item } from "../../api";
+import { api, type FileEntry, type Item, type ReadingStatus } from "../../api";
+import { applyReading, useReader } from "../../state/reader";
 import { useAssignPath, useItem } from "../../api/queries";
 import { basename, clueStrength, clueText, coverSeed, dirname, fieldLabel, formatBytes, itemSubtitle, sourceLabel, STATUS } from "../../lib/format";
 import { BUSY_HINT, fileManager, useBusy, useUI } from "../../state/store";
-import { Badge, Button, Cover, EmptyState, IconButton, Loading, toast, Truncate } from "../../ui";
+import { Badge, Button, Cover, EmptyState, IconButton, Loading, Segmented, toast, Truncate } from "../../ui";
 import { HierarchyPicker } from "../review/HierarchyPicker";
 import { AskLookupsButton } from "./AskLookups";
 import { About } from "./About";
@@ -69,6 +70,7 @@ function InspectorBody({ item }: { item: Item }) {
           <span>Online only — make it available offline in Dropbox (or your cloud app) to include it.</span>
         </p>
       )}
+      {item.readKind && !item.missing && <ReadButton item={item} />}
 
       <section className="insp__section">
         <div className="insp__section-head">
@@ -129,6 +131,8 @@ function InspectorBody({ item }: { item: Item }) {
         }}
       />
 
+      <ReadingSection item={item} />
+
       <About item={item} />
 
       <section className="insp__section">
@@ -142,6 +146,59 @@ function InspectorBody({ item }: { item: Item }) {
 
       {item.signals.length > 0 && <WhyHere item={item} />}
     </div>
+  );
+}
+
+/** "Read" (or "Continue reading") opens the item in the reader. */
+function ReadButton({ item }: { item: Item }) {
+  const open = useReader((s) => s.open);
+  const started = item.reading === "reading" && (item.progress ?? 0) > 0;
+  if (item.onlineOnly)
+    return (
+      <div className="insp__read">
+        <Button icon={<BookOpen size={15} />} disabled>
+          Read
+        </Button>
+        <span className="insp__muted">Make it available offline to read it.</span>
+      </div>
+    );
+  return (
+    <div className="insp__read">
+      <Button variant="primary" icon={<BookOpen size={15} />} onClick={() => open(item)} shortcut="↵">
+        {started ? "Continue reading" : "Read"}
+      </Button>
+      {started && <span className="insp__muted">{Math.round((item.progress ?? 0) * 100)}% read</span>}
+    </div>
+  );
+}
+
+const READING_OPTIONS: { value: ReadingStatus; label: string }[] = [
+  { value: "unmarked", label: "Not started" },
+  { value: "reading", label: "Reading" },
+  { value: "read", label: "Read" },
+];
+
+/** The reading status; the reader moves it on by itself, and it can be changed here. */
+function ReadingSection({ item }: { item: Item }) {
+  const [saving, setSaving] = useState(false);
+  const change = (reading: ReadingStatus) => {
+    if (reading === item.reading) return;
+    setSaving(true);
+    applyReading(item.uid, { reading });
+    api
+      .itemSetReading(item.uid, reading)
+      .then((r) => applyReading(item.uid, { reading: r.reading }))
+      .catch((e) => {
+        applyReading(item.uid, { reading: item.reading });
+        toast({ tone: "error", title: "Couldn't save that", description: String(e) });
+      })
+      .finally(() => setSaving(false));
+  };
+  return (
+    <section className="insp__section" aria-busy={saving || undefined}>
+      <h3>Reading</h3>
+      <Segmented label="Reading status" size="sm" value={item.reading} onChange={change} options={READING_OPTIONS} />
+    </section>
   );
 }
 

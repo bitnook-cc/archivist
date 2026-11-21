@@ -47,6 +47,7 @@ export const Cover = memo(function Cover({
   cover,
   size = "md",
   badge,
+  progress,
 }: {
   title: string;
   /** Color seed (e.g. series name) so related items share a hue. */
@@ -54,6 +55,8 @@ export const Cover = memo(function Cover({
   cover?: CoverSource;
   size?: "sm" | "md" | "lg";
   badge?: string;
+  /** How far it was read (0..1): a thin bar along the bottom edge. */
+  progress?: number | null;
 }) {
   const h = hash(seed ?? title) % 360;
   // A cover generated after this row was fetched.
@@ -67,6 +70,11 @@ export const Cover = memo(function Cover({
       <span className="cover__initials">{initials(title)}</span>
       {src && <CoverImage key={src} src={src} />}
       {badge && <span className="cover__badge">{badge}</span>}
+      {progress != null && progress > 0 && (
+        <span className={["cover__progress", progress >= 1 && "is-done"].filter(Boolean).join(" ")}>
+          <span style={{ width: `${Math.min(100, Math.max(4, progress * 100))}%` }} />
+        </span>
+      )}
       {cloud && (
         <span className="cover__cloud" title="Online only">
           <Cloud size={size === "sm" ? 10 : 13} strokeWidth={2.25} />

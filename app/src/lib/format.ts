@@ -1,6 +1,20 @@
 import type { ItemStatus, ItemSummary, Signal } from "../api";
 import type { Tone } from "../ui";
 
+/** The reading bar on a cover: how far it was read, unless it was marked "Not started". */
+export function shownProgress(it: Pick<ItemSummary, "reading" | "progress">): number | null {
+  if (it.reading === "unmarked") return null;
+  if (it.reading === "read") return 1;
+  return it.progress ?? null;
+}
+
+/** "Read", "40% read", or null, for screen readers. */
+export function readingText(it: Pick<ItemSummary, "reading" | "progress">): string | null {
+  if (it.reading === "read") return "Read";
+  if (it.reading === "reading") return it.progress ? `${Math.round(it.progress * 100)}% read` : "Reading";
+  return null;
+}
+
 export function formatBytes(n: number) {
   if (n < 1024) return `${n} B`;
   const units = ["KB", "MB", "GB", "TB"];

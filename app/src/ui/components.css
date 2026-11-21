@@ -977,6 +977,28 @@
   background: var(--bg-elevated);
   box-shadow: 0 0 0 1px var(--border), 0 1px 2px rgba(0, 0, 0, 0.08);
 }
+/* How far it was read: a thin bar along the bottom edge. */
+.cover__progress {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 4px;
+  background: rgba(0, 0, 0, 0.28);
+}
+.cover__progress > span {
+  display: block;
+  height: 100%;
+  background: var(--primary);
+  border-radius: 0 2px 2px 0;
+}
+.cover__progress.is-done > span {
+  background: var(--success);
+}
+.cover--sm .cover__progress {
+  height: 3px;
+}
+
 .cover--sm .cover__cloud {
   top: auto;
   left: auto;

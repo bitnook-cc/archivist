@@ -25,6 +25,9 @@ const item = {
   duplicate: false,
   missing: false,
   onlineOnly: false,
+  reading: "unmarked",
+  progress: null,
+  readKind: "comic",
   files: [],
   signals: [],
   tags: [

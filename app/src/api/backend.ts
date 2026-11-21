@@ -18,6 +18,9 @@ import type {
   PlanProgress,
   PresetInfo,
   Proposals,
+  ReaderBook,
+  ReaderPosition,
+  ReadingStatus,
   RecentLibrary,
   ScanProgress,
   Lookups,
@@ -165,6 +168,21 @@ export interface Backend {
 
   openPath(path: string): Promise<void>;
   revealPath(path: string): Promise<void>;
+
+  /** Open an item in the reader (marks an unmarked item "Reading"). Rejects with a plain sentence when it can't be shown. */
+  readerOpen(uid: string): Promise<ReaderBook>;
+  /** Close a book: its page URLs stop working. */
+  readerClose(token: string): Promise<void>;
+  /** Remember where the reader is; reaching the end marks the item "Read" (never taken back automatically). */
+  readerProgress(token: string, position: ReaderPosition): Promise<{ reading: ReadingStatus }>;
+  /** Read right to left (manga), remembered for the book's series. */
+  readerSetRtl(token: string, rtl: boolean): Promise<void>;
+  /** URL of page `page` (from 0); PDFs are drawn `width` device pixels wide. */
+  readerPageUrl(book: ReaderBook, page: number, width?: number): string;
+  /** URL of the whole EPUB file of an open book. */
+  readerBookUrl(book: ReaderBook): string;
+  /** Set an item's reading status (Details). */
+  itemSetReading(uid: string, reading: ReadingStatus): Promise<{ reading: ReadingStatus }>;
 
   /** Native menu items (`menu://<id>` events), e.g. "new-library", "settings". */
   onMenu(cb: (id: MenuId) => void): Promise<Unlisten>;

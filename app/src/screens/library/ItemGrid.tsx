@@ -1,7 +1,7 @@
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { ItemSummary } from "../../api";
-import { coverSeed, itemSubtitle } from "../../lib/format";
+import { coverSeed, itemSubtitle, readingText, shownProgress } from "../../lib/format";
 import { useUI } from "../../state/store";
 import { Cover, Truncate } from "../../ui";
 import { useListKeys } from "./useItemList";
@@ -115,13 +115,14 @@ const GridCard = memo(function GridCard({
       onDoubleClick={() => onActivate(item)}
     >
       <div className="grid-card__cover">
-        <Cover title={item.title} seed={coverSeed(item)} cover={item} badge={item.fields.volume ? `#${item.fields.volume}` : undefined} />
+        <Cover title={item.title} seed={coverSeed(item)} cover={item} badge={item.fields.volume ? `#${item.fields.volume}` : undefined} progress={shownProgress(item)} />
         {item.status === "proposed" && <span className="grid-card__flag grid-card__flag--review" title="Needs review" />}
         {item.missing && <span className="grid-card__flag grid-card__flag--missing" title="File missing" />}
       </div>
       <div className="grid-card__text">
         <Truncate className="grid-card__title">{item.title}</Truncate>
         {item.onlineOnly && <span className="sr-only">Online only</span>}
+        {readingText(item) && <span className="sr-only">{readingText(item)}</span>}
         {subtitle && <Truncate className="grid-card__sub">{subtitle}</Truncate>}
       </div>
     </div>

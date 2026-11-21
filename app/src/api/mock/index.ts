@@ -26,13 +26,19 @@ import type {
   PlanPreview,
   PlanProgress,
   PresetInfo,
+  ReaderBook,
+  ReadingStatus,
   RecentLibrary,
   ScanProgress,
   ThumbReady,
 } from "../types";
 import { coverArt } from "./covers";
+import { demoComicPage, demoEpub, demoPdfPage, kindOf } from "./reader";
 import { buildComics, buildTtrpg, emptyLibrary, fakeHash, markFreshNodes, rng, type MItem, type MLibrary } from "./data";
 import { applied, decorate, DECADE, facetCounts, itemDecade, matchesTags } from "./tags";
+
+/** Series read right to left (by series node, else item). */
+const rtlSeries = new Set<number | string>();
 
 const delay = (ms = 140) => new Promise((r) => setTimeout(r, ms + Math.random() * 80));
 
@@ -504,8 +510,27 @@ function summary(lib: MLibrary, it: MItem): ItemSummary {
     duplicate: it.duplicate,
     missing: it.missing,
     onlineOnly: !!it.onlineOnly,
+    reading: it.reading ?? "unmarked",
+    progress: it.progress ?? null,
+    readKind: readFile(it) ? kindOf(readFile(it)!.path) : null,
   };
 }
+
+/** The file the reader opens: the preferred one that can be read, else a main one, else any. */
+function readFile(it: MItem) {
+  const ok = it.files.filter((f) => f.state !== "missing" && kindOf(f.path));
+  return ok.find((f) => f.preferred) ?? ok.find((f) => f.role === "main") ?? ok[0] ?? null;
+}
+
+// ---- Reader ----------------------------------------------------------------------------
+
+/** Open books: token → item. */
+const books = new Map<string, { uid: string; title: string; kind: ReaderBook["kind"]; pages: number }>();
+let epubUrl: string | null = null;
+const COMIC_PAGES = 24;
+const PDF_PAGES = 14;
+const rank = (r: ReadingStatus) => (r === "read" ? 2 : r === "reading" ? 1 : 0);
+const forward = (from: ReadingStatus, to: ReadingStatus) => (rank(to) > rank(from) ? to : from);
 
 function isUnder(lib: MLibrary, leaf: number | null, nodeId: number) {
   let cur = leaf != null ? lib.nodes.get(leaf) : undefined;
@@ -1437,6 +1462,79 @@ export const mockBackend: Backend = {
 
   async openPath(path) {
     console.info("[mock] open", path);
+  },
+
+  async readerOpen(uid) {
+    await delay(DEMO.has("slowbook") ? 1200 : 160);
+    const { lib } = need();
+    const it = lib.items.find((i) => i.uid === uid);
+    if (!it) throw new Error("This item no longer exists. Try refreshing the list.");
+    const file = readFile(it);
+    if (it.onlineOnly || file?.state === "pending") throw new Error("Make it available offline to read it.");
+    if (!file) throw new Error("Archivist can't show this kind of file. Use Open to read it in another app.");
+    const kind = kindOf(file.path)!;
+    if (kind === "pdf" && DEMO.has("norender")) throw new Error("PDF pages can't be shown on this computer. Open it in your PDF app instead.");
+    const token = Math.random().toString(16).slice(2).padEnd(16, "0") + Math.random().toString(16).slice(2).padEnd(16, "0");
+    const pages = kind === "comic" ? COMIC_PAGES : kind === "pdf" ? PDF_PAGES : kind === "image" ? 1 : 0;
+    books.set(token, { uid, title: it.title, kind, pages });
+    it.reading = forward(it.reading ?? "unmarked", "reading");
+    const series = it.leaf ?? it.uid;
+    return {
+      token,
+      uid,
+      kind,
+      title: it.title,
+      pages,
+      sizes: kind === "pdf" ? Array.from({ length: pages }, (): [number, number] => [595, 842]) : [],
+      position: it.position ?? null,
+      reading: it.reading,
+      rtl: rtlSeries.has(series),
+      path: file.path,
+    };
+  },
+  async readerClose(token) {
+    books.delete(token);
+  },
+  async readerProgress(token, pos) {
+    const book = books.get(token);
+    if (!book) throw new Error("This book was closed. Please open it again.");
+    const it = need().lib.items.find((i) => i.uid === book.uid);
+    if (!it) throw new Error("This item no longer exists.");
+    it.position = pos.position;
+    it.progress = pos.finished ? 1 : Math.max(0, Math.min(1, pos.fraction));
+    it.reading = forward(it.reading ?? "unmarked", pos.finished ? "read" : "reading");
+    return { reading: it.reading };
+  },
+  async readerSetRtl(token, rtl) {
+    const book = books.get(token);
+    const it = book && need().lib.items.find((i) => i.uid === book.uid);
+    if (!it) return;
+    const series = it.leaf ?? it.uid;
+    if (rtl) rtlSeries.add(series);
+    else rtlSeries.delete(series);
+  },
+  readerPageUrl(book, page, width) {
+    void width;
+    if (!books.has(book.token)) return "data:,closed";
+    // ?demo=pagecrash: page 3 of a PDF can't be drawn (the helper "crashed").
+    if (book.kind === "pdf" && page === 2 && DEMO.has("pagecrash")) return "data:image/png;base64,AAAA";
+    if (book.kind === "pdf") return demoPdfPage(book.title, page);
+    return demoComicPage(book.title, page, book.pages);
+  },
+  readerBookUrl() {
+    if (!epubUrl) epubUrl = URL.createObjectURL(new Blob([demoEpub("A Quiet Library") as BlobPart], { type: "application/epub+zip" }));
+    return epubUrl;
+  },
+  async itemSetReading(uid, reading) {
+    await delay(60);
+    const it = need().lib.items.find((i) => i.uid === uid);
+    if (!it) throw new Error("This item no longer exists.");
+    it.reading = reading;
+    if (reading === "unmarked") {
+      it.progress = undefined;
+      it.position = undefined;
+    }
+    return { reading };
   },
   async revealPath(path) {
     console.info("[mock] reveal", path);

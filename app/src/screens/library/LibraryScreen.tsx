@@ -10,6 +10,8 @@ import { Inspector } from "./Inspector";
 import { LibrarySidebar } from "./LibrarySidebar";
 import { QuickPreview } from "./QuickPreview";
 import { PendingPrompt } from "../organize/PendingPrompt";
+import { Reader } from "../reader/Reader";
+import { useReader } from "../../state/reader";
 import { isForControl } from "../../lib/keys";
 import "./library.css";
 
@@ -38,6 +40,8 @@ export function LibraryScreen() {
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      // The reader has the keyboard while it is open.
+      if (useReader.getState().target) return;
       const s = useUI.getState();
       const modKey = e.metaKey || e.ctrlKey;
       if (modKey && e.key.toLowerCase() === "f") {
@@ -76,6 +80,7 @@ export function LibraryScreen() {
       <SettingsSheet />
       <QuickPreview />
       <PendingPrompt />
+      <Reader />
     </>
   );
 }

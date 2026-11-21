@@ -139,6 +139,48 @@ export interface ItemSummary {
    * never read (titled and placed by its name only, no cover); Organize leaves it where it is.
    */
   onlineOnly: boolean;
+  /** Reading status: not started, being read, finished. */
+  reading: ReadingStatus;
+  /** How far it was read in the app (0..1), or null when it was never opened here. */
+  progress: number | null;
+  /** The reader it opens in, or null when the app can't show it (it opens in another app). */
+  readKind: ReadKind | null;
+}
+
+export type ReadingStatus = "unmarked" | "reading" | "read";
+export type ReadKind = "comic" | "image" | "pdf" | "epub";
+
+/** `reader_open`: a book open in the reader. Its pages are fetched by URL (`Backend.readerPageUrl`). */
+export interface ReaderBook {
+  /** Names this open book in page URLs; dies when it is closed. */
+  token: string;
+  uid: string;
+  kind: ReadKind;
+  title: string;
+  /** Page count (0 for an EPUB, which paginates itself). */
+  pages: number;
+  /** PDF page sizes in points, [width, height] (empty for other kinds). */
+  sizes: [number, number][];
+  /** Where the reader left off: a page index as text, or an EPUB CFI. */
+  position: string | null;
+  /** The reading status now ("reading" after opening an unmarked item). */
+  reading: ReadingStatus;
+  /** Read right to left (manga), remembered for the series. */
+  rtl: boolean;
+  /** The file being read, library-relative (for "Open in your app"). */
+  path: string;
+}
+
+/** `reader_progress`: where the reader is. */
+export interface ReaderPosition {
+  /** Page index as text, or an EPUB CFI. */
+  position: string;
+  page?: number | null;
+  pages?: number | null;
+  /** 0..1 */
+  fraction: number;
+  /** The last page (or the end of the book) is showing: the item becomes "Read". */
+  finished?: boolean;
 }
 
 export interface Item extends ItemSummary {

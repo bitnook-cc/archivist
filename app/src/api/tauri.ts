@@ -22,6 +22,8 @@ import type {
   PlanProgress,
   PresetInfo,
   Proposals,
+  ReaderBook,
+  ReadingStatus,
   RecentLibrary,
   ScanProgress,
   Lookups,
@@ -31,6 +33,9 @@ import type {
   UpdateInfo,
 } from "./types";
 import type { Update } from "@tauri-apps/plugin-updater";
+
+/** The reader's page scheme (`reader.rs` in the shell). */
+const PAGE_SCHEME = "archivist-page";
 
 /** The core sends cover thumbnails as file paths; the webview loads them through the asset protocol. */
 const url = (path: string | null) => (path ? convertFileSrc(path) : null);
@@ -152,6 +157,16 @@ export const tauriBackend: Backend = {
 
   openPath: (path) => invoke<void>("open_path", { path }),
   revealPath: (path) => invoke<void>("reveal_path", { path }),
+
+  readerOpen: (uid) => invoke<ReaderBook>("reader_open", { uid }),
+  readerClose: (token) => invoke<void>("reader_close", { token }),
+  readerProgress: (token, position) => invoke<{ reading: ReadingStatus }>("reader_progress", { token, position }),
+  readerSetRtl: (token, rtl) => invoke<void>("reader_set_rtl", { token, rtl }),
+  // Pages come from the reader's own URI scheme, scoped to the open book's token:
+  // archivist-page://localhost/<token>%2F<n> (Windows: http://archivist-page.localhost/…).
+  readerPageUrl: (book, page, width) => convertFileSrc(`${book.token}/${page}`, PAGE_SCHEME) + (width ? `?w=${Math.round(width)}` : ""),
+  readerBookUrl: (book) => convertFileSrc(`${book.token}/book`, PAGE_SCHEME),
+  itemSetReading: (uid, reading) => invoke<{ reading: ReadingStatus }>("item_set_reading", { uid, reading }),
 
   async onMenu(cb) {
     const ids: MenuId[] = ["new-library", "open-library", "close-library", "rescan", "settings", "find", "toggle-inspector"];

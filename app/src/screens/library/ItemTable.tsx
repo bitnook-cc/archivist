@@ -1,7 +1,7 @@
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { memo, useCallback, useEffect, useRef } from "react";
 import type { ItemSummary } from "../../api";
-import { coverSeed, formatBytes, STATUS } from "../../lib/format";
+import { coverSeed, formatBytes, readingText, shownProgress, STATUS } from "../../lib/format";
 import { useUI } from "../../state/store";
 import { Badge, Cover, Truncate } from "../../ui";
 import { useListKeys } from "./useItemList";
@@ -93,7 +93,7 @@ const Row = memo(function Row({
       onDoubleClick={() => onActivate(item)}
     >
       <span className="table__title">
-        <Cover title={item.title} seed={coverSeed(item)} cover={item} size="sm" />
+        <Cover title={item.title} seed={coverSeed(item)} cover={item} size="sm" progress={shownProgress(item)} />
         <Truncate>{item.title}</Truncate>
       </span>
       <Truncate className="table__muted">{location || "—"}</Truncate>
@@ -101,6 +101,7 @@ const Row = memo(function Row({
       <span>
         {item.missing ? <Badge tone="danger">Missing</Badge> : <Badge tone={status.tone}>{status.label}</Badge>}
         {item.onlineOnly && <span className="sr-only">, online only</span>}
+        {readingText(item) && <span className="sr-only">, {readingText(item)}</span>}
       </span>
       <span className="table__num table__muted">{formatBytes(item.size)}</span>
     </div>

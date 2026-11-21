@@ -1,5 +1,5 @@
 // Deterministic fake library data for running the UI in a plain browser.
-import type { FileEntry, FileRole, Signal } from "../types";
+import type { FileEntry, FileRole, ReadingStatus, Signal } from "../types";
 import type { MFacet, MTag } from "./tags";
 
 export function rng(seed: number) {
@@ -58,6 +58,10 @@ export interface MItem {
   /** A suggestion without a place: the series is known, its publisher is not (loose issues). */
   hint?: { id: number; series: string } | null;
   added: number;
+  /** Reading status, progress (0..1) and where the reader left off (page index or CFI). */
+  reading?: ReadingStatus;
+  progress?: number;
+  position?: string;
 }
 
 export interface MLibrary {
@@ -398,6 +402,34 @@ function hasNode(b: Builder, type: string, name: string, parentId: number | null
 /** Sprinkle duplicates, missing files and one name collision. */
 function finishExtras(b: Builder) {
   const items = b.lib.items;
+  // Something to read in every reader: a small EPUB, and a few items part-way through.
+  b.push({
+    title: "A Quiet Library",
+    status: "inbox",
+    leaf: null,
+    fields: { author: "Demo Author" },
+    files: [b.file("Books/A Quiet Library.epub", 48_000)],
+    signals: [{ source: "opf", key: "title", value: "A Quiet Library", confidence: 0.95 }],
+    tags: [],
+    duplicate: false,
+    missing: false,
+    placed: false,
+    proposal: null,
+  });
+  items
+    .filter((i) => i.status === "filed")
+    .slice(0, 6)
+    .forEach((it, i) => {
+      if (i < 3) {
+        it.reading = "reading";
+        it.progress = [0.18, 0.5, 0.82][i];
+        it.position = String(Math.round(it.progress * 23));
+      } else if (i === 3) {
+        it.reading = "read";
+        it.progress = 1;
+        it.position = "23";
+      }
+    });
   for (let i = 0; i < Math.max(3, items.length * 0.015); i++) {
     const it = b.r.pick(items);
     it.duplicate = true;
@@ -410,7 +442,7 @@ function finishExtras(b: Builder) {
     it.files[0] = { ...it.files[0], state: "missing" };
   }
   // A few files are online-only in the cloud and were never read (placeholder items).
-  const undecided = items.filter((i) => (i.status === "inbox" || i.status === "proposed") && !i.duplicate && !i.missing);
+  const undecided = items.filter((i) => (i.status === "inbox" || i.status === "proposed") && !i.duplicate && !i.missing && !i.files[0].path.endsWith(".epub"));
   for (let i = 0; i < Math.min(undecided.length, Math.max(3, Math.round(items.length * 0.005))); i++) {
     const it = undecided[(i * 37) % undecided.length];
     it.onlineOnly = true;
