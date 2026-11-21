@@ -3,7 +3,7 @@ import { mockBackend } from "./mock";
 import { tauriBackend } from "./tauri";
 
 export * from "./types";
-export type { Backend, Unlisten } from "./backend";
+export type { Backend, MenuId, Unlisten } from "./backend";
 
 /** True when running inside the Tauri webview. */
 export const isTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;

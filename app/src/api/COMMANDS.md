@@ -15,12 +15,14 @@ Conventions
 - **Paths** inside a library are relative to the library root and `/`-separated. Only
   `LibraryInfo.root` / `RecentLibrary.root` are absolute.
 - **Hashes** are `"b3:" + lowercase hex`.
-- All commands except `core_version`, `presets`, `library_create`, `library_open` and
-  `library_recent` act on the currently open library and should fail with
+- All commands except `core_version`, `presets`, `library_create`, `library_open`,
+  `library_close` and `library_recent` act on the currently open library and should fail with
   `"No library is open"` otherwise.
 - Types referenced below are defined in `src/api/types.ts` (source of truth for field lists).
 
-Status today: ✅ = exists in `src-tauri/src/lib.rs`, ⏳ = expected, not implemented yet.
+Status today: ✅ = implemented in `src-tauri/src/lib.rs`, 🧩 = stub (returns empty results, or a
+"not available yet" error for actions) until the named core milestone lands, ⏳ = expected, not
+implemented yet.
 
 ## Library
 
@@ -29,27 +31,31 @@ Status today: ✅ = exists in `src-tauri/src/lib.rs`, ⏳ = expected, not implem
 | `core_version` | – | `string` | ✅ |
 | `presets` | – | `PresetInfo[]` `{ id, label, description }` | ✅ |
 | `library_create` | `{ root: string, name: string, kind: string }` | `LibraryInfo` `{ root, name, kind, levels: string[], template }` | ✅ |
-| `library_open` | `{ root: string }` | `LibraryInfo` | ✅ |
-| `library_recent` | – | `RecentLibrary[]` `{ root, name, kind, openedAt: ISO string, itemCount?: number }`, most recent first | ⏳ |
-| `library_stats` | – | `LibraryStats` `{ all, review, unsorted, duplicates, missing, toOrganize }` (all numbers) | ⏳ |
+| `library_open` | `{ root: string }` (any folder inside the library works) | `LibraryInfo` | ✅ |
+| `library_close` | – | `null` (stops a running scan, releases the library lock) | ✅ |
+| `library_recent` | – | `RecentLibrary[]` `{ root, name, kind, openedAt: ISO string, itemCount?: number }`, most recent first | ✅ |
+| `library_stats` | – | `LibraryStats` `{ all, review, unsorted, duplicates, missing, toOrganize }` (all numbers) | ✅ |
 
 `library_create` and `library_open` should also make that library the "open" one and add it to the
-recent list. The UI calls `scan_start` right after `library_create`.
+recent list. `library_create` starts the first scan itself; the UI also calls `scan_start` right
+after, which is a no-op while a scan is running. Opening a library closes the previous one.
+The recent list keeps 10 entries and drops folders that no longer contain `.archivist/`.
 
 Smart-list definitions used by `library_stats` and `items_query.list`:
 
 - `review`: items with `status = "proposed"`
 - `unsorted`: items with `status = "inbox"` (no suggestion)
 - `duplicates`: items with a blob that has more than one location
-- `missing`: items with any location in state `missing`
+- `missing`: items with content whose path is `missing` and that has no other present (or pending)
+  copy (a deleted duplicate copy does not make an item missing)
 - `toOrganize`: `status = "filed"` items whose files are not at their rendered template path
 
 ## Scanning
 
 | Command | Args | Returns | |
 |---|---|---|---|
-| `scan_start` | – | `null` (returns immediately; work runs in the background) | ⏳ |
-| `scan_cancel` | – | `null` | ⏳ |
+| `scan_start` | – | `null` (returns immediately; work runs in the background) | ✅ |
+| `scan_cancel` | – | `null` | ✅ |
 
 Event **`scan://progress`**, payload `ScanProgress`:
 
@@ -65,13 +71,15 @@ Event **`scan://progress`**, payload `ScanProgress`:
 ```
 
 Emit at most ~10 events per second. Exactly one terminal event (`done`, `cancelled` or `error`).
+`scan_start` while a scan runs is a no-op. Until analysis lands (M2), `analyzing` is the short
+wrap-up phase (marking vanished files) and `needsReview` is always 0.
 
 ## Items
 
 | Command | Args | Returns | |
 |---|---|---|---|
-| `items_query` | `{ query: ItemQuery }` | `ItemPage` | ⏳ |
-| `item_get` | `{ uid: string }` | `Item` | ⏳ |
+| `items_query` | `{ query: ItemQuery }` | `ItemPage` | ✅ |
+| `item_get` | `{ uid: string }` | `Item` | ✅ |
 
 ```jsonc
 // ItemQuery (all optional)
@@ -101,16 +109,19 @@ Emit at most ~10 events per second. Exactly one terminal event (`done`, `cancell
 
 For `status = "proposed"` items, `item_get` returns the *suggested* breadcrumb in `path`.
 
+Until M2: `path`, `signals` and `tags` are empty, `thumb` is null. `sort: "title"` is
+case-insensitive, not natural. `sort: "added"` is newest first, `"size"` largest first.
+
 ## Ontology
 
 | Command | Args | Returns | |
 |---|---|---|---|
-| `ontology_tree` | – | `OntologyTree` | ⏳ |
-| `node_create` | `{ type: string, name: string, parentId: number \| null }` | `OntologyNode` (status `confirmed`) | ⏳ |
-| `node_confirm` | `{ id: number }` | `null` | ⏳ |
-| `node_rename` | `{ id: number, name: string }` | `null` (also confirms; old name becomes an alias) | ⏳ |
-| `node_merge` | `{ id: number, intoId: number }` | `null` (items + children move to `intoId`, same-name children merge recursively, `id`'s name becomes an alias) | ⏳ |
-| `node_reject` | `{ id: number }` | `null` (node + descendants removed; affected items go back to `inbox`) | ⏳ |
+| `ontology_tree` | – | `OntologyTree` | 🧩 M2 |
+| `node_create` | `{ type: string, name: string, parentId: number \| null }` | `OntologyNode` (status `confirmed`) | 🧩 M2 |
+| `node_confirm` | `{ id: number }` | `null` | 🧩 M2 |
+| `node_rename` | `{ id: number, name: string }` | `null` (also confirms; old name becomes an alias) | 🧩 M2 |
+| `node_merge` | `{ id: number, intoId: number }` | `null` (items + children move to `intoId`, same-name children merge recursively, `id`'s name becomes an alias) | 🧩 M2 |
+| `node_reject` | `{ id: number }` | `null` (node + descendants removed; affected items go back to `inbox`) | 🧩 M2 |
 
 ```jsonc
 // OntologyTree — flat list, the UI builds the tree
@@ -125,9 +136,9 @@ For `status = "proposed"` items, `item_get` returns the *suggested* breadcrumb i
 
 | Command | Args | Returns | |
 |---|---|---|---|
-| `proposals_list` | – | `Proposals` | ⏳ |
-| `proposal_accept` | `{ ids: number[], nodeId: number \| null }` | `null` | ⏳ |
-| `proposal_reject` | `{ ids: number[] }` | `null` (items go back to `inbox`) | ⏳ |
+| `proposals_list` | – | `Proposals` | 🧩 M2 |
+| `proposal_accept` | `{ ids: number[], nodeId: number \| null }` | `null` | 🧩 M2 |
+| `proposal_reject` | `{ ids: number[] }` | `null` (items go back to `inbox`) | 🧩 M2 |
 
 `proposal_accept` sets each item's leaf node to the suggestion (or to `nodeId` when the user picked a
 different place), confirms any proposed ancestor nodes, records a `user` signal, and sets
@@ -148,10 +159,10 @@ different place), confirms any proposed ancestor nodes, records a `user` signal,
 
 | Command | Args | Returns | |
 |---|---|---|---|
-| `plan_build` | – | `PlanPreview` | ⏳ |
-| `plan_apply` | `{ planId: string, exclude: string[] }` (item uids to skip) | `HistoryEntry` (resolves when finished) | ⏳ |
-| `plan_undo` | `{ historyId: string }` | `null` (resolves when finished) | ⏳ |
-| `history_list` | – | `HistoryEntry[]`, newest first | ⏳ |
+| `plan_build` | – | `PlanPreview` | 🧩 M3 |
+| `plan_apply` | `{ planId: string, exclude: string[] }` (item uids to skip) | `HistoryEntry` (resolves when finished) | 🧩 M3 |
+| `plan_undo` | `{ historyId: string }` | `null` (resolves when finished) | 🧩 M3 |
+| `history_list` | – | `HistoryEntry[]`, newest first | 🧩 M3 |
 
 ```jsonc
 // PlanPreview
@@ -175,6 +186,8 @@ Event **`plan://progress`**, payload `PlanProgress`, emitted during `plan_apply`
   "phase": "applying" | "undoing" | "done" | "error", "error": "…" }
 ```
 
+Until M3, `plan_build` returns an empty plan (`id: "plan_empty"`) and `history_list` an empty list.
+
 `plan_apply` should reject with a plain message if the plan is stale (e.g. "This preview is out of
 date. Please review it again.").
 
@@ -182,8 +195,8 @@ date. Please review it again.").
 
 | Command | Args | Returns | |
 |---|---|---|---|
-| `settings_get` | – | `LibrarySettings` | ⏳ |
-| `settings_save` | `{ settings: LibrarySettings }` | `LibraryInfo` (updated) | ⏳ |
+| `settings_get` | – | `LibrarySettings` | ✅ |
+| `settings_save` | `{ settings: LibrarySettings }` | `LibraryInfo` (updated) | ✅ |
 
 ```jsonc
 // LibrarySettings (mirrors library.toml)
@@ -201,12 +214,27 @@ date. Please review it again.").
 
 Secrets (API keys) are never part of this payload; they live in the OS keychain.
 
+`settings_save` validates (non-empty name, lowercase level ids, valid ignore globs, known filing
+mode), rewrites `library.toml` atomically keeping unknown sections and comments, and reopens the
+library. It is refused while a scan runs. `kind` is not changed. `providers` is ignored on save and
+returned as `[]` until M7.
+
 ## Files
 
 | Command | Args | Returns | |
 |---|---|---|---|
-| `open_path` | `{ path: string }` (library-relative) | `null` — opens in the default app | ⏳ |
-| `reveal_path` | `{ path: string }` (library-relative) | `null` — shows in Finder / Explorer | ⏳ |
+| `open_path` | `{ path: string }` (library-relative) | `null` — opens in the default app | ✅ |
+| `reveal_path` | `{ path: string }` (library-relative) | `null` — shows in Finder / Explorer | ✅ |
+
+Both refuse paths that escape the library root, point into `.archivist/`, or are not a catalogued
+file. The webview has no opener permission; this is done in Rust.
+
+## Menu events
+
+The native menu emits **`menu://<id>`** (no payload) for: `new-library`, `open-library`,
+`close-library`, `rescan`, `settings`, `find`, `toggle-inspector`. Library-only items are disabled
+while no library is open. The frontend handles them in `src/state/useMenuEvents.ts` via
+`Backend.onMenu`.
 
 ## Not commands
 

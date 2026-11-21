@@ -99,7 +99,14 @@ export function LibrarySidebar() {
             { label: "Scan for changes", icon: <RefreshCw size={15} />, onSelect: scan, disabled: !!scanning },
             { label: "Library settings…", icon: <Settings size={15} />, shortcut: `${mod},`, onSelect: () => openSheet("settings") },
             "separator",
-            { label: "Close library", icon: <LogOut size={15} />, onSelect: closeLibrary },
+            {
+              label: "Close library",
+              icon: <LogOut size={15} />,
+              onSelect: () => {
+                api.libraryClose().catch(() => undefined);
+                closeLibrary();
+              },
+            },
           ]}
         />
       }

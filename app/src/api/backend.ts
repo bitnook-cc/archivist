@@ -28,6 +28,8 @@ export interface Backend {
 
   libraryCreate(root: string, name: string, kind: string): Promise<LibraryInfo>;
   libraryOpen(root: string): Promise<LibraryInfo>;
+  /** Release the open library (stops a running scan). */
+  libraryClose(): Promise<void>;
   libraryRecent(): Promise<RecentLibrary[]>;
   libraryStats(): Promise<LibraryStats>;
 
@@ -61,4 +63,16 @@ export interface Backend {
 
   openPath(path: string): Promise<void>;
   revealPath(path: string): Promise<void>;
+
+  /** Native menu items (`menu://<id>` events), e.g. "new-library", "settings". */
+  onMenu(cb: (id: MenuId) => void): Promise<Unlisten>;
 }
+
+export type MenuId =
+  | "new-library"
+  | "open-library"
+  | "close-library"
+  | "rescan"
+  | "settings"
+  | "find"
+  | "toggle-inspector";

@@ -182,6 +182,9 @@ export const mockBackend: Backend = {
     openSession(info, kind === "ttrpg" ? buildTtrpg(false) : buildComics(1950, false));
     return info;
   },
+  async libraryClose() {
+    // The mock keeps no locks.
+  },
   async libraryRecent() {
     await delay(80);
     return [...recent].sort((a, b) => b.openedAt.localeCompare(a.openedAt));
@@ -539,5 +542,10 @@ export const mockBackend: Backend = {
   },
   async revealPath(path) {
     console.info("[mock] reveal", path);
+  },
+
+  async onMenu() {
+    // No native menu in the browser.
+    return () => undefined;
   },
 };

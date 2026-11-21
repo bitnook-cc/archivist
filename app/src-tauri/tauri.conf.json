@@ -16,8 +16,8 @@
         "title": "Archivist",
         "width": 1100,
         "height": 720,
-        "minWidth": 720,
-        "minHeight": 480
+        "minWidth": 800,
+        "minHeight": 540
       }
     ],
     "security": {

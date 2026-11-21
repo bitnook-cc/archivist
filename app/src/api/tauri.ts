@@ -3,7 +3,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
-import type { Backend } from "./backend";
+import type { Backend, MenuId } from "./backend";
 import type {
   HistoryEntry,
   Item,
@@ -33,6 +33,7 @@ export const tauriBackend: Backend = {
 
   libraryCreate: (root, name, kind) => invoke<LibraryInfo>("library_create", { root, name, kind }),
   libraryOpen: (root) => invoke<LibraryInfo>("library_open", { root }),
+  libraryClose: () => invoke<void>("library_close"),
   libraryRecent: () => invoke<RecentLibrary[]>("library_recent"),
   libraryStats: () => invoke<LibraryStats>("library_stats"),
 
@@ -65,4 +66,10 @@ export const tauriBackend: Backend = {
 
   openPath: (path) => invoke<void>("open_path", { path }),
   revealPath: (path) => invoke<void>("reveal_path", { path }),
+
+  async onMenu(cb) {
+    const ids: MenuId[] = ["new-library", "open-library", "close-library", "rescan", "settings", "find", "toggle-inspector"];
+    const offs = await Promise.all(ids.map((id) => listen(`menu://${id}`, () => cb(id))));
+    return () => offs.forEach((off) => off());
+  },
 };

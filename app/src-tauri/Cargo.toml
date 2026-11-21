@@ -15,9 +15,19 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 archivist-core.workspace = true
+globset = "0.4"
 serde.workspace = true
+serde_json.workspace = true
 tauri = { version = "2", features = [] }
 tauri-plugin-dialog = "2"
+tauri-plugin-opener = "2"
+tauri-plugin-window-state = "2"
+toml.workspace = true
+toml_edit = "0.22"
+
+[dev-dependencies]
+tauri = { version = "2", features = ["test"] }
+tempfile.workspace = true
 
 [lints]
 workspace = true
