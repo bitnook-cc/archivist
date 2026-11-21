@@ -439,6 +439,12 @@ pub fn item_assign_path(
         .map_err(write_err)
 }
 
+/// Suggest again for the undecided items after a placement, so items like the one
+/// just placed follow it (the core's `Library::refresh_suggestions`).
+pub fn refresh_suggestions(library: &mut Library) -> Res<()> {
+    library.refresh_suggestions().map(|_| ()).map_err(write_err)
+}
+
 pub fn proposal_reject(catalog: &mut Catalog, ids: &[i64]) -> Res<usize> {
     let mut n = 0;
     for s in suggestions_by_id(catalog, ids)? {

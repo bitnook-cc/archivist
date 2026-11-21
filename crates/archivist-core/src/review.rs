@@ -584,6 +584,37 @@ impl Catalog {
         Ok(())
     }
 
+    /// Take back a placement that was not organized yet (the "Undo" after placing an
+    /// item in review): the item becomes undecided again (`inbox`, no place) and the
+    /// `user` signals of the choice are dropped, so the next analysis or
+    /// [`crate::Library::refresh_suggestions`] suggests a place for it again. Places
+    /// created for it stay. Only `accepted` items can be taken back.
+    pub fn item_unplace(&mut self, uid: &str) -> Result<()> {
+        let tx = self.conn_mut().transaction()?;
+        let id = item_id(&tx, uid)?;
+        let status: String =
+            tx.query_row("SELECT status FROM items WHERE id = ?1", [id], |r| r.get(0))?;
+        if status != "accepted" {
+            return Err(Error::Conflict(format!(
+                "item {uid} is not waiting to be organized"
+            )));
+        }
+        for hash in item_hashes(&tx, id)? {
+            tx.execute(
+                "DELETE FROM signals WHERE hash = ?1 AND source = 'user' AND key != 'rejected_path'",
+                [hash],
+            )?;
+        }
+        tx.execute(
+            "UPDATE items SET status = 'inbox', leaf_node = NULL, assigned_by = NULL WHERE id = ?1",
+            [id],
+        )?;
+        catalog::refresh_fts(&tx, [id])?;
+        ontology::bump_rev(&tx)?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Join items: all files of `others` move into `target` (as `extra` files) and the
     /// other items are deleted. Analysis will not regroup the result.
     pub fn item_join(&mut self, target: &str, others: &[&str]) -> Result<()> {

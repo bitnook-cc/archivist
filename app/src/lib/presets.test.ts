@@ -20,4 +20,10 @@ describe("renderTemplate", () => {
   it("fills in sample values and pads numbers", () => {
     expect(renderTemplate("{publisher}/{series} v{volume:02}.{ext}", { publisher: "Image", series: "Saga", volume: "1", ext: "cbz" }).path).toBe("Image / Saga v01.cbz");
   });
+  it("writes a prefixed optional part only when it has a value", () => {
+    const t = "{series} v{volume:02}{ - subtitle?}.{ext}";
+    expect(renderTemplate(t, { series: "Saga", volume: "1", ext: "cbz" }).path).toBe("Saga v01.cbz");
+    expect(renderTemplate(t, { series: "Saga", volume: "1", subtitle: "Book One", ext: "cbz" }).path).toBe("Saga v01 - Book One.cbz");
+    expect(renderTemplate("{a:02?}", { a: "3" }).path).toBe("03");
+  });
 });

@@ -12,6 +12,8 @@ interface Option {
   label: string;
   /** The place Archivist suggested: listed first so it is easy to find again. */
   suggested?: boolean;
+  /** A new place under an existing parent ("Image › Black Cloak"), shown as that path. */
+  under?: boolean;
 }
 
 /** What the user picked: an existing place, or a new one by its full path (created on save). */
@@ -55,6 +57,7 @@ export function HierarchyPicker({
   teach = [],
   onPick,
   title = "Choose a place",
+  below,
 }: {
   open: boolean;
   onOpenChange: (o: boolean) => void;
@@ -64,6 +67,11 @@ export function HierarchyPicker({
   teach?: TeachCandidate[];
   onPick: (pick: Pick) => void;
   title?: string;
+  /**
+   * The deepest place is known but not what it belongs to (a series without a publisher): the
+   * picker then offers that name under each existing parent, and a typed name becomes its parent.
+   */
+  below?: { type: string; name: string };
 }) {
   const tree = useTree();
   const [q, setQ] = useState("");
@@ -87,7 +95,11 @@ export function HierarchyPicker({
   const last = current[current.length - 1];
   const parent = !last ? null : last.type === leafType ? (current.length > 1 ? current[current.length - 2] : null) : last;
 
-  const all = useMemo(() => {
+  const hierarchical = useMemo(() => tree.data?.types.filter((t) => t.hierarchical).map((t) => t.id) ?? [], [tree.data]);
+  // Only when the missing part is the level right above the known name (publisher › series).
+  const parentType = below && below.type === leafType && hierarchical.length > 1 ? hierarchical[hierarchical.length - 2] : undefined;
+
+  const [all, parents] = useMemo(() => {
     const nodes = tree.data?.nodes ?? [];
     const byId = new Map(nodes.map((n) => [n.id, n]));
     const pathOf = (n: OntologyNode) => {
@@ -99,13 +111,15 @@ export function HierarchyPicker({
       }
       return out;
     };
-    return nodes
-      .filter((n) => n.type === leafType)
-      .map((n) => ({ id: n.id, path: pathOf(n), hay: pathOf(n).join(" ").toLowerCase(), count: n.count }))
-      .sort((a, b) => a.path.join("/").localeCompare(b.path.join("/"), undefined, { numeric: true }));
-  }, [tree.data, leafType]);
+    const of = (type: string | undefined) =>
+      nodes
+        .filter((n) => n.type === type)
+        .map((n) => ({ id: n.id, path: pathOf(n), hay: pathOf(n).join(" ").toLowerCase(), count: n.count }))
+        .sort((a, b) => a.path.join("/").localeCompare(b.path.join("/"), undefined, { numeric: true }));
+    return [of(leafType), parentType ? of(parentType) : []];
+  }, [tree.data, leafType, parentType]);
 
-  const depth = tree.data?.types.filter((t) => t.hierarchical).length ?? 1;
+  const depth = hierarchical.length || 1;
   const options: Option[] = useMemo(() => {
     const terms = q.toLowerCase().replace(/[/›>]/g, " ").split(/\s+/).filter(Boolean);
     let matches = terms.length ? all.filter((o) => terms.every((t) => o.hay.includes(t))) : all;
@@ -118,6 +132,22 @@ export function HierarchyPicker({
       .slice(0, 80)
       .map((m) => ({ kind: "node", id: m.id, path: m.path, label: m.path[m.path.length - 1], suggested: m.id === suggestedId }));
     const typed = splitPath(q);
+    if (below && parentType) {
+      // "The Invisibles" needs a publisher: offer it under each one, or under a typed new one.
+      const name = below.name;
+      const same = (path: string[]) => path[path.length - 1].toLowerCase() === name.toLowerCase();
+      const known = out.filter((o) => same(o.path));
+      const under = (terms.length ? parents.filter((o) => terms.every((t) => o.hay.includes(t))) : parents)
+        .filter((o) => !all.some((a) => same(a.path) && a.path.slice(0, -1).join("/") === o.path.join("/")))
+        .slice(0, 80)
+        .map((o): Option => ({ kind: "create", path: [...o.path, name], label: name, under: true }));
+      const rest = out.filter((o) => !same(o.path));
+      const result = [...known, ...under];
+      if (typed.length === 1 && !parents.some((o) => o.path[o.path.length - 1].toLowerCase() === typed[0].toLowerCase()))
+        result.push({ kind: "create", path: [typed[0], name], label: name });
+      else if (typed.length > 1) result.push({ kind: "create", path: typed, label: typed[typed.length - 1] });
+      return [...result, ...(terms.length ? rest : [])];
+    }
     if (typed.length && leafType) {
       // A whole path ("Image / Saga") is taken as typed; a single name goes next to the
       // suggested place (F3: items without a suggestion type the whole path).
@@ -127,7 +157,7 @@ export function HierarchyPicker({
       if (!all.some((o) => o.path.join("/").toLowerCase() === key)) out.push({ kind: "create", path, label: path[path.length - 1] });
     }
     return out;
-  }, [all, q, leafType, parent, current, last]);
+  }, [all, parents, below, parentType, q, leafType, parent, current, last]);
 
   useEffect(() => {
     setActive(0);
@@ -137,7 +167,7 @@ export function HierarchyPicker({
   }, [active]);
 
   const activeOpt = options[active];
-  const levels = useMemo(() => tree.data?.types.filter((t) => t.hierarchical).map((t) => t.id) ?? [], [tree.data]);
+  const levels = hierarchical;
   // Unchecked by default: a correction applies to this item only unless the user says otherwise.
   const offers = activeOpt ? teachOffers(teach, activeOpt.path, levels) : [];
   const chosenTeach = offers.filter((o) => taught.has(o.value)).map((o) => o.value);
@@ -152,7 +182,9 @@ export function HierarchyPicker({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange} title={title} description={
-        !parent && depth > 1
+        below && parentType
+          ? `Pick the ${levelLabel(parentType).toLowerCase()} of “${below.name}”, or type a new one.`
+          : !parent && depth > 1
           ? `Pick a ${leafType ? levelLabel(leafType).toLowerCase() : "place"}, or type a new place as a path, like “${exampleFor(tree.data?.types.filter((t) => t.hierarchical).map((t) => t.id) ?? [])}”.`
           : `Pick a ${leafType ? levelLabel(leafType).toLowerCase() : "place"}, or type a new name to create one.`
       } size="md">
@@ -161,7 +193,7 @@ export function HierarchyPicker({
           autoFocus
           value={q}
           onChange={setQ}
-          placeholder={`Search ${leafType ? levelLabel(leafType).toLowerCase() : ""}…`}
+          placeholder={`Search ${(below && parentType ? levelLabel(parentType) : leafType ? levelLabel(leafType) : "").toLowerCase()}…`}
           aria-controls="picker-list"
           aria-activedescendant={options[active] ? `picker-opt-${active}` : undefined}
           onKeyDown={(e) => {
@@ -177,7 +209,7 @@ export function HierarchyPicker({
             {options.length === 0 && <li className="picker__empty">Nothing matches. Type a name to create it.</li>}
             {options.map((o, i) => (
               <li
-                key={o.kind === "node" ? o.id : "create"}
+                key={o.kind === "node" ? o.id : `create:${o.path.join("/")}`}
                 id={`picker-opt-${i}`}
                 data-index={i}
                 role="option"
@@ -186,7 +218,16 @@ export function HierarchyPicker({
                 onMouseMove={() => setActive(i)}
                 onClick={() => choose(o)}
               >
-                {o.kind === "create" ? (
+                {o.kind === "create" && o.under ? (
+                  <span className="picker__path">
+                    <strong>{o.path.slice(0, -1).join(" › ")}</strong>
+                    <span className="picker__seg">
+                      <ChevronRight size={11} />
+                      {o.label}
+                    </span>
+                    <span className="picker__tag">New</span>
+                  </span>
+                ) : o.kind === "create" ? (
                   <>
                     <Plus size={15} />
                     <span className="picker__path">

@@ -536,7 +536,13 @@ fn proposal_accept(
 ) -> CmdResult<usize> {
     let teach = teach.unwrap_or_default();
     state.with(|open| {
-        open.write(|lib| review::proposal_accept(lib.catalog_mut(), &ids, node_id, &teach))
+        open.write(|lib| {
+            let placed = review::proposal_accept(lib.catalog_mut(), &ids, node_id, &teach)?;
+            if placed > 0 {
+                review::refresh_suggestions(lib)?;
+            }
+            Ok(placed)
+        })
     })
 }
 
@@ -553,6 +559,13 @@ fn item_assign_path(
     state.with(|open| open.write(|lib| review::item_assign_path(lib, &uid, &names, &teach)))
 }
 
+/// Take back a placement that waits for Organize (the toast's "Undo"); the item gets a
+/// suggestion again.
+#[tauri::command(async)]
+fn item_unplace(state: State<'_, AppState>, uid: String) -> CmdResult<()> {
+    state.with(|open| open.write(|lib| lib.item_unplace(&uid).map_err(review::write_err)))
+}
+
 /// Accept every suggestion at or above `min_confidence` (default: the core's "sure"
 /// threshold). Returns how many were accepted.
 #[tauri::command(async)]
@@ -561,8 +574,18 @@ fn proposal_accept_all(
     min_confidence: Option<f64>,
 ) -> CmdResult<usize> {
     let min = min_confidence.unwrap_or(archivist_core::HIGH_CONFIDENCE);
-    state
-        .with(|open| open.write(|lib| lib.catalog_mut().accept_all(min).map_err(review::write_err)))
+    state.with(|open| {
+        open.write(|lib| {
+            let accepted = lib
+                .catalog_mut()
+                .accept_all(min)
+                .map_err(review::write_err)?;
+            if accepted > 0 {
+                review::refresh_suggestions(lib)?;
+            }
+            Ok(accepted)
+        })
+    })
 }
 
 /// Returns how many items went back to Unsorted.
@@ -927,6 +950,7 @@ fn with_commands<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
             proposal_accept_all,
             proposal_reject,
             item_assign_path,
+            item_unplace,
             plan_build,
             plan_apply,
             plan_undo,
@@ -961,6 +985,15 @@ fn with_commands<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
 
 pub fn run() {
     let builder = tauri::Builder::default()
+        // First, so a second launch hands over before anything else starts: it brings
+        // the running window to the front and exits.
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.unminimize();
+                let _ = window.show();
+                let _ = window.set_focus();
+            }
+        }))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_window_state::Builder::default().build())

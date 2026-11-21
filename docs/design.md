@@ -458,7 +458,7 @@ gets no seed and none of those heuristics, only generic folder and filename matc
 
 | Preset  | Levels (folders)                        | Item     | Template |
 |---------|-----------------------------------------|----------|----------|
-| Comics  | publisher › series                      | volume   | `{publisher}/{series}/{series} v{volume:02}.{ext}` |
+| Comics  | publisher › series                      | volume   | `{publisher}/{series}/{series} v{volume:02}{ #issue:03?}{ - subtitle?}.{ext}` |
 | TTRPG   | system › edition? › category › product  | file set | `{system}/{edition?}/{category}/{product}/{file}` |
 | Books   | author › series?                        | book     | `{author}/{series?}/{series_index?} - {title}.{ext}` |
 | Custom  | user-defined                            | user     | user-defined |
@@ -469,7 +469,14 @@ are the item's files with roles, placed under the product folder keeping their n
 ### Templates
 
 - `{field}`, `{field:02}` (zero-pad), `{field?}` (optional; drops the segment and its
-  adjacent separator when empty), `{ext}`, `{file}` (original filename), `{original_path}`.
+  adjacent separator when empty), `{ - field?}` (punctuation and spaces before the name
+  are written only when the field has a value: `Locke & Key v02 - Head Games`, or just
+  `Saga v01`), `{ext}`, `{file}` (original filename), `{original_path}`.
+- The comics template keeps a volume's subtitle (`subtitle`: the ComicInfo title, the
+  file name's part after the volume — `Locke & Key - Vol 02 - Head Games` — or what
+  follows the volume in an EPUB/PDF title) and the issue number of single issues
+  (`The Invisibles v01 #003.cbr`), so issues of one volume never collide. Existing
+  libraries keep the template in their `library.toml`.
 - Rendered names pass through a **sanitizer** that is the union of Windows and macOS rules:
   no `<>:"/\|?*`, no control chars, no trailing dot/space, no reserved names (`CON`,
   `NUL`, `COM1`…), max 200 bytes per component, NFC.
@@ -629,7 +636,8 @@ decompressed (and dropped) to reach one, else the entry is refused. `CONTENT_VER
   `item_assign_path_with` with `AssignOptions { teach }` (also adds the listed extracted
   values, from `teach_candidates(&suggestion)`, as aliases of the chosen nodes at their
   levels, unless a confirmed sibling owns the name; CLI `assign --teach`),
-  `item_join`, `item_split`. Ontology: `node_create/rename/merge/move/confirm/reject`,
+  `item_join`, `item_split`, `item_unplace` (take back an `accepted` placement: the
+  item is undecided again; `Library::item_unplace` suggests again). Ontology: `node_create/rename/merge/move/confirm/reject`,
   `alias_add`, `node_find`, `node_resolve_path`, `ontology_tree` (counts of assigned and
   suggested items per subtree), `ontology_rev` (bumped on every change). Renaming,
   moving or merging into a node confirms it; the old name stays an alias. Re-analysis
@@ -656,6 +664,21 @@ decompressed (and dropped) to reach one, else the entry is refused. `CONTENT_VER
   assign, accept and node rename, alias, merge, move and reject. PDF extraction holds
   at most 256 MB of PDFs in memory at once (larger files run alone; the cap is 200 MB
   per file) and checks cancel per file.
+- **Siblings follow a placement.** `Library::refresh_suggestions` (`analyze::refresh`)
+  runs the group → resolve → write rounds again from the stored signals, without
+  reading any file, so a place the user just created or confirmed is vocabulary for
+  every undecided item: after "Black Cloak v01" goes under a new `Image › Black Cloak`,
+  "Black Cloak v02" is suggested there (the series is known, its publisher inferred).
+  `Library::item_assign_path` and `item_unplace` refresh themselves; the app refreshes
+  after `proposal_accept` / `proposal_accept_all`. Results equal a full analysis.
+- **A missing upper level.** When a required level has no evidence (loose
+  `The Invisibles v1 001 [Morrison & Yeowell].cbr` files, no publisher anywhere), no
+  node is proposed (parent constraints) and the item stays in the inbox, but the
+  suggestion's reasons still name what the deeper levels' evidence says (series
+  "The Invisibles"). The app asks only for the missing level ("Choose a publisher"),
+  creates `[publisher, series]` and the other issues follow through the refresh.
+  An issue number right after a volume (`v1 001`, `v2 #3`) is no longer read as a
+  title, and a comic's title shows both (`The Invisibles v01 #2`).
 - **Measured:** the comics fixture (34 items, flat + organized + ComicInfo) and the
   TTRPG fixture (48 items) in `tests/analyze.rs` get every confident expectation right
   (29/29, 43/43) with all ambiguous items below 0.8; 20k items analyze in ~3.5 s
@@ -958,13 +981,19 @@ resume, rollback; `filing::fsops` for the platform file operations) in
 `archivist-core`; `Library::{plan, apply, undo, last_undoable, pending_journals,
 journal_resume, journal_rollback, history_list, save_config}`.
 
-- **Templates.** `{field}`, `{field:02}`, `{field?}`, `{field:02?}`, `{{`/`}}`. Values:
+- **Templates.** `{field}`, `{field:02}`, `{field?}`, `{field:02?}`, `{ - field?}`
+  (a prefix of punctuation and spaces, written only with a value; an empty prefixed
+  field drops nothing else), `{{`/`}}`. Values:
   node names by level type id, then item fields (strings, numbers, arrays joined with
   `, `), then the item title for `title` and the product level. An empty optional field
   drops itself, the literal characters glued to it (`v` in ` v{volume?}`, the brackets
   of `({year?})`) and one adjacent separator run (preferably the one before it); a
-  folder that renders empty disappears. A missing required field sends the whole item
-  to the fallback template. `{file}` is the path relative to the item's common folder
+  folder that renders empty disappears. A missing required field (a comic without a
+  volume number, a novel placed under a comics series) sends a placed item into its
+  place's folders keeping its original file name — `{level}/…/{file}`, levels the
+  template marks optional stay optional — so it is never filed as `_Unsorted`. Only
+  items without a place, or whose place lacks a level, use the fallback template
+  (`PlanItem.fallback`). `{file}` is the path relative to the item's common folder
   (so TTRPG `Maps/` subfolders survive) or the file name for single-file items;
   `{original_path}` drops the fallback's own literal prefix so `_Unsorted/…` stays put.
   The books preset template is now `{author}/{series?}/{series_index?} - {title}.{ext}`.
@@ -1087,10 +1116,22 @@ Screens:
    Look-ups (tag providers: allow on this computer, keys, add an AI model or Open
    Library, ask automatically after scans). The provider editor is no longer hidden
    (review S8 was settled by hiding it until M7; it is real now). When a library defines
-   look-ups this computer has not allowed, the library window shows a one-time hint
-   ("This library suggests 2 look-ups. Review them in Settings."), dismissed per library.
+   look-ups this computer has not set up, the library grid shows a compact one-line
+   note ("Online look-ups (Metron and ComicVine) can help name your files. Set up…"),
+   dismissed per library. It never shows during a scan or on Review, and only when no
+   other bar (scan progress, scan notice, look-up result, review nudge) is showing:
+   one bar at a time.
 
-Platform polish: native menus and shortcuts, drag files in from Finder/Explorer,
+UI notes (usability pass): the Details panel appears only for a selected item (its
+toggle still decides whether it opens); the toolbar title keeps at least ~100 px and
+the item count and search box give way first (container queries on the content
+column). Sheets and the place picker are modal over a full-window dimmed, blurred
+backdrop and fit the window with 24 px margins. Placing an item says "Placed in
+Image › Black Cloak" with Undo (`item_unplace`); the review queue then shows next an
+item that now has the same suggested place. Organize's preview heading counts only the
+ticked files and their folders.
+
+Platform polish: one instance per user (`tauri-plugin-single-instance`: launching Archivist again unminimizes and focuses the open window and exits), native menus and shortcuts, drag files in from Finder/Explorer,
 "Reveal in Finder/Explorer", open in default app, Quick Look (macOS) on space.
 
 ## 10. Distribution

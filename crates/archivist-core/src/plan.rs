@@ -6,8 +6,9 @@
 //! Items in scope are `accepted` ones (and `filed` ones, so a changed template re-files
 //! them; files already in place are `unchanged`). Per blob one present location is
 //! planned (one already at its target if there is one, else the first path); further
-//! copies are reported as duplicates left in place. Items whose template cannot be
-//! rendered (missing levels or fields) use the fallback template.
+//! copies are reported as duplicates left in place. Placed items whose template cannot
+//! be rendered (a missing field) go into their place's folders keeping their file
+//! names (`{level}/…/{file}`); items without a place use the fallback template.
 
 use crate::{
     catalog::Catalog,
@@ -325,6 +326,20 @@ fn common_folder<'a>(paths: impl IntoIterator<Item = &'a str>) -> String {
     common.unwrap_or_default().join("/")
 }
 
+/// `{level}/…/{file}`: the folders of an item's place with its original file names,
+/// for placed items the template cannot render (a comic without a volume number).
+/// Levels the template marks optional stay optional.
+fn place_template(config: &LibraryConfig) -> Result<Template> {
+    let template = &config.schema.template;
+    let mut text = String::new();
+    for level in &config.schema.levels {
+        let optional = template.contains(&format!("{{{level}?"));
+        text.push_str(&format!("{{{level}{}}}/", if optional { "?" } else { "" }));
+    }
+    text.push_str("{file}");
+    Template::parse(&text)
+}
+
 /// A move candidate before collision checks.
 struct Candidate {
     mv: Move,
@@ -341,6 +356,7 @@ pub fn plan_build(
     let template = Template::parse(&config.schema.template)?;
     let fallback = Template::parse(&config.schema.fallback)?;
     let fallback_prefix = fallback.literal_prefix();
+    let place = place_template(config)?;
     let product_level = config
         .schema
         .levels
@@ -425,15 +441,19 @@ pub fn plan_build(
             };
             template.render(&|name| values.get(name, &file, &original))
         };
-        // Template first; fall back for the whole item if any file cannot render.
+        // Template first. An item with a place whose template lacks a field goes into
+        // its place's folders keeping its file names; only items without a place (or
+        // whose place cannot render) use the fallback. Decided for the whole item.
+        let renders = |t: &Template| chosen.iter().all(|(_, locs)| render(t, locs[0]).is_ok());
         let mut use_fallback = false;
-        for (_, locs) in &chosen {
-            if render(&template, locs[0]).is_err() {
-                use_fallback = true;
-                break;
-            }
-        }
-        let active = if use_fallback { &fallback } else { &template };
+        let active = if renders(&template) {
+            &template
+        } else if !path.is_empty() && renders(&place) {
+            &place
+        } else {
+            use_fallback = true;
+            &fallback
+        };
         let mut item_moves = Vec::new();
         let mut failed = None;
         for (blob, locs) in &chosen {

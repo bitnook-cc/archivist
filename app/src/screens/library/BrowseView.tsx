@@ -9,6 +9,7 @@ import { ItemGrid } from "./ItemGrid";
 import { ItemTable } from "./ItemTable";
 import { ScanBanner } from "./ScanBanner";
 import { AskLookupsButton } from "./AskLookups";
+import { LookupHint } from "./LookupBanner";
 import { useItemList } from "./useItemList";
 
 const LIST_TITLES: Record<string, string> = {
@@ -52,6 +53,10 @@ export const BrowseView = forwardRef<HTMLInputElement>(function BrowseView(_prop
       .catch((e) => toast({ tone: "error", title: "Couldn't open the file", description: String(e) }));
   }, []);
 
+  const scanNotice = useUI((s) => s.scanNotice);
+  const lookup = useUI((s) => s.lookup);
+  const lookupDone = useUI((s) => s.lookupDone);
+  const nudge = (stats.data?.review ?? 0) > 0 && !busy && view.kind === "list" && view.list === "all" && !search;
   const ready = (stats.data?.toOrganize ?? 0) + (stats.data?.accepted ?? 0);
   const label = `${title}, ${plural(list.total, "item")}`;
 
@@ -134,7 +139,7 @@ export const BrowseView = forwardRef<HTMLInputElement>(function BrowseView(_prop
       </Toolbar>
       <ScanBanner />
       {/* Not while a scan runs: reviewing waits for it anyway, and one bar at a time is calmer. */}
-      {(stats.data?.review ?? 0) > 0 && !busy && view.kind === "list" && view.list === "all" && !search && (
+      {nudge && (
         <div className="review-nudge">
           <Sparkles size={15} />
           <span>
@@ -145,6 +150,8 @@ export const BrowseView = forwardRef<HTMLInputElement>(function BrowseView(_prop
           </Button>
         </div>
       )}
+      {/* The look-up hint waits until no other bar is showing (the scan banner wins). */}
+      {!nudge && !scan && !scanNotice && !lookup && !lookupDone?.result && <LookupHint />}
       <div className="browse__body">{body}</div>
     </>
   );

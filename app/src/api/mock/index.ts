@@ -40,7 +40,7 @@ const PRESETS: PresetInfo[] = [
   { id: "custom", label: "Custom", description: "Define your own hierarchy" },
 ];
 const PRESET_SCHEMA: Record<string, { levels: string[]; template: string }> = {
-  comics: { levels: ["publisher", "series"], template: "{publisher}/{series}/{series} v{volume:02}.{ext}" },
+  comics: { levels: ["publisher", "series"], template: "{publisher}/{series}/{series} v{volume:02}{ #issue:03?}{ - subtitle?}.{ext}" },
   ttrpg: { levels: ["system", "edition", "category", "product"], template: "{system}/{edition}/{category}/{product}/{file}" },
   books: { levels: ["author", "series"], template: "{author}/{series?}/{title}.{ext}" },
   custom: { levels: ["category"], template: "{category}/{file}" },
@@ -501,10 +501,20 @@ function acceptOne(lib: MLibrary, it: MItem, leaf: number) {
   it.status = "accepted";
   it.placed = false;
   it.proposal = null;
+  it.hint = null;
   let cur = lib.nodes.get(leaf);
   while (cur) {
     cur.status = "confirmed";
     cur = cur.parentId != null ? lib.nodes.get(cur.parentId) : undefined;
+  }
+  // Like the core's refresh after a placement: items of the same series follow.
+  const name = lib.nodes.get(leaf)?.name.toLowerCase();
+  for (const o of lib.items) {
+    if (o.hint && o.status === "inbox" && o.hint.series.toLowerCase() === name) {
+      o.proposal = { id: o.hint.id, leaf, confidence: 0.82 };
+      o.status = "proposed";
+      o.hint = null;
+    }
   }
 }
 
@@ -890,6 +900,19 @@ export const mockBackend: Backend = {
           .filter((n) => nodeRefIsNew(s, n.id))
           .map((n) => ({ level: n.type, value: n.name })),
       }))
+      .concat(
+        lib.items
+          .filter((i) => i.status === "inbox" && i.hint)
+          .map((i) => ({
+            id: i.hint!.id,
+            item: summary(lib, i),
+            suggestion: [],
+            confidence: 0,
+            signals: i.signals,
+            fileName: i.files[0]?.path.split("/").pop() ?? "",
+            teach: [],
+          })),
+      )
       .sort((a, b) => b.confidence - a.confidence);
     const nodes: NodeProposal[] = [...lib.nodes.values()]
       .filter((n) => n.status === "proposed")
@@ -921,6 +944,9 @@ export const mockBackend: Backend = {
       if (it.proposal && set.has(it.proposal.id)) {
         acceptOne(lib, it, nodeId ?? it.proposal.leaf);
         n++;
+      } else if (it.hint && nodeId != null && set.has(it.hint.id)) {
+        acceptOne(lib, it, nodeId);
+        n++;
       }
     }
     return n;
@@ -945,6 +971,9 @@ export const mockBackend: Backend = {
       if (it.proposal && set.has(it.proposal.id)) {
         it.proposal = null;
         it.status = "inbox";
+        n++;
+      } else if (it.hint && set.has(it.hint.id)) {
+        it.hint = null;
         n++;
       }
     return n;
@@ -972,6 +1001,18 @@ export const mockBackend: Backend = {
     if (parent == null) return null;
     acceptOne(lib, it, parent);
     return parent;
+  },
+
+  async itemUnplace(uid) {
+    await delay();
+    const s = needIdle();
+    refuseWhileInterrupted(s);
+    const it = s.lib.items.find((i) => i.uid === uid);
+    if (!it) throw new Error("This item no longer exists. Try refreshing.");
+    if (it.status !== "accepted" || it.leaf == null) throw new Error("This item is not waiting to be organized.");
+    it.proposal = { id: s.lib.nextProposalId++, leaf: it.leaf, confidence: 0.9 };
+    it.status = "proposed";
+    it.leaf = null;
   },
 
   async planBuild() {

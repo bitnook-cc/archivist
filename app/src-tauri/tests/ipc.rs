@@ -671,6 +671,14 @@ fn scan_analyze_review() {
         .unwrap();
     // Saga v07 and the corrected item were sure ones and are already placed.
     assert!(n as usize + 2 >= sure, "{n} of {sure}");
+    // Accepted places are known now, so items like them may have become sure in turn
+    // (suggestions are refreshed after every placement); accept those too.
+    for _ in 0..4 {
+        let more = h.ok("proposal_accept_all", json!({ "minConfidence": 0.8 }));
+        if more == 0 {
+            break;
+        }
+    }
     let left = h.ok("proposals_list", json!({}));
     assert!(left["items"]
         .as_array()
@@ -730,7 +738,10 @@ fn scan_analyze_review() {
     let marvel = node(&tree, "Marvel").unwrap();
     assert_eq!(
         marvel["count"].as_u64().unwrap() + marvel["pending"].as_u64().unwrap(),
-        5 + 3
+        // Daredevil, Moonward, and Tidewater: left unsorted under "Sprocket Press
+        // Comics", it was suggested under the then confirmed Sprocket Press once
+        // suggestions were refreshed after the next placement.
+        5 + 3 + 1
     );
     assert_eq!(
         h.call("node_confirm", json!({ "id": 99_999 })).unwrap_err(),
@@ -1718,4 +1729,77 @@ fn comic_lookups_need_a_login_or_key_and_are_skipped_without() {
     let added = h.ok("provider_add", json!({ "draft": { "kind": "metron" } }));
     assert_eq!(added["id"], "metron");
     assert_eq!(lookup(&added["list"], "metron")["status"], "not-allowed");
+}
+
+#[test]
+fn placing_an_item_gives_its_siblings_a_suggestion() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("lib");
+    for (rel, body) in [
+        ("Black Cloak/Black Cloak - Vol 01.pdf", "one"),
+        ("Black Cloak/Black Cloak - Vol 02.pdf", "two"),
+        ("Saga v01.cbz", "saga one"),
+        ("Saga v02.cbz", "saga two"),
+    ] {
+        let path = root.join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, body).unwrap();
+    }
+    let h = Harness::new(&tmp.path().join("config"));
+    h.create(&root, "comics");
+    let proposal = |title: &str| {
+        h.ok("proposals_list", json!({}))["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["item"]["title"] == title)
+            .cloned()
+            .unwrap_or_else(|| panic!("no proposal for {title}"))
+    };
+    let names = |p: &Value| -> Vec<String> {
+        p["suggestion"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|n| n["name"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    assert!(names(&proposal("Black Cloak v02")).is_empty());
+
+    // A new place typed in the picker: the other volume follows right away.
+    let v01 = proposal("Black Cloak v01");
+    h.ok(
+        "item_assign_path",
+        json!({ "uid": v01["item"]["uid"], "names": ["Image", "Black Cloak"] }),
+    );
+    let v02 = proposal("Black Cloak v02");
+    assert_eq!(names(&v02), ["Image", "Black Cloak"]);
+    assert!(v02["confidence"].as_f64().unwrap() >= 0.5, "{v02}");
+    assert_eq!(v02["item"]["status"], "proposed");
+
+    // An existing place chosen for a card (proposal_accept with a node) does the same.
+    let image = h.ok(
+        "node_create",
+        json!({ "type": "publisher", "name": "Image", "parentId": null }),
+    );
+    let saga = h.ok(
+        "node_create",
+        json!({ "type": "series", "name": "Saga", "parentId": image["id"] }),
+    );
+    let saga1 = proposal("Saga v01");
+    assert_eq!(
+        h.ok(
+            "proposal_accept",
+            json!({ "ids": [saga1["id"]], "nodeId": saga["id"] })
+        ),
+        1
+    );
+    assert_eq!(names(&proposal("Saga v02")), ["Image", "Saga"]);
+
+    // "Undo" in the toast: the card comes back with a suggestion.
+    h.ok("item_unplace", json!({ "uid": saga1["item"]["uid"] }));
+    assert_eq!(names(&proposal("Saga v01")), ["Image", "Saga"]);
+    assert!(h
+        .call("item_unplace", json!({ "uid": saga1["item"]["uid"] }))
+        .is_err());
 }

@@ -699,3 +699,157 @@ fn c10_cancel_takes_effect_within_an_extraction_batch() {
     assert!(report.cancelled);
     assert!(report.extract.content < 64, "{}", report.extract.content);
 }
+
+/// The suggested fields of an item, for passing on to an assignment.
+fn suggested_fields(lib: &Library, rel: &str) -> Map<String, serde_json::Value> {
+    match suggestion(lib, rel).fields {
+        serde_json::Value::Object(map) => map,
+        _ => Map::new(),
+    }
+}
+
+#[test]
+fn placing_one_volume_suggests_its_siblings() {
+    archivist_core::home::isolate_for_tests();
+    let (_dir, mut lib) = library(
+        "comics",
+        &[
+            "Black Cloak/Black Cloak - Vol 01.pdf",
+            "Black Cloak/Black Cloak - Vol 02.pdf",
+        ],
+    );
+    scan(&mut lib);
+    analyze(&mut lib);
+    // No publisher anywhere: nothing to place either volume under yet.
+    let v02 = "Black Cloak/Black Cloak - Vol 02.pdf";
+    assert!(suggestion(&lib, v02).path.is_empty());
+
+    let v01 = uid_of(&lib, "Black Cloak/Black Cloak - Vol 01.pdf");
+    let fields = suggested_fields(&lib, "Black Cloak/Black Cloak - Vol 01.pdf");
+    lib.item_assign_path(&v01, &["Image", "Black Cloak"], fields)
+        .unwrap();
+
+    // The sibling follows at once, without another scan or analysis.
+    let s = suggestion(&lib, v02);
+    assert_eq!(path_names(&s), "Image/Black Cloak");
+    assert!(s.confidence >= 0.5, "{}", s.confidence);
+    assert_eq!(s.fields["title"], "Black Cloak v02");
+    let item = lib.catalog().item_get(&uid_of(&lib, v02)).unwrap().unwrap();
+    assert_eq!(item.item.status, "proposed");
+}
+
+#[test]
+fn accepting_through_the_catalog_then_refreshing_suggests_siblings() {
+    archivist_core::home::isolate_for_tests();
+    let (_dir, mut lib) = library("comics", &["Saga v01.cbz", "Saga v02.cbz"]);
+    scan(&mut lib);
+    analyze(&mut lib);
+    let leaf = lib
+        .catalog_mut()
+        .node_create("publisher", None, "Image", "confirmed")
+        .unwrap();
+    let series = lib
+        .catalog_mut()
+        .node_create("series", Some(leaf), "Saga", "confirmed")
+        .unwrap();
+    let v01 = uid_of(&lib, "Saga v01.cbz");
+    lib.catalog_mut()
+        .item_assign(&v01, Some(series), &Map::new())
+        .unwrap();
+    lib.refresh_suggestions().unwrap();
+    assert_eq!(path_names(&suggestion(&lib, "Saga v02.cbz")), "Image/Saga");
+}
+
+#[test]
+fn loose_issues_need_only_a_publisher_then_follow_the_first() {
+    archivist_core::home::isolate_for_tests();
+    let names = [
+        "The Invisibles v1 001 [Morrison & Yeowell].cbr",
+        "The Invisibles v1 002 [Morrison & Yeowell].cbr",
+        "The Invisibles v1 09.cbr",
+    ];
+    let (_dir, mut lib) = library("comics", &names);
+    scan(&mut lib);
+    analyze(&mut lib);
+    for name in names {
+        let s = suggestion(&lib, name);
+        // No place yet, but the clue names the series that needs a publisher.
+        assert!(s.path.is_empty(), "{name}");
+        assert!(
+            s.reasons
+                .iter()
+                .any(|r| r.level == "series" && r.value == "The Invisibles"),
+            "{name}: {:?}",
+            s.reasons
+        );
+    }
+    let first = uid_of(&lib, names[0]);
+    let fields = suggested_fields(&lib, names[0]);
+    lib.item_assign_path(&first, &["Vertigo", "The Invisibles"], fields)
+        .unwrap();
+    let second = suggestion(&lib, names[1]);
+    assert_eq!(path_names(&second), "Vertigo/The Invisibles");
+    assert_eq!(second.fields["title"], "The Invisibles v01 #2");
+    assert_eq!(
+        path_names(&suggestion(&lib, names[2])),
+        "Vertigo/The Invisibles"
+    );
+
+    // Accepted, the issues file side by side without colliding.
+    lib.catalog_mut().accept_all(0.0).unwrap();
+    let plan = lib.plan(&PlanScope::All).unwrap();
+    assert!(plan.collisions.is_empty(), "{:?}", plan.collisions);
+    let mut targets: Vec<&str> = plan.moves.iter().map(|m| m.to.as_str()).collect();
+    targets.sort_unstable();
+    assert_eq!(
+        targets,
+        [
+            "Vertigo/The Invisibles/The Invisibles v01 #001.cbr",
+            "Vertigo/The Invisibles/The Invisibles v01 #002.cbr",
+            "Vertigo/The Invisibles/The Invisibles v01 #009.cbr",
+        ]
+    );
+}
+
+#[test]
+fn volume_subtitles_survive_organizing() {
+    archivist_core::home::isolate_for_tests();
+    let rel = "Locke & Key/Locke & Key - Vol 02 - Head Games.epub";
+    let (_dir, mut lib) = library("comics", &[rel, "Locke & Key/Locke & Key v03.epub"]);
+    scan(&mut lib);
+    analyze(&mut lib);
+    let fields = suggested_fields(&lib, rel);
+    assert_eq!(fields["subtitle"], "Head Games");
+    lib.item_assign_path(&uid_of(&lib, rel), &["IDW", "Locke & Key"], fields)
+        .unwrap();
+    lib.catalog_mut().accept_all(0.0).unwrap();
+    let plan = lib.plan(&PlanScope::All).unwrap();
+    let mut targets: Vec<&str> = plan.moves.iter().map(|m| m.to.as_str()).collect();
+    targets.sort_unstable();
+    assert_eq!(
+        targets,
+        [
+            "IDW/Locke & Key/Locke & Key v02 - Head Games.epub",
+            "IDW/Locke & Key/Locke & Key v03.epub",
+        ]
+    );
+}
+
+#[test]
+fn a_placement_can_be_taken_back() {
+    archivist_core::home::isolate_for_tests();
+    let rel = "Black Cloak/Black Cloak - Vol 01.pdf";
+    let (_dir, mut lib) = library("comics", &[rel, "Black Cloak/Black Cloak - Vol 02.pdf"]);
+    scan(&mut lib);
+    analyze(&mut lib);
+    let uid = uid_of(&lib, rel);
+    lib.item_assign_path(&uid, &["Image", "Black Cloak"], suggested_fields(&lib, rel))
+        .unwrap();
+    lib.item_unplace(&uid).unwrap();
+    let item = lib.catalog().item_get(&uid).unwrap().unwrap();
+    assert_ne!(item.item.status, "accepted");
+    // Undecided again, it gets a suggestion like any other (the place still exists).
+    assert_eq!(path_names(&suggestion(&lib, rel)), "Image/Black Cloak");
+    // Only placements that wait for Organize can be taken back.
+    assert!(lib.item_unplace(&uid).is_err());
+}

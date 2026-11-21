@@ -276,6 +276,30 @@ pub(crate) fn resolve(vocab: &mut Vocab, ev: &Evidence) -> Outcome {
                 continue;
             }
             complete = false;
+            // What the deeper levels' evidence says, as clues only (no node is
+            // proposed): "The Invisibles" is a series that needs a publisher. The app
+            // asks for the missing place; once the user picks it, the other issues
+            // follow (`super::refresh`).
+            for deeper in level + 1..levels {
+                let best = ev
+                    .cands
+                    .iter()
+                    .filter(|c| c.level == deeper && c.source != "inferred")
+                    .max_by(|a, b| a.conf.total_cmp(&b.conf));
+                if let Some(cand) = best {
+                    let value = match &cand.value {
+                        CandValue::Known(Target::Node(n)) => vocab.nodes[*n].name.clone(),
+                        _ => cand.raw.clone(),
+                    };
+                    reasons.push(Reason {
+                        level: vocab.levels[deeper].type_id.clone(),
+                        value,
+                        source: cand.source.clone(),
+                        confidence: cand.conf,
+                        matched: false,
+                    });
+                }
+            }
             break;
         };
         // A competing value only from weaker sources (a file name against embedded
@@ -527,13 +551,20 @@ fn series_title(vocab: &Vocab, ev: &Evidence, path: &[usize]) -> Option<String> 
         })
     };
     Some(match (number("volume"), number("issue")) {
-        (Some(volume), _) => match volume.parse::<u32>() {
-            Ok(v) => format!("{base} v{v:02}"),
-            Err(_) => format!("{base} v{volume}"),
-        },
+        (Some(volume), issue) => {
+            let mut title = match volume.parse::<u32>() {
+                Ok(v) => format!("{base} v{v:02}"),
+                Err(_) => format!("{base} v{volume}"),
+            };
+            // Single issues of a volume: "The Invisibles v01 #3".
+            if let Some(issue) = issue {
+                title.push_str(&format!(" #{issue}"));
+            }
+            title
+        }
         (None, Some(issue)) => format!("{base} #{issue}"),
-        (None, None) => match ev.fields.get("story").and_then(Value::as_str) {
-            Some(story) => format!("{base} - {story}"),
+        (None, None) => match ev.fields.get("subtitle").and_then(Value::as_str) {
+            Some(subtitle) => format!("{base} - {subtitle}"),
             None => base,
         },
     })

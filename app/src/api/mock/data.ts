@@ -47,6 +47,8 @@ export interface MItem {
   /** Files already sit where the template says. */
   placed: boolean;
   proposal: { id: number; leaf: number; confidence: number } | null;
+  /** A suggestion without a place: the series is known, its publisher is not (loose issues). */
+  hint?: { id: number; series: string } | null;
   added: number;
 }
 
@@ -295,6 +297,24 @@ export function buildComics(target: number, fresh: boolean, seed = 7): MLibrary 
         proposal: { id: b.lib.nextProposalId++, leaf, confidence: conf },
       });
     }
+  }
+
+  // Loose volumes of a series no publisher is known for: one "Choose a publisher" places the rest.
+  for (let v = 1; v <= 3; v++) {
+    b.push({
+      title: `Black Cloak v${pad(v)}`,
+      status: "inbox",
+      leaf: null,
+      fields: { volume: String(v) },
+      files: [b.file(`Black Cloak/Black Cloak - Vol ${pad(v)}.pdf`, b.r.int(40, 200) * 1_000_000)],
+      signals: [{ source: "path", key: "series", value: "Black Cloak", confidence: 0.85, text: "The folder is called “Black Cloak”" }],
+      tags: [],
+      duplicate: false,
+      missing: false,
+      placed: false,
+      proposal: null,
+      hint: { id: b.lib.nextProposalId++, series: "Black Cloak" },
+    });
   }
 
   finishExtras(b);

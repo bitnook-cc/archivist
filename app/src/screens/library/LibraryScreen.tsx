@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef } from "react";
 import { useUI } from "../../state/store";
 import { SplitView } from "../../ui";
 import { HistoryScreen } from "../history/HistoryScreen";
@@ -18,24 +18,10 @@ function isTyping(el: EventTarget | null) {
   return !!t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SELECT" || t.isContentEditable);
 }
 
-/** Below this width the inspector floats over the content instead of taking a column. */
-function useNarrow() {
-  const q = "(max-width: 1099px)";
-  const [narrow, setNarrow] = useState(() => window.matchMedia(q).matches);
-  useEffect(() => {
-    const m = window.matchMedia(q);
-    const on = () => setNarrow(m.matches);
-    m.addEventListener("change", on);
-    return () => m.removeEventListener("change", on);
-  }, []);
-  return narrow;
-}
-
 export function LibraryScreen() {
   const view = useUI((s) => s.view);
   const inspectorOpen = useUI((s) => s.inspectorOpen);
   const selectedUid = useUI((s) => s.selectedUid);
-  const narrow = useNarrow();
   const searchRef = useRef<HTMLInputElement>(null);
 
   const isBrowse = view.kind === "node" || (view.kind === "list" && view.list !== "review");
@@ -70,7 +56,8 @@ export function LibraryScreen() {
 
   return (
     <>
-      <SplitView sidebar={<LibrarySidebar />} inspector={isBrowse && inspectorOpen && (!narrow || selectedUid) ? <Inspector /> : undefined}>
+      {/* Details only for a selected item: an empty column would just squeeze the grid. */}
+      <SplitView sidebar={<LibrarySidebar />} inspector={isBrowse && inspectorOpen && selectedUid ? <Inspector /> : undefined}>
         {view.kind === "history" ? <HistoryScreen /> : isBrowse ? <BrowseView ref={searchRef} /> : <ReviewScreen />}
       </SplitView>
       <OrganizeSheet />

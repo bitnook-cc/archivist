@@ -6,7 +6,7 @@ extensions = ["cbz", "cbr", "cb7", "pdf", "epub"]
 [schema]
 levels = ["publisher", "series"]
 item = "volume"
-template = "{publisher}/{series}/{series} v{volume:02}.{ext}"
+template = "{publisher}/{series}/{series} v{volume:02}{ #issue:03?}{ - subtitle?}.{ext}"
 fallback = "_Unsorted/{original_path}"
 
 # Online look-ups listed for new comics libraries. Listing is not permission: each one

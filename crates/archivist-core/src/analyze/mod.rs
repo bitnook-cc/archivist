@@ -178,6 +178,37 @@ pub fn analyze(
         report.cancelled = true;
         return Ok(report);
     }
+    resolve_rounds(catalog, schema, seed, progress, cancel, report)
+}
+
+/// Suggest again for every undecided item, from the signals already stored (nothing is
+/// read from disk). Run after the user places an item: a place they created or
+/// confirmed is known vocabulary now, so its siblings (`Black Cloak v02` after `v01`)
+/// get a suggestion right away. Same results as a full analysis would give.
+pub fn refresh(
+    catalog: &mut Catalog,
+    schema: &Schema,
+    seed: &BTreeMap<String, Vec<SeedNode>>,
+) -> Result<AnalyzeReport> {
+    resolve_rounds(
+        catalog,
+        schema,
+        seed,
+        &crate::scan::NoProgress,
+        &AtomicBool::new(false),
+        AnalyzeReport::default(),
+    )
+}
+
+/// The group → resolve → write rounds of an analysis, after extraction.
+fn resolve_rounds(
+    catalog: &mut Catalog,
+    schema: &Schema,
+    seed: &BTreeMap<String, Vec<SeedNode>>,
+    progress: &dyn AnalysisSink,
+    cancel: &AtomicBool,
+    mut report: AnalyzeReport,
+) -> Result<AnalyzeReport> {
     let levels = LevelSpec::from_schema(schema);
     let products = product_items(schema);
 

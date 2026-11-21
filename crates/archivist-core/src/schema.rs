@@ -1,7 +1,8 @@
 //! Path templates and the file-name sanitizer (design §5, "Templates").
 //!
 //! Syntax: `{field}`, `{field:02}` (zero-pad numbers), `{field?}` (optional),
-//! `{field:02?}`, `{{`/`}}` for literal braces; `/` separates folders. `{file}` and
+//! `{field:02?}`, `{ - field?}` (punctuation and spaces before the name are written
+//! only when the field has a value), `{{`/`}}` for literal braces; `/` separates folders. `{file}` and
 //! `{original_path}` may expand to several folders. An empty optional field drops
 //! itself, the literal characters attached to it (`v` in ` v{volume?}`, the brackets in
 //! `({year?})`) and one adjacent run of separators; a folder that renders empty
@@ -36,6 +37,9 @@ pub struct Field {
     pub pad: Option<usize>,
     /// `{field?}`: may be empty.
     pub optional: bool,
+    /// Literal text written before the value only when the field has one (` - ` in
+    /// `{ - subtitle?}`). An empty field with a prefix drops nothing else.
+    pub prefix: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,6 +65,9 @@ enum Part {
     },
     /// An optional field that rendered empty.
     Empty,
+    /// An empty optional field with its own prefix: it vanishes without touching the
+    /// text around it.
+    Nothing,
 }
 
 impl Template {
@@ -106,7 +113,22 @@ impl Template {
                         }
                         None => (spec, None),
                     };
-                    let name = name.trim();
+                    // Literal text before the name: `{ - subtitle?}`.
+                    let name = name.trim_end();
+                    let name_start = name
+                        .char_indices()
+                        .rev()
+                        .take_while(|(_, c)| c.is_alphanumeric() || *c == '_' || *c == '-')
+                        .last()
+                        .map_or(name.len(), |(i, _)| i);
+                    let (prefix, name) = name.split_at(name_start);
+                    // A dash right before the name belongs to the prefix (`{-subtitle?}`).
+                    let dashes = name.len() - name.trim_start_matches('-').len();
+                    let (prefix, name) = (format!("{prefix}{}", &name[..dashes]), &name[dashes..]);
+                    // Only punctuation and spaces: `{a b}` stays a bad field name.
+                    if prefix.chars().any(char::is_alphanumeric) {
+                        return Err(bad(&format!("bad field name '{}'", spec.trim())));
+                    }
                     if name.is_empty()
                         || !name
                             .chars()
@@ -121,6 +143,12 @@ impl Template {
                         name: name.to_owned(),
                         pad,
                         optional,
+                        // Blank space alone is not a prefix (`{ volume }` = `{volume}`).
+                        prefix: if prefix.trim().is_empty() {
+                            String::new()
+                        } else {
+                            prefix
+                        },
                     }));
                 }
                 '/' | '\\' => {
@@ -188,9 +216,10 @@ impl Template {
                             .map(|v| pad(&v, field.pad));
                         match text {
                             Some(text) => Part::Value {
-                                text,
+                                text: format!("{}{text}", field.prefix),
                                 path: PATH_FIELDS.contains(&field.name.as_str()),
                             },
+                            None if field.optional && !field.prefix.is_empty() => Part::Nothing,
                             None if field.optional => Part::Empty,
                             None => {
                                 missing.push(field.name.clone());
@@ -217,7 +246,7 @@ impl Template {
                             }
                         }
                     }
-                    Part::Empty => {}
+                    Part::Empty | Part::Nothing => {}
                 }
             }
             pieces_of_segment.push(current);
@@ -263,7 +292,7 @@ fn drop_empty_fields(parts: &mut [Part]) {
         let nothing_before = parts[..k].iter().all(|p| match p {
             Part::Text(t) => t.trim().is_empty(),
             Part::Value { .. } => false,
-            Part::Empty => true,
+            Part::Empty | Part::Nothing => true,
         });
         if !removed_left && nothing_before {
             if let Some(Part::Text(next)) = parts.get_mut(k + 1) {
@@ -430,6 +459,45 @@ mod tests {
                 "{template}"
             );
         }
+    }
+
+    #[test]
+    fn prefixed_optional_fields() {
+        let comics = "{publisher}/{series}/{series} v{volume:02}{ #issue:03?}{ - subtitle?}.{ext}";
+        let base = [
+            ("publisher", "Image"),
+            ("series", "Locke & Key"),
+            ("volume", "2"),
+            ("ext", "epub"),
+        ];
+        assert_eq!(
+            render(comics, &base).as_deref(),
+            Ok("Image/Locke & Key/Locke & Key v02.epub")
+        );
+        let mut with = base.to_vec();
+        with.push(("subtitle", "Head Games"));
+        assert_eq!(
+            render(comics, &with).as_deref(),
+            Ok("Image/Locke & Key/Locke & Key v02 - Head Games.epub")
+        );
+        with.push(("issue", "7"));
+        assert_eq!(
+            render(comics, &with).as_deref(),
+            Ok("Image/Locke & Key/Locke & Key v02 #007 - Head Games.epub")
+        );
+        // A prefix may be glued to the name; blank space alone is no prefix.
+        assert_eq!(render("a{-x?}b", &[("x", "1")]).as_deref(), Ok("a-1b"));
+        assert_eq!(render("a{-x?}b", &[]).as_deref(), Ok("ab"));
+        assert_eq!(render("{ x }", &[("x", "1")]).as_deref(), Ok("1"));
+        // A required field with a prefix is still required.
+        assert_eq!(render("{ - x}", &[]), Err(vec!["x".to_owned()]));
+        assert_eq!(render("{ - x}", &[("x", "1")]).as_deref(), Ok("- 1"));
+        let t = Template::parse("{ - subtitle?}").unwrap();
+        let field = t.fields().next().unwrap();
+        assert_eq!(
+            (field.name.as_str(), field.prefix.as_str()),
+            ("subtitle", " - ")
+        );
     }
 
     #[test]

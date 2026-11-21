@@ -81,6 +81,8 @@ export interface Backend {
   proposalReject(ids: number[]): Promise<number>;
   /** Place an item under a path of names (outermost first), creating missing places. Resolves to the leaf id. */
   itemAssignPath(uid: string, names: string[], teach?: string[]): Promise<number | null>;
+  /** Take back a placement that waits for Organize; the item gets a suggestion again. */
+  itemUnplace(uid: string): Promise<void>;
 
   planBuild(): Promise<PlanPreview>;
   /** Resolves when finished. `exclude`: item uids to leave out. */

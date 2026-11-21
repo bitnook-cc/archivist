@@ -469,6 +469,11 @@
 .chip.chip--fresh {
   border-style: dashed;
 }
+.chip.chip--missing {
+  border-style: dashed;
+  color: var(--text-3);
+  background: transparent;
+}
 .chip__new {
   color: var(--accent-fg);
   margin-left: 1px;

@@ -96,9 +96,10 @@ function hintDismissed(root: string) {
 }
 
 /**
- * A calm, one-time note when the library defines look-ups that aren't set up on this computer yet
- * (a login or key missing, or not allowed: they never run until allowed, review D1). Dismissed per
- * library. The toolbar's "Ask …" stays hidden until one is ready, so this is the pointer to Settings.
+ * A calm, one-line note when the library defines look-ups that aren't set up on this computer yet
+ * (a login or key missing, or not allowed: they never run until allowed, review D1). Shown on the
+ * library grid only, once no scan or other notice is showing, and dismissed per library. The
+ * toolbar's "Ask …" stays hidden until one is ready, so this is the pointer to Settings.
  */
 export function LookupHint() {
   const root = useUI((s) => s.library?.root ?? "");
@@ -116,19 +117,21 @@ export function LookupHint() {
     }
     setDismissed(root);
   };
+  const names = waiting.map((l) => l.name);
   return (
-    <div className="notice" role="note">
-      <Sparkles size={16} className="notice__icon" aria-hidden />
-      <div className="notice__body">
-        <strong>{setupHint(waiting.map((l) => l.name))}</strong>
-        <p>Look-ups ask an online catalog, an AI model or a script about your files. They only run once you set them up and allow them on this computer.</p>
-        <div className="notice__actions">
-          <Button size="sm" variant="secondary" onClick={() => (dismiss(), openSettings("lookups"))}>
-            Set up look-ups
-          </Button>
-        </div>
-      </div>
+    <div className="lookup-hint" role="note">
+      <Sparkles size={14} aria-hidden />
+      <span title={setupHint(names)}>{hintText(names)}</span>
+      <Button size="sm" variant="ghost" onClick={() => (dismiss(), openSettings("lookups"))}>
+        Set up…
+      </Button>
       <IconButton label="Dismiss" icon={<X size={14} />} size="sm" onClick={dismiss} />
     </div>
   );
+}
+
+/** "Online look-ups (Metron, ComicVine) can help name your files." */
+function hintText(names: string[]) {
+  const list = names.length <= 2 ? names.join(" and ") : `${names.slice(0, 2).join(", ")} and more`;
+  return `Online look-ups (${list}) can help name your files.`;
 }

@@ -37,7 +37,7 @@ use std::{
 /// Bump when content extractors change so cached content signals are re-extracted.
 pub const CONTENT_VERSION: i64 = 2;
 /// Bump when path/filename parsing changes so those signals are recomputed.
-pub const PATH_VERSION: i64 = 2;
+pub const PATH_VERSION: i64 = 3;
 
 pub const SOURCE_PATH: &str = "path";
 pub const SOURCE_FILENAME: &str = "filename";

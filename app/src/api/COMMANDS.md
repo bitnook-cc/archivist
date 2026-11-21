@@ -216,6 +216,7 @@ schema levels minus a last level that names the item itself (TTRPG `product` is 
 | `proposal_accept_all` | `{ minConfidence: number \| null }` (default 0.8 = "Sure") | `number` (items accepted) | ✅ |
 | `proposal_reject` | `{ ids: number[] }` | `number` (items go back to `inbox`; the rejected path is remembered) | ✅ |
 | `item_assign_path` | `{ uid: string, names: string[], teach?: string[] }` | `number \| null` (leaf) — place any item under a path of names, creating missing places (confirmed) | ✅ |
+| `item_unplace` | `{ uid: string }` | `null` — take back a placement that waits for Organize (status `accepted`; the "Undo" after placing): the item is undecided again and gets a suggestion; places created for it stay | ✅ |
 
 Proposal ids are item ids (one pending suggestion per item). `proposal_accept` with `nodeId: null`
 accepts each item's suggestion (its leaf node and fields, e.g. the cleaned-up title and volume) and
@@ -225,6 +226,19 @@ items only, unless `teach` names extracted values (from `ItemProposal.teach`) th
 "Always file “<value>” under <place>": those become another name of the chosen place. Either way the item's status becomes `"accepted"`; it does
 **not** move files, that is `plan_*`. Ids without a pending suggestion (already reviewed) are
 skipped; suggestions without any path are only accepted with a `nodeId`.
+
+**Siblings follow.** After `proposal_accept`, `proposal_accept_all`, `item_assign_path` and
+`item_unplace` placed anything, the core suggests again for every undecided item from the stored
+signals (`Library::refresh_suggestions`, no file is read), so the next `proposals_list` already
+shows "Black Cloak v02" under the "Image › Black Cloak" the user just created for v01. The UI
+refreshes the review queue after every change anyway.
+
+**A place without its top level.** When a required upper level is unknown (a comic series with no
+publisher anywhere: `The Invisibles v1 001.cbr`), the suggestion has no path (`suggestion: []`, the
+item stays Unsorted) but its `signals` still carry what was found for the deeper levels
+(`{ key: "series", value: "The Invisibles" }`). The review card then asks only for the missing
+level ("Choose a publisher"), and the picker creates `[publisher, "The Invisibles"]`; the other
+issues follow.
 
 ```jsonc
 // Proposals

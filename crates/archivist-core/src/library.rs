@@ -744,6 +744,24 @@ impl Library {
         )
     }
 
+    /// Suggest again for the undecided items from the stored signals (no file is read;
+    /// see [`analyze::refresh`]). [`Library::item_assign_path`] does this itself; call
+    /// it after accepting suggestions or placing items through the [`Catalog`], so items
+    /// like the one just placed follow it.
+    pub fn refresh_suggestions(&mut self) -> Result<AnalyzeReport> {
+        let seed = self.seed();
+        analyze::refresh(&mut self.catalog, &self.config.schema, &seed)
+    }
+
+    /// Take back a placement that was not organized yet and suggest a place for the
+    /// item again (see [`Catalog::item_unplace`]).
+    pub fn item_unplace(&mut self, uid: &str) -> Result<()> {
+        self.ensure_no_pending_organize()?;
+        self.catalog.item_unplace(uid)?;
+        self.refresh_suggestions()?;
+        Ok(())
+    }
+
     /// Ask the enabled tag providers that *this machine* approved (design §7, review D1)
     /// about the items in `scope`, in `[providers] enabled` order, using this user's
     /// approval store and the OS keychain. Answers are cached and stored as
@@ -805,6 +823,7 @@ impl Library {
             fields.insert("title".into(), Value::from(product));
         }
         self.catalog.item_assign_with(uid, leaf, &fields, options)?;
+        self.refresh_suggestions()?;
         Ok(leaf)
     }
 }

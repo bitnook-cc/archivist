@@ -272,6 +272,17 @@ function Preview({ plan, excluded, setExcluded }: { plan: PlanPreview; excluded:
   const groups = plan.groups;
   const [open, setOpen] = useState<Record<string, boolean>>(() => (groups.length <= 3 ? Object.fromEntries(groups.map((g) => [g.folder, true])) : {}));
   const catalogOnly = plan.mode === "catalog-only";
+  // The heading follows the checkboxes: what is still ticked, into how many folders.
+  const chosen = useMemo(() => {
+    if (!excluded.size) return { files: plan.moveCount, folders: groups.length, newFolders: plan.newFolders, bytes: plan.bytes };
+    const kept = groups.map((g) => ({ g, moves: g.moves.filter((m) => !excluded.has(m.itemUid)) })).filter((x) => x.moves.length > 0);
+    return {
+      files: kept.reduce((n, x) => n + x.moves.length, 0),
+      folders: kept.length,
+      newFolders: kept.filter((x) => x.g.new).length,
+      bytes: kept.reduce((n, x) => n + x.moves.reduce((b, m) => b + m.size, 0), 0),
+    };
+  }, [plan, groups, excluded]);
   const toggle = (uid: string) => {
     const next = new Set(excluded);
     if (next.has(uid)) next.delete(uid);
@@ -292,11 +303,11 @@ function Preview({ plan, excluded, setExcluded }: { plan: PlanPreview; excluded:
         ) : (
           <>
             <div className="org__big">
-              Move <strong>{plural(plan.moveCount, "file")}</strong> into <strong>{plural(groups.length, "folder")}</strong>
+              Move <strong>{plural(chosen.files, "file")}</strong> into <strong>{plural(chosen.folders, "folder")}</strong>
             </div>
             <p className="muted">
-              {plan.newFolders > 0 && `${plural(plan.newFolders, "new folder")} will be created. `}
-              {plan.bytes > 0 && `${formatBytes(plan.bytes)} in total.`}
+              {chosen.newFolders > 0 && `${plural(chosen.newFolders, "new folder")} will be created. `}
+              {chosen.bytes > 0 && `${formatBytes(chosen.bytes)} in total.`}
               {excluded.size > 0 && ` ${plural(excluded.size, "item")} left out this time.`}
             </p>
           </>

@@ -3,8 +3,9 @@
   display: flex;
   align-items: baseline;
   gap: var(--space-2);
-  min-width: 72px;
-  flex: 1 1 auto;
+  /* Never squeezed to a single letter: the item count and the search box give way first. */
+  min-width: 104px;
+  flex: 1 1 104px;
   margin-right: var(--space-2);
 }
 .toolbar__title h1 {
@@ -29,6 +30,22 @@
 }
 @media (max-width: 900px) {
   .toolbar__count {
+    display: none;
+  }
+}
+/* By the room the content column really has (the details panel takes some of it). */
+.split__content {
+  container: content / inline-size;
+}
+@container content (max-width: 720px) {
+  .toolbar__count {
+    display: none;
+  }
+  .toolbar__search {
+    flex-basis: 170px;
+    min-width: 110px;
+  }
+  .toolbar__search .search__kbd {
     display: none;
   }
 }
@@ -140,6 +157,28 @@
   color: var(--accent-fg);
 }
 .review-nudge span {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* The one-line look-up hint on the library grid. */
+.lookup-hint {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: 0 var(--space-2) 0 var(--space-4);
+  height: 36px;
+  border-bottom: 1px solid var(--border);
+  font-size: var(--text-sm);
+  color: var(--text-2);
+  background: var(--surface-1);
+  flex-shrink: 0;
+  animation: fade-in var(--dur) var(--ease);
+}
+.lookup-hint span {
   flex: 1;
   min-width: 0;
   overflow: hidden;
@@ -660,7 +699,7 @@ button.chip:hover {
     min-width: 96px;
   }
   .toolbar__title {
-    min-width: 56px;
+    min-width: 96px;
   }
 }
 

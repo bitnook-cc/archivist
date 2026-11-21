@@ -57,7 +57,7 @@
   --bg: #ffffff;
   --bg-sidebar: #f4f4f2;
   --bg-elevated: #ffffff;
-  --bg-overlay: rgba(20, 20, 24, 0.32);
+  --bg-overlay: rgba(20, 20, 24, 0.5);
   --surface-1: #f6f6f4;
   --surface-2: #eeeeeb;
   --surface-3: #e4e4e0;
@@ -104,7 +104,7 @@
     --bg: #1e1e20;
     --bg-sidebar: #252527;
     --bg-elevated: #2b2b2e;
-    --bg-overlay: rgba(0, 0, 0, 0.5);
+    --bg-overlay: rgba(0, 0, 0, 0.62);
     --surface-1: #262628;
     --surface-2: #303033;
     --surface-3: #3a3a3e;

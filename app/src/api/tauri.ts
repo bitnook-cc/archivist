@@ -85,6 +85,7 @@ export const tauriBackend: Backend = {
   proposalAcceptAll: (minConfidence) => invoke<number>("proposal_accept_all", { minConfidence: minConfidence ?? null }),
   proposalReject: (ids) => invoke<number>("proposal_reject", { ids }),
   itemAssignPath: (uid, names, teach) => invoke<number | null>("item_assign_path", { uid, names, teach: teach ?? [] }),
+  itemUnplace: (uid) => invoke<void>("item_unplace", { uid }),
 
   planBuild: () => invoke<PlanPreview>("plan_build"),
   planApply: (planId, exclude) => invoke<FilingResult>("plan_apply", { planId, exclude: exclude ?? [] }),

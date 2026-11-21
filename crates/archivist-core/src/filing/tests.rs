@@ -355,6 +355,34 @@ fn reserved_names_and_missing_levels() {
 }
 
 #[test]
+fn placed_items_missing_a_field_keep_their_name_in_their_place() {
+    let (dir, mut lib) = library(
+        "comics",
+        &[(
+            "Nigel Findley/Shadowrun Legends_ 2XS (37)/2XS.epub",
+            b"novel",
+        )],
+    );
+    let uid = assign(
+        &mut lib,
+        "Nigel Findley/Shadowrun Legends_ 2XS (37)/2XS.epub",
+        &["Catalyst Game Labs", "Shadowrun Legends"],
+        json!({}),
+    );
+    let plan = lib.plan(&PlanScope::All).unwrap();
+    let targets: Vec<&str> = plan.moves.iter().map(|m| m.to.as_str()).collect();
+    assert_eq!(targets, ["Catalyst Game Labs/Shadowrun Legends/2XS.epub"]);
+    let item = plan.items.iter().find(|i| i.uid == uid).unwrap();
+    assert!(!item.fallback);
+    apply(&mut lib);
+    assert!(dir
+        .path()
+        .join("Catalyst Game Labs/Shadowrun Legends/2XS.epub")
+        .is_file());
+    assert!(lib.plan(&PlanScope::All).unwrap().moves.is_empty());
+}
+
+#[test]
 fn ttrpg_products_keep_their_structure() {
     let (dir, mut lib) = library(
         "ttrpg",

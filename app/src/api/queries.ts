@@ -97,6 +97,7 @@ export const useAcceptAll = () => useLibMutation((minConfidence?: number) => api
 export const useReject = () => useLibMutation((ids: number[]) => api.proposalReject(ids));
 export const useAssignPath = () =>
   useLibMutation(({ uid, names, teach }: { uid: string; names: string[]; teach?: string[] }) => api.itemAssignPath(uid, names, teach));
+export const useUnplace = () => useLibMutation((uid: string) => api.itemUnplace(uid));
 export const useNodeConfirm = () => useLibMutation((id: number) => api.nodeConfirm(id));
 export const useNodeRename = () => useLibMutation(({ id, name }: { id: number; name: string }) => api.nodeRename(id, name));
 export const useNodeMerge = () => useLibMutation(({ id, intoId }: { id: number; intoId: number }) => api.nodeMerge(id, intoId));

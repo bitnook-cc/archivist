@@ -1,9 +1,11 @@
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { ArrowLeft, Check, CheckCheck, ChevronRight, Inbox, ListChecks, PartyPopper, Pencil, SkipForward, Sparkles, TriangleAlert, Wand2 } from "lucide-react";
-import { useEffect, useMemo, useRef, useState, type ReactElement } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactElement } from "react";
 import type { ItemProposal } from "../../api";
-import { useAccept, useAcceptAll, useAssignPath, useProposals, useReject, useStats } from "../../api/queries";
-import { clueStrength, clueText, confidenceLabel, coverSeed, HIGH_CONFIDENCE, plural } from "../../lib/format";
+import { keys, useAccept, useAcceptAll, useAssignPath, useProposals, useReject, useStats, useTree, useUnplace } from "../../api/queries";
+import { useQueryClient } from "@tanstack/react-query";
+import type { Proposals } from "../../api";
+import { clueStrength, clueText, confidenceLabel, coverSeed, HIGH_CONFIDENCE, levelLabel, plural } from "../../lib/format";
 import { BUSY_HINT, useBusy, useUI } from "../../state/store";
 import { Badge, Button, Count, Cover, EmptyState, IconButton, Loading, ProgressBar, Segmented, toast, Toolbar, Tooltip, Truncate } from "../../ui";
 import { ScanBanner, scanLabel } from "../library/ScanBanner";
@@ -16,7 +18,15 @@ import "./review.css";
 
 type Tab = "items" | "tags";
 
+/** Where an item has no place yet but its deepest level is known ("The Invisibles", a series): what is missing above it. */
+export function missingAbove(p: ItemProposal, levels: string[]): { type: string; name: string; missing: string } | null {
+  if (p.suggestion.length > 0 || levels.length < 2) return null;
+  const leaf = levels[levels.length - 1];
+  const clue = p.signals.find((s) => s.key === leaf && s.value.trim());
+  return clue ? { type: leaf, name: clue.value.trim(), missing: levels[levels.length - 2] } : null;
+}
 
+const placeKey = (names: string[]) => names.map((n) => n.toLowerCase()).join("\u0000");
 
 /** Wraps a control that is disabled while Archivist is busy, explaining why. */
 function BusyTip({ busy, children }: { busy: boolean; children: ReactElement }) {
@@ -36,11 +46,18 @@ export function ReviewScreen() {
   const acceptAll = useAcceptAll();
   const reject = useReject();
   const assignPath = useAssignPath();
+  const unplace = useUnplace();
+  const qc = useQueryClient();
+  const root = useUI((s) => s.library?.root ?? "");
+  const tree = useTree();
+  const levels = useMemo(() => tree.data?.types.filter((t) => t.hierarchical).map((t) => t.id) ?? [], [tree.data]);
+  /** After a placement: the card to show next (an item that now has the same place), once. */
+  const [follow, setFollow] = useState<{ id: number } | null>(null);
   const busy = useBusy();
   const scan = useUI((s) => s.scan);
   const [tab, setTab] = useState<Tab>("items");
   const [mode, setMode] = useState<"cards" | "list">("cards");
-  const { hidden: handled, run } = useOptimisticHide();
+  const { hidden: handled, run, unhide } = useOptimisticHide();
   const [heroDismissed, setHeroDismissed] = useState(false);
   const [pickerFor, setPickerFor] = useState<ItemProposal | null>(null);
 
@@ -56,13 +73,26 @@ export function ReviewScreen() {
 
   const failed = (e: unknown) => toast({ tone: "error", title: "Couldn't save that", description: String(e) });
 
+  /**
+   * After placing items under `names`, show next an item that now has the same suggested place
+   * (its sibling, suggested again by the core) so the series can be checked in one go.
+   */
+  function followPlace(names: string[], done: number[]) {
+    const fresh = qc.getQueryData<Proposals>(keys.proposals(root));
+    const key = placeKey(names);
+    const next = fresh?.items.find((x) => !done.includes(x.id) && x.suggestion.length > 0 && placeKey(x.suggestion.map((n) => n.name)) === key);
+    if (next) setFollow({ id: next.id });
+  }
+
   function doAccept(ps: ItemProposal[]) {
     if (busy) return toast({ title: BUSY_HINT });
     const ids = ps.map((p) => p.id);
-    void run(ids, () => accept.mutateAsync({ ids }), failed);
+    void run(ids, () => accept.mutateAsync({ ids }), failed).then((n) => {
+      if (n !== undefined && ps.length === 1) followPlace(ps[0].suggestion.map((x) => x.name), ids);
+    });
   }
 
-  /** "Change": an existing place, or a new one by path. */
+  /** "Change": an existing place, or a new one by path. Nothing moves on disk until Organize. */
   function doPick(p: ItemProposal, pick: Pick) {
     if (busy) return toast({ title: BUSY_HINT });
     const call =
@@ -70,7 +100,24 @@ export function ReviewScreen() {
         ? () => accept.mutateAsync({ ids: [p.id], nodeId: pick.nodeId, teach: pick.teach })
         : () => assignPath.mutateAsync({ uid: p.item.uid, names: pick.path, teach: pick.teach });
     void run([p.id], call, failed).then((r) => {
-      if (r !== undefined) toast({ tone: "success", title: "Moved to a new place", description: pick.path.join(" › ") });
+      if (r === undefined) return;
+      followPlace(pick.path, [p.id]);
+      toast({
+        tone: "success",
+        title: `Placed in ${pick.path.join(" › ")}`,
+        description: "Files move when you organize.",
+        action: {
+          label: "Undo",
+          onClick: () =>
+            unplace
+              .mutateAsync(p.item.uid)
+              .then(() => {
+                unhide([p.id]);
+                setFollow({ id: p.id });
+              })
+              .catch((e) => toast({ tone: "error", title: "Couldn't undo that", description: String(e) })),
+        },
+      });
     });
   }
 
@@ -154,9 +201,11 @@ export function ReviewScreen() {
             onChange={setPickerFor}
             onLeave={doLeave}
             pickerOpen={!!pickerFor}
+            follow={follow}
+            levels={levels}
           />
         ) : (
-          <ReviewList items={items} busy={busy} onAccept={(p) => doAccept([p])} onChange={setPickerFor} />
+          <ReviewList items={items} busy={busy} levels={levels} onAccept={(p) => doAccept([p])} onChange={setPickerFor} />
         )}
       </div>
       <HierarchyPicker
@@ -165,6 +214,7 @@ export function ReviewScreen() {
         current={pickerFor?.suggestion ?? []}
         teach={pickerFor?.teach}
         title={pickerFor ? `Where does “${pickerFor.item.title}” belong?` : undefined}
+        below={pickerFor ? (missingAbove(pickerFor, levels) ?? undefined) : undefined}
         onPick={(pick) => {
           if (pickerFor) doPick(pickerFor, pick);
           setPickerFor(null);
@@ -296,6 +346,21 @@ export function Breadcrumb({ path, size = "md" }: { path: ItemProposal["suggesti
   );
 }
 
+/** "Choose a publisher › The Invisibles": the known part of a place, and what is missing above it. */
+function PartialBreadcrumb({ needs, size = "md" }: { needs: { type: string; name: string; missing: string }; size?: "md" | "lg" }) {
+  return (
+    <div className={`crumbs crumbs--${size}`} aria-label={`${levelLabel(needs.type)} “${needs.name}”, ${levelLabel(needs.missing).toLowerCase()} still to choose`}>
+      <span className="crumbs__part">
+        <span className="chip chip--missing">{levelLabel(needs.missing)}?</span>
+      </span>
+      <span className="crumbs__part">
+        <ChevronRight size={size === "lg" ? 14 : 12} className="crumbs__sep" aria-hidden />
+        <span className="chip">{needs.name}</span>
+      </span>
+    </div>
+  );
+}
+
 function ConfidenceBadge({ value }: { value: number }) {
   const c = confidenceLabel(value);
   return (
@@ -316,6 +381,8 @@ function CardFlow({
   onChange,
   onLeave,
   pickerOpen,
+  follow,
+  levels,
 }: {
   items: ItemProposal[];
   total: number;
@@ -325,10 +392,40 @@ function CardFlow({
   onChange: (p: ItemProposal) => void;
   onLeave: (p: ItemProposal) => void;
   pickerOpen: boolean;
+  /** Show this item next (a sibling of the one just placed). */
+  follow: { id: number } | null;
+  levels: string[];
 }) {
-  const [index, setIndex] = useState(0);
-  const i = Math.min(index, items.length - 1);
-  const p = items[i];
+  // The card on screen is tracked by item, not position: the queue is re-sorted whenever
+  // suggestions change (a sibling gets one after a placement).
+  const [currentId, setCurrentId] = useState<number | null>(null);
+  const order = useRef<number[]>([]);
+  let p = items.find((x) => x.id === currentId);
+  if (!p) {
+    // The card was handled: the one that came after it, else the first.
+    const prev = order.current;
+    const at = currentId == null ? -1 : prev.indexOf(currentId);
+    const byId = new Map(items.map((x) => [x.id, x]));
+    p = [...prev.slice(at + 1), ...prev.slice(0, Math.max(at, 0))].map((id) => byId.get(id)).find(Boolean) ?? items[0];
+  }
+  const shownId = p?.id ?? null;
+  useEffect(() => {
+    if (shownId != null && shownId !== currentId) setCurrentId(shownId);
+    order.current = items.map((x) => x.id);
+  }, [shownId, currentId, items]);
+  useEffect(() => {
+    if (follow && items.some((x) => x.id === follow.id)) setCurrentId(follow.id);
+    // Only when a new follow arrives.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [follow]);
+  const i = p ? items.indexOf(p) : 0;
+  const step = useCallback(
+    (by: number) => {
+      const next = items[(i + by + items.length) % items.length];
+      if (next) setCurrentId(next.id);
+    },
+    [items, i],
+  );
   const acceptRef = useRef<HTMLButtonElement>(null);
   const changeRef = useRef<HTMLButtonElement>(null);
   const canAccept = !!p && p.suggestion.length > 0;
@@ -345,10 +442,10 @@ function CardFlow({
         else onChange(p);
       } else if (e.key === "ArrowRight") {
         e.preventDefault();
-        setIndex((x) => (x + 1) % items.length);
+        step(1);
       } else if (e.key === "ArrowLeft") {
         e.preventDefault();
-        setIndex((x) => (x - 1 + items.length) % items.length);
+        step(-1);
       } else if (e.key.toLowerCase() === "c") {
         e.preventDefault();
         if (busy) toast({ title: BUSY_HINT });
@@ -357,7 +454,7 @@ function CardFlow({
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [p, items.length, onAccept, onChange, pickerOpen, canAccept, busy]);
+  }, [p, items.length, onAccept, onChange, pickerOpen, canAccept, busy, step]);
 
   useEffect(() => {
     (canAccept ? acceptRef : changeRef).current?.focus({ preventScroll: true });
@@ -365,6 +462,8 @@ function CardFlow({
 
   if (!p) return null;
   const c = confidenceLabel(p.confidence);
+  const needs = missingAbove(p, levels);
+  const chooseLabel = needs ? `Choose a ${levelLabel(needs.missing).toLowerCase()}` : "Choose a place";
 
   return (
     <div className="flow">
@@ -390,7 +489,7 @@ function CardFlow({
 
         <div className="flow-card__suggest">
           <span className="flow-card__label">{canAccept ? (c.label === "Unsure" ? "Best guess" : "Suggested place") : "Where does it go?"}</span>
-          <Breadcrumb path={p.suggestion} size="lg" />
+          {needs ? <PartialBreadcrumb needs={needs} size="lg" /> : <Breadcrumb path={p.suggestion} size="lg" />}
         </div>
 
         {p.signals.length > 0 && (
@@ -408,8 +507,8 @@ function CardFlow({
         )}
 
         <div className="flow-card__actions">
-          <IconButton label="Previous" shortcut="←" icon={<ArrowLeft size={16} />} variant="secondary" onClick={() => setIndex((x) => (x - 1 + items.length) % items.length)} disabled={items.length < 2} />
-          <Button variant="ghost" icon={<SkipForward size={15} />} onClick={() => setIndex((x) => (x + 1) % items.length)} disabled={items.length < 2}>
+          <IconButton label="Previous" shortcut="←" icon={<ArrowLeft size={16} />} variant="secondary" onClick={() => step(-1)} disabled={items.length < 2} />
+          <Button variant="ghost" icon={<SkipForward size={15} />} onClick={() => step(1)} disabled={items.length < 2}>
             Skip
           </Button>
           <div className="spacer" />
@@ -420,7 +519,7 @@ function CardFlow({
           </BusyTip>
           <BusyTip busy={busy}>
             <Button ref={changeRef} variant={canAccept ? "secondary" : "primary"} icon={<Pencil size={14} />} disabled={busy} onClick={() => onChange(p)}>
-              {canAccept ? "Change" : "Choose a place"}
+              {canAccept ? "Change" : chooseLabel}
             </Button>
           </BusyTip>
           {canAccept && (
@@ -439,7 +538,7 @@ function CardFlow({
   );
 }
 
-function ReviewList({ items, busy, onAccept, onChange }: { items: ItemProposal[]; busy: boolean; onAccept: (p: ItemProposal) => void; onChange: (p: ItemProposal) => void }) {
+function ReviewList({ items, busy, levels, onAccept, onChange }: { items: ItemProposal[]; busy: boolean; levels: string[]; onAccept: (p: ItemProposal) => void; onChange: (p: ItemProposal) => void }) {
   const ref = useRef<HTMLDivElement>(null);
   const v = useVirtualizer({ count: items.length, getScrollElement: () => ref.current, estimateSize: () => 68, overscan: 8 });
   return (
@@ -455,7 +554,10 @@ function ReviewList({ items, busy, onAccept, onChange }: { items: ItemProposal[]
                   <Truncate>{p.item.title}</Truncate>
                   <ConfidenceBadge value={p.confidence} />
                 </div>
-                <Breadcrumb path={p.suggestion} />
+                {(() => {
+                  const needs = missingAbove(p, levels);
+                  return needs ? <PartialBreadcrumb needs={needs} /> : <Breadcrumb path={p.suggestion} />;
+                })()}
               </div>
               <div className="rlist__actions">
                 <BusyTip busy={busy}>

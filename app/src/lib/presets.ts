@@ -6,7 +6,7 @@ export const PRESET_META: Record<string, { icon: LucideIcon; blurb: string; exam
     icon: Library,
     blurb: "Graphic novels and trades, sorted by publisher and series.",
     example: ["Image", "Saga", "Saga v01.cbz"],
-    sample: { publisher: "Image", series: "Saga", volume: "1", year: "2012", ext: "cbz", title: "Saga", file: "Saga v01.cbz" },
+    sample: { publisher: "Image", series: "Saga", volume: "1", subtitle: "Book One", year: "2012", ext: "cbz", title: "Saga", file: "Saga v01.cbz" },
   },
   ttrpg: {
     icon: Dices,
@@ -35,17 +35,20 @@ export function renderTemplate(template: string, values: Record<string, string>)
   const missing: string[] = [];
   const segments = template.split("/").map((seg) => {
     let dropped = false;
-    const out = seg.replace(/\{([a-z0-9_]+)(\?)?(?::(\d+))?\}/gi, (_m, key: string, opt: string | undefined, padN: string | undefined) => {
+    // `{field}`, `{field:02}`, `{field?}`, `{field:02?}` and `{ - field?}` (punctuation before
+    // the name is written only when the field has a value).
+    const out = seg.replace(/\{([^a-z0-9{}]*?)([a-z0-9_]+)(?::(\d+))?(\?)?\}/gi, (_m, pre: string, key: string, padN: string | undefined, opt: string | undefined) => {
       const v = values[key];
+      const prefix = pre.trim() ? pre : "";
       if (v == null || v === "") {
         if (opt) {
-          dropped = true;
+          if (!prefix) dropped = true;
           return "";
         }
         missing.push(key);
-        return `‹${key}›`;
+        return `${prefix}‹${key}›`;
       }
-      return padN && /^\d+$/.test(v) ? v.padStart(Number(padN), "0") : v;
+      return prefix + (padN && /^\d+$/.test(v) ? v.padStart(Number(padN), "0") : v);
     });
     const trimmed = out.replace(/^[\s\-–]+|[\s\-–]+$/g, "");
     return dropped && !trimmed ? null : trimmed || out;
@@ -69,6 +72,8 @@ export function syncTemplate(template: string, oldLevels: string[], newLevels: s
 export const PART_LABELS: Record<string, string> = {
   title: "Title",
   volume: "Volume",
+  issue: "Issue",
+  subtitle: "Subtitle",
   year: "Year",
   file: "Original file name",
   ext: "File type",

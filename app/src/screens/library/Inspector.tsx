@@ -115,7 +115,7 @@ function InspectorBody({ item }: { item: Item }) {
           assign.mutate(
             { uid: item.uid, names: pick.path },
             {
-              onSuccess: () => toast({ tone: "success", title: "Moved to a new place", description: pick.path.join(" › ") }),
+              onSuccess: () => toast({ tone: "success", title: `Placed in ${pick.path.join(" › ")}`, description: item.status === "filed" ? "The files move when you organize again." : "Files move when you organize." }),
               onError: (e) => toast({ tone: "error", title: "Couldn't save that", description: String(e) }),
             },
           );

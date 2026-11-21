@@ -424,11 +424,23 @@ pub(crate) fn build(vocab: &Vocab, depth: &DepthMap, input: &ItemInput<'_>) -> E
             fields.insert(key.to_owned(), value);
         }
     }
-    if let Some(story) =
-        first(signals, "comicinfo", "title").or_else(|| first(signals, SOURCE_FILENAME, "title"))
-    {
-        if comics {
-            fields.insert("story".into(), Value::from(story.value.clone()));
+    // A comic's subtitle ("Head Games" in "Locke & Key - Vol 02 - Head Games"): the
+    // ComicInfo title, the file name's title part, or what follows the volume in an
+    // EPUB/PDF title ("Locke & Key, Vol. 2: Head Games").
+    if comics {
+        let subtitle = first(signals, "comicinfo", "title")
+            .map(|s| s.value.trim().to_owned())
+            .or_else(|| first(signals, SOURCE_FILENAME, "title").map(|s| s.value.clone()))
+            .or_else(|| {
+                ["opf", "pdfinfo"].iter().find_map(|source| {
+                    let title = &first(signals, source, "title")?.value;
+                    let parsed = parse_filename(&title.replace(':', " - "));
+                    parsed.volume.and(parsed.title)
+                })
+            })
+            .filter(|s| !s.is_empty());
+        if let Some(subtitle) = subtitle {
+            fields.insert("subtitle".into(), Value::from(subtitle));
         }
     }
     if let Some(page_count) =

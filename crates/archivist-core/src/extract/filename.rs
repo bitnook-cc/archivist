@@ -509,6 +509,8 @@ fn detect_numbers(parsed: &mut ParsedName) {
         let start = caps.get(0).expect("group 0").start();
         if marker.is_none_or_after(start) {
             marker = Some((start, number.end()));
+        } else {
+            extend_marker(&mut marker, &cleaned, start, number.end());
         }
     } else {
         // A trailing number at the end of the first segment ("Saga 054").
@@ -531,6 +533,10 @@ fn detect_numbers(parsed: &mut ParsedName) {
                 debug_assert!(first.len() <= head_end);
                 if marker.is_none() {
                     marker = Some((number.start(), number.end()));
+                } else {
+                    // "The Invisibles v1 001": the issue right after the volume is no
+                    // part of the title.
+                    extend_marker(&mut marker, &cleaned, number.start(), number.end());
                 }
             }
         }
@@ -583,6 +589,16 @@ fn detect_numbers(parsed: &mut ParsedName) {
         None => {
             let series = strip_trailing_year(&parsed.cleaned);
             parsed.series = (!series.is_empty()).then_some(series);
+        }
+    }
+}
+
+/// Let the series marker also cover a number at `start..end` that follows it with only
+/// spaces in between (`v1 001`, `v2 #3`).
+fn extend_marker(marker: &mut Option<(usize, usize)>, cleaned: &str, start: usize, end: usize) {
+    if let Some((from, to)) = *marker {
+        if to <= start && cleaned[to..start].trim().is_empty() {
+            *marker = Some((from, end));
         }
     }
 }
@@ -671,6 +687,24 @@ mod tests {
         no_issue: bool,
         no_edition: bool,
         no_category: bool,
+    }
+
+    #[test]
+    fn an_issue_after_the_volume_is_not_a_title() {
+        for name in [
+            "The Invisibles v1 001 [Morrison & Yeowell].cbr",
+            "The Invisibles v1 09.cbr",
+            "Saga v2 #3.cbz",
+        ] {
+            assert_eq!(parse_filename(name).title, None, "{name}");
+        }
+        // An EPUB title, with its colon turned into a dash as analysis does.
+        let p = parse_filename("Locke & Key, Vol. 2 - Head Games");
+        assert_eq!(p.volume, Some(2));
+        assert_eq!(p.title.as_deref(), Some("Head Games"));
+        let p = parse_filename("Saga v2 #3 - The War.cbz");
+        assert_eq!(p.issue.as_deref(), Some("3"));
+        assert_eq!(p.title.as_deref(), Some("The War"));
     }
 
     fn check(case: &Case) {
@@ -768,6 +802,34 @@ mod tests {
                 year: Some(2016),
                 no_volume: true,
                 tags: Some(&[]),
+                ..Case::default()
+            },
+            Case {
+                name: "The Invisibles v1 001 [Morrison & Yeowell].cbr",
+                series: Some("The Invisibles"),
+                volume: Some(1),
+                issue: Some("1"),
+                ..Case::default()
+            },
+            Case {
+                name: "The Invisibles v1 09.cbr",
+                series: Some("The Invisibles"),
+                volume: Some(1),
+                issue: Some("9"),
+                ..Case::default()
+            },
+            Case {
+                name: "Locke & Key - Vol 02 - Head Games.epub",
+                series: Some("Locke & Key"),
+                title: Some("Head Games"),
+                volume: Some(2),
+                ..Case::default()
+            },
+            Case {
+                name: "Locke & Key v02 - Head Games.epub",
+                series: Some("Locke & Key"),
+                title: Some("Head Games"),
+                volume: Some(2),
                 ..Case::default()
             },
             Case {
