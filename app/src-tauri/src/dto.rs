@@ -302,6 +302,12 @@ pub struct ItemProposal {
     pub item: ItemSummary,
     pub suggestion: Vec<SuggestedNode>,
     pub confidence: f64,
+    /// The first level the suggestion has no place for (`publisher`), if any: the
+    /// item needs that chosen before it can be accepted in bulk.
+    pub missing: Option<String>,
+    /// Complete and at or above the core's "sure" threshold: what "looks right" and
+    /// what `proposal_accept_all` accepts (decided by the core, not by the app).
+    pub confident: bool,
     pub signals: Vec<Signal>,
     pub file_name: String,
     /// Extracted values that matched nothing known: a correction may teach them as

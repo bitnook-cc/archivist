@@ -412,11 +412,13 @@ fn analyze_round(
         let reasons = serde_json::to_string(&outcome.reasons).unwrap_or_else(|_| "[]".into());
         let fields = serde_json::to_string(&outcome.fields).unwrap_or_else(|_| "{}".into());
         tx.prepare_cached(
-            "INSERT INTO suggestions(item_id, leaf_node, fields, confidence, reasons, created)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+            "INSERT INTO suggestions(item_id, leaf_node, fields, confidence, reasons, created,
+               missing)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
              ON CONFLICT(item_id) DO UPDATE SET leaf_node = excluded.leaf_node,
                fields = excluded.fields, confidence = excluded.confidence,
-               reasons = excluded.reasons, created = excluded.created",
+               reasons = excluded.reasons, created = excluded.created,
+               missing = excluded.missing",
         )?
         .execute(params![
             outcome.item_id,
@@ -424,7 +426,8 @@ fn analyze_round(
             fields,
             outcome.confidence,
             reasons,
-            now
+            now,
+            outcome.missing
         ])?;
         // Only a suggestion with a place makes an item `proposed` (review C3); the
         // others keep their pre-filled fields but stay in the inbox.
@@ -434,7 +437,7 @@ fn analyze_round(
         )?
         .execute(params![outcome.item_id, leaf])?;
         round.suggestions += 1;
-        if outcome.confidence >= HIGH_CONFIDENCE {
+        if outcome.confidence >= HIGH_CONFIDENCE && outcome.missing.is_none() && leaf.is_some() {
             round.confident += 1;
         }
     }

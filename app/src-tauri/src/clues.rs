@@ -158,15 +158,20 @@ pub fn from_reasons(
     out
 }
 
-/// A comic database's answer: "Metron says the series is “Batman” (DC)", or, when it
-/// matched the issue, "ComicVine matched issue #12 of “Saga” (2012)". Only comic
+/// A comic database's answer: "ComicVine says it’s “Fishflies” from Image", or, when it
+/// matched the issue, "ComicVine matched issue #12 of “Saga” (2012) from Image". The
+/// publisher is the one it tagged, else the parent it named with the series (a
+/// library without a publisher level keeps only that). Only comic
 /// look-ups set `series_year` (the year the series began), and only with a matched
 /// issue or volume; other levels read like Open Library's clues.
 fn comic_clues(source: &str, name: &str, list: &[&Reason], fields: &Value) -> Vec<Signal> {
     let level = |l: &str| list.iter().find(|r| r.level == l).copied();
     let mut out = Vec::new();
     let series = level("series");
-    let publisher = level("publisher");
+    let publisher = level("publisher")
+        .map(|p| p.value.trim())
+        .or_else(|| series.and_then(|s| s.parent.as_deref()).map(str::trim))
+        .filter(|p| !p.is_empty());
     if let Some(series) = series {
         let number = field_text(fields, "series_year").and_then(|year| {
             let number = field_text(fields, "issue")
@@ -175,12 +180,16 @@ fn comic_clues(source: &str, name: &str, list: &[&Reason], fields: &Value) -> Ve
             Some((number, year))
         });
         let text = match (number, publisher) {
-            (Some((number, year)), _) => {
+            (Some((number, year)), Some(p)) => {
+                format!(
+                    "{name} matched {number} of “{}” ({year}) from {p}",
+                    series.value
+                )
+            }
+            (Some((number, year)), None) => {
                 format!("{name} matched {number} of “{}” ({year})", series.value)
             }
-            (None, Some(p)) => {
-                format!("{name} says the series is “{}” ({})", series.value, p.value)
-            }
+            (None, Some(p)) => format!("{name} says it’s “{}” from {p}", series.value),
             (None, None) => format!("{name} says the series is “{}”", series.value),
         };
         let confidence = list.iter().map(|r| r.confidence).fold(0.0, f64::max);
@@ -238,6 +247,7 @@ mod tests {
             source: source.into(),
             confidence: 0.9,
             matched,
+            parent: None,
         }
     }
 
@@ -321,7 +331,16 @@ mod tests {
             ],
             Value::Null,
         );
-        assert_eq!(series_only, ["Metron says the series is “Batman” (DC)"]);
+        assert_eq!(series_only, ["Metron says it’s “Batman” from DC"]);
+        // A library without a publisher level: the parent named with the series.
+        let fishflies = texts(
+            &[Reason {
+                parent: Some("Image".into()),
+                ..reason("series", "Fishflies", "provider:comicvine", false)
+            }],
+            Value::Null,
+        );
+        assert_eq!(fishflies, ["ComicVine says it’s “Fishflies” from Image"]);
         let matched = texts(
             &[
                 reason("publisher", "Image", "provider:comicvine", false),
@@ -330,7 +349,7 @@ mod tests {
             serde_json::json!({ "issue": "12", "series_year": "2012" }),
         );
         assert!(
-            matched.contains(&"ComicVine matched issue #12 of “Saga” (2012)".to_owned()),
+            matched.contains(&"ComicVine matched issue #12 of “Saga” (2012) from Image".to_owned()),
             "{matched:?}"
         );
         // An issue number from the file name alone is no match.

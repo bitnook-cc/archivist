@@ -14,7 +14,7 @@ use crate::{
 };
 use regex::Regex;
 use serde_json::{Map, Value};
-use std::sync::OnceLock;
+use std::{collections::BTreeMap, sync::OnceLock};
 
 /// Folder names that say nothing about the hierarchy.
 const JUNK_FOLDERS: &[&str] = &[
@@ -114,6 +114,11 @@ pub(crate) struct Evidence {
     pub texts: Vec<(String, String, f64)>,
     /// Sum of the best candidate confidence per level (processing order).
     pub strength: f64,
+    /// What a tag provider named above a level it tagged: (source, level type) →
+    /// parent value ("provider:comicvine", "series") → "Image". From the provider's
+    /// value for the level above, or, at the top level, its `publisher` when that is
+    /// no level of the library (a series-only comics library).
+    pub parents: BTreeMap<(String, String), String>,
 }
 
 /// What the evidence builder needs to know about an item.
@@ -488,6 +493,22 @@ pub(crate) fn build(vocab: &Vocab, depth: &DepthMap, input: &ItemInput<'_>) -> E
             })
     };
 
+    let mut parents = BTreeMap::new();
+    for s in signals.iter().filter(|s| {
+        s.source.starts_with(super::resolve::PROVIDER_PREFIX) && !s.value.trim().is_empty()
+    }) {
+        let Some(level) = vocab.level_of(&s.key) else {
+            continue;
+        };
+        let above = match level.checked_sub(1) {
+            Some(up) => vocab.levels[up].type_id.as_str(),
+            None if s.key == "series" => "publisher",
+            None => continue,
+        };
+        if let Some(p) = first(signals, &s.source, above).filter(|p| !p.value.trim().is_empty()) {
+            parents.insert((s.source.clone(), s.key.clone()), p.value.trim().to_owned());
+        }
+    }
     let rejected_path = first(signals, SOURCE_USER, "rejected_path").map(|s| s.value.clone());
     let strength = (0..vocab.levels.len())
         .map(|l| {
@@ -507,6 +528,7 @@ pub(crate) fn build(vocab: &Vocab, depth: &DepthMap, input: &ItemInput<'_>) -> E
         rejected_path,
         texts: b.texts,
         strength,
+        parents,
     }
 }
 

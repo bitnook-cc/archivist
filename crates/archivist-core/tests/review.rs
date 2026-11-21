@@ -853,3 +853,20 @@ fn a_placement_can_be_taken_back() {
     // Only placements that wait for Organize can be taken back.
     assert!(lib.item_unplace(&uid).is_err());
 }
+
+#[test]
+fn incomplete_places_are_never_bulk_accepted() {
+    archivist_core::home::isolate_for_tests();
+    // The game and edition are known, the category is not: a place that stops early.
+    let (_dir, mut lib) = library("ttrpg", &["D&D/5e/zzqx.pdf"]);
+    scan(&mut lib);
+    analyze(&mut lib);
+    let s = suggestion(&lib, "D&D/5e/zzqx.pdf");
+    assert_eq!(path_names(&s), "D&D/5e");
+    assert_eq!(s.missing.as_deref(), Some("category"));
+    assert!(!s.confident());
+    // Even "accept everything" leaves it: it needs a category first. Accepting it on
+    // its own (the user's explicit choice) still works.
+    assert_eq!(lib.catalog_mut().accept_all(0.0).unwrap(), 0);
+    lib.catalog_mut().suggestion_accept(&s.uid).unwrap();
+}

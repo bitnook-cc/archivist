@@ -2,7 +2,8 @@
 //!
 //! `archivist-fake-provider <state dir> [mode]` reads a TagRequest from stdin, appends
 //! it as one line to `<state dir>/requests.jsonl` and then, by mode:
-//! - `tags` (default): prints `<state dir>/response.json`;
+//! - `tags` (default): prints `<state dir>/response.json`, or `<state
+//!   dir>/responses/<file name>.json` when that exists (one answer per file);
 //! - `fail`: prints `boom` on stderr and exits with code 3;
 //! - `sleep`: sleeps 30 seconds;
 //! - `garbage`: prints something that is not JSON;
@@ -79,8 +80,11 @@ fn main() {
             print!("{response}");
         }
         _ => {
-            let response =
-                std::fs::read_to_string(state.join("response.json")).expect("response.json");
+            let name = request["name"].as_str().unwrap_or_default();
+            let own = state.join("responses").join(format!("{name}.json"));
+            let response = std::fs::read_to_string(own)
+                .or_else(|_| std::fs::read_to_string(state.join("response.json")))
+                .expect("response.json");
             print!("{response}");
         }
     }

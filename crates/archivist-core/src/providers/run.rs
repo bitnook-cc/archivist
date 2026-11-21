@@ -268,6 +268,11 @@ pub(crate) fn run(
     }
     if !touched.is_empty() && !report.cancelled {
         report.analysis = Some(library.analyze(&AnalysisAdapter(sink), cancel)?);
+    } else if report.answered > 0 && !report.cancelled {
+        // Nothing new, all from the cache: suggest again from the stored signals
+        // anyway (no file is read), so suggestions written by an older resolution
+        // follow the current rules without asking any service again.
+        report.analysis = Some(library.refresh_suggestions()?);
     }
     Ok(report)
 }

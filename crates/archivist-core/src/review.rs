@@ -85,6 +85,19 @@ pub struct Suggestion {
     pub reasons: Vec<Reason>,
     /// Unix seconds.
     pub created: i64,
+    /// The first required level the suggestion has no value for (`publisher`): it is
+    /// incomplete, never confident, and [`Catalog::accept_all`] skips it.
+    pub missing: Option<String>,
+}
+
+impl Suggestion {
+    /// A place for every required level, at or above [`crate::HIGH_CONFIDENCE`]: what
+    /// "looks right" and is bulk-acceptable.
+    pub fn confident(&self) -> bool {
+        self.missing.is_none()
+            && !self.path.is_empty()
+            && self.confidence >= crate::analyze::HIGH_CONFIDENCE
+    }
 }
 
 /// Which suggestions to list.
@@ -318,7 +331,8 @@ impl Catalog {
         let limit = limit.clamp(1, MAX_PAGE);
         let conn = self.conn();
         let mut stmt = conn.prepare_cached(
-            "SELECT s.item_id, i.uid, i.title, s.leaf_node, s.fields, s.confidence, s.reasons, s.created
+            "SELECT s.item_id, i.uid, i.title, s.leaf_node, s.fields, s.confidence, s.reasons, s.created,
+               s.missing
              FROM suggestions s JOIN items i ON i.id = s.item_id
              WHERE s.confidence >= ?1 AND s.confidence <= ?2
                AND (?3 IS NULL OR s.confidence < ?3 OR (s.confidence = ?3 AND s.item_id > ?4))
@@ -348,6 +362,7 @@ impl Catalog {
                             confidence: r.get(5)?,
                             reasons: serde_json::from_str(&reasons).unwrap_or_default(),
                             created: r.get(7)?,
+                            missing: r.get(8)?,
                         },
                     ))
                 },
@@ -426,14 +441,16 @@ impl Catalog {
         Ok(())
     }
 
-    /// Accept every suggestion with confidence ≥ `min_confidence` (and a place).
+    /// Accept every complete suggestion (a place, no [`Suggestion::missing`] level)
+    /// with confidence ≥ `min_confidence`.
     /// Returns the number accepted.
     pub fn accept_all(&mut self, min_confidence: f64) -> Result<usize> {
         let tx = self.conn_mut().transaction()?;
         let ids: Vec<i64> = tx
             .prepare(
                 "SELECT item_id FROM suggestions
-                 WHERE confidence >= ?1 AND leaf_node IS NOT NULL ORDER BY item_id",
+                 WHERE confidence >= ?1 AND leaf_node IS NOT NULL AND missing IS NULL
+                 ORDER BY item_id",
             )?
             .query_map([min_confidence], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?;

@@ -218,6 +218,8 @@ pub fn proposals_list(catalog: &Catalog, names: &clues::Names) -> Res<Proposals>
                 })
                 .collect(),
             confidence: s.confidence,
+            missing: s.missing.clone(),
+            confident: s.confident(),
             signals: clues::from_reasons(&s.reasons, &s.fields, &crumbs(&s.path), names),
             teach: archivist_core::teach_candidates(s),
             file_name: detail::main_file(&d)

@@ -888,11 +888,14 @@ export const mockBackend: Backend = {
     const { lib } = s;
     const items: ItemProposal[] = lib.items
       .filter((i) => i.status === "proposed" && i.proposal)
-      .map((i) => ({
+      .map((i): ItemProposal => ({
         id: i.proposal!.id,
         item: { ...summary(lib, i), path: ancestors(lib, i.proposal!.leaf) },
         suggestion: ancestors(lib, i.proposal!.leaf).map((n) => ({ ...n, isNew: nodeRefIsNew(s, n.id) })),
         confidence: i.proposal!.confidence,
+        // Mock places are always complete; the core decides this for real.
+        confident: i.proposal!.confidence >= HIGH_CONFIDENCE,
+        missing: null,
         signals: i.signals,
         fileName: i.files[0]?.path.split("/").pop() ?? "",
         // Like the core: an extracted name that matched nothing known may be taught.
@@ -908,6 +911,9 @@ export const mockBackend: Backend = {
             item: summary(lib, i),
             suggestion: [],
             confidence: 0,
+            confident: false,
+            // A series without a publisher: the level above the deepest one.
+            missing: s.info.levels[s.info.levels.length - 2] ?? null,
             signals: i.signals,
             fileName: i.files[0]?.path.split("/").pop() ?? "",
             teach: [],

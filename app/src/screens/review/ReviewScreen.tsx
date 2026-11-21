@@ -14,6 +14,7 @@ import { isForControl } from "../../lib/keys";
 import { HierarchyPicker, type Pick } from "./HierarchyPicker";
 import { useOptimisticHide } from "./optimistic";
 import { NewTags } from "./NewTags";
+import { reviewSummary } from "./summary";
 import "./review.css";
 
 type Tab = "items" | "tags";
@@ -63,7 +64,9 @@ export function ReviewScreen() {
 
   const items = useMemo(() => (proposals.data?.items ?? []).filter((p) => !handled.has(p.id)), [proposals.data, handled]);
   const nodes = proposals.data?.nodes ?? [];
-  const sure = useMemo(() => items.filter((p) => p.confidence >= HIGH_CONFIDENCE && p.suggestion.length > 0), [items]);
+  // "Sure" is the core's verdict (complete and confident), never the score alone.
+  const summary = useMemo(() => reviewSummary(items), [items]);
+  const sure = summary.sure;
   const showHero = !heroDismissed && sure.length > 0 && mode === "cards";
 
   // Auto-switch to the tags tab if only tags are pending.
@@ -190,7 +193,7 @@ export function ReviewScreen() {
         ) : items.length === 0 ? (
           busy && scan ? <Loading label={scanLabel(scan)} /> : <AllCaughtUp newNames={nodes.length} onShowNames={() => setTab("tags")} />
         ) : showHero ? (
-          <BulkHero items={items} sure={sure} busy={busy} onAccept={doAcceptSure} onReviewAll={() => setHeroDismissed(true)} />
+          <BulkHero summary={summary} busy={busy} onAccept={doAcceptSure} onReviewAll={() => setHeroDismissed(true)} />
         ) : mode === "cards" ? (
           <CardFlow
             items={items}
@@ -225,8 +228,8 @@ export function ReviewScreen() {
 }
 
 /** "We sorted 340 items. 312 look right — accept them?" */
-function BulkHero({ items, sure, busy, onAccept, onReviewAll }: { items: ItemProposal[]; sure: ItemProposal[]; busy: boolean; onAccept: () => void; onReviewAll: () => void }) {
-  const rest = items.length - sure.length;
+function BulkHero({ summary, busy, onAccept, onReviewAll }: { summary: ReturnType<typeof reviewSummary>; busy: boolean; onAccept: () => void; onReviewAll: () => void }) {
+  const { sure } = summary;
   const acceptRef = useRef<HTMLButtonElement>(null);
   const examples = useMemo(() => {
     // A few different places, so the user sees the shape of what will happen.
@@ -258,14 +261,8 @@ function BulkHero({ items, sure, busy, onAccept, onReviewAll }: { items: ItemPro
     <div className="hero">
       <div className="hero__card card">
         <div className="hero__icon" aria-hidden><Sparkles size={22} /></div>
-        <h2 className="hero__title">
-          {rest === 0 ? `We sorted ${plural(items.length, "item")}. They all look right.` : `We sorted ${plural(items.length, "item")}. ${sure.length.toLocaleString()} look right.`}
-        </h2>
-        <p className="hero__text">
-          {rest === 0
-            ? "Accept them and they get their place in your library. Nothing is moved on disk until you organize."
-            : `Accept those in one go, then we’ll look at the other ${rest.toLocaleString()} together. Nothing is moved on disk until you organize.`}
-        </p>
+        <h2 className="hero__title">{summary.title}</h2>
+        <p className="hero__text">{summary.text}</p>
         <ul className="hero__examples" role="list" aria-label="For example">
           {examples.map((p) => (
             <li key={p.id}>
@@ -361,8 +358,13 @@ function PartialBreadcrumb({ needs, size = "md" }: { needs: { type: string; name
   );
 }
 
-function ConfidenceBadge({ value }: { value: number }) {
-  const c = confidenceLabel(value);
+/** The card's confidence word: never "Sure" unless the core says so (a place missing a level is "Unsure"). */
+function shownConfidence(p: ItemProposal) {
+  return p.confident ? p.confidence : p.missing ? 0 : Math.min(p.confidence, HIGH_CONFIDENCE - 0.001);
+}
+
+function ConfidenceBadge({ p }: { p: ItemProposal }) {
+  const c = confidenceLabel(shownConfidence(p));
   return (
     <Tooltip content={c.hint}>
       <span className="conf-wrap">
@@ -461,7 +463,7 @@ function CardFlow({
   }, [p?.id, canAccept]);
 
   if (!p) return null;
-  const c = confidenceLabel(p.confidence);
+  const c = confidenceLabel(shownConfidence(p));
   const needs = missingAbove(p, levels);
   const chooseLabel = needs ? `Choose a ${levelLabel(needs.missing).toLowerCase()}` : "Choose a place";
 
@@ -482,7 +484,7 @@ function CardFlow({
             <h2 data-selectable>{p.item.title}</h2>
             <Truncate className="flow-card__file mono">{p.fileName}</Truncate>
             <div className="flow-card__badges">
-              <ConfidenceBadge value={p.confidence} />
+              <ConfidenceBadge p={p} />
             </div>
           </div>
         </div>
@@ -552,7 +554,7 @@ function ReviewList({ items, busy, levels, onAccept, onChange }: { items: ItemPr
               <div className="rlist__main">
                 <div className="rlist__title">
                   <Truncate>{p.item.title}</Truncate>
-                  <ConfidenceBadge value={p.confidence} />
+                  <ConfidenceBadge p={p} />
                 </div>
                 {(() => {
                   const needs = missingAbove(p, levels);

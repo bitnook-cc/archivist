@@ -566,8 +566,9 @@ fn item_unplace(state: State<'_, AppState>, uid: String) -> CmdResult<()> {
     state.with(|open| open.write(|lib| lib.item_unplace(&uid).map_err(review::write_err)))
 }
 
-/// Accept every suggestion at or above `min_confidence` (default: the core's "sure"
-/// threshold). Returns how many were accepted.
+/// Accept every complete suggestion at or above `min_confidence` (default: the core's
+/// "sure" threshold; incomplete ones, missing a level, never). Returns how many were
+/// accepted.
 #[tauri::command(async)]
 fn proposal_accept_all(
     state: State<'_, AppState>,

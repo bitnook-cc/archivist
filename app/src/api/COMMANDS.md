@@ -213,7 +213,7 @@ schema levels minus a last level that names the item itself (TTRPG `product` is 
 |---|---|---|---|
 | `proposals_list` | – | `Proposals` | ✅ |
 | `proposal_accept` | `{ ids: number[], nodeId: number \| null, teach?: string[] }` | `number` (items placed) | ✅ |
-| `proposal_accept_all` | `{ minConfidence: number \| null }` (default 0.8 = "Sure") | `number` (items accepted) | ✅ |
+| `proposal_accept_all` | `{ minConfidence: number \| null }` (default 0.8 = "Sure") | `number` (items accepted; never an incomplete one, whose `missing` is set, at any threshold) | ✅ |
 | `proposal_reject` | `{ ids: number[] }` | `number` (items go back to `inbox`; the rejected path is remembered) | ✅ |
 | `item_assign_path` | `{ uid: string, names: string[], teach?: string[] }` | `number \| null` (leaf) — place any item under a path of names, creating missing places (confirmed) | ✅ |
 | `item_unplace` | `{ uid: string }` | `null` — take back a placement that waits for Organize (status `accepted`; the "Undo" after placing): the item is undecided again and gets a suggestion; places created for it stay | ✅ |
@@ -238,12 +238,18 @@ publisher anywhere: `The Invisibles v1 001.cbr`), the suggestion has no path (`s
 item stays Unsorted) but its `signals` still carry what was found for the deeper levels
 (`{ key: "series", value: "The Invisibles" }`). The review card then asks only for the missing
 level ("Choose a publisher"), and the picker creates `[publisher, "The Invisibles"]`; the other
-issues follow.
+issues follow. `missing` names the first required level without a place (`"publisher"`; also set
+when a place stops early, `D&D › 5e` without a category); such items are never `confident`, never
+"look right" and never accepted in bulk. `confident` is the core's verdict (complete and ≥ 0.8):
+the review summary counts and "Accept N" use it, not `confidence` alone. A look-up's publisher fills
+the level when folders and file names name none (`Fishflies/` + ComicVine → `Image › Fishflies`).
 
 ```jsonc
 // Proposals
 { "items": [ { "id": 17, "item": ItemSummary,      // with the suggested title, fields and path
                "confidence": 0.93,
+               "confident": true,                    // complete and sure: what "Accept N" takes
+               "missing": null | "publisher",        // first required level without a place
                "suggestion": [ { "id": 1, "type": "system", "name": "D&D", "isNew": false }, … ],  // may be []
                "signals": Signal[],                   // clues with `text`, strongest first
                "fileName": "PHB.pdf",
@@ -434,8 +440,8 @@ suggestions (never a direct assignment); the UI refreshes on the terminal event.
 scan, when `[providers] auto = true` and a look-up is allowed, the scan thread starts a run over the
 inbox (`automatic: true`) before the scan counts as finished. Closing or switching libraries cancels a
 run quietly. Look-up answers show in "Why here?" as plain clues ("Open Library says the series is
-“Discworld”", "Metron says the series is “Batman” (DC)", "ComicVine matched issue #12 of “Saga”
-(2012)" — the "matched" form only when the suggestion has `series_year`, which only a comic look-up
+“Discworld”", "Metron says it’s “Batman” from DC", "ComicVine matched issue #12 of “Saga”
+(2012) from Image" — the publisher it tagged, else the parent it named with the series; the "matched" form only when the suggestion has `series_year`, which only a comic look-up
 sets for a matched issue or volume; "Your AI model suggested “Pathfinder › 2e”"), `source`
 `provider:<id>`.
 

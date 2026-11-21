@@ -1803,3 +1803,46 @@ fn placing_an_item_gives_its_siblings_a_suggestion() {
         .call("item_unplace", json!({ "uid": saga1["item"]["uid"] }))
         .is_err());
 }
+
+#[test]
+fn incomplete_suggestions_say_what_is_missing_and_are_not_accepted_in_bulk() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("lib");
+    let mut files: Vec<String> = (1..=3)
+        .map(|i| format!("Image/Saga/Saga v0{i} ({}).cbz", 2011 + i))
+        .collect();
+    files.extend((1..=2).map(|i| format!("The Invisibles v1 00{i} [Morrison & Yeowell].cbr")));
+    for rel in &files {
+        let path = root.join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, rel.as_bytes()).unwrap();
+    }
+    let h = Harness::new(&tmp.path().join("config"));
+    h.create(&root, "comics");
+    let items = h.ok("proposals_list", json!({}))["items"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(items.len(), 5);
+    let sure: Vec<&Value> = items.iter().filter(|p| p["confident"] == true).collect();
+    let incomplete: Vec<&Value> = items.iter().filter(|p| !p["missing"].is_null()).collect();
+    assert_eq!(sure.len(), 3, "{items:#?}");
+    assert!(sure.iter().all(|p| p["missing"].is_null()));
+    assert_eq!(incomplete.len(), 2, "{items:#?}");
+    for p in &incomplete {
+        assert_eq!(p["missing"], "publisher");
+        assert_eq!(p["confident"], false);
+        assert!(p["suggestion"].as_array().unwrap().is_empty());
+    }
+    // "Accept all", at any threshold, takes only the complete ones.
+    assert_eq!(
+        h.ok("proposal_accept_all", json!({ "minConfidence": 0.0 })),
+        3
+    );
+    let left = h.ok("proposals_list", json!({}))["items"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(left.len(), 2);
+    assert!(left.iter().all(|p| p["missing"] == "publisher"));
+}

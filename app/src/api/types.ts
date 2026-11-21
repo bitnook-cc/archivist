@@ -204,6 +204,10 @@ export interface ItemProposal {
   /** Suggested breadcrumb, root first. Nodes may be "proposed" (new). */
   suggestion: (NodeRef & { isNew: boolean })[];
   confidence: number;
+  /** Complete and sure (the core's verdict): what "looks right" and what "Accept all" takes. */
+  confident: boolean;
+  /** The first required level without a place ("publisher"), or null when the place is complete. */
+  missing: string | null;
   signals: Signal[];
   /** Original file name of the main file. */
   fileName: string;

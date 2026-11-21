@@ -4,7 +4,13 @@
 //! Never edit a released migration: append a new one instead.
 
 /// All migrations, oldest first. `MIGRATIONS.len()` is the current schema version.
-pub const MIGRATIONS: &[&str] = &[V1];
+pub const MIGRATIONS: &[&str] = &[V1, V2];
+
+/// v2: `suggestions.missing`, the first required level an incomplete suggestion has no
+/// value for (NULL = complete). Incomplete suggestions are never bulk-accepted.
+const V2: &str = r#"
+ALTER TABLE suggestions ADD COLUMN missing TEXT;
+"#;
 
 /// v1: the data model of design §4, with analysis (§6.5), filing (§8.1) and the tag
 /// provider cache (§7.3).

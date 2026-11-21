@@ -679,6 +679,22 @@ decompressed (and dropped) to reach one, else the entry is refused. `CONTENT_VER
   creates `[publisher, series]` and the other issues follow through the refresh.
   An issue number right after a volume (`v1 001`, `v2 #3`) is no longer read as a
   title, and a comic's title shows both (`The Invisibles v01 #2`).
+  An incomplete suggestion records the level it lacks (`suggestions.missing`, catalog
+  migration v2; `Suggestion::missing`, also set when a place stops early, `D&D › 5e`
+  without a category): it is capped at 0.3, never counted as confident,
+  `accept_all` skips it at any threshold (`Suggestion::confident()` = complete and
+  ≥ 0.8; the app's "look right" / "Accept N" use that flag, and the summary says
+  "12 look right; 5 need a publisher"). A look-up's publisher (a `publisher` tag, or
+  the `parent` of its series tag) fills the level like any other evidence, capped
+  (§7.1): `Fishflies/` + ComicVine "Image" → `Image › Fishflies`, not sure.
+- **Implied ancestors are not independent evidence.** A deeper known node implies its
+  ancestor ("PF2e" → Pathfinder; a flat `Saga v03` → Image). When a node on that link
+  is only proposed, the ancestor is an earlier guess (in the next round possibly the
+  item's own look-up answer: `Fishflies/` spotted the proposed series Fishflies and
+  "found" its look-up-given publisher Image in the folder, rating the item sure at
+  0.96). Such an ancestor still fills a level nothing names, but it is ignored when the
+  item names that level itself, and an item placed somewhere only because look-ups
+  said so gives other items no "known" bonus there.
 - **Measured:** the comics fixture (34 items, flat + organized + ComicInfo) and the
   TTRPG fixture (48 items) in `tests/analyze.rs` get every confident expectation right
   (29/29, 43/43) with all ambiguous items below 0.8; 20k items analyze in ~3.5 s
@@ -747,8 +763,10 @@ values become *proposed* nodes in review.
 **Capped confidence.** In resolution (`analyze/resolve.rs`) providers rank like folder
 evidence (between embedded metadata and file names), but a provider's confidence counts
 fully only when the value names a **confirmed or seeded** node. Otherwise it is capped
-at `PROVIDER_CAP = 0.7` for that level, and other items agreeing *only through
-providers* earn no "known" bonus. One capped level keeps the overall confidence
+at `PROVIDER_CAP = 0.7` for that level (the whole level: several look-ups agreeing,
+or a look-up plus what it implies through nodes analysis only proposed, stay at 0.7
+unless a folder, file name or embedded metadata names the value too), and other items
+agreeing *only through providers* earn no "known" bonus. One capped level keeps the overall confidence
 (`0.7·min + 0.3·mean`) below `HIGH_CONFIDENCE` (0.8), so provider output alone never
 makes an item bulk-acceptable; corroborating built-in evidence (a file name, a folder)
 still adds up.
@@ -864,7 +882,10 @@ text_chars, known }` (`known` = include the library's names, default true).
   the provider's timeout. Failures are counted and listed (first 50), never abort the
   run, and are not cached. Answers replace the blob's `provider:<id>` signals; if any
   item's provider signals changed, analysis runs again (the normal suggestion path; no
-  direct assignment). Cancel stops before the next file.
+  direct assignment). When nothing changed but some answer came from the cache, the
+  suggestions are refreshed from the stored signals anyway (`refresh_suggestions`, no
+  file read, no request), so a library whose suggestions were written by an older
+  resolution gets corrected ones by asking again. Cancel stops before the next file.
 - **Caching.** By `(hash, provider id, provider version, config hash)`, so a changed model, prompt or endpoint never reuses old answers. Content addressing
   means a moved, renamed or duplicate file never triggers a second call, and a rebuilt
   catalog keeps its cache if `provider_cache` is preserved.
@@ -932,6 +953,12 @@ new approval; failures, garbage and timeouts are counted; command providers get 
 absolute path, HTTP providers the relative one; the LLM retry path; a key is not sent
 to a different endpoint; Open Library against a mock; a cache hit avoids a second call;
 provider tags end up as reviewable suggestions, capped unless they name confirmed nodes.
+Live ComicVine answers (cached in a real library) replayed through the fake (which can
+answer per file name): `Fishflies/` → `Image › Fishflies` below 0.8 with no folder
+evidence for the publisher, loose Invisibles issues → `DC › The Invisibles` with issue
+fields, incomplete suggestions not accepted by `accept_all(0.0)`, two look-ups alone
+capped at 0.7, a cached re-run that fixes stale suggestions without a request, and a
+series-only library keeping the publisher as the clue's parent.
 Metron and ComicVine against mocks: an exact match (DC › Batman with issue, year, title,
 writer), Basic auth on every Metron request and a token as Bearer, three issues of one
 series → one series request, a cached second run → no request, ambiguous and unknown

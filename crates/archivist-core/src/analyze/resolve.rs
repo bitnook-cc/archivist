@@ -50,6 +50,10 @@ pub struct Reason {
     /// extracted value.
     #[serde(default)]
     pub matched: bool,
+    /// For a tag provider's value: the parent it named with it ("Image" for the series
+    /// "Fishflies"), so a clue can say "ComicVine says it's “Fishflies” from Image".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
 }
 
 /// The resolution of one item.
@@ -64,6 +68,10 @@ pub(crate) struct Outcome {
     /// The user rejected exactly this path: write no suggestion (the item stays in
     /// the inbox until new evidence leads elsewhere).
     pub rejected: bool,
+    /// The first required level without a value (`publisher` for loose issues of a
+    /// series nobody placed yet): the suggestion is incomplete, never confident and
+    /// never bulk-accepted.
+    pub missing: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -80,6 +88,11 @@ struct Option_ {
     by_source: BTreeMap<String, f64>,
     quality: f64,
     cands: Vec<(String, String, f64, bool)>, // (value, source, confidence, matched)
+    /// Sources that named this level themselves. The others only reached it through a
+    /// deeper node analysis proposed (its ancestor), which is no independent evidence:
+    /// "Fishflies/" names the series, and the publisher a look-up gave that series
+    /// in the previous round must not come back as folder evidence for the publisher.
+    direct: std::collections::BTreeSet<String>,
 }
 
 impl Option_ {
@@ -112,18 +125,44 @@ impl Option_ {
     /// no bonus, so provider output alone never makes a suggestion bulk-acceptable
     /// (design §7.1). Ranking uses the uncapped [`Option_::score`].
     fn ceiling(&self, vocab: &Vocab) -> f64 {
-        self.score_with(vocab, true)
+        let score = self.score_with(vocab, true);
+        if self.vouched(vocab) {
+            return score;
+        }
+        // Only look-ups (and what they imply) name this level: however many agree,
+        // the level stays at the cap (design §7.1).
+        let from_providers = self
+            .by_source
+            .keys()
+            .any(|s| s.starts_with(PROVIDER_PREFIX));
+        if from_providers && !self.independent() {
+            score.min(PROVIDER_CAP)
+        } else {
+            score
+        }
     }
 
-    fn score_with(&self, vocab: &Vocab, cap_providers: bool) -> f64 {
-        let vouched = match &self.key {
+    /// Some source other than a look-up named this level itself.
+    fn independent(&self) -> bool {
+        self.by_source
+            .keys()
+            .any(|s| !s.starts_with(PROVIDER_PREFIX) && self.direct.contains(s))
+    }
+
+    /// The option names a confirmed or seeded node (or a seed template).
+    fn vouched(&self, vocab: &Vocab) -> bool {
+        match &self.key {
             Key::Node(n) => {
                 let node = &vocab.nodes[*n];
                 node.status == Status::Confirmed || node.seeded
             }
             Key::Template(_) => true,
             Key::New(_) => false,
-        };
+        }
+    }
+
+    fn score_with(&self, vocab: &Vocab, cap_providers: bool) -> f64 {
+        let vouched = self.vouched(vocab);
         let capped =
             |source: &str| cap_providers && !vouched && source.starts_with(PROVIDER_PREFIX);
         let combined = 1.0
@@ -148,6 +187,7 @@ impl Option_ {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn add_option(
     options: &mut Vec<Option_>,
     vocab: &Vocab,
@@ -156,6 +196,7 @@ fn add_option(
     quality: f64,
     cand: &Cand,
     conf: f64,
+    direct: bool,
 ) {
     let threshold = vocab.levels[level].fuzzy_threshold();
     let existing = options.iter_mut().find(|o| match (&o.key, &key) {
@@ -173,12 +214,16 @@ fn add_option(
                 by_source: BTreeMap::new(),
                 quality: 0.0,
                 cands: Vec::new(),
+                direct: Default::default(),
             });
             options.last_mut().expect("just pushed")
         }
     };
     let entry = option.by_source.entry(cand.source.clone()).or_insert(0.0);
     *entry = entry.max(conf);
+    if direct {
+        option.direct.insert(cand.source.clone());
+    }
     option.quality = option.quality.max(quality);
     option.cands.push((
         cand.raw.clone(),
@@ -220,22 +265,45 @@ pub(crate) fn resolve(vocab: &mut Vocab, ev: &Evidence) -> Outcome {
     let levels = vocab.levels.len();
     let mut parent: Option<usize> = None;
     let mut path = Vec::new();
+    // Per path entry: chosen on evidence other than look-ups (see `Option_::direct`).
+    let mut independent = Vec::new();
     let mut confs = Vec::new();
     let mut reasons = Vec::new();
-    let mut complete = true;
+    let mut missing = None;
+    let type_ids: Vec<String> = vocab.levels.iter().map(|l| l.type_id.clone()).collect();
+    let parent_hint = |source: &str, level: usize| {
+        ev.parents
+            .get(&(source.to_owned(), type_ids[level].clone()))
+            .cloned()
+    };
 
     for level in 0..levels {
         let mut options: Vec<Option_> = Vec::new();
+        let named_here = ev.cands.iter().any(|c| c.level == level);
         for cand in &ev.cands {
             if cand.level == level {
                 if let Some((key, quality)) = target_of(vocab, level, parent, cand) {
-                    add_option(&mut options, vocab, level, key, quality, cand, cand.conf);
+                    add_option(
+                        &mut options,
+                        vocab,
+                        level,
+                        key,
+                        quality,
+                        cand,
+                        cand.conf,
+                        true,
+                    );
                 }
             } else if cand.level > level {
                 // A known deeper node implies its ancestors ("PF2e" → Pathfinder).
                 if let CandValue::Known(Target::Node(n)) = cand.value {
                     if let Some(ancestor) = vocab.ancestor_at(n, level) {
-                        if vocab.nodes[ancestor].parent == parent {
+                        // Under a node analysis only proposed, the ancestor is a
+                        // previous guess (perhaps this item's own look-up answer): it
+                        // fills a level nothing names, but never adds to evidence the
+                        // item has for that level itself.
+                        let vouched = link_vouched(vocab, n, ancestor);
+                        if vocab.nodes[ancestor].parent == parent && (vouched || !named_here) {
                             add_option(
                                 &mut options,
                                 vocab,
@@ -244,6 +312,7 @@ pub(crate) fn resolve(vocab: &mut Vocab, ev: &Evidence) -> Outcome {
                                 1.0,
                                 cand,
                                 cand.conf * 0.95,
+                                vouched,
                             );
                         }
                     }
@@ -275,7 +344,7 @@ pub(crate) fn resolve(vocab: &mut Vocab, ev: &Evidence) -> Outcome {
                 }
                 continue;
             }
-            complete = false;
+            missing = Some(spec.type_id.clone());
             // What the deeper levels' evidence says, as clues only (no node is
             // proposed): "The Invisibles" is a series that needs a publisher. The app
             // asks for the missing place; once the user picks it, the other issues
@@ -297,6 +366,7 @@ pub(crate) fn resolve(vocab: &mut Vocab, ev: &Evidence) -> Outcome {
                         source: cand.source.clone(),
                         confidence: cand.conf,
                         matched: false,
+                        parent: parent_hint(&cand.source, deeper),
                     });
                 }
             }
@@ -349,9 +419,11 @@ pub(crate) fn resolve(vocab: &mut Vocab, ev: &Evidence) -> Outcome {
                 // such values stay teachable (review C6).
                 matched: *matched
                     && (vocab.nodes[node].status == Status::Confirmed || vocab.nodes[node].seeded),
+                parent: parent_hint(source, level),
             });
         }
         confs.push(conf);
+        independent.push(option.independent());
         path.push(node);
         parent = Some(node);
     }
@@ -363,7 +435,7 @@ pub(crate) fn resolve(vocab: &mut Vocab, ev: &Evidence) -> Outcome {
         let mean = confs.iter().sum::<f64>() / confs.len() as f64;
         0.7 * min + 0.3 * mean
     };
-    if !complete {
+    if missing.is_some() {
         confidence = confidence.min(INCOMPLETE_CAP);
     }
     let mut rejected = false;
@@ -375,7 +447,9 @@ pub(crate) fn resolve(vocab: &mut Vocab, ev: &Evidence) -> Outcome {
         }
     }
     if !rejected {
-        for &node in &path {
+        // Items placed somewhere only because look-ups said so earn other items no
+        // "known" bonus there (design §7.1).
+        for (&node, _) in path.iter().zip(&independent).filter(|(_, &i)| i) {
             vocab.nodes[node].uses += 1;
         }
     }
@@ -414,7 +488,25 @@ pub(crate) fn resolve(vocab: &mut Vocab, ev: &Evidence) -> Outcome {
         reasons,
         fields,
         rejected,
+        missing,
     }
+}
+
+/// Whether `ancestor` is `node`'s ancestor by decision rather than by guess: every
+/// node from `node` up to (not including) `ancestor` is confirmed or seeded.
+fn link_vouched(vocab: &Vocab, node: usize, ancestor: usize) -> bool {
+    let mut current = Some(node);
+    while let Some(n) = current {
+        if n == ancestor {
+            return true;
+        }
+        let o = &vocab.nodes[n];
+        if !(o.status == Status::Confirmed || o.seeded) {
+            return false;
+        }
+        current = o.parent;
+    }
+    true
 }
 
 /// Look for the known children of the chosen parent in the item's texts: once the
@@ -471,6 +563,7 @@ fn spot_children(
                 1.0,
                 &cand,
                 cand.conf,
+                true,
             );
         }
     }
@@ -497,29 +590,31 @@ fn infer_from_below(
     options: &mut Vec<Option_>,
 ) {
     let below = level + 1;
-    let mut found: Vec<(usize, &Cand)> = Vec::new();
+    let mut found: Vec<(usize, &Cand, bool)> = Vec::new();
     for cand in ev
         .cands
         .iter()
         .filter(|c| c.level == below && c.value == CandValue::Text)
     {
-        let mut ancestors: Vec<usize> = vocab
+        let mut ancestors: Vec<(usize, bool)> = vocab
             .find_anywhere(below, &cand.raw)
             .iter()
-            .filter_map(|&n| vocab.ancestor_at(n, level))
-            .filter(|&a| vocab.nodes[a].parent == parent)
+            .filter_map(|&n| Some((vocab.ancestor_at(n, level)?, n)))
+            .filter(|&(a, _)| vocab.nodes[a].parent == parent)
+            .map(|(a, n)| (a, link_vouched(vocab, n, a)))
             .collect();
-        ancestors.sort_unstable();
-        ancestors.dedup();
-        if let [ancestor] = ancestors.as_slice() {
-            found.push((*ancestor, cand));
+        // One entry per ancestor, a vouched link first.
+        ancestors.sort_unstable_by_key(|&(a, vouched)| (a, !vouched));
+        ancestors.dedup_by_key(|(a, _)| *a);
+        if let [(ancestor, vouched)] = ancestors.as_slice() {
+            found.push((*ancestor, cand, *vouched));
         }
     }
-    let distinct: std::collections::HashSet<usize> = found.iter().map(|(a, _)| *a).collect();
+    let distinct: std::collections::HashSet<usize> = found.iter().map(|(a, ..)| *a).collect();
     if distinct.len() != 1 {
         return;
     }
-    for (ancestor, cand) in found {
+    for (ancestor, cand, vouched) in found {
         let inferred = Cand {
             source: "inferred".into(),
             ..cand.clone()
@@ -532,6 +627,7 @@ fn infer_from_below(
             1.0,
             &inferred,
             cand.conf * 0.9,
+            vouched,
         );
     }
 }

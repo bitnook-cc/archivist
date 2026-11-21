@@ -38,7 +38,8 @@ pub(crate) struct ONode {
     pub children: Vec<usize>,
     /// Came from (or was matched to) the preset seed.
     pub seeded: bool,
-    /// Number of items suggested here during this run.
+    /// Number of items suggested here during this run on evidence other than tag
+    /// providers (only those vouch for the node to other items).
     pub uses: usize,
 }
 

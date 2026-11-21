@@ -1178,3 +1178,290 @@ fn comicvine_keys_never_appear_in_errors() {
     assert!(!message.contains(CV_KEY), "{message}");
     assert!(!format!("{report:?}").contains(CV_KEY));
 }
+
+// ---------------------------------------------------------------------------------
+// Live ComicVine answers (cached in a real library) fed back through the fake
+// provider: a look-up's publisher completes a place that folders and file names leave
+// without one.
+
+/// ComicVine's cached answer for `Fishflies [TPB] (2025).pdf`.
+const CV_FISHFLIES: &str = r#"{"tags":[{"type":"publisher","value":"Image","confidence":0.6},{"type":"series","value":"Fishflies","parent":"Image","confidence":0.6}]}"#;
+
+/// ComicVine's cached answer for `The Invisibles v1 08.cbr`.
+const CV_INVISIBLES_8: &str = r#"{"tags":[{"type":"publisher","value":"DC Comics","confidence":0.85},{"type":"series","value":"The Invisibles","parent":"DC Comics","confidence":0.85}],"fields":{"issue":"8","series_year":"1994","title":"H.E.A.D. (Arcadia Part 4)","year":"1995"}}"#;
+
+impl Fixture {
+    /// The fake provider answers `json` for the file called `name`.
+    fn fake_response_for(&self, name: &str, json: &str) {
+        let dir = self.state.path().join("responses");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(format!("{name}.json")), json).unwrap();
+    }
+
+    fn suggestion_for(&self, name: &str) -> archivist_core::Suggestion {
+        let page = self
+            .library
+            .catalog()
+            .suggestions_list(&Default::default(), None, 100)
+            .unwrap();
+        page.suggestions
+            .into_iter()
+            .find(|s| s.title.contains(name))
+            .unwrap_or_else(|| panic!("no suggestion for {name}"))
+    }
+}
+
+fn names(s: &archivist_core::Suggestion) -> Vec<String> {
+    s.path.iter().map(|n| n.name.clone()).collect()
+}
+
+fn analyze(f: &mut Fixture) {
+    f.library
+        .analyze(&NoProgress, &AtomicBool::new(false))
+        .unwrap();
+}
+
+/// Place a file the user already sorted, so `Image` is a confirmed publisher (as in
+/// the library the answers come from).
+fn place(f: &mut Fixture, rel: &str, path: &[&str]) {
+    fs::write(f.dir.path().join(rel), rel.as_bytes()).unwrap();
+    f.library
+        .scan(&NoProgress, &AtomicBool::new(false))
+        .unwrap();
+    let uid = f
+        .library
+        .catalog()
+        .items_query(&Default::default(), None, 100)
+        .unwrap()
+        .items
+        .into_iter()
+        .find(|i| rel.starts_with(&i.title))
+        .unwrap()
+        .uid;
+    f.library
+        .item_assign_path(&uid, path, Default::default())
+        .unwrap();
+}
+
+#[test]
+fn live_comicvine_publisher_completes_a_series_folder() {
+    archivist_core::home::isolate_for_tests();
+    let mut f = fixture(
+        "comics",
+        &[
+            ("Fishflies/Fishflies [TPB] (2025).pdf", b"tpb".to_vec()),
+            ("Fishflies/Fishflies [HC] (2025).pdf", b"hc".to_vec()),
+        ],
+    );
+    place(&mut f, "Black Cloak v01.cbz", &["Image", "Black Cloak"]);
+    analyze(&mut f);
+    // Folder and file name name the series only: no place, the publisher is missing.
+    let before = f.suggestion_for("Fishflies [TPB]");
+    assert!(before.path.is_empty(), "{:?}", names(&before));
+    assert_eq!(before.missing.as_deref(), Some("publisher"));
+    assert!(!before.confident());
+    assert_eq!(f.library.catalog_mut().accept_all(0.0).unwrap(), 0);
+
+    f.fake_provider("tags", "");
+    f.fake_response(CV_FISHFLIES);
+    f.approve("fake");
+    let report = f.run();
+    assert_eq!(report.touched, 2, "{report:?}");
+    for name in ["Fishflies [TPB]", "Fishflies [HC]"] {
+        let after = f.suggestion_for(name);
+        assert_eq!(
+            names(&after),
+            ["Image", "Fishflies"],
+            "{:#?}",
+            after.reasons
+        );
+        assert_eq!(after.missing, None);
+        // The publisher comes only from the look-up (0.6). Naming the confirmed Image
+        // raises it, but the series folder must not count as a second witness for it
+        // (it did: "Fishflies/" implied the parent the look-up had given the series
+        // in the previous round, and the item was rated sure at 0.96).
+        assert!(
+            after.confidence < HIGH_CONFIDENCE,
+            "{name}: {} {:#?}",
+            after.confidence,
+            after.reasons
+        );
+        assert!(
+            !after
+                .reasons
+                .iter()
+                .any(|r| r.level == "publisher" && r.source == "path"),
+            "{:#?}",
+            after.reasons
+        );
+        let series = after
+            .reasons
+            .iter()
+            .find(|r| r.level == "series" && r.source == "provider:fake")
+            .unwrap();
+        assert_eq!(series.parent.as_deref(), Some("Image"));
+    }
+    // Complete but not sure: offered one by one, not in "accept all".
+    assert_eq!(
+        f.library.catalog_mut().accept_all(HIGH_CONFIDENCE).unwrap(),
+        0
+    );
+}
+
+#[test]
+fn live_comicvine_answers_place_loose_issues_with_their_publisher() {
+    archivist_core::home::isolate_for_tests();
+    let files = [
+        "The Invisibles v1 001 [Morrison & Yeowell].cbr",
+        "The Invisibles v1 002 [Morrison & Yeowell].cbr",
+        "The Invisibles v1 08.cbr",
+    ];
+    let mut f = fixture(
+        "comics",
+        &files
+            .iter()
+            .map(|n| (*n, n.as_bytes().to_vec()))
+            .collect::<Vec<_>>(),
+    );
+    analyze(&mut f);
+    for name in files {
+        let s = f.suggestion_for(name.trim_end_matches(".cbr"));
+        assert!(s.path.is_empty());
+        assert_eq!(s.missing.as_deref(), Some("publisher"));
+    }
+    assert_eq!(f.library.catalog_mut().accept_all(0.0).unwrap(), 0);
+
+    f.fake_provider("tags", "");
+    for (name, issue, title, year) in [
+        (files[0], "1", "Dead Beatles", "1994"),
+        (
+            files[1],
+            "2",
+            "Down and Out in Heaven and Hell, Part 1",
+            "1994",
+        ),
+    ] {
+        let answer = CV_INVISIBLES_8
+            .replace("\"8\"", &format!("\"{issue}\""))
+            .replace("H.E.A.D. (Arcadia Part 4)", title)
+            .replace("\"year\":\"1995\"", &format!("\"year\":\"{year}\""));
+        f.fake_response_for(name, &answer);
+    }
+    f.fake_response_for(files[2], CV_INVISIBLES_8);
+    f.approve("fake");
+    f.run();
+    for (name, issue) in [(files[0], "1"), (files[1], "2"), (files[2], "8")] {
+        let s = f.suggestion_for(name.trim_end_matches(".cbr"));
+        // DC Comics is the seeded publisher DC.
+        assert_eq!(names(&s), ["DC", "The Invisibles"], "{:#?}", s.reasons);
+        assert_eq!(s.missing, None);
+        assert_eq!(s.fields["issue"], issue, "{:?}", s.fields);
+        assert_eq!(
+            s.fields["title"],
+            format!("The Invisibles v01 #{issue}"),
+            "{:?}",
+            s.fields
+        );
+        let series = s
+            .reasons
+            .iter()
+            .find(|r| r.level == "series" && r.source == "provider:fake")
+            .unwrap();
+        assert_eq!(series.parent.as_deref(), Some("DC Comics"));
+    }
+    let eight = f.suggestion_for("The Invisibles v1 08");
+    assert_eq!(eight.fields["year"], 1995, "{:?}", eight.fields);
+}
+
+#[test]
+fn cached_answers_reach_suggestions_again_without_asking() {
+    archivist_core::home::isolate_for_tests();
+    let mut f = fixture(
+        "comics",
+        &[("Fishflies/Fishflies [TPB] (2025).pdf", b"tpb".to_vec())],
+    );
+    f.fake_provider("tags", "");
+    f.fake_response(CV_FISHFLIES);
+    f.approve("fake");
+    f.run();
+    let good = f.suggestion_for("Fishflies");
+    assert_eq!(names(&good), ["Image", "Fishflies"]);
+
+    // A suggestion an older build wrote: no place, rated sure.
+    let catalog = f.dir.path().join(".archivist").join("catalog.sqlite3");
+    let conn = rusqlite::Connection::open(&catalog).unwrap();
+    conn.execute(
+        "UPDATE suggestions SET leaf_node = NULL, confidence = 0.99, missing = NULL",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+    assert!(f.suggestion_for("Fishflies").path.is_empty());
+
+    // Asking again is answered from the cache: nothing is sent, nothing changed, and
+    // the suggestion is worked out again from the stored signals.
+    let again = f.run();
+    assert_eq!(
+        (again.providers[0].asked, again.providers[0].cached),
+        (0, 1)
+    );
+    assert_eq!(again.touched, 0);
+    assert!(again.analysis.is_some());
+    assert_eq!(f.fake_requests().len(), 1);
+    let fixed = f.suggestion_for("Fishflies");
+    assert_eq!(names(&fixed), ["Image", "Fishflies"]);
+    assert_eq!(fixed.confidence, good.confidence);
+}
+
+#[test]
+fn several_look_ups_alone_stay_capped() {
+    archivist_core::home::isolate_for_tests();
+    // Two look-ups agree on a publisher and series nothing else names (a file name
+    // without a series); however many agree, the unknown publisher stays capped.
+    let mut f = fixture("comics", &[("0001.cbz", b"a comic".to_vec())]);
+    let fake = FAKE.replace('\\', "\\\\");
+    let state = f.state.path().to_string_lossy().replace('\\', "\\\\");
+    f.set_providers(&format!(
+        "enabled = [\"one\", \"two\"]\n\n[providers.one]\nkind = \"command\"\ncommand = [\"{fake}\", \"{state}\"]\n\n[providers.two]\nkind = \"command\"\ncommand = [\"{fake}\", \"{state}\"]\nversion = \"2\"\n"
+    ));
+    f.fake_response(
+        r#"{"tags":[{"type":"publisher","value":"Ankama","confidence":0.95},
+            {"type":"series","value":"Wakfu Heroes","confidence":0.95}]}"#,
+    );
+    f.approve("one");
+    f.approve("two");
+    f.run();
+    let s = f.only_suggestion();
+    assert_eq!(names(&s), ["Ankama", "Wakfu Heroes"]);
+    assert!(s.confidence <= 0.7, "{} {:#?}", s.confidence, s.reasons);
+}
+
+#[test]
+fn series_only_libraries_keep_the_look_ups_publisher_as_a_clue() {
+    archivist_core::home::isolate_for_tests();
+    // The library the answers come from: "Publisher" was taken out of its folders
+    // (Settings › Folders), so a series is a complete place and the publisher only a
+    // detail. The look-up's publisher still reaches the clue.
+    let mut f = fixture(
+        "comics",
+        &[("Fishflies/Fishflies [TPB] (2025).pdf", b"tpb".to_vec())],
+    );
+    let mut config = f.library.config().clone();
+    config.schema.levels = vec!["series".into()];
+    config.schema.template = "{series}/{series} v{volume:02}.{ext}".into();
+    f.library.save_config(config).unwrap();
+    f.fake_provider("tags", "");
+    f.fake_response(CV_FISHFLIES);
+    f.approve("fake");
+    f.run();
+    let s = f.suggestion_for("Fishflies");
+    assert_eq!(names(&s), ["Fishflies"]);
+    assert_eq!(s.missing, None);
+    assert_eq!(s.fields["publisher"], "Image");
+    let series = s
+        .reasons
+        .iter()
+        .find(|r| r.source == "provider:fake")
+        .unwrap();
+    assert_eq!(series.parent.as_deref(), Some("Image"));
+}
