@@ -65,13 +65,21 @@ fn folder_pick<R: Runtime>(
     title: String,
 ) -> Option<String> {
     use tauri_plugin_dialog::DialogExt;
-    let path = app
-        .dialog()
-        .file()
-        .set_title(title)
-        .blocking_pick_folder()?
-        .into_path()
-        .ok()?;
+    // Picking again (e.g. "Change…" after a mis-click) starts next to the last choice,
+    // in its parent folder, rather than inside it.
+    static LAST_PICK: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+    let mut dialog = app.dialog().file().set_title(title);
+    let start = LAST_PICK
+        .lock()
+        .ok()
+        .and_then(|last| last.as_deref().and_then(|p| p.parent()).map(PathBuf::from));
+    if let Some(start) = start {
+        dialog = dialog.set_directory(start);
+    }
+    let path = dialog.blocking_pick_folder()?.into_path().ok()?;
+    if let Ok(mut last) = LAST_PICK.lock() {
+        *last = Some(path.clone());
+    }
     state.allow(path.clone());
     Some(path.to_string_lossy().into_owned())
 }

@@ -19,6 +19,9 @@
   }
 }
 .welcome__hero {
+  /* With the footer's margin-top: auto this centers the content in tall windows;
+     both collapse to 0 when the recent list is long. */
+  margin-top: auto;
   text-align: center;
   display: flex;
   flex-direction: column;
