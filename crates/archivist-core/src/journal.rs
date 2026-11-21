@@ -289,6 +289,21 @@ pub(crate) fn load_all(meta_dir: &Path) -> Result<Vec<Journal>> {
     Ok(journals)
 }
 
+/// The filing history of the library at `root`, newest first, read from its journals
+/// without opening the library (no lock, no catalog): safe to call while another
+/// thread or process has it open. [`crate::Error::NotLibrary`] if `root` is not a
+/// library.
+pub fn history_at(root: &Path) -> Result<Vec<HistoryEntry>> {
+    let meta = root.join(crate::library::META_DIR);
+    if !meta.join(crate::library::CONFIG_FILE).is_file() {
+        return Err(Error::NotLibrary(root.to_owned()));
+    }
+    Ok(load_all(&meta)?
+        .iter()
+        .map(Journal::history_entry)
+        .collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

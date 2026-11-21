@@ -10,9 +10,10 @@ mod comicinfo;
 mod epub;
 pub mod filename;
 mod pdf;
-mod xml;
+pub(crate) mod xml;
 
 pub use filename::{parse_filename, ParsedName};
+pub(crate) use pdf::MAX_PDF_BYTES;
 
 use crate::{
     analyze::{AnalysisPhase, AnalysisProgress, AnalysisSink},
@@ -312,20 +313,20 @@ pub(crate) fn run(
 }
 
 /// Limits the bytes of files being loaded at once (see [`PDF_BUDGET_BYTES`]).
-struct ByteBudget {
+pub(crate) struct ByteBudget {
     limit: u64,
     used: std::sync::Mutex<u64>,
     freed: std::sync::Condvar,
 }
 
 /// Bytes taken from a [`ByteBudget`], given back on drop.
-struct Permit<'a> {
+pub(crate) struct Permit<'a> {
     budget: &'a ByteBudget,
     bytes: u64,
 }
 
 impl ByteBudget {
-    fn new(limit: u64) -> ByteBudget {
+    pub(crate) fn new(limit: u64) -> ByteBudget {
         ByteBudget {
             limit,
             used: std::sync::Mutex::new(0),
@@ -335,7 +336,7 @@ impl ByteBudget {
 
     /// Wait until `bytes` fit (a file larger than the whole budget waits until it can
     /// run alone).
-    fn acquire(&self, bytes: u64) -> Permit<'_> {
+    pub(crate) fn acquire(&self, bytes: u64) -> Permit<'_> {
         let bytes = bytes.min(self.limit);
         let mut used = self.used.lock().unwrap_or_else(|e| e.into_inner());
         while *used > 0 && *used + bytes > self.limit {

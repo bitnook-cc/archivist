@@ -285,9 +285,7 @@ fn pad(value: &str, width: Option<usize>) -> String {
     };
     let numeric = !int.is_empty()
         && int.chars().all(|c| c.is_ascii_digit())
-        && frac.map_or(true, |f| {
-            !f.is_empty() && f.chars().all(|c| c.is_ascii_digit())
-        });
+        && frac.is_none_or(|f| !f.is_empty() && f.chars().all(|c| c.is_ascii_digit()));
     if !numeric {
         return value.to_owned();
     }

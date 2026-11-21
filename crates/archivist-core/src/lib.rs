@@ -9,6 +9,7 @@ pub mod catalog;
 pub mod extract;
 pub mod filing;
 pub mod hash;
+pub mod import;
 pub mod journal;
 pub mod library;
 pub mod lock;
@@ -19,6 +20,7 @@ pub mod review;
 pub mod scan;
 pub mod schema;
 pub mod stamp;
+pub mod thumbs;
 
 pub use analyze::{
     AnalysisPhase, AnalysisProgress, AnalysisSink, AnalyzeReport, Reason, HIGH_CONFIDENCE,
@@ -27,7 +29,7 @@ pub use backup::BackupInfo;
 pub use catalog::{Catalog, ItemCursor, ItemFilter, ItemList, ItemSort, SortKey};
 pub use filing::{FilingProgress, FilingReport, FilingSink};
 pub use hash::ContentHash;
-pub use journal::{HistoryEntry, Journal, JournalState};
+pub use journal::{history_at, HistoryEntry, Journal, JournalState};
 pub use library::{
     BackupConfig, FilingConfig, FilingMode, Library, LibraryConfig, LibraryWarning,
     LocationWarning, OpenOptions, ScanConfig, Schema, META_DIR,
@@ -40,6 +42,8 @@ pub use review::{
     SuggestionPage, TeachCandidate,
 };
 pub use scan::{NoProgress, ProgressSink, ScanPhase, ScanProgress, ScanReport};
+pub use stamp::StampHandle;
+pub use thumbs::{ThumbReport, ThumbSink, ThumbSize, ThumbSource, Thumbs};
 
 /// Version of the core library, shown in the app's About box and `archivist --version`.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -112,6 +116,12 @@ pub enum Error {
     JournalNotFound(String),
     #[error("invalid journal {0}")]
     InvalidJournal(String),
+    /// No Library Desk catalog (`library.sqlite3`) at this folder's root.
+    #[error("{0} is not a Library Desk library (no library.sqlite3)")]
+    NotLegacy(std::path::PathBuf),
+    /// The Library Desk catalog cannot be imported.
+    #[error("cannot import the Library Desk catalog: {0}")]
+    Legacy(String),
     #[error("catalog error: {0}")]
     Sqlite(#[from] rusqlite::Error),
     #[error(transparent)]

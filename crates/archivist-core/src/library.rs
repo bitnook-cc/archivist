@@ -12,9 +12,11 @@ use crate::{
     preset::Preset,
     review::AssignOptions,
     scan::{self, ProgressSink, ScanReport},
-    stamp::{self, StampGuard},
-    Error, Result,
+    stamp::{self, StampGuard, StampHandle},
+    thumbs::{Cached, ThumbReport, ThumbSink, ThumbSize, ThumbSource, Thumbs},
+    ContentHash, Error, Result,
 };
+use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::{
@@ -380,7 +382,14 @@ impl Library {
     /// timer, about every [`crate::stamp::HEARTBEAT_EVERY`]; without it, another
     /// machine may take the library over after [`crate::stamp::STALE_AFTER_SECS`].
     pub fn heartbeat(&mut self) -> Result<()> {
-        self.stamp.heartbeat(journal::unix_now())
+        self.stamp.handle().heartbeat()
+    }
+
+    /// A handle that refreshes this machine's stamp without the library: keep it on the
+    /// app's heartbeat timer so the stamp stays fresh while a long scan, analysis or
+    /// filing holds the `Library` (see [`StampHandle`]).
+    pub fn stamp_handle(&self) -> StampHandle {
+        self.stamp.handle()
     }
 
     /// What the user should know about this library, found when it was opened: its
@@ -591,10 +600,80 @@ impl Library {
 
     /// Applied plans, newest first.
     pub fn history_list(&self) -> Result<Vec<HistoryEntry>> {
-        Ok(journal::load_all(&self.meta_dir())?
-            .iter()
-            .map(Journal::history_entry)
-            .collect())
+        journal::history_at(&self.root)
+    }
+
+    /// The thumbnail cache (see [`crate::thumbs`]). The handle needs no library lock.
+    pub fn thumbs(&self) -> Thumbs {
+        Thumbs::new(&self.meta_dir())
+    }
+
+    /// Where to read each of `hashes` for a thumbnail: one present (not cloud-only)
+    /// location per blob. Hashes with no present file are left out.
+    pub fn thumb_sources(&self, hashes: &[ContentHash]) -> Result<Vec<ThumbSource>> {
+        let root = std::path::absolute(&self.root).unwrap_or_else(|_| self.root.clone());
+        let mut stmt = self.catalog.conn().prepare_cached(
+            "SELECT b.media_type, b.size, COALESCE(l.disk_path, l.path)
+             FROM blobs b JOIN locations l ON l.hash = b.hash AND l.state = 'present'
+             WHERE b.hash = ?1 ORDER BY l.path LIMIT 1",
+        )?;
+        let mut out = Vec::with_capacity(hashes.len());
+        for hash in hashes {
+            let row: Option<(String, i64, String)> = stmt
+                .query_row([hash], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .optional()?;
+            if let Some((media_type, size, rel)) = row {
+                out.push(ThumbSource {
+                    hash: *hash,
+                    media_type,
+                    size: u64::try_from(size).unwrap_or(0),
+                    path: crate::filing::fsops::abs_path(&root, &rel),
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    /// The cover thumbnail of blob `hash` at `size`, rendered and cached on first use
+    /// (see [`crate::thumbs`]). `None`: the file has no readable cover (remembered), or
+    /// no present copy right now (not remembered). [`Error::HashNotFound`] for an
+    /// unknown blob.
+    pub fn thumbnail(&self, hash: &ContentHash, size: ThumbSize) -> Result<Option<PathBuf>> {
+        let thumbs = self.thumbs();
+        match thumbs.lookup(hash, size) {
+            Cached::Hit(path) => return Ok(Some(path)),
+            Cached::NoCover => return Ok(None),
+            Cached::Unknown => {}
+        }
+        let known: bool = self
+            .catalog
+            .conn()
+            .prepare_cached("SELECT 1 FROM blobs WHERE hash = ?1")?
+            .exists([hash])?;
+        if !known {
+            return Err(Error::HashNotFound(hash.to_string()));
+        }
+        match self.thumb_sources(std::slice::from_ref(hash))?.first() {
+            Some(source) => thumbs.get_or_generate(source, size),
+            None => Ok(None),
+        }
+    }
+
+    /// Render the thumbnails of `hashes` that are not cached yet (see
+    /// [`Thumbs::generate_all`]). For work off the library lock, take
+    /// [`Library::thumb_sources`] and [`Library::thumbs`] and call `generate_all` on
+    /// another thread instead.
+    pub fn thumbnails_generate(
+        &self,
+        hashes: &[ContentHash],
+        progress: &dyn ThumbSink,
+        cancel: &AtomicBool,
+    ) -> Result<ThumbReport> {
+        let sources = self.thumb_sources(hashes)?;
+        let unavailable = hashes.len() - sources.len();
+        let mut report = self.thumbs().generate_all(&sources, progress, cancel);
+        report.unavailable = unavailable;
+        Ok(report)
     }
 
     /// Known vocabulary of this library's type (empty for types without a preset).

@@ -2,8 +2,8 @@ mod output;
 
 use anyhow::{Context, Result};
 use archivist_core::{
-    backup, teach_candidates, AssignOptions, ItemFilter, Library, OpenOptions, PlanScope, Preset,
-    SuggestionFilter, HIGH_CONFIDENCE,
+    backup, import, teach_candidates, AssignOptions, ItemFilter, Library, OpenOptions, PlanScope,
+    Preset, SuggestionFilter, HIGH_CONFIDENCE,
 };
 use clap::{Parser, Subcommand};
 use std::{
@@ -39,6 +39,27 @@ enum Command {
         /// Library type: one of `archivist types`.
         #[arg(long = "type", default_value = "custom")]
         kind: String,
+    },
+    /// Import a Library Desk (prototype) library: the folder with its `library.sqlite3`
+    /// becomes an Archivist library with the prototype's tags, editions and files.
+    /// The old catalog is left untouched.
+    Import {
+        /// The prototype library's folder.
+        dir: PathBuf,
+        /// Print the report as JSON instead of text.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Render cover thumbnails for every item (normally done on demand).
+    Thumbs {
+        /// Any folder inside the library (defaults to the current directory).
+        dir: Option<PathBuf>,
+        /// Delete the thumbnail cache instead.
+        #[arg(long)]
+        clear: bool,
+        /// Print the report as JSON instead of text.
+        #[arg(long)]
+        json: bool,
     },
     /// Show a library's configuration.
     Info {
@@ -280,6 +301,59 @@ fn main() -> Result<()> {
                 library.config().name,
                 library.root().display()
             );
+        }
+        Command::Import { dir, json } => {
+            let Some(info) = import::detect(&dir) else {
+                anyhow::bail!(
+                    "{} is not a Library Desk library (no library.sqlite3, or it already has .archivist/)",
+                    dir.display()
+                );
+            };
+            if !json {
+                println!(
+                    "Importing '{}' ({}, {} editions, {} files) as a {} library",
+                    info.name, info.kind, info.editions, info.files, info.preset
+                );
+            }
+            let progress = output::StderrProgress::new();
+            // TODO: wire Ctrl-C to this flag.
+            let cancel = AtomicBool::new(false);
+            let report = import::run(&dir, &progress, &cancel)?;
+            progress.clear();
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                output::print_import_report(&report);
+            }
+        }
+        Command::Thumbs { dir, clear, json } => {
+            let library = open_library(dir)?;
+            if clear {
+                library.thumbs().clear()?;
+                println!("Removed the thumbnail cache.");
+                return Ok(());
+            }
+            let hashes: Vec<_> = library
+                .catalog()
+                .cover_hashes_all()?
+                .into_iter()
+                .map(|(_, hash)| hash)
+                .collect();
+            let progress = output::StderrProgress::new();
+            let cancel = AtomicBool::new(false);
+            let report = library.thumbnails_generate(&hashes, &progress, &cancel)?;
+            progress.clear();
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!(
+                    "{} rendered, {} already cached, {} without a cover, {} not on disk",
+                    report.generated, report.cached, report.no_cover, report.unavailable
+                );
+                for (hash, error) in &report.errors {
+                    println!("  could not read {hash}: {error}");
+                }
+            }
         }
         Command::Info { dir, json } => {
             let library = open_library(dir)?;

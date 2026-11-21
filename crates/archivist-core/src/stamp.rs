@@ -25,7 +25,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     fs,
     path::{Path, PathBuf},
-    sync::OnceLock,
+    sync::{Arc, Mutex, OnceLock},
     time::Duration,
 };
 
@@ -125,8 +125,52 @@ pub(crate) fn write(meta_dir: &Path, stamp: &MachineStamp) -> Result<()> {
 /// unless another machine has taken the library over in the meantime.
 #[derive(Debug)]
 pub(crate) struct StampGuard {
+    shared: Arc<Shared>,
+}
+
+#[derive(Debug)]
+struct Shared {
     meta_dir: PathBuf,
-    stamp: MachineStamp,
+    /// `None` once the library is closed: handles then do nothing.
+    stamp: Mutex<Option<MachineStamp>>,
+}
+
+/// Refreshes an open library's stamp without access to the [`crate::Library`] (from
+/// [`crate::Library::stamp_handle`]). Cheap to clone, `Send + Sync`: an app keeps one on
+/// its heartbeat timer, so the stamp stays fresh while a long scan or filing run holds
+/// the library. Once the library is closed, [`StampHandle::heartbeat`] does nothing
+/// (it never brings a removed stamp back).
+#[derive(Debug, Clone)]
+pub struct StampHandle {
+    shared: Arc<Shared>,
+}
+
+impl StampHandle {
+    /// Write a fresh heartbeat (now) to the stamp file. A no-op after the library was
+    /// closed.
+    pub fn heartbeat(&self) -> Result<()> {
+        self.heartbeat_at(crate::journal::unix_now())
+    }
+
+    pub(crate) fn heartbeat_at(&self, now: i64) -> Result<()> {
+        let mut stamp = self.shared.stamp.lock().unwrap_or_else(|e| e.into_inner());
+        match stamp.as_mut() {
+            Some(stamp) => {
+                stamp.heartbeat = now;
+                write(&self.shared.meta_dir, stamp)
+            }
+            None => Ok(()),
+        }
+    }
+
+    /// Whether the library this handle belongs to is still open.
+    pub fn is_open(&self) -> bool {
+        self.shared
+            .stamp
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+    }
 }
 
 impl StampGuard {
@@ -139,22 +183,29 @@ impl StampGuard {
         };
         write(meta_dir, &stamp)?;
         Ok(StampGuard {
-            meta_dir: meta_dir.to_owned(),
-            stamp,
+            shared: Arc::new(Shared {
+                meta_dir: meta_dir.to_owned(),
+                stamp: Mutex::new(Some(stamp)),
+            }),
         })
     }
 
-    pub fn heartbeat(&mut self, now: i64) -> Result<()> {
-        self.stamp.heartbeat = now;
-        write(&self.meta_dir, &self.stamp)
+    pub fn handle(&self) -> StampHandle {
+        StampHandle {
+            shared: Arc::clone(&self.shared),
+        }
     }
 }
 
 impl Drop for StampGuard {
     fn drop(&mut self) {
-        let ours = read(&self.meta_dir).map_or(true, |s| s.machine_id == self.stamp.machine_id);
-        if ours {
-            let _ = fs::remove_file(path(&self.meta_dir));
+        // Holding the lock: a heartbeat on another thread cannot write after this.
+        let mut stamp = self.shared.stamp.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(ours) = stamp.take() else { return };
+        let meta_dir = &self.shared.meta_dir;
+        let still_ours = read(meta_dir).is_none_or(|s| s.machine_id == ours.machine_id);
+        if still_ours {
+            let _ = fs::remove_file(path(meta_dir));
         }
     }
 }
@@ -216,6 +267,28 @@ mod tests {
         ] {
             assert!(!is_conflict_copy(name), "{name}");
         }
+    }
+
+    #[test]
+    fn stamp_handle_refreshes_without_the_guard_and_stops_after_close() {
+        let dir = tempfile::tempdir().unwrap();
+        let guard = StampGuard::new(dir.path(), 100).unwrap();
+        let handle = guard.handle();
+        let worker = handle.clone();
+        std::thread::spawn(move || worker.heartbeat_at(500).unwrap())
+            .join()
+            .unwrap();
+        assert_eq!(read(dir.path()).unwrap().heartbeat, 500);
+        assert_eq!(read(dir.path()).unwrap().opened, 100);
+        assert!(handle.is_open());
+        drop(guard);
+        assert!(read(dir.path()).is_none());
+        assert!(!handle.is_open());
+        handle.heartbeat().unwrap();
+        assert!(
+            read(dir.path()).is_none(),
+            "a closed library's stamp stays removed"
+        );
     }
 
     #[test]

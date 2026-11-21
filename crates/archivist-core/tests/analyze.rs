@@ -1306,7 +1306,7 @@ fn fuzzy_matches_are_never_bulk_accepted() {
     assert!(
         other
             .as_ref()
-            .map_or(true, |s| !path_of(s).ends_with("Black Hunter 939")),
+            .is_none_or(|s| !path_of(s).ends_with("Black Hunter 939")),
         "{other:?}"
     );
 }

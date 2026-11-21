@@ -5,7 +5,7 @@ members = ["crates/archivist-core", "crates/archivist-cli", "app/src-tauri"]
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.80"
+rust-version = "1.88"
 repository = "https://github.com/bitnook-cc/archivist"
 
 [workspace.dependencies]

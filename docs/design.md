@@ -55,14 +55,15 @@ This keeps the core testable without a window and leaves the door open for nativ
 | `schema`    | levels + path templates, rendering, name sanitizing |
 | `plan`      | compute a filing plan (list of moves) from assignments + template |
 | `journal`   | apply/undo/resume plans crash-safely |
-| `thumbs`    | cover extraction and cache |
+| `thumbs`    | cover extraction and cache (§3, Thumbnails) |
+| `import`    | import of a Library Desk prototype library (§11) |
 | `providers` | `TagProvider` trait, built-in/command/LLM providers, result cache (§7) |
 
 ### Key crates
 
 `rusqlite` (bundled, FTS5), `serde` + `toml`, `walkdir`/`ignore`, `blake3` (hashing),
-`zip` (CBZ/EPUB), `quick-xml` (OPF, ComicInfo), `lopdf` or `pdfium-render` (PDF info +
-first-page render), `image`, `thiserror`, `tracing`, `uuid`, `rayon` (parallel hashing),
+`zip` (CBZ/EPUB), `quick-xml` (OPF, ComicInfo), `lopdf` (PDF info, first-page images;
+no renderer), `image` (decode, resize, JPEG encode), `flate2` (PDF image streams), `thiserror`, `tracing`, `uuid`, `rayon` (parallel hashing),
 `notify` (inbox watcher), `reqwest` (providers), `keyring` (provider secrets).
 
 ### Tauri boundary
@@ -86,7 +87,7 @@ MyComics/
 │  ├─ catalog.sqlite3     items, files, ontology, assignments, FTS index
 │  ├─ journal/            one file per plan; written before any move
 │  ├─ backups/            automatic catalog snapshots (`VACUUM INTO`), newest 5 kept
-│  ├─ thumbs/             cover cache keyed by content hash (disposable)
+│  ├─ thumbs/             cover cache keyed by content hash (disposable): ab/<hash>-256.jpg
 │  ├─ open-on.json        machine stamp while open: machine id, host, heartbeat
 │  └─ lock                OS lock while open: prevents two writers on one machine
 ├─ Marvel/…
@@ -116,8 +117,11 @@ Decisions:
   also keeps `open-on.json` (a separate file, because sync clients cannot upload an
   exclusively locked file): a stable per-installation machine id (generated once, kept
   in the user's data directory), the host name and a heartbeat refreshed about once a
-  minute (the app calls `Library::heartbeat` on a timer; there is no background
-  thread). It is written atomically and removed on a clean close. On open, a fresh
+  minute (the app calls `Library::heartbeat`, or a `StampHandle` from
+  `Library::stamp_handle()`, on a timer; there is no background thread). The handle is
+  `Send + Sync + Clone` and needs no library lock, so the stamp stays fresh while a long
+  scan or filing run holds the `Library`; after the library is closed it does nothing,
+  so it never brings a removed stamp back. It is written atomically and removed on a clean close. On open, a fresh
   stamp (heartbeat within 10 minutes) of another machine refuses the open
   (`Error::OpenElsewhere`, naming the host and time) unless the user opens anyway
   (`OpenOptions { force }`, CLI `--force-open`); a stale stamp is taken over.
@@ -172,6 +176,46 @@ kind    = "command"
 command = ["python", "tools/tag.py"]      # TagRequest on stdin, TagResponse on stdout
 ```
 
+### Thumbnails (M6)
+
+Module `thumbs`. A cover is derived from content, so it is cached by hash:
+`.archivist/thumbs/<first 2 hex>/<hash>-256.jpg` and `-512.jpg` (long edge; smaller
+images are not enlarged). Both sizes come from one decode (a box filter first for huge
+scans, then Lanczos3) and are JPEG, quality 85: the `image` crate's WebP encoder is
+lossless only, which makes photographic covers several times larger. A file without a
+readable cover gets `<hash>.none` holding `THUMB_VERSION`, so it is not tried again until
+the version is bumped. A file that cannot be opened (gone, locked, offline) caches
+nothing and is retried. Files are written via a unique temp name and a replacing rename,
+not synced: the folder is disposable (`Thumbs::clear`, CLI `archivist thumbs --clear`).
+
+- **Sources.** CBZ / ZIP: an image entry named `cover*`, else the first image in natural
+  order (`page2` before `page10`), skipping `__MACOSX/` and hidden entries. EPUB: the
+  OPF item with `properties="cover-image"`, else the one `<meta name="cover">` names (an
+  image, or a cover page to look into), else an image item whose id or file name says
+  cover, else the first `<img>`/SVG `<image>` of the first spine document. PDF: lopdf
+  loads the file with every stream's data dropped (dictionaries only); the image
+  XObjects of page 1 (and of Form XObjects on it, two levels deep) are tried largest
+  first, their data read from the file at the xref offset: `DCTDecode` is decoded as
+  JPEG, raw or `FlateDecode` 8-bit Gray/RGB/CMYK/ICC (with PNG predictors) as pixels.
+  No page renderer: a page of text and vector art, JPX/CCITT/JBIG2 images and encrypted
+  files have no cover (the UI draws a generated one). Plain JPEG/PNG/GIF/WebP files are
+  their own cover. CBR/CB7: none yet.
+- **Bounds.** PDFs over the extraction cap (200 MB) are not opened and batches keep PDF
+  loads within the 256 MB extraction budget; archive entries and PDF image streams over
+  64 MB are not read; decoding is limited to 20 000 px a side and 256 MB of pixels;
+  inflated output is capped at the expected pixel size. Batches render on at most 4
+  threads. Reader panics become "no cover".
+- **API.** `Library::thumbnail(hash, size) -> Result<Option<PathBuf>>` (lazy: cached
+  path, or render now; `None` = no cover, or no present copy right now;
+  `Error::HashNotFound` for an unknown blob), `Library::thumbnails_generate(hashes,
+  sink, cancel) -> ThumbReport`, and for work off the library lock
+  `Library::thumb_sources(hashes)` (one present, non-placeholder location per blob) plus
+  `Library::thumbs()`, a `Thumbs` handle (`Send + Sync + Clone`) with `lookup`,
+  `generate`, `get_or_generate`, `generate_all` and `clear`.
+  `Catalog::cover_hashes(item_ids)` / `cover_hashes_all()` name the blob standing for
+  each item (its preferred file, else a main one, else any present one). CLI:
+  `archivist thumbs [dir] [--clear]`.
+
 ## 4. Data model
 
 Four concepts: **ontology nodes** (the tag tree), **items** (the things you collect),
@@ -198,7 +242,7 @@ Consequences (all intended):
 - **Duplicates are structural.** Two paths with the same hash are two locations of one
   blob; the "Duplicates" view is a `GROUP BY hash HAVING count > 1`.
 - **Everything derived from content is cached by hash:** extracted metadata, text
-  excerpts, thumbnails (`thumbs/<hash>.webp`), and provider results (§7). Re-analysis of an
+  excerpts, thumbnails (`thumbs/<xx>/<hash>-<px>.jpg`), and provider results (§7). Re-analysis of an
   unchanged file costs nothing, even after it moved or the catalog was rebuilt.
 - **The journal references hashes,** so filing can verify content regardless of path.
 - **Filing verification is exact:** before each move the source must match the catalog
@@ -733,7 +777,9 @@ journal_resume, journal_rollback, history_list, save_config}`.
   reverses it (an interrupted undo is rolled back by re-applying). Crash-injection tests
   (`filing::tests`, a `cfg(test)` hook aborting right after the N-th rename, before the
   catalog and journal record it) check that both leave disk and catalog consistent.
-- **History:** `history_list()` reads the journals: id, created, finished, state,
+- **History:** `history_list()` (or `journal::history_at(root)`, which needs no open
+  library and no lock, for an app that wants the history without the library mutex)
+  reads the journals: id, created, finished, state,
   moved/failed counts, undone flag and a summary ("Moved 132 files into 14 folders",
   "Filed 12 items (catalog only)").
 - **Catalog-only mode** renders the same plan (for the virtual view) but the journal
@@ -794,23 +840,57 @@ Platform polish: native menus and shortcuts, drag files in from Finder/Explorer,
 
 ## 11. Migration from the prototype
 
-A `library-desk` library (`library.sqlite3` at the root) is detected on open and offered
-for import: tag types → node types, tags → nodes (hierarchy from `edition_tags.position`),
-editions → items, files → blobs + locations (hashed during import), reading status kept. The old file is left untouched.
-The Python code moves to `legacy/` and is deleted once the import is verified.
+A `library-desk` library (`library.sqlite3` at the root, no `.archivist/`) is detected
+(`import::detect(root) -> Option<LegacyInfo>`: name, kind, the preset it will get,
+counts) and imported with `import::run(root, sink, cancel) -> Result<ImportReport>`
+(CLI `archivist import <dir>`). The prototype catalog is opened read-only and never
+changed; if the import fails or is cancelled, the new `.archivist/` folder is removed,
+so it can be retried. Catalogs of prototype schema versions 1 (no `volume`) and 2 are
+read. As built:
+
+- **Preset.** `library.kind` `Comics` → comics, `TTRPGs` → ttrpg, anything else → custom
+  with the prototype's filing hierarchy (`settings.hierarchy`) as levels and template
+  `{first}/{second?}/…/{file}` (the first level required, as in the prototype). The
+  prototype's inbox folder becomes `[filing] inbox`; every file extension the prototype
+  catalogued (e.g. `mobi`, `cbr`) is added to `[scan] extensions`.
+- **Tag types → node types.** Types that are schema levels keep their prototype labels;
+  the TTRPG `book_type` is the `category` level; all other types become free tag types.
+  The level order comes from the schema (the prototype's hierarchy); `edition_tags.position`
+  orders the values of one type on an edition, and the first one is used for the
+  hierarchy chain.
+- **Tags → nodes (confirmed).** Along each edition's chain, plus every top-level and free
+  tag, used or not. Not representable, and counted in `tags_dropped`: a second value of a
+  hierarchy type on one edition (an item has one place), a value whose parent level is
+  missing (a series without a publisher), an unused tag below the top level.
+- **Editions → items.** The folder is scanned first (so files are hashed into blobs and
+  locations); then each edition's files are attached by path (NFC), the `preferred` one
+  as the item's main, preferred blob, the same file name in another format as
+  `alt-format`, others as `extra`; the scan's inbox items for those files are removed.
+  Items are user decisions (`assigned_by = user`, `grouping = user`, `user` signals), so
+  analysis never regroups or moves them: title, `volume` (a number when it is one),
+  TTRPG `product` = title, reading status (`Unread` → `unread` …), free tags as
+  `item_tags`. An item is `filed` when the plan for it uses the regular template and
+  leaves every file in its folder, else `accepted` (the next plan moves it); an edition
+  with no hierarchy tags stays an `inbox` item. Editions with no file on disk are not
+  imported (`editions_without_files`); missing paths and paths whose content already
+  belongs to another edition are listed. Files the prototype never catalogued (its
+  inbox) become ordinary inbox items. `meta.imported_from = library-desk:<id>`.
+
+The Python code stays in `legacy/` until the import has been verified on real libraries,
+then it is deleted.
 
 ## 12. Milestones
 
-| # | Milestone | Done when |
-|---|-----------|-----------|
-| M0 | Workspace scaffold | Cargo workspace, Tauri app opens a window, CI green on mac + win |
-| M1 | Core: library + catalog + scan | CLI `archivist init/scan/ls` on a 20k-file test library; rescan with a warm stat cache in seconds; renames/duplicates detected by hash |
-| M2 | Extractors + ontology inference | CLI `archivist analyze` proposes a sane ontology for comics + TTRPG fixture sets |
-| M3 | Plan / apply / undo | CLI `archivist plan/apply/undo`; crash-injection tests pass on both OSes |
-| M4 | App: library browser | open library, browse ontology tree, virtualized grid, inspector, search |
-| M5 | App: analyze + review + plan | full create → analyze → review → file → undo flow in the UI |
-| M6 | Polish + release | thumbnails, import from prototype, signed builds, updater |
-| M7 | Tag providers | `TagProvider` trait, command + LLM (OpenAI-compatible) providers, Metron/Open Library, cache |
+| # | Milestone | Done when | Status |
+|---|-----------|-----------|--------|
+| M0 | Workspace scaffold | Cargo workspace, Tauri app opens a window, CI green on mac + win | done |
+| M1 | Core: library + catalog + scan | CLI `archivist init/scan/ls` on a 20k-file test library; rescan with a warm stat cache in seconds; renames/duplicates detected by hash | done |
+| M2 | Extractors + ontology inference | CLI `archivist analyze` proposes a sane ontology for comics + TTRPG fixture sets | done |
+| M3 | Plan / apply / undo | CLI `archivist plan/apply/undo`; crash-injection tests pass on both OSes | done |
+| M4 | App: library browser | open library, browse ontology tree, virtualized grid, inspector, search | done |
+| M5 | App: analyze + review + plan | full create → analyze → review → file → undo flow in the UI | done |
+| M6 | Polish + release | thumbnails, import from prototype, signed builds, updater | in progress: core done (thumbnails, import, stamp handle, `history_at`); app wiring, signed builds, updater open |
+| M7 | Tag providers | `TagProvider` trait, command + LLM (OpenAI-compatible) providers, Metron/Open Library, cache | not started |
 
 ## 13. Open questions
 

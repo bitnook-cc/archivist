@@ -296,7 +296,7 @@ impl<R: Runtime> Progress<R> {
 
     pub fn update(&self, p: FilingProgress) {
         let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
-        let due = p.done == p.total || last.map_or(true, |t| t.elapsed() >= EMIT_EVERY);
+        let due = p.done == p.total || last.is_none_or(|t| t.elapsed() >= EMIT_EVERY);
         if !due {
             return;
         }

@@ -160,7 +160,7 @@ fn c1_rejection_is_scoped_by_parent() {
         .catalog()
         .suggestion_get(&uid_of(&lib, "Marvel/Annual/Annual v01.cbz"))
         .unwrap();
-    assert!(marvel_now.map_or(true, |s| path_names(&s) != "Marvel/Annual"));
+    assert!(marvel_now.is_none_or(|s| path_names(&s) != "Marvel/Annual"));
 }
 
 #[test]

@@ -2,9 +2,11 @@
 
 use archivist_core::{
     catalog::{DuplicateGroup, ItemSummary, Stats},
+    import::{ImportPhase, ImportProgress, ImportReport, ImportSink},
+    thumbs::ThumbProgress,
     AnalysisPhase, AnalysisProgress, AnalysisSink, AnalyzeReport, FilingProgress, FilingReport,
     FilingSink, HistoryEntry, Plan, ProgressSink, ScanPhase, ScanProgress, ScanReport, Suggestion,
-    TreeNode, HIGH_CONFIDENCE,
+    ThumbSink, TreeNode, HIGH_CONFIDENCE,
 };
 use std::{
     io::{IsTerminal, Write},
@@ -82,6 +84,26 @@ impl AnalysisSink for StderrProgress {
         };
         let finished = update.total > 0 && update.done == update.total;
         self.show(&counts, update.current_path.as_deref(), finished);
+    }
+}
+
+impl ImportSink for StderrProgress {
+    fn progress(&self, update: ImportProgress) {
+        let counts = match update.phase {
+            ImportPhase::Scanning if update.total == 0 => format!("listing   {}", update.done),
+            ImportPhase::Scanning => format!("hashing   {}/{}", update.done, update.total),
+            ImportPhase::Importing => format!("importing {}/{}", update.done, update.total),
+            ImportPhase::Checking => "checking".to_owned(),
+        };
+        let finished = update.total > 0 && update.done == update.total;
+        self.show(&counts, update.current_path.as_deref(), finished);
+    }
+}
+
+impl ThumbSink for StderrProgress {
+    fn progress(&self, update: ThumbProgress) {
+        let counts = format!("rendering {}/{}", update.done, update.total);
+        self.show(&counts, None, update.done == update.total);
     }
 }
 
@@ -405,6 +427,47 @@ pub fn print_history(history: &[HistoryEntry]) {
         };
         println!("{}  {:<16}  {}", entry.id, state, entry.summary);
     }
+}
+
+pub fn print_import_report(report: &ImportReport) {
+    println!(
+        "Imported {} items into a {} library (levels: {})",
+        report.items,
+        report.preset,
+        report.levels.join(" › ")
+    );
+    println!(
+        "  {} already in place (filed), {} to organize (accepted), {} without a place (inbox)",
+        report.filed, report.accepted, report.unplaced
+    );
+    println!(
+        "  {} files attached, {} nodes created, {} files found by the scan",
+        report.files_attached,
+        report.nodes,
+        report.scan.added + report.scan.renamed + report.scan.unchanged
+    );
+    if !report.free_types.is_empty() {
+        println!("  free tag types: {}", report.free_types.join(", "));
+    }
+    if report.editions_without_files > 0 {
+        println!(
+            "  {} editions skipped: none of their files is on disk",
+            report.editions_without_files
+        );
+    }
+    if report.tags_dropped > 0 {
+        println!(
+            "  {} tags could not be kept (a second value of a level, or no parent)",
+            report.tags_dropped
+        );
+    }
+    for path in &report.files_missing {
+        println!("  missing: {path}");
+    }
+    for path in &report.files_shared {
+        println!("  same content as another edition's file: {path}");
+    }
+    println!("Run `archivist plan` to see where the accepted items would go.");
 }
 
 #[cfg(test)]

@@ -453,7 +453,7 @@ impl<R: Runtime> Throttle<R> {
     /// Whether an update for `phase`/`step` should go out now.
     fn due(&self, phase: &'static str, step: Option<&'static str>) -> bool {
         let mut last = lock(&self.last_emit);
-        let due = last.0.map_or(true, |t| t.elapsed() >= EMIT_EVERY);
+        let due = last.0.is_none_or(|t| t.elapsed() >= EMIT_EVERY);
         if !due && last.1 == phase && last.2 == step {
             return false;
         }

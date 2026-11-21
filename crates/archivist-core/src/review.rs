@@ -176,6 +176,32 @@ fn place(
     Ok(confirmed)
 }
 
+/// Place item `id` under `leaf` (whose node chain is `path`) as a user decision: `user`
+/// signals on its content, fields merged, status `accepted`, grouping `user`.
+pub(crate) fn assign_user(
+    conn: &Connection,
+    id: i64,
+    path: &[PathNode],
+    leaf: Option<i64>,
+    fields: &Map<String, Value>,
+) -> Result<()> {
+    // The choice itself, as strong signals on the item's content.
+    let signals: Vec<Signal> = path
+        .iter()
+        .map(|n| Signal::new(SOURCE_USER, &n.type_id, &n.name, 1.0))
+        .collect();
+    for hash in item_hashes(conn, id)? {
+        conn.execute(
+            "DELETE FROM signals WHERE hash = ?1 AND source = 'user' AND key != 'rejected_path'",
+            [hash],
+        )?;
+        insert_signals(conn, hash, &signals)?;
+    }
+    place(conn, id, leaf, fields, "user")?;
+    conn.execute("UPDATE items SET grouping = 'user' WHERE id = ?1", [id])?;
+    Ok(())
+}
+
 /// Accept the suggestion of one item inside a transaction. `Ok(false)` if the item
 /// has no usable suggestion.
 fn accept_in(conn: &Connection, item: i64) -> Result<(bool, bool)> {
@@ -552,20 +578,7 @@ impl Catalog {
                 }
             }
         }
-        // The choice itself, as strong signals on the item's content.
-        let signals: Vec<Signal> = path
-            .iter()
-            .map(|n| Signal::new(SOURCE_USER, &n.type_id, &n.name, 1.0))
-            .collect();
-        for hash in item_hashes(&tx, id)? {
-            tx.execute(
-                "DELETE FROM signals WHERE hash = ?1 AND source = 'user' AND key != 'rejected_path'",
-                [hash],
-            )?;
-            insert_signals(&tx, hash, &signals)?;
-        }
-        place(&tx, id, leaf, fields, "user")?;
-        tx.execute("UPDATE items SET grouping = 'user' WHERE id = ?1", [id])?;
+        assign_user(&tx, id, &path, leaf, fields)?;
         ontology::bump_rev(&tx)?;
         tx.commit()?;
         Ok(())

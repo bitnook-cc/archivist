@@ -46,7 +46,7 @@ impl Cursor {
     }
 
     fn decode(text: &str) -> Option<Cursor> {
-        if text.len() % 2 != 0 || !text.is_ascii() {
+        if !text.len().is_multiple_of(2) || !text.is_ascii() {
             return None;
         }
         let bytes = (0..text.len())

@@ -423,7 +423,7 @@ trait BestExt {
 
 impl BestExt for Option<(f64, &str, &str)> {
     fn is_none_or_lower(&self, conf: f64) -> bool {
-        self.map_or(true, |(best, ..)| best < conf)
+        self.is_none_or(|(best, ..)| best < conf)
     }
 }
 
