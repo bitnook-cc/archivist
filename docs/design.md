@@ -59,6 +59,7 @@ This keeps the core testable without a window and leaves the door open for nativ
 | `tags`      | tag groups (facets), tags with provenance from signals, user edits, facet counts (§4.2) |
 | `providers` | `TagProvider` trait, built-in/command/LLM providers, consent, `[providers]` writer, result cache (§7) |
 | `home`      | the per-user settings folder (§3, Per-user settings) |
+| `cloud`     | download online-only files and free up space (pin/unpin, iCloud), free disk space (§3) |
 | `recent`    | recently opened libraries, shared by the app and the CLI (§3) |
 
 ### Key crates
@@ -149,11 +150,54 @@ Decisions:
   OneDrive "Files On-Demand", iCloud "Optimize storage"). Reading one would download
   it, so a scan never does: it notes the file (§4.1, placeholder items) and the app
   says, calmly and once per change of the number, "42 files are online-only (Dropbox,
-  OneDrive or iCloud) and weren't read. Make them available offline to include them."
+  OneDrive or iCloud) and weren't read. Download them to include them."
   (dismissal remembered per library; the `done` scan event carries the count and the
   first 50 paths). The files show as greyed items with a cloud badge until they are
-  downloaded; Archivist never triggers a download itself (only "Open (downloads it)"
-  in the details panel does, through the OS).
+  downloaded. Archivist never downloads on its own: only when the user asks (below,
+  or "Open (downloads it)" in the details panel, through the OS).
+- **Download and free up space** (`archivist_core::cloud`, the shell's `cloud.rs`,
+  commands `cloud_plan` / `cloud_start` / `cloud_cancel` / `cloud_status`, event
+  `cloud://progress`). The user can bring online-only files to this computer and make
+  downloaded ones online-only again, always seeing the total size first (placeholders
+  report their full size, recorded at scan): "Download (240 MB)" in Details, "Download
+  all 42 files (3.8 GB)" in the online-only notice, "Download 12 files (860 MB)" /
+  "Free up 2.1 GB" for a selection (Ctrl/⌘-click, Shift-click, Ctrl/⌘+A in grid and
+  list). The download confirmation names the free space on the library's drive when
+  the download takes more than half of it ("3.8 GB to download, 2.1 GB free on this
+  drive"); freeing up asks once more when an item is being read (reading status
+  "reading", or open in the reader). Mechanism per platform:
+  - *Windows* (Cloud Files API: OneDrive, Dropbox, iCloud for Windows). Support is
+    `CfGetSyncRootInfoByPath` succeeding for the file. Download = pin
+    (`SetFileAttributesW`: set `FILE_ATTRIBUTE_PINNED`, clear `UNPINNED`, i.e.
+    "Always keep on this device", only the settable attributes passed back), then read
+    the file once start to end in the background (a data access hydrates it through the
+    cloud filter, gives byte progress and works even where a client ignores pins;
+    `CfHydratePlaceholder` was not used: it adds nothing over reading for a
+    non-provider app). Free up = unpin (`UNPINNED` set, `PINNED` cleared; Explorer's
+    "Free up space", `attrib +U -P`); the client dehydrates in its own time and the
+    app waits up to two minutes for the files to turn into placeholders
+    (`CfDehydratePlaceholder` is meant for the sync provider and is not used).
+  - *macOS*. iCloud Drive (`isUbiquitousItemAtURL`, or an old `.Name.icloud` stub):
+    `startDownloadingUbiquitousItemAtURL:` (then read through, or wait for the stub to
+    go) and `evictUbiquitousItemAtURL:` (objc2-foundation, safe bindings). File Provider
+    folders (`~/Library/CloudStorage/…`: Dropbox, OneDrive, Google Drive) and other
+    dataless files: download by reading them through; freeing up is not available to
+    other apps, so Details says "Use “Remove Download” in Finder for files in Dropbox or
+    OneDrive."
+  - *Elsewhere*: nothing is offered.
+  A request runs on its own thread without the library lock (like the thumbnail
+  worker), one at a time, one file after another; `cloud://progress` carries files and
+  bytes done, the items still waiting and the current item's fraction (the cloud badge
+  shows a ring). When it ends, a normal rescan starts as soon as the library is free:
+  downloaded placeholders become normal items through the existing hydration path
+  (§4.1: same uid, place, tags, reading status; covers and details follow), freed
+  files become pending locations of the same item (stat unchanged, so the blob and
+  everything on it stay). **Stop**: a download stops after the current 1 MB piece; the
+  file being downloaded is unpinned again (made online-only, as it was), finished files
+  stay. Freeing up only stops waiting; what was asked for may still be done by the
+  client. Closing the library stops a request the same way. Not verified against real
+  clients: whether OneDrive, Dropbox and iCloud for Windows honour pin/unpin promptly
+  (no safe test sync root was available); the flow is tested with a fake client.
 
 ### `library.toml`
 
