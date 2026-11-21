@@ -1,10 +1,10 @@
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState, type MouseEvent } from "react";
 import type { ItemSummary } from "../../api";
 import { coverSeed, formatBadge, itemSubtitle, readingText, shownProgress } from "../../lib/format";
 import { useUI } from "../../state/store";
 import { Cover, Truncate } from "../../ui";
-import { useListKeys } from "./useItemList";
+import { useIsSelected, useListKeys, usePick } from "./useItemList";
 
 const PAD = 24;
 const GAP = 18;
@@ -16,6 +16,8 @@ export function ItemGrid({ items, onActivate, loadMoreNear, label }: { items: It
   const [width, setWidth] = useState(0);
   const selectedUid = useUI((s) => s.selectedUid);
   const select = useUI((s) => s.select);
+  const pick = usePick(items);
+  const isSelected = useIsSelected();
 
   useLayoutEffect(() => {
     const el = parentRef.current;
@@ -83,7 +85,7 @@ export function ItemGrid({ items, onActivate, loadMoreNear, label }: { items: It
               }}
             >
               {items.slice(start, start + cols).map((it) => (
-                <GridCard key={it.uid} item={it} selected={it.uid === selectedUid} onSelect={select} onActivate={onActivate} />
+                <GridCard key={it.uid} item={it} selected={isSelected(it.uid)} onSelect={pick} onActivate={onActivate} />
               ))}
             </div>
           );
@@ -101,7 +103,7 @@ const GridCard = memo(function GridCard({
 }: {
   item: ItemSummary;
   selected: boolean;
-  onSelect: (uid: string) => void;
+  onSelect: (uid: string, e: MouseEvent) => void;
   onActivate: (i: ItemSummary) => void;
 }) {
   const subtitle = itemSubtitle(item);
@@ -112,7 +114,7 @@ const GridCard = memo(function GridCard({
       role="option"
       aria-selected={selected}
       className={["grid-card", selected && "is-selected"].filter(Boolean).join(" ")}
-      onMouseDown={() => onSelect(item.uid)}
+      onMouseDown={(e) => onSelect(item.uid, e)}
       onDoubleClick={() => onActivate(item)}
     >
       <div className="grid-card__cover">

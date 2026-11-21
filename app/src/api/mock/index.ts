@@ -2,10 +2,14 @@
 import { itemFormats, withFormat } from "./formats";
 import type { Backend, Unlisten } from "../backend";
 import type {
+  CloudAction,
+  CloudProgress,
+  CloudScope,
   Facet,
   FilingResult,
   HistoryEntry,
   Item,
+  ItemCloud,
   ItemProposal,
   ItemQuery,
   ItemSummary,
@@ -68,7 +72,10 @@ const TYPE_LABELS: Record<string, string> = {
  * - parked: the next rescan finds a file an interrupted organize left under a temporary name
  * - sync: libraries are in a sync folder (location warning)
  * - cloud: scans report the online-only files they couldn't read (the greyed items with a cloud
- *   badge, which every mock library has a few of): "N files are online-only … Show files"
+ *   badge, which every mock library has a few of): "N files are online-only … Show files", and the
+ *   library counts as being in a sync folder, so Details and a selection also offer "Free up space".
+ *   Downloads and freeing up run with simulated progress (about a second per file).
+ * - lowspace: little free space on the library's drive (the download confirmation says so)
  * - elsewhere: opening a library finds it open on another computer ("Open anyway")
  * - damaged: opening a library finds its catalog damaged ("Restore the latest backup")
  * - update: a newer version is available ("Restart to update"; the daily check runs 8 s after start)
@@ -736,6 +743,90 @@ function afterRecovery(s: Session) {
   if (!s.journals.some((j) => j.entry.status === "interrupted")) setTimeout(() => runScan(false).catch(() => undefined), 200);
 }
 
+// ---- Cloud files: download / free up space ---------------------------------------------
+// Like the app: one request at a time, with simulated progress; a rescan follows.
+
+let cloudTimer: ReturnType<typeof setInterval> | null = null;
+let cloudStop: (() => void) | null = null;
+let lastCloud: CloudProgress | null = null;
+const cloudListeners = new Set<(p: CloudProgress) => void>();
+const GB = 1024 ** 3;
+
+/** Freeing up is offered when the library is in a sync folder (`?demo=cloud` or `sync`). */
+const inSyncFolder = (s: Session) => DEMO.has("cloud") || s.info.warnings.some((w) => w.kind === "sync-folder");
+/** `?demo=lowspace`: little room left on the drive. */
+const freeSpace = () => (DEMO.has("lowspace") ? 0.35 * GB : 2.1 * GB);
+const fileBytes = (it: MItem) => it.files.filter((f) => f.state !== "missing").reduce((a, f) => a + f.size, 0);
+const canDownload = (it: MItem) => !!it.onlineOnly && !it.missing;
+const canFreeUp = (s: Session, it: MItem) => inSyncFolder(s) && !it.onlineOnly && !it.missing && it.files.some((f) => f.state === "present");
+
+function cloudItems(s: Session, action: CloudAction, scope: CloudScope): MItem[] {
+  const pool = scope.kind === "items" ? scope.uids.map((u) => s.lib.items.find((i) => i.uid === u)).filter((i): i is MItem => !!i) : s.lib.items.filter((i) => i.onlineOnly);
+  return pool.filter((it) => (action === "download" ? canDownload(it) : canFreeUp(s, it)));
+}
+
+function itemCloud(s: Session, it: MItem): ItemCloud {
+  return { download: canDownload(it) ? fileBytes(it) : null, freeUp: canFreeUp(s, it) ? fileBytes(it) : null, useFinder: false };
+}
+
+function emitCloud(p: CloudProgress) {
+  lastCloud = p.phase === "running" ? p : null;
+  emit(cloudListeners, p);
+}
+
+function startCloud(s: Session, action: CloudAction, scope: CloudScope) {
+  if (cloudTimer) throw new Error(lastCloud?.action === "free-up" ? "Archivist is already freeing up space. You can start another request as soon as it's done." : "Archivist is already downloading files. You can start another as soon as it's done, or stop it.");
+  const items = cloudItems(s, action, scope);
+  if (!items.length) throw new Error(action === "download" ? "These files are already on this computer." : "There's nothing here to free up.");
+  const sizes = items.map(fileBytes);
+  const total = sizes.reduce((a, b) => a + b, 0);
+  let i = 0;
+  let got = 0;
+  let doneBytes = 0;
+  const progress = (phase: CloudProgress["phase"]): CloudProgress => ({
+    action,
+    phase,
+    filesTotal: items.length,
+    filesDone: i,
+    bytesTotal: total,
+    bytesDone: doneBytes + (phase === "running" ? got : 0),
+    waiting: items.slice(i).map((it) => it.uid),
+    current: action === "download" && phase === "running" && items[i] ? { uid: items[i].uid, fraction: sizes[i] ? got / sizes[i] : 0 } : null,
+    failed: 0,
+    failedPaths: [],
+    notFinished: 0,
+  });
+  const finish = (phase: CloudProgress["phase"]) => {
+    clearInterval(cloudTimer!);
+    cloudTimer = null;
+    cloudStop = null;
+    emitCloud(progress(phase));
+    // Like the app: what changed on disk shows after a rescan.
+    if (i > 0) setTimeout(() => runScan(false).catch(() => undefined), 300);
+  };
+  emitCloud(progress("running"));
+  cloudStop = () => finish("cancelled");
+  cloudTimer = setInterval(() => {
+    const it = items[i];
+    // Each file takes about a second to download; freeing up is quicker.
+    got = action === "download" ? Math.min(sizes[i], got + Math.max(sizes[i] / 8, 1)) : sizes[i];
+    if (got >= sizes[i]) {
+      if (action === "download") {
+        it.onlineOnly = false;
+        it.files = it.files.map((f) => (f.state === "pending" ? { ...f, state: "present", hash: f.hash || fakeHash(rng(it.title.length)), mediaType: f.mediaType || "application/zip" } : f));
+      } else {
+        it.onlineOnly = true;
+        it.files = it.files.map((f) => (f.state === "present" ? { ...f, state: "pending" } : f));
+      }
+      doneBytes += sizes[i];
+      got = 0;
+      i++;
+    }
+    if (i >= items.length) finish("done");
+    else emitCloud(progress("running"));
+  }, action === "download" ? 120 : 260);
+}
+
 export const mockBackend: Backend = {
   kind: "mock",
 
@@ -785,6 +876,12 @@ export const mockBackend: Backend = {
   },
   async libraryClose() {
     if (filing) throw new Error("Archivist is organizing your files right now. Please wait until it's finished.");
+    if (cloudTimer) {
+      clearInterval(cloudTimer);
+      cloudTimer = null;
+      cloudStop = null;
+      lastCloud = null;
+    }
     if (scanTimer) {
       clearInterval(scanTimer);
       scanTimer = null;
@@ -876,6 +973,7 @@ export const mockBackend: Backend = {
         .filter((x) => !!x.n)
         .map(({ t, n }) => ({ id: n!.id, facet: n!.type, name: n!.name, source: t.source })),
       details: { ...(it.details ?? {}) },
+      cloud: itemCloud(need(), it),
     };
     if (it.status === "proposed" && it.proposal) item.path = ancestors(lib, it.proposal.leaf);
     return item;
@@ -1464,6 +1562,38 @@ export const mockBackend: Backend = {
 
   async openPath(path) {
     console.info("[mock] open", path);
+  },
+
+  async cloudPlan(action, scope) {
+    await delay(120);
+    const s = need();
+    const items = cloudItems(s, action, scope);
+    const inUse = action === "free-up" ? items.filter((it) => (it.reading === "reading" && (it.progress ?? 0) < 1) || [...books.values()].some((b) => b.uid === it.uid)) : [];
+    return {
+      action,
+      files: items.reduce((a, it) => a + it.files.filter((f) => f.state !== "missing").length, 0),
+      bytes: items.reduce((a, it) => a + fileBytes(it), 0),
+      items: items.length,
+      freeBytes: action === "download" ? freeSpace() : null,
+      inUse: inUse.slice(0, 5).map((it) => it.title),
+      inUseCount: inUse.length,
+      unsupported: 0,
+      useFinder: false,
+    };
+  },
+  async cloudStart(action, scope) {
+    await delay(80);
+    startCloud(need(), action, scope);
+  },
+  async cloudCancel() {
+    cloudStop?.();
+  },
+  async cloudStatus() {
+    return session && cloudTimer ? lastCloud : null;
+  },
+  async onCloudProgress(cb): Promise<Unlisten> {
+    cloudListeners.add(cb);
+    return () => cloudListeners.delete(cb);
   },
 
   async readerOpen(uid) {

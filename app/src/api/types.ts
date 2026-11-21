@@ -208,6 +208,66 @@ export interface Item extends ItemSummary {
    * "year" (release year), "series_year" (series start year), "pages", "issue", "volume", "isbn", "subtitle".
    */
   details: Record<string, string>;
+  /** What Details can offer for its files: download them, or free up space. */
+  cloud: ItemCloud;
+}
+
+// ---- Cloud files: download / free up space ------------------------------------------------
+
+/** download = bring online-only files to this computer and keep them here; free-up = make them online-only again. */
+export type CloudAction = "download" | "free-up";
+
+/** Which files a request is about: an item selection, or every online-only file of the library. */
+export type CloudScope = { kind: "items"; uids: string[] } | { kind: "online-only" };
+
+/** `Item.cloud`. */
+export interface ItemCloud {
+  /** Bytes to download, when some of its files are online-only and can be downloaded; else null. */
+  download: number | null;
+  /** Bytes to free up, when its files are on this computer in a cloud folder that supports it; else null. */
+  freeUp: number | null;
+  /** Its files are in a Dropbox or OneDrive folder on a Mac: only Finder can free up space ("Remove Download"). */
+  useFinder: boolean;
+}
+
+/** `cloud_plan`: what a request would do, for its confirmation. */
+export interface CloudPlan {
+  action: CloudAction;
+  /** Files it would download or free up (only those it applies to). */
+  files: number;
+  /** Their total size (online-only files report their full size). */
+  bytes: number;
+  /** Items they belong to. */
+  items: number;
+  /** Download: bytes free on the library's drive, if known. */
+  freeBytes: number | null;
+  /** Free up: titles of items being read (started and not finished, or open in the reader), the first few. */
+  inUse: string[];
+  inUseCount: number;
+  /** Files in a cloud folder that can't be done from here. */
+  unsupported: number;
+  /** Free up: some files are in a Dropbox or OneDrive folder on a Mac ("Remove Download" in Finder). */
+  useFinder: boolean;
+}
+
+/** `cloud://progress`. */
+export interface CloudProgress {
+  action: CloudAction;
+  phase: "running" | "done" | "cancelled" | "error";
+  filesTotal: number;
+  filesDone: number;
+  bytesTotal: number;
+  bytesDone: number;
+  /** Items whose files aren't finished yet. */
+  waiting: string[];
+  /** Download: the item whose file is arriving, and how far (0..1). */
+  current: { uid: string; fraction: number } | null;
+  /** Terminal event: files the system refused (and the first few paths). */
+  failed: number;
+  failedPaths: string[];
+  /** Terminal event: files the cloud app hasn't got to yet (it may still). */
+  notFinished: number;
+  error?: string;
 }
 
 // ---- Tags (tag groups = "facets" internally; the UI says "tags" and uses the group's label) ----

@@ -144,7 +144,7 @@ runs. Reads keep working. The UI disables those buttons with that text as a tool
 | Command | Args | Returns | |
 |---|---|---|---|
 | `items_query` | `{ query: ItemQuery }` | `ItemPage` | ✅ |
-| `item_get` | `{ uid: string }` | `Item` | ✅ |
+| `item_get` | `{ uid: string }` | `Item` (with `cloud`: what Details offers, see "Cloud files") | ✅ |
 
 ```jsonc
 // ItemQuery (all optional)
@@ -543,6 +543,49 @@ Both refuse paths that escape the library root, point into a `.archivist` folder
 case), or are not a catalogued file (exact `Catalog::location_get` lookup). The file is opened by its
 on-disk spelling (`LocationInfo.disk_path`), which may differ from the catalog path in Unicode
 normalization. The webview has no opener permission; this is done in Rust.
+
+## Cloud files: download / free up space (design §3)
+
+| Command | Args | Returns | |
+|---|---|---|---|
+| `cloud_plan` | `{ action: "download" \| "free-up", scope: { kind: "items", uids: string[] } \| { kind: "online-only" } }` | `CloudPlan` — what it would do, for the confirmation | ✅ |
+| `cloud_start` | same as `cloud_plan` | `null` (returns immediately; runs in the background, then a rescan starts) | ✅ |
+| `cloud_cancel` | – | `null` — a download stops after the current piece (that file is made online-only again, finished ones stay); freeing up stops waiting | ✅ |
+| `cloud_status` | – | `CloudProgress \| null` — the running request's latest progress | ✅ |
+
+```jsonc
+// CloudPlan: only the files the action applies to (online-only ones for a download; files on this
+// computer inside a cloud folder that supports it for freeing up)
+{ "action": "download", "files": 42, "bytes": 4080218931, "items": 40,
+  "freeBytes": 2254857830 | null,     // download: free space on the library's drive
+  "inUse": ["Saga v01"], "inUseCount": 1,   // free up: items being read (status "reading", or open in the reader)
+  "unsupported": 0,                   // files in a cloud folder that can't be done from here
+  "useFinder": false }                // free up on macOS in Dropbox/OneDrive: "Remove Download" in Finder
+
+// Item.cloud (item_get): what Details offers
+{ "download": 251658240 | null, "freeUp": null | 251658240, "useFinder": false }
+```
+
+Event **`cloud://progress`**, payload `CloudProgress` (a few per second; a finished file always goes
+out; one terminal event per request):
+
+```jsonc
+{ "action": "download" | "free-up", "phase": "running" | "done" | "cancelled" | "error",
+  "filesTotal": 42, "filesDone": 11, "bytesTotal": 4080218931, "bytesDone": 1181116006,
+  "waiting": ["<uid>", …],            // items whose files aren't finished yet
+  "current": { "uid": "…", "fraction": 0.4 } | null,   // download: the item arriving
+  "failed": 0, "failedPaths": [],     // terminal: refused by the system (first 5 paths)
+  "notFinished": 0,                   // terminal: the cloud app hasn't got to them yet
+  "error": "…" }                      // only on error
+```
+
+Rules: one request at a time (a second `cloud_start` is refused: "Archivist is already downloading
+files…" / "…freeing up space…"); a request with nothing to do is refused ("These files are already on
+this computer." / "There's nothing here to free up."). Requests never take the library lock, so they
+run alongside scans, reviews and Organize; the rescan afterwards waits until the library is free.
+Closing or switching libraries stops a request quietly. On Windows a download pins the file and reads
+it through, freeing up unpins it; on macOS iCloud Drive files are downloaded / evicted through
+Foundation and File Provider files (Dropbox, OneDrive) are downloaded by reading them.
 
 ## Reader (design §9.1)
 

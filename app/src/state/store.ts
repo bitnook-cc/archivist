@@ -52,6 +52,13 @@ interface UIState {
    */
   inspectorByMode: Record<"grid" | "list", boolean>;
   selectedUid: string | null;
+  /**
+   * Several selected items (Ctrl/⌘-click, Shift-click, Ctrl/⌘+A), in the list's order; empty when one
+   * item (`selectedUid`) or none is selected. `selectedUid` is then the one shown in Details.
+   */
+  selection: string[];
+  /** Where a Shift-click range starts. */
+  anchorUid: string | null;
   search: string;
   sheet: Sheet;
   expanded: Record<number, boolean>;
@@ -84,7 +91,14 @@ interface UIState {
   go: (view: View) => void;
   setViewMode: (m: "grid" | "list") => void;
   toggleInspector: (open?: boolean) => void;
+  /** Select one item (or none); a multiple selection ends. */
   select: (uid: string | null) => void;
+  /** Ctrl/⌘-click: add the item to the selection, or take it out. */
+  pickToggle: (uid: string) => void;
+  /** Shift-click: select everything from the anchor to `uid`, in `order` (the list's uids). */
+  pickRange: (uid: string, order: string[]) => void;
+  /** Ctrl/⌘+A: select all of `uids`. */
+  selectAll: (uids: string[]) => void;
   setSearch: (s: string) => void;
   openSheet: (s: Sheet) => void;
   /** Open the settings sheet at `section` (e.g. "lookups"), optionally at one look-up's login or key. */
@@ -165,12 +179,12 @@ function forgetOnlineOnly(root: string) {
   }
 }
 
-/** "42 files are online-only (Dropbox, OneDrive or iCloud) and weren't read. Make them available offline to include them." */
+/** "42 files are online-only (Dropbox, OneDrive or iCloud) and weren't read. Download them to include them." */
 export function onlineOnlyText(n: number): { title: string; text: string } {
   const one = n === 1;
   return {
     title: `${n.toLocaleString()} ${one ? "file is" : "files are"} online-only (Dropbox, OneDrive or iCloud) and ${one ? "wasn’t" : "weren’t"} read.`,
-    text: `Make ${one ? "it" : "them"} available offline to include ${one ? "it" : "them"}.`,
+    text: `Download ${one ? "it" : "them"} to include ${one ? "it" : "them"}. ${one ? "It stays" : "They stay"} in your cloud as well.`,
   };
 }
 
@@ -206,6 +220,8 @@ export const useUI = create<UIState>((set, get) => ({
   inspectorOpen: initialInspector[initialMode],
   inspectorByMode: initialInspector,
   selectedUid: null,
+  selection: [],
+  anchorUid: null,
   search: "",
   sheet: null,
   expanded: {},
@@ -227,6 +243,8 @@ export const useUI = create<UIState>((set, get) => ({
       library,
       view: { kind: "list", list: "all" },
       selectedUid: null,
+      selection: [],
+      anchorUid: null,
       search: "",
       expanded: {},
       sheet: null,
@@ -239,9 +257,10 @@ export const useUI = create<UIState>((set, get) => ({
       filters: [],
       firstRun: !!opts?.firstRun,
     }),
-  closeLibrary: () => set({ library: null, sheet: null, sheetLocked: false, scan: null, scanNotice: null, selectedUid: null, firstRun: false, lookup: null, lookupDone: null, filters: [] }),
+  closeLibrary: () =>
+    set({ library: null, sheet: null, sheetLocked: false, scan: null, scanNotice: null, selectedUid: null, selection: [], anchorUid: null, firstRun: false, lookup: null, lookupDone: null, filters: [] }),
   setLibrary: (library) => set({ library }),
-  go: (view) => set({ view, selectedUid: null, filters: [] }),
+  go: (view) => set({ view, selectedUid: null, selection: [], anchorUid: null, filters: [] }),
   setViewMode: (viewMode) => {
     save("viewMode", viewMode);
     set({ viewMode, inspectorOpen: get().inspectorByMode[viewMode] });
@@ -252,7 +271,30 @@ export const useUI = create<UIState>((set, get) => ({
     save("inspectorByMode", inspectorByMode);
     set({ inspectorOpen: v, inspectorByMode });
   },
-  select: (selectedUid) => set({ selectedUid }),
+  select: (selectedUid) => set({ selectedUid, selection: [], anchorUid: selectedUid }),
+  pickToggle: (uid) => {
+    const { selection, selectedUid } = get();
+    const current = selection.length ? selection : selectedUid ? [selectedUid] : [];
+    const next = current.includes(uid) ? current.filter((u) => u !== uid) : [...current, uid];
+    const shown = next.includes(uid) ? uid : (next[next.length - 1] ?? null);
+    set({ selection: next.length > 1 ? next : [], selectedUid: shown, anchorUid: uid });
+  },
+  pickRange: (uid, order) => {
+    const anchor = get().anchorUid ?? get().selectedUid;
+    const a = anchor ? order.indexOf(anchor) : -1;
+    const b = order.indexOf(uid);
+    if (a < 0 || b < 0) {
+      set({ selectedUid: uid, selection: [], anchorUid: uid });
+      return;
+    }
+    const range = order.slice(Math.min(a, b), Math.max(a, b) + 1);
+    set({ selection: range.length > 1 ? range : [], selectedUid: uid });
+  },
+  selectAll: (uids) => {
+    if (!uids.length) return;
+    const shown = get().selectedUid && uids.includes(get().selectedUid!) ? get().selectedUid : uids[0];
+    set({ selection: uids.length > 1 ? uids : [], selectedUid: shown });
+  },
   setSearch: (search) => set({ search }),
   openSheet: (sheet) => {
     // A locked sheet (files being moved) stays until it unlocks itself (F5).
@@ -278,7 +320,7 @@ export const useUI = create<UIState>((set, get) => ({
       set({ filters: filters.filter((x) => x.key !== f.key) });
       return;
     }
-    if (view.kind === "history") set({ view: { kind: "list", list: "all" }, selectedUid: null, filters: [f] });
+    if (view.kind === "history") set({ view: { kind: "list", list: "all" }, selectedUid: null, selection: [], anchorUid: null, filters: [f] });
     else set({ filters: [...filters, f] });
   },
   removeFilter: (key) => set({ filters: get().filters.filter((x) => x.key !== key) }),

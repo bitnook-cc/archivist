@@ -6,6 +6,7 @@ import { OrganizeSheet } from "../organize/OrganizeSheet";
 import { ReviewScreen } from "../review/ReviewScreen";
 import { SettingsSheet } from "../settings/SettingsSheet";
 import { BrowseView } from "./BrowseView";
+import { CloudConfirm } from "./CloudActions";
 import { Inspector } from "./Inspector";
 import { LibrarySidebar } from "./LibrarySidebar";
 import { QuickPreview } from "./QuickPreview";
@@ -80,6 +81,7 @@ export function LibraryScreen() {
       <SettingsSheet />
       <QuickPreview />
       <PendingPrompt />
+      <CloudConfirm />
       <Reader />
     </>
   );

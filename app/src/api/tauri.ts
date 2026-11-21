@@ -5,6 +5,8 @@ import { listen } from "@tauri-apps/api/event";
 import type { Backend, MenuId } from "./backend";
 import type {
   BackupRef,
+  CloudPlan,
+  CloudProgress,
   Facet,
   FacetCounts,
   FilingResult,
@@ -157,6 +159,12 @@ export const tauriBackend: Backend = {
 
   openPath: (path) => invoke<void>("open_path", { path }),
   revealPath: (path) => invoke<void>("reveal_path", { path }),
+
+  cloudPlan: (action, scope) => invoke<CloudPlan>("cloud_plan", { action, scope }),
+  cloudStart: (action, scope) => invoke<void>("cloud_start", { action, scope }),
+  cloudCancel: () => invoke<void>("cloud_cancel"),
+  cloudStatus: () => invoke<CloudProgress | null>("cloud_status"),
+  onCloudProgress: (cb) => listen<CloudProgress>("cloud://progress", (e) => cb(e.payload)),
 
   readerOpen: (uid) => invoke<ReaderBook>("reader_open", { uid }),
   readerClose: (token) => invoke<void>("reader_close", { token }),

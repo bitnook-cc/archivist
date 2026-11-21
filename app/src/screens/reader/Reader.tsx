@@ -16,7 +16,7 @@ export function Reader() {
 
 type Load = { state: "loading" } | { state: "ready"; book: ReaderBook } | { state: "error"; message: string; path?: string };
 
-const OFFLINE = "Make it available offline to read it.";
+const OFFLINE = "Download it in Details to read it.";
 /** Errors that send the reader to the PDF app ("too large to show here", no page renderer). */
 const USE_PDF_APP = /Open it in your PDF app/;
 

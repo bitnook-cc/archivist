@@ -1,17 +1,18 @@
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { memo, useCallback, useEffect, useRef } from "react";
+import { memo, useCallback, useEffect, useRef, type MouseEvent } from "react";
 import type { ItemSummary } from "../../api";
 import { coverSeed, formatBadge, formatBytes, readingText, shownProgress, STATUS } from "../../lib/format";
 import { useUI } from "../../state/store";
 import { Badge, Cover, Truncate } from "../../ui";
-import { useListKeys } from "./useItemList";
+import { useIsSelected, useListKeys, usePick } from "./useItemList";
 
 const ROW_H = 40;
 
 export function ItemTable({ items, onActivate, loadMoreNear, label }: { items: ItemSummary[]; onActivate: (i: ItemSummary) => void; loadMoreNear: (i: number) => void; label: string }) {
   const parentRef = useRef<HTMLDivElement>(null);
   const selectedUid = useUI((s) => s.selectedUid);
-  const select = useUI((s) => s.select);
+  const pick = usePick(items);
+  const isSelected = useIsSelected();
 
   const virtualizer = useVirtualizer({
     count: items.length,
@@ -54,8 +55,8 @@ export function ItemTable({ items, onActivate, loadMoreNear, label }: { items: I
                 item={it}
                 top={v.start}
                 odd={v.index % 2 === 1}
-                selected={it.uid === selectedUid}
-                onSelect={select}
+                selected={isSelected(it.uid)}
+                onSelect={pick}
                 onActivate={onActivate}
               />
             );
@@ -78,7 +79,7 @@ const Row = memo(function Row({
   top: number;
   odd: boolean;
   selected: boolean;
-  onSelect: (uid: string) => void;
+  onSelect: (uid: string, e: MouseEvent) => void;
   onActivate: (i: ItemSummary) => void;
 }) {
   const status = STATUS[item.status];
@@ -91,7 +92,7 @@ const Row = memo(function Row({
       aria-selected={selected}
       className={["table__row", odd && "is-odd", selected && "is-selected"].filter(Boolean).join(" ")}
       style={{ transform: `translateY(${top}px)`, height: ROW_H }}
-      onMouseDown={() => onSelect(item.uid)}
+      onMouseDown={(e) => onSelect(item.uid, e)}
       onDoubleClick={() => onActivate(item)}
     >
       <span className="table__title">

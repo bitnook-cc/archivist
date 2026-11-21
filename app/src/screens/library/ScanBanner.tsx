@@ -5,6 +5,7 @@ import { plural, relativeTime } from "../../lib/format";
 import { dismissOnlineOnly, onlineOnlyText, useUI } from "../../state/store";
 import { Button, IconButton, ProgressBar, Spinner, toast } from "../../ui";
 import { LookupBanner } from "./LookupBanner";
+import { CloudBanner, DownloadAllButton } from "./CloudActions";
 
 const of = (p: ScanProgress) => (p.total ? ` ${p.done.toLocaleString()} of ${p.total.toLocaleString()}` : "");
 
@@ -43,6 +44,7 @@ export function ScanBanner() {
     <>
       {scan ? <ScanProgressBanner scan={scan} /> : <ScanNoticeBanner />}
       {!scan && <LookupBanner />}
+      <CloudBanner />
       <WarningsBanner />
     </>
   );
@@ -130,6 +132,7 @@ function ScanNoticeBanner() {
             {notice.onlineOnlyPaths.length > 0 && (
               <PathList paths={notice.onlineOnlyPaths} all={notice.onlineOnlyPaths.length === notice.onlineOnly} label="Show files" />
             )}
+            <DownloadAllButton />
           </div>
           <IconButton label="Dismiss" icon={<X size={14} />} size="sm" onClick={dismissCloud} />
         </div>

@@ -1,4 +1,4 @@
-import { BookOpen, ChevronRight, Cloud, ExternalLink, FileText, FolderSearch, HelpCircle, PanelRightClose, Pencil, TriangleAlert } from "lucide-react";
+import { BookOpen, ChevronRight, Cloud, CloudDownload, ExternalLink, FileText, FolderSearch, HelpCircle, PanelRightClose, Pencil, TriangleAlert } from "lucide-react";
 import { useState } from "react";
 import { api, type FileEntry, type Item, type ReadingStatus } from "../../api";
 import { applyReading, useReader } from "../../state/reader";
@@ -7,6 +7,8 @@ import { basename, clueStrength, clueText, coverSeed, dirname, fieldLabel, forma
 import { BUSY_HINT, fileManager, useBusy, useUI } from "../../state/store";
 import { Badge, Button, Cover, EmptyState, IconButton, Loading, Segmented, toast, Truncate } from "../../ui";
 import { HierarchyPicker } from "../review/HierarchyPicker";
+import { askCloud, useDownloadFraction } from "../../state/cloud";
+import { downloadItemLabel, freeUpItemLabel, USE_FINDER } from "../../lib/cloud";
 import { AskLookupsButton } from "./AskLookups";
 import { About } from "./About";
 
@@ -64,12 +66,7 @@ function InspectorBody({ item }: { item: Item }) {
           {item.onlineOnly && !item.missing && <Badge icon={<Cloud size={12} />}>Online only</Badge>}
         </div>
       </div>
-      {item.onlineOnly && !item.missing && (
-        <p className="insp__cloud">
-          <Cloud size={14} aria-hidden className="insp__cloud-icon" />
-          <span>Online only — make it available offline in Dropbox (or your cloud app) to include it.</span>
-        </p>
-      )}
+      {item.onlineOnly && !item.missing && <OnlineOnly item={item} />}
       {item.readKind && !item.missing && <ReadButton item={item} />}
 
       <section className="insp__section">
@@ -142,11 +139,56 @@ function InspectorBody({ item }: { item: Item }) {
             <FileRow key={f.hash + f.path} file={f} />
           ))}
         </ul>
+        <FreeUp item={item} />
       </section>
 
       {item.signals.length > 0 && <WhyHere item={item} />}
     </div>
   );
+}
+
+/** Online-only: what that means, and "Download (240 MB)" where Archivist can ask the cloud app for it. */
+function OnlineOnly({ item }: { item: Item }) {
+  const fraction = useDownloadFraction(item.uid);
+  const bytes = item.cloud.download;
+  return (
+    <div className="insp__cloud">
+      <Cloud size={14} aria-hidden className="insp__cloud-icon" />
+      <div className="insp__cloud-body">
+        <span>
+          {bytes != null
+            ? "Online only: it’s in your cloud, not on this computer yet."
+            : "Online only: make it available offline in your cloud app to include it."}
+        </span>
+        {bytes != null && (
+          <Button
+            size="sm"
+            variant="secondary"
+            icon={<CloudDownload size={14} />}
+            disabled={fraction != null}
+            onClick={() => askCloud("download", { kind: "items", uids: [item.uid] }, item.title)}
+          >
+            {fraction != null ? `Downloading… ${Math.round(fraction * 100)}%` : downloadItemLabel(bytes)}
+          </Button>
+        )}
+      </div>
+    </div>
+  );
+}
+
+/** "Free up space (240 MB)" for an item on this computer inside a cloud folder that supports it. */
+function FreeUp({ item }: { item: Item }) {
+  if (item.onlineOnly || item.missing) return null;
+  if (item.cloud.freeUp != null)
+    return (
+      <div className="insp__free-up">
+        <Button size="sm" variant="ghost" icon={<Cloud size={14} />} onClick={() => askCloud("free-up", { kind: "items", uids: [item.uid] }, item.title)}>
+          {freeUpItemLabel(item.cloud.freeUp)}
+        </Button>
+      </div>
+    );
+  if (item.cloud.useFinder) return <p className="insp__muted insp__free-up">{USE_FINDER}</p>;
+  return null;
 }
 
 /** "Read" (or "Continue reading") opens the item in the reader. */
@@ -159,7 +201,7 @@ function ReadButton({ item }: { item: Item }) {
         <Button icon={<BookOpen size={15} />} disabled>
           Read
         </Button>
-        <span className="insp__muted">Make it available offline to read it.</span>
+        <span className="insp__muted">Download it to read it.</span>
       </div>
     );
   return (

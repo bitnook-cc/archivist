@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState, type KeyboardEvent } from "react";
+import { useCallback, useEffect, useMemo, useState, type KeyboardEvent, type MouseEvent } from "react";
 import type { ItemQuery, ItemSummary } from "../../api";
 import { useItems } from "../../api/queries";
 import { useUI, type ActiveFilter, type View } from "../../state/store";
@@ -56,6 +56,35 @@ export function useItemList() {
   };
 }
 
+/**
+ * Clicking an item: select it; Ctrl/⌘-click adds it to (or takes it out of) the selection; Shift-click
+ * selects the range from the last clicked one.
+ */
+export function usePick(items: ItemSummary[]) {
+  return useCallback(
+    (uid: string, e: MouseEvent) => {
+      const s = useUI.getState();
+      if (e.shiftKey) {
+        e.preventDefault(); // no text selection
+        s.pickRange(
+          uid,
+          items.map((i) => i.uid),
+        );
+      } else if (e.metaKey || e.ctrlKey) s.pickToggle(uid);
+      else s.select(uid);
+    },
+    [items],
+  );
+}
+
+/** Whether `uid` is selected (alone, or as part of several). */
+export function useIsSelected() {
+  const selectedUid = useUI((s) => s.selectedUid);
+  const selection = useUI((s) => s.selection);
+  const set = useMemo(() => new Set(selection), [selection]);
+  return useCallback((uid: string) => (set.size ? set.has(uid) : uid === selectedUid), [set, selectedUid]);
+}
+
 /** Arrow-key selection over a list laid out in `cols` columns. Returns a keydown handler. */
 export function useListKeys(items: ItemSummary[], cols: number, scrollTo: (index: number) => void, onActivate: (item: ItemSummary) => void) {
   const selectedUid = useUI((s) => s.selectedUid);
@@ -80,6 +109,14 @@ export function useListKeys(items: ItemSummary[], cols: number, scrollTo: (index
           return;
         case "Escape":
           select(null);
+          return;
+        case "a":
+        case "A":
+          // Ctrl/⌘+A: everything listed so far (a series, a search…), e.g. to download it all.
+          if (e.metaKey || e.ctrlKey) {
+            e.preventDefault();
+            useUI.getState().selectAll(items.map((i) => i.uid));
+          }
           return;
         default:
           return;

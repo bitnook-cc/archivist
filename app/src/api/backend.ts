@@ -1,5 +1,9 @@
 import type {
   BackupRef,
+  CloudAction,
+  CloudPlan,
+  CloudProgress,
+  CloudScope,
   Facet,
   FacetCounts,
   FilingResult,
@@ -168,6 +172,16 @@ export interface Backend {
 
   openPath(path: string): Promise<void>;
   revealPath(path: string): Promise<void>;
+
+  /** What downloading (or freeing up) the files of `scope` would do, for the confirmation. */
+  cloudPlan(action: CloudAction, scope: CloudScope): Promise<CloudPlan>;
+  /** Start it in the background (`cloud://progress`); a rescan follows when it's done. */
+  cloudStart(action: CloudAction, scope: CloudScope): Promise<void>;
+  /** Stop: a download stops after the current piece (that file goes back online-only); freeing up stops waiting. */
+  cloudCancel(): Promise<void>;
+  /** The running request's latest progress, or null. */
+  cloudStatus(): Promise<CloudProgress | null>;
+  onCloudProgress(cb: (p: CloudProgress) => void): Promise<Unlisten>;
 
   /** Open an item in the reader (marks an unmarked item "Reading"). Rejects with a plain sentence when it can't be shown. */
   readerOpen(uid: string): Promise<ReaderBook>;

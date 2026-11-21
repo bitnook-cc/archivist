@@ -27,11 +27,11 @@ describe("UI store", () => {
   it("online-only files get a calm notice in plain words", () => {
     expect(onlineOnlyText(42)).toEqual({
       title: "42 files are online-only (Dropbox, OneDrive or iCloud) and weren’t read.",
-      text: "Make them available offline to include them.",
+      text: "Download them to include them. They stay in your cloud as well.",
     });
     expect(onlineOnlyText(1)).toEqual({
       title: "1 file is online-only (Dropbox, OneDrive or iCloud) and wasn’t read.",
-      text: "Make it available offline to include it.",
+      text: "Download it to include it. It stays in your cloud as well.",
     });
     expect(onlineOnlyText(1200).title).toMatch(/^1,200 files are/);
   });

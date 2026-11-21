@@ -1002,6 +1002,33 @@
   background: var(--bg-elevated);
   box-shadow: 0 0 0 1px var(--border), 0 1px 2px rgba(0, 0, 0, 0.08);
 }
+.cover__cloud.is-downloading {
+  color: var(--primary);
+}
+.cover__ring {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  transform: rotate(-90deg);
+}
+.cover__ring circle {
+  fill: none;
+  stroke-width: 2.5;
+}
+.cover__ring-track {
+  stroke: var(--primary-soft-strong);
+}
+.cover__ring-fill {
+  stroke: var(--primary);
+  stroke-linecap: round;
+  transition: stroke-dashoffset 0.3s ease;
+}
+@media (prefers-reduced-motion: reduce) {
+  .cover__ring-fill {
+    transition: none;
+  }
+}
 /* How far it was read: a thin bar along the bottom edge. */
 .cover__progress {
   position: absolute;

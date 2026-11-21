@@ -1,6 +1,7 @@
 import { Cloud } from "lucide-react";
 import { memo, useState } from "react";
 import { useCovers } from "../state/covers";
+import { useDownloadFraction } from "../state/cloud";
 
 function hash(s: string) {
   let h = 2166136261;
@@ -68,6 +69,8 @@ export const Cover = memo(function Cover({
   const large = cover?.thumbLarge ?? live?.thumbLarge ?? null;
   const src = size === "lg" ? (large ?? small) : small;
   const cloud = !!cover?.onlineOnly;
+  // Being downloaded: a small ring around the cloud fills up.
+  const downloading = useDownloadFraction(cloud ? cover?.uid : undefined);
   return (
     <div className={["cover", `cover--${size}`, cloud && "cover--online-only"].filter(Boolean).join(" ")} style={{ ["--cover-h" as string]: h }} aria-hidden>
       <span className="cover__initials">{initials(title)}</span>
@@ -84,13 +87,26 @@ export const Cover = memo(function Cover({
         </span>
       )}
       {cloud && (
-        <span className="cover__cloud" title="Online only">
+        <span className={["cover__cloud", downloading != null && "is-downloading"].filter(Boolean).join(" ")} title={downloading != null ? "Downloading" : "Online only"}>
+          {downloading != null && <Ring fraction={downloading} />}
           <Cloud size={size === "sm" ? 10 : 13} strokeWidth={2.25} />
         </span>
       )}
     </div>
   );
 });
+
+/** A progress ring around the cloud badge (it waits as a faint full circle at 0). */
+function Ring({ fraction }: { fraction: number }) {
+  const r = 10;
+  const c = 2 * Math.PI * r;
+  return (
+    <svg className="cover__ring" viewBox="0 0 24 24" aria-hidden>
+      <circle cx="12" cy="12" r={r} className="cover__ring-track" />
+      <circle cx="12" cy="12" r={r} className="cover__ring-fill" strokeDasharray={c} strokeDashoffset={c * (1 - Math.max(0, Math.min(1, fraction)))} />
+    </svg>
+  );
+}
 
 function CoverImage({ src }: { src: string }) {
   const [state, setState] = useState<"loading" | "loaded" | "failed">("loading");

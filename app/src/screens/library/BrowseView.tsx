@@ -8,6 +8,7 @@ import { Button, EmptyState, IconButton, Loading, SearchField, Segmented, toast,
 import { ItemGrid } from "./ItemGrid";
 import { ItemTable } from "./ItemTable";
 import { ScanBanner } from "./ScanBanner";
+import { SelectionBar } from "./CloudActions";
 import { AskLookupsButton } from "./AskLookups";
 import { LookupHint } from "./LookupBanner";
 import { useItemList } from "./useItemList";
@@ -173,6 +174,7 @@ export const BrowseView = forwardRef<HTMLInputElement>(function BrowseView(_prop
         </div>
       )}
       <ScanBanner />
+      <SelectionBar />
       {/* Not while a scan runs: reviewing waits for it anyway, and one bar at a time is calmer. */}
       {nudge && (
         <div className="review-nudge">
