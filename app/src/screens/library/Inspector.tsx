@@ -7,6 +7,7 @@ import { BUSY_HINT, fileManager, useBusy, useUI } from "../../state/store";
 import { Badge, Button, Cover, EmptyState, IconButton, Loading, toast, Truncate } from "../../ui";
 import { HierarchyPicker } from "../review/HierarchyPicker";
 import { AskLookupsButton } from "./AskLookups";
+import { About } from "./About";
 
 const ROLE_LABEL: Record<string, string> = { "alt-format": "Other format", supplement: "Extra", extra: "Extra" };
 
@@ -46,7 +47,6 @@ function InspectorBody({ item }: { item: Item }) {
   const assign = useAssignPath();
   const [picking, setPicking] = useState(false);
   const status = STATUS[item.status];
-  const fields = Object.entries(item.fields).filter(([k, v]) => v && k !== "series" && k !== "publisher" && k !== "system" && k !== "edition" && k !== "category" && k !== "product");
 
   return (
     <div className="insp" key={item.uid}>
@@ -129,32 +129,7 @@ function InspectorBody({ item }: { item: Item }) {
         }}
       />
 
-      {fields.length > 0 && (
-        <section className="insp__section">
-          <h3>Info</h3>
-          <dl className="insp__fields">
-            {fields.map(([k, v]) => (
-              <div key={k}>
-                <dt>{fieldLabel(k)}</dt>
-                <dd data-selectable>{v}</dd>
-              </div>
-            ))}
-          </dl>
-        </section>
-      )}
-
-      {item.tags.length > 0 && (
-        <section className="insp__section">
-          <h3>Tags</h3>
-          <div className="insp__tags">
-            {item.tags.map((t) => (
-              <button key={t.id} type="button" className="chip chip--soft" onClick={() => go({ kind: "node", id: t.id })}>
-                {t.name}
-              </button>
-            ))}
-          </div>
-        </section>
-      )}
+      <About item={item} />
 
       <section className="insp__section">
         <h3>{item.files.length === 1 ? "File" : `Files (${item.files.length})`}</h3>

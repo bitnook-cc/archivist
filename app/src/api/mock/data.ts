@@ -1,5 +1,6 @@
 // Deterministic fake library data for running the UI in a plain browser.
 import type { FileEntry, FileRole, Signal } from "../types";
+import type { MFacet, MTag } from "./tags";
 
 export function rng(seed: number) {
   let a = seed >>> 0;
@@ -41,7 +42,12 @@ export interface MItem {
   fields: Record<string, string>;
   files: FileEntry[];
   signals: Signal[];
+  /** Genre node ids the builders pick (turned into `itags` by `decorate`). */
   tags: number[];
+  /** Tags with their source, all groups (see mock/tags.ts). */
+  itags?: MTag[];
+  /** Details shown in the About section (fields plus series start year, pages…). */
+  details?: Record<string, string>;
   duplicate: boolean;
   missing: boolean;
   /** An online-only cloud file that was never read: placed by its name only, no cover, never moved. */
@@ -60,6 +66,8 @@ export interface MLibrary {
   items: MItem[];
   nextNodeId: number;
   nextProposalId: number;
+  /** Tag groups of the library (see mock/tags.ts). */
+  facets?: MFacet[];
 }
 
 // ---------------------------------------------------------------- comics

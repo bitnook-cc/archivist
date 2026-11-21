@@ -5,11 +5,14 @@ import { listen } from "@tauri-apps/api/event";
 import type { Backend, MenuId } from "./backend";
 import type {
   BackupRef,
+  Facet,
+  FacetCounts,
   FilingResult,
   OpenOutcome,
   HistoryEntry,
   Item,
   ItemPage,
+  ItemTag,
   LibraryInfo,
   LibrarySettings,
   LibraryStats,
@@ -23,6 +26,7 @@ import type {
   ScanProgress,
   Lookups,
   LookupProgress,
+  TagValue,
   ThumbReady,
   UpdateInfo,
 } from "./types";
@@ -86,6 +90,17 @@ export const tauriBackend: Backend = {
   proposalReject: (ids) => invoke<number>("proposal_reject", { ids }),
   itemAssignPath: (uid, names, teach) => invoke<number | null>("item_assign_path", { uid, names, teach: teach ?? [] }),
   itemUnplace: (uid) => invoke<void>("item_unplace", { uid }),
+
+  facetsList: () => invoke<Facet[]>("facets_list"),
+  facetAdd: (label) => invoke<Facet>("facet_add", { label }),
+  facetRename: (id, label) => invoke<void>("facet_rename", { id, label }),
+  facetRemove: (id) => invoke<number>("facet_remove", { id }),
+  facetCounts: (query, facet, limit) => invoke<FacetCounts[]>("facet_counts", { query, facet: facet ?? null, limit: limit ?? null }),
+  tagValues: (facet, search, limit) => invoke<TagValue[]>("tag_values", { facet, search: search ?? null, limit: limit ?? null }),
+  itemTagAdd: (uid, facet, name) => invoke<ItemTag>("item_tag_add", { uid, facet, name }),
+  itemTagRemove: (uid, id) => invoke<void>("item_tag_remove", { uid, id }),
+  tagsRemoveSource: (source) => invoke<number>("tags_remove_source", { source }),
+  tagSourceCounts: () => invoke<Record<string, number>>("tag_source_counts"),
 
   planBuild: () => invoke<PlanPreview>("plan_build"),
   planApply: (planId, exclude) => invoke<FilingResult>("plan_apply", { planId, exclude: exclude ?? [] }),

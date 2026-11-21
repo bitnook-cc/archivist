@@ -20,6 +20,11 @@ pub struct ItemFilter {
     pub status: Option<String>,
     /// Items under this ontology node (leaf node or any descendant), or tagged with it.
     pub node: Option<i64>,
+    /// Items with these tags (node ids): values of one facet are alternatives (OR),
+    /// facets must all match (AND).
+    pub tags: Vec<i64>,
+    /// Items whose release year lies in one of these decades (`1990`).
+    pub decades: Vec<i64>,
     /// Smart list the items belong to.
     pub list: ItemList,
     /// Order of the results (and the shape of the cursor).
@@ -131,8 +136,8 @@ pub struct ItemDetail {
     pub placeholders: Vec<LocationInfo>,
     /// Evidence about the item's blobs.
     pub signals: Vec<SignalInfo>,
-    /// Free (non-hierarchical) tags.
-    pub tags: Vec<PathNode>,
+    /// Applied tags of the item's tag groups (design §4.2).
+    pub tags: Vec<crate::tags::ItemTag>,
     /// The pending suggestion with its reasons.
     pub suggestion: Option<Suggestion>,
 }
@@ -196,6 +201,53 @@ pub struct DuplicateGroup {
     pub paths: Vec<String>,
 }
 
+/// One tag group of [`Catalog::facet_counts`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct FacetCount {
+    pub id: String,
+    pub label: String,
+    /// Distinct values with matching items (`values` may hold fewer).
+    pub total: usize,
+    pub values: Vec<FacetValueCount>,
+}
+
+/// A value of a [`FacetCount`]: a tag (`node`) or a decade (`decade`, e.g. 1990).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct FacetValueCount {
+    pub node: Option<i64>,
+    pub decade: Option<i64>,
+    /// `Horror`, `1990s`.
+    pub name: String,
+    pub count: u64,
+}
+
+/// A facet's values cut to `limit`, keeping the selected ones.
+fn trimmed(
+    id: String,
+    label: String,
+    all: Vec<FacetValueCount>,
+    limit: usize,
+    selected: impl Fn(&FacetValueCount) -> bool,
+) -> FacetCount {
+    let total = all.len();
+    let mut values: Vec<FacetValueCount> = Vec::with_capacity(limit.min(total));
+    let mut rest = Vec::new();
+    for (i, value) in all.into_iter().enumerate() {
+        if i < limit {
+            values.push(value);
+        } else if selected(&value) {
+            rest.push(value);
+        }
+    }
+    values.extend(rest);
+    FacetCount {
+        id,
+        label,
+        total,
+        values,
+    }
+}
+
 /// Catalog-wide counts.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct Stats {
@@ -215,7 +267,8 @@ pub struct Stats {
 
 /// Items with their aggregates, one row per item, computed set-wise (no per-row
 /// subqueries). Columns are referenced by name in [`summary_from_row`] and the filters.
-const ROWS_CTE: &str = "
+/// `year`: the release year (the item's `year` field, else the suggested one).
+pub(crate) const ROWS_CTE: &str = "
 WITH bstat AS (
   SELECT hash,
          count(DISTINCT CASE WHEN state = 'present' THEN COALESCE(file_key, path) END)
@@ -248,7 +301,10 @@ rows AS (
          COALESCE(a.missing, 0) OR COALESCE(p.gone > 0 AND p.cloud = 0, 0) AS missing,
          g.confidence AS confidence, g.leaf_node AS suggested_leaf,
          NOT COALESCE(a.here, 0) AND (COALESCE(a.cloud, 0) OR COALESCE(p.cloud, 0) > 0)
-           AS online_only
+           AS online_only,
+         CAST(COALESCE(CASE WHEN json_valid(i.fields) THEN json_extract(i.fields, '$.year') END,
+                       CASE WHEN json_valid(g.fields) THEN json_extract(g.fields, '$.year') END)
+              AS INTEGER) AS year
   FROM items i
   LEFT JOIN istat a ON a.item_id = i.id
   LEFT JOIN pstat p ON p.item_id = i.id
@@ -325,7 +381,33 @@ fn filter_sql(filter: &ItemFilter, args: &mut Vec<Value>) -> String {
                 WITH RECURSIVE sub(id) AS (
                   SELECT ?{n} UNION SELECT c.id FROM nodes c JOIN sub ON c.parent_id = sub.id)
                 SELECT x.id FROM items x WHERE x.leaf_node IN (SELECT id FROM sub)
-                UNION SELECT t.item_id FROM item_tags t WHERE t.node_id = ?{n})"
+                UNION SELECT t.item_id FROM item_tags t
+                WHERE t.node_id = ?{n} AND t.state = 'applied')"
+        );
+    }
+    if !filter.tags.is_empty() {
+        args.push(Value::Text(
+            serde_json::to_string(&filter.tags).expect("ids serialize"),
+        ));
+        let k = args.len();
+        // Set-wise: items having a tag of every facet asked for.
+        sql += &format!(
+            " AND r.id IN (
+                SELECT t.item_id FROM item_tags t JOIN nodes n ON n.id = t.node_id
+                WHERE t.state = 'applied' AND t.node_id IN (SELECT value FROM json_each(?{k}))
+                GROUP BY t.item_id
+                HAVING count(DISTINCT n.type_id) = (SELECT count(DISTINCT type_id) FROM nodes
+                  WHERE id IN (SELECT value FROM json_each(?{k}))))"
+        );
+    }
+    if !filter.decades.is_empty() {
+        args.push(Value::Text(
+            serde_json::to_string(&filter.decades).expect("decades serialize"),
+        ));
+        let k = args.len();
+        sql += &format!(
+            " AND r.year BETWEEN 1800 AND 2199
+              AND (r.year / 10) * 10 IN (SELECT value FROM json_each(?{k}))"
         );
     }
     sql += match filter.list {
@@ -402,6 +484,139 @@ impl Catalog {
         };
         let items = self.with_breadcrumbs(rows)?;
         Ok(ItemPage { items, next })
+    }
+
+    /// "Browse by": for each active tag group (and [`crate::tags::DECADE`]), its values
+    /// with the number of items matching `filter`, most items first, at most `limit`
+    /// per group (values `filter` selects are always included). A group's own
+    /// selection is left out of the filter for its counts, so its other values show
+    /// what choosing them too would add (OR within a group). Groups without values are
+    /// left out; `only` restricts the answer to one group.
+    pub fn facet_counts(
+        &self,
+        filter: &ItemFilter,
+        only: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<FacetCount>> {
+        let conn = self.conn();
+        let limit = limit.max(1);
+        let facets: Vec<(String, String)> = crate::tags::active_facets(conn)?
+            .into_iter()
+            .filter(|(id, _)| only.is_none_or(|o| o == id))
+            .collect();
+        // The facet of each selected tag.
+        let mut selected: HashMap<String, Vec<i64>> = HashMap::new();
+        if !filter.tags.is_empty() {
+            let ids = serde_json::to_string(&filter.tags).expect("ids serialize");
+            let mut stmt = conn.prepare_cached(
+                "SELECT id, type_id FROM nodes WHERE id IN (SELECT value FROM json_each(?1))",
+            )?;
+            for row in
+                stmt.query_map([ids], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?
+            {
+                let (id, facet) = row?;
+                selected.entry(facet).or_default().push(id);
+            }
+        }
+        // Values per facet for a filter: (facet, id, name, count), most items first.
+        let values =
+            |filter: &ItemFilter, facets: &[&str]| -> Result<Vec<(String, i64, String, u64)>> {
+                if facets.is_empty() {
+                    return Ok(Vec::new());
+                }
+                let mut args: Vec<Value> = Vec::new();
+                let mut sql = format!("{ROWS_CTE}, m AS (SELECT r.id FROM rows r");
+                sql += &filter_sql(filter, &mut args);
+                args.push(Value::Text(
+                    serde_json::to_string(facets).expect("facets serialize"),
+                ));
+                sql += &format!(
+                    ") SELECT n.type_id, n.id, n.name, count(*) AS c FROM m
+                   JOIN item_tags t ON t.item_id = m.id AND t.state = 'applied'
+                   JOIN nodes n ON n.id = t.node_id
+                   WHERE n.type_id IN (SELECT value FROM json_each(?{}))
+                   GROUP BY n.id ORDER BY n.type_id, c DESC, n.sort_name, n.id",
+                    args.len()
+                );
+                let mut stmt = conn.prepare(&sql)?;
+                let rows = stmt
+                    .query_map(rusqlite::params_from_iter(args), |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, i64>(1)?,
+                            r.get::<_, String>(2)?,
+                            u64::try_from(r.get::<_, i64>(3)?).unwrap_or(0),
+                        ))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok(rows)
+            };
+        let mut found: HashMap<String, Vec<FacetValueCount>> = HashMap::new();
+        let mut collect = |rows: Vec<(String, i64, String, u64)>| {
+            for (facet, id, name, count) in rows {
+                found.entry(facet).or_default().push(FacetValueCount {
+                    node: Some(id),
+                    decade: None,
+                    name,
+                    count,
+                });
+            }
+        };
+        // Facets without a selection of their own share one query.
+        let plain: Vec<&str> = facets
+            .iter()
+            .map(|(id, _)| id.as_str())
+            .filter(|id| !selected.contains_key(*id))
+            .collect();
+        collect(values(filter, &plain)?);
+        for (facet, ids) in &selected {
+            if !facets.iter().any(|(id, _)| id == facet) {
+                continue;
+            }
+            let mut without = filter.clone();
+            without.tags.retain(|t| !ids.contains(t));
+            collect(values(&without, &[facet.as_str()])?);
+        }
+        let mut out = Vec::new();
+        for (id, label) in facets {
+            let Some(all) = found.remove(&id) else {
+                continue;
+            };
+            out.push(trimmed(id, label, all, limit, |v| {
+                v.node.is_some_and(|n| filter.tags.contains(&n))
+            }));
+        }
+        if only.is_none_or(|o| o == crate::tags::DECADE) {
+            let mut without = filter.clone();
+            without.decades.clear();
+            let mut args: Vec<Value> = Vec::new();
+            let mut sql = format!("{ROWS_CTE}, m AS (SELECT r.year FROM rows r");
+            sql += &filter_sql(&without, &mut args);
+            sql += ") SELECT (m.year / 10) * 10 AS d, count(*) AS c FROM m
+                     WHERE m.year BETWEEN 1800 AND 2199 GROUP BY d ORDER BY c DESC, d DESC";
+            let mut stmt = conn.prepare(&sql)?;
+            let all: Vec<FacetValueCount> = stmt
+                .query_map(rusqlite::params_from_iter(args), |r| {
+                    let decade: i64 = r.get(0)?;
+                    Ok(FacetValueCount {
+                        node: None,
+                        decade: Some(decade),
+                        name: crate::tags::decade_name(decade),
+                        count: u64::try_from(r.get::<_, i64>(1)?).unwrap_or(0),
+                    })
+                })?
+                .collect::<rusqlite::Result<_>>()?;
+            if !all.is_empty() {
+                out.push(trimmed(
+                    crate::tags::DECADE.into(),
+                    crate::tags::DECADE_LABEL.into(),
+                    all,
+                    limit,
+                    |v| v.decade.is_some_and(|d| filter.decades.contains(&d)),
+                ));
+            }
+        }
+        Ok(out)
     }
 
     /// Number of items matching `filter` (its sort is ignored).
@@ -551,21 +766,7 @@ impl Catalog {
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        let tags = conn
-            .prepare_cached(
-                "SELECT n.id, n.type_id, n.name, n.status FROM item_tags t
-                 JOIN nodes n ON n.id = t.node_id WHERE t.item_id = ?1
-                 ORDER BY n.type_id, n.sort_name, n.id",
-            )?
-            .query_map([item.id], |r| {
-                Ok(PathNode {
-                    id: r.get(0)?,
-                    type_id: r.get(1)?,
-                    name: r.get(2)?,
-                    status: r.get(3)?,
-                })
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let tags = crate::tags::item_tags(conn, item.id)?;
         let suggestion = self.suggestion_get(uid)?;
         Ok(Some(ItemDetail {
             fields: item.fields.clone(),

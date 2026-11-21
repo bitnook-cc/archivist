@@ -239,3 +239,160 @@ aliases = ["Character Sheet", "Sheets", "Char Sheets"]
 [[seed.category]]
 name = "Quickstarts"
 aliases = ["Quickstart", "Quick Start", "Quick-Start Rules", "Starter Sets", "Starter Set", "Beginner Box"]
+
+# ---------------------------------------------------------------------------------
+# Tags (design §4.2): groups of labels that describe items and filter the library
+# ("facets" in the code; the app says "tags" and shows the label as a heading). They
+# never decide folders unless a group is made a folder level. A group whose id is a
+# folder level only becomes a tag group when it stops being a level.
+# ---------------------------------------------------------------------------------
+[[facets]]
+id = "genre"
+label = "Genre / Setting"
+
+[[facets]]
+id = "product_type"
+label = "Product type"
+
+[[facets]]
+id = "designer"
+label = "Designer"
+
+[[facets]]
+id = "level_range"
+label = "Level range"
+
+[[facets]]
+id = "edition_era"
+label = "Edition era"
+
+# Tag vocabulary: spellings that mean the same tag ("Sci-Fi" = "Science Fiction").
+# Matched after normalization (case, accents, punctuation, "&" = "and").
+
+[[seed.genre]]
+name = "Fantasy"
+aliases = ["High Fantasy", "Sword and Sorcery", "Swords & Sorcery"]
+
+[[seed.genre]]
+name = "Dark Fantasy"
+aliases = ["Grimdark"]
+
+[[seed.genre]]
+name = "Science Fiction"
+aliases = ["Sci-Fi", "SciFi", "SF", "Science-Fiction"]
+
+[[seed.genre]]
+name = "Space Opera"
+aliases = []
+
+[[seed.genre]]
+name = "Cyberpunk"
+aliases = ["Cyber Punk"]
+
+[[seed.genre]]
+name = "Steampunk"
+aliases = ["Steam Punk"]
+
+[[seed.genre]]
+name = "Horror"
+aliases = []
+
+[[seed.genre]]
+name = "Cosmic Horror"
+aliases = ["Lovecraftian", "Mythos"]
+
+[[seed.genre]]
+name = "Post-Apocalyptic"
+aliases = ["Post Apocalyptic", "Apocalyptic"]
+
+[[seed.genre]]
+name = "Superhero"
+aliases = ["Super-Hero", "Superheroes", "Supers"]
+
+[[seed.genre]]
+name = "Western"
+aliases = ["Weird West"]
+
+[[seed.genre]]
+name = "Historical"
+aliases = ["History"]
+
+[[seed.genre]]
+name = "Modern"
+aliases = ["Contemporary", "Urban"]
+
+[[seed.genre]]
+name = "Urban Fantasy"
+aliases = []
+
+[[seed.genre]]
+name = "Pulp"
+aliases = []
+
+[[seed.genre]]
+name = "Mystery"
+aliases = ["Investigation", "Detective"]
+
+[[seed.genre]]
+name = "Military"
+aliases = ["War"]
+
+[[seed.genre]]
+name = "Espionage"
+aliases = ["Spy"]
+
+[[seed.genre]]
+name = "Pirates"
+aliases = ["Pirate", "Nautical"]
+
+[[seed.genre]]
+name = "Mecha"
+aliases = ["Mech"]
+
+[[seed.genre]]
+name = "Comedy"
+aliases = ["Humor", "Humour"]
+
+[[seed.product_type]]
+name = "Core Rulebook"
+aliases = ["Core Rules", "Core Book", "Rulebook"]
+
+[[seed.product_type]]
+name = "Adventure"
+aliases = ["Module", "Scenario", "Campaign"]
+
+[[seed.product_type]]
+name = "Sourcebook"
+aliases = ["Supplement", "Setting Book"]
+
+[[seed.product_type]]
+name = "Bestiary"
+aliases = ["Monster Manual", "Monsters"]
+
+[[seed.product_type]]
+name = "Map Pack"
+aliases = ["Maps", "Battle Maps"]
+
+[[seed.product_type]]
+name = "Character Sheets"
+aliases = ["Character Sheet"]
+
+[[seed.product_type]]
+name = "Quickstart"
+aliases = ["Quick Start", "Starter Set"]
+
+[[seed.product_type]]
+name = "GM Screen"
+aliases = ["Game Master Screen", "DM Screen"]
+
+[[seed.product_type]]
+name = "Zine"
+aliases = ["Fanzine"]
+
+[[seed.edition_era]]
+name = "Old School"
+aliases = ["OSR", "OSE", "Old-School", "Old School Renaissance"]
+
+[[seed.edition_era]]
+name = "Modern"
+aliases = ["New School"]

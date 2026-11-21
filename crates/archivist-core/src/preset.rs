@@ -31,6 +31,20 @@ pub struct Preset {
     /// still needs this computer's approval (and its login or key) before it runs.
     #[serde(default)]
     pub providers: Option<toml::Table>,
+    /// Tag groups ("facets", design §4.2) of this library type, in display order. Added
+    /// to a library's catalog once (`tags::seed_facets`); the user may rename or remove
+    /// them afterwards. Known spellings of their values are `seed.<facet id>` entries.
+    #[serde(default)]
+    pub facets: Vec<FacetDef>,
+}
+
+/// A tag group a preset defines.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct FacetDef {
+    /// Node type id (`genre`, `story_arc`).
+    pub id: String,
+    /// What the app shows as the group's heading ("Story arc").
+    pub label: String,
 }
 
 /// A known name with its aliases and known children by node type. Top-level seed
@@ -94,6 +108,53 @@ mod tests {
             ttrpg.schema.levels,
             ["system", "edition", "category", "product"]
         );
+    }
+
+    #[test]
+    fn presets_define_tag_groups() {
+        let ids = |preset: &str| -> Vec<String> {
+            Preset::get(preset)
+                .unwrap()
+                .facets
+                .into_iter()
+                .map(|f| f.id)
+                .collect()
+        };
+        assert_eq!(
+            ids("comics"),
+            [
+                "genre",
+                "universe",
+                "imprint",
+                "writer",
+                "artist",
+                "story_arc",
+                "characters",
+                "format",
+                "age_rating",
+                "language",
+                "publisher"
+            ]
+        );
+        assert_eq!(
+            ids("ttrpg"),
+            [
+                "genre",
+                "product_type",
+                "designer",
+                "level_range",
+                "edition_era"
+            ]
+        );
+        assert_eq!(ids("books"), ["genre", "author", "language", "subjects"]);
+        assert_eq!(ids("custom"), ["genre"]);
+        let comics = Preset::get("comics").unwrap();
+        let sf = comics.seed["genre"]
+            .iter()
+            .find(|g| g.name == "Science Fiction")
+            .unwrap();
+        assert!(sf.aliases.iter().any(|a| a == "Sci-Fi"));
+        assert!(comics.seed["format"].iter().any(|f| f.name == "TPB"));
     }
 
     #[test]

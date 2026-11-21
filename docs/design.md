@@ -55,6 +55,7 @@ This keeps the core testable without a window and leaves the door open for nativ
 | `plan`      | compute a filing plan (list of moves) from assignments + template |
 | `journal`   | apply/undo/resume plans crash-safely |
 | `thumbs`    | cover extraction and cache (§3, Thumbnails) |
+| `tags`      | tag groups (facets), tags with provenance from signals, user edits, facet counts (§4.2) |
 | `providers` | `TagProvider` trait, built-in/command/LLM providers, consent, `[providers]` writer, result cache (§7) |
 | `home`      | the per-user settings folder (§3, Per-user settings) |
 | `recent`    | recently opened libraries, shared by the app and the CLI (§3) |
@@ -162,6 +163,7 @@ type   = "comics"         # preset id; schema below may override it
 
 [schema]
 levels   = ["publisher", "series"]          # node types forming the folder hierarchy
+# tag_levels = ["universe"]                 # levels that are tag groups (§4.2, §8.1)
 item     = "volume"                         # what a leaf item is called in the UI
 template = "{publisher}/{series}/{series} v{volume:02} ({year}).{ext}"
 fallback = "_Unsorted/{original_path}"      # where items with missing levels go
@@ -339,6 +341,8 @@ Implementation notes (M1), deviations from the sketch below:
   3 adds `locations.item_id` (partial index `locations_item`) and the
   `placeholder_signals` table for placeholder items (below). Pending locations left
   without an item by an older version get their placeholder item on the next scan.
+  Version 4 adds tag provenance (`item_tags.source`, `state`, `added`, index
+  `item_tags_source`) and tag groups (`node_types.facet`, `position`), §4.2.
 - Ignore globs that contain `/` match the whole relative path. Globs without `/` match
   any file or folder name, as in `.gitignore`. Matching is case-insensitive.
 - A placeholder is always recorded as `pending` (checked before the stat cache, since a
@@ -439,12 +443,17 @@ CREATE TABLE items (
   reading   TEXT NOT NULL DEFAULT 'unmarked',
   status    TEXT NOT NULL DEFAULT 'inbox'  -- 'inbox' | 'proposed' | 'accepted' | 'filed'
 );
-CREATE TABLE item_tags (                    -- free (non-hierarchical) tags
+CREATE TABLE item_tags (                    -- tags (§4.2): nodes of tag-group types
   item_id INTEGER NOT NULL REFERENCES items ON DELETE CASCADE,
   node_id INTEGER NOT NULL REFERENCES nodes,
+  source  TEXT NOT NULL DEFAULT 'user',     -- v4: comicinfo|opf|pdfinfo|filename|provider:<id>|user
+  state   TEXT NOT NULL DEFAULT 'applied',  -- v4: applied | removed (by the user: a tombstone)
+  added   INTEGER NOT NULL DEFAULT 0,       -- v4: unix seconds (primary value of a group)
   PRIMARY KEY(item_id, node_id)
 );
 CREATE INDEX item_tags_node ON item_tags(node_id);
+CREATE INDEX item_tags_source ON item_tags(source, state);
+-- v4: node_types gains facet (1 = a tag group) and position (display order).
 
 -- Content (primary identity) --------------------------------------------
 CREATE TABLE blobs (
@@ -493,6 +502,92 @@ The provider cache table is defined in §7.3.
 Rules: index every foreign key, never correlate a subquery per row, paginate every list
 (keyset pagination), use FTS5 with Unicode folding for search.
 
+### 4.2 Tags (facets)
+
+Words, as the owner settled them: a **field** is one value per item, a fact (release
+year, series start year, issue, volume, page count, ISBN, title, subtitle; `items.fields`
+and the suggestion's fields). A **tag** is a label, many per item, shared across items
+and browsable (Horror, Grant Morrison, Vertigo). A **facet** is the kind of tag (Genre,
+Writer); the word is internal only: the app says "details" (fields) and "tags", and
+shows a facet's label as a heading. Folder levels are facets whose tags also decide
+folders; every other facet only describes and filters, and never moves a file unless
+the user makes it a folder level. Code: `crates/archivist-core/src/tags.rs`.
+
+- **Facets** are node types with `node_types.facet = 1`; a facet is *active* while it is
+  not a node level (`hierarchical = 0`). Presets list theirs (`[[facets]]`, §5); they are
+  added to a catalog once, when it is opened (`meta.facets_seeded`), so a group the user
+  removed does not come back. Comics' `publisher` and books' `author` are facets that
+  stay inactive while they are folder levels of places (their value is the place) and
+  become tag groups if the user removes them as levels. The user adds groups by label
+  (`facet_add("Story arc")` → id `story_arc`, made unique), renames and removes them
+  (removing deletes the group's tags and tombstones and its values; a group used as a
+  folder level must be taken out of the folder structure first; nodes a place still
+  uses stay and the type only stops being a facet).
+- **Values** are top-level nodes of the facet's type, confirmed. Matching reuses the
+  ontology: normalized names and aliases (`normalize_name`), then the preset's
+  `seed.<facet>` spellings (`Sci-Fi`, `SF` → Science Fiction; `HC` → Hardcover; Series
+  → Issue; the seed's aliases are added to the node); a value written all in lower
+  case is title-cased; `Unknown`, `N/A`, `Rating Pending` are dropped; language codes
+  become names (`en-GB` → English). Merging two values (`node_merge`) moves the tags and
+  makes the old name an alias, so the file's spelling keeps finding the survivor;
+  renaming keeps the old name as an alias too.
+- **Applying** (`tags::sync`, after every analysis and after look-ups): signals become
+  tags. Mapping (signal key → first *active* facet): `genre` → Genre; `writer` → Writer,
+  else Author, else Designer; `author`, `co_author` → Author, Writer, Designer;
+  `artist`, `illustrator` → Artist; `characters`, `team` → Characters; `story_arc`,
+  `imprint`, `format`, `age_rating`, `language`, `universe`, `publisher`, `designer`,
+  `level_range`, `product_type`, `edition_era` → the facet of that name; EPUB `subject`
+  → Genre when it names a known genre (seed or existing value; BISAC paths like
+  `FICTION / Fantasy / Epic` → Fantasy), else Subjects (books) or Genre; PDF `keywords`
+  (split on `,` `;`) → known genres, else Subjects, else nothing (keywords are noisy);
+  a look-up's `concept` → Genre only when it is a known genre; any other key equal to
+  an active facet id feeds that facet (custom groups, scripts, AI models). `user` and
+  `path` signals are never tags (they are placement); look-up tags below 0.5 are left
+  out. One row per item and value; its `source` is the strongest source naming it
+  (user, then ComicInfo/OPF, PDF info, the file name, look-ups).
+- **User edits win.** `source = 'user'` rows are never touched by `sync`; removing a tag
+  (`item_tag_remove`) leaves `state = 'removed'`, a tombstone that keeps every later
+  analysis, re-extraction or look-up from adding it again; adding it by hand applies it
+  again as the user's. `tags_remove_source("provider:comicvine")` ("Remove all tags from
+  ComicVine", per library) tombstones every applied tag from that source, so asking
+  ComicVine again (or its cached answer) does not bring them back either. Tags whose
+  source no longer says them (a changed file) are dropped unless the user owns them.
+  Joining items moves their tags (tombstones too).
+- **Decade** is derived, not stored: the release year (`year` of the item's fields, else
+  of its suggestion) floored to ten (`1990s`), computed in the item queries. It is
+  browsable and filterable (`d:1990`), listed by `facets()` as `derived`, and usable in
+  templates as `{decade}`.
+- **Queries.** `ItemFilter { tags: [node ids], decades: [1990] }`: values of one facet
+  are alternatives (OR), facets must all match (AND), set-wise (`GROUP BY item HAVING
+  count(DISTINCT type) = …`). `Catalog::facet_counts(filter, only, limit)` lists each
+  active facet with values (most items first, at most `limit`, selected values always
+  kept, `total` = distinct values) for the items `filter` selects, a facet's own
+  selection left out for its counts (so its other values say what OR-ing them would
+  add); one query for all unselected facets plus one per facet with a selection, then
+  Decade. `facets(tag_levels)` (values and items per group), `tag_values(facet, search,
+  limit)` (word-prefix match over names and aliases, most used first),
+  `tag_source_counts()`, `item_tags(uid)`; `ItemDetail.tags` holds the applied tags.
+  Search: the FTS `tags_text` holds the names and aliases of the applied tags, refreshed
+  whenever an item's tags change (sync, edits, removal by source, merge, rename).
+- **Primary value** of a facet for an item (used by tag levels, §8.1): of its applied
+  tags in that facet, the one from the strongest source (user, ComicInfo/OPF, PDF info,
+  file name, look-ups), then the earliest added (`added`, then insertion order). So the
+  first universe the user gave wins; to change it, remove the others or remove and add
+  again.
+- **Measured** (release, the synthetic 20k-item library of `tests/analyze.rs`): applying
+  6,667 tags 0.55 s, a pass that changes nothing 0.09 s.
+- **API and CLI.** `Library::{tags_refresh, item_tag_add, facets, facet_remove}`,
+  `Catalog::{item_tags, item_tag_remove, tags_remove_source, tag_values,
+  tag_source_counts, facet_counts, facet_add, facet_rename, tags_sync}`. CLI:
+  `archivist tags [dir]` (groups with use), `show <uid>`, `add <uid> <group> <name>`,
+  `remove <uid> <group> <name>`, `remove-source <source>`, `group-add <label>`,
+  `group-remove <id>`, `refresh`. Tests: `tests/tags.rs` (extraction per source to
+  tags, normalization and aliases, user edits across re-analysis, filters, counts and
+  search, groups, a tag group as a folder level), `tests/providers.rs` (Metron and
+  ComicVine tags from mocked answers, removal by source surviving a cached re-ask, the
+  ComicVine detail switch), unit tests for each extractor, the mapping and the v3 → v4
+  migration, the app's IPC test `tags_are_shown_browsed_edited_and_used_as_folders`.
+
 ## 5. Schemas and presets
 
 A **preset** is a TOML file defining levels, item name, template, fallback, scan
@@ -514,6 +609,19 @@ gets no seed and none of those heuristics, only generic folder and filename matc
 | TTRPG   | system › edition? › category › product  | file set | `{system}/{edition?}/{category}/{product}/{file}` |
 | Books   | author › series?                        | book     | `{author}/{series?}/{series_index?} - {title}.{ext}` |
 | Custom  | user-defined                            | user     | user-defined |
+
+Tag groups per preset (`[[facets]]`, §4.2; Decade is added to every library, derived):
+
+| Preset | Tag groups (labels) |
+|--------|---------------------|
+| Comics | Genre, Universe, Imprint, Writer, Artist, Story arc, Characters, Format (TPB, Hardcover, Issue, Omnibus…), Age rating, Language; Publisher (only when it is not a folder level) |
+| TTRPG  | Genre / Setting, Product type, Designer, Level range, Edition era |
+| Books  | Genre, Author (only when it is not a folder level), Language, Subjects |
+| Custom | Genre |
+
+Seed spellings for tag values: genres per preset, comics formats and imprints, TTRPG
+product types and edition eras (`[[seed.genre]]` …), read from the built-in preset like
+the other seeds.
 
 TTRPG note: the **product** is the item; its files (main PDF, maps, handouts, VTT assets)
 are the item's files with roles, placed under the product folder keeping their names.
@@ -547,10 +655,10 @@ scan → extract signals → resolve to nodes → propose ontology → user revi
 | Source        | Gives |
 |---------------|-------|
 | Folder path   | existing hierarchy (each folder level mapped to schema levels by depth or by match) |
-| Filename      | volume/issue (`v03`, `#12`, `Vol. 3`), year `(2019)`, edition markers (`5e`, `2nd Ed`), scan-group noise to strip |
-| ComicInfo.xml (CBZ/CBR/CB7) | series, volume, number, publisher, year, writer |
-| EPUB OPF      | title, author, series (calibre:series / belongs-to-collection), ISBN, publisher |
-| PDF info      | title, author, subject, keywords, page count, producer |
+| Filename      | volume/issue (`v03`, `#12`, `Vol. 3`), year `(2019)`, edition markers (`5e`, `2nd Ed`), scan-group noise to strip; tags: a format in brackets (`[TPB]`, `(HC)`, `(Digital)`, `(Digital-Empire)`, `(Omnibus)` → `format`), a TTRPG level range (`Levels 1-5`, `lvl 3`, `(1st-3rd level)` → `level_range`) |
+| ComicInfo.xml (CBZ/CBR/CB7) | series, volume, number, publisher, year, title; tags (one signal per value, lists split on `,` and `;`): Genre, Writer, Penciller/Inker/Colorist → `artist`, Characters, Teams → `team`, StoryArc → `story_arc`, Imprint, Format, AgeRating → `age_rating`, LanguageISO → `language`. A `<Volume>` that is a year (1900–2100) is also the series start year (`series_year` field) |
+| EPUB OPF      | title, author (the first creator with role `aut` or none), series (calibre:series / belongs-to-collection), ISBN, publisher, year; tags: other authors (`co_author`), illustrators (`ill`, `art`: `illustrator`; roles from `opf:role` or EPUB 3 `refines`), each `dc:subject` (`subject`), `dc:language` |
+| PDF info      | title, author, subject, keywords (tags, see §4.2), page count, producer |
 | Content hash  | identity, duplicates, cache key for all derived data (§4.1) |
 
 Each signal is stored with a confidence. Embedded metadata > curated folder path >
@@ -614,10 +722,12 @@ must lie inside the file and be ≤ 32 MB). Both: at most 100 000 entries, `Comi
 ≤ 4 MB, encrypted entries and archives with encrypted headers refused, entries split
 across volumes refused, and in solid archives at most 256 MB of earlier entries are
 decompressed (and dropped) to reach one, else the entry is refused. `CONTENT_VERSION` is
-2 (re-extracts files read before CBR/CB7 support). Path signals (`dir`)
+3 (2 re-extracted files read before CBR/CB7 support; 3 reads the tag fields of §6.1, so
+an existing library re-reads its files' metadata once on the next analysis). Path
+signals (`dir`)
   and filename signals (`cleaned`, `series`, `volume`, `issue`, `year`, `edition`,
-  `edition_prefix`, `category`, `product_code`, `tag`) are recomputed when the blob's
-  first present path (or `PATH_VERSION`) changes.
+  `edition_prefix`, `category`, `product_code`, `tag`, `format`, `level_range`) are
+  recomputed when the blob's first present path (or `PATH_VERSION`, now 4) changes.
 - **Deeply nested PDFs** (`extract::pdfsafe`). lopdf's parsers recurse once per nesting
   level, and a stack overflow aborts the process (no `catch_unwind`). Three layers, for
   metadata, covers and provider text excerpts: (1) a bounded, streaming pre-scan of the
@@ -808,9 +918,10 @@ clamped to ≤ 0.95); a tag's `parent` also becomes a signal for the level above
 the answer tags that level itself; each field becomes a signal (confidence 0.6). Tags
 whose type is a schema level feed the hierarchy; fields like `year`, `isbn`,
 `series_index` fill the suggestion's fields; a provider's `title` is used for books
-without an OPF title. Other types are stored as signals only (free tags from providers
-are not assigned yet). Values are matched against existing nodes and aliases; unknown
-values become *proposed* nodes in review.
+without an OPF title. Other types become tags when they name an active tag group
+(§4.2): applied right away, labelled with their source (`provider:<id>`), removable one
+by one or all at once per source. Level values are matched against existing nodes and
+aliases; unknown ones become *proposed* nodes in review.
 
 **Capped confidence.** In resolution (`analyze/resolve.rs`) providers rank like folder
 evidence (between embedded metadata and file names), but a provider's confidence counts
@@ -830,8 +941,8 @@ still adds up.
 | **command** | `command = [argv…]`, no shell, in a fresh empty folder outside the library (a relative program path with a separator is taken from the library; relative arguments naming library files or folders are passed absolute; `ARCHIVIST_LIBRARY` names the library; `PYTHONSAFEPATH=1`, `PYTHONDONTWRITEBYTECODE=1`, `NODE_PATH` unset). Optional `files = [...]`: more library files or folders it loads (part of the approval, see §7.3). `TagRequest` JSON on stdin, `TagResponse` JSON on stdout. Timeout (default 60 s, then the command and everything it started are killed: a Windows Job Object with kill-on-close, a Unix process group; leftovers are also killed when the command exits), stdout ≤ 4 MiB, a non-zero exit is an error with an excerpt of stderr. No console window on Windows. | done |
 | **llm** | OpenAI-compatible `POST {endpoint}/chat/completions` (`endpoint` usually ends in `/v1`), `model`, temperature 0, `response_format: json_object` (dropped automatically when the server answers 400; `json_mode = false` turns it off). System prompt: a built-in one per library type (comics, ttrpg, books, generic) or `prompt = "…"` (`{type}`, `{levels}` expand); the user message is the `TagRequest` JSON. The answer's JSON object is taken out of code fences/chatter and validated; an invalid one is retried once with the validation error, then reported. Default timeout 120 s, concurrency 1. | done |
 | **openlibrary** (built-in, books) | ISBN (10/13) from the signals → `GET {endpoint}/api/books?bibkeys=ISBN:…&format=json&jscmd=details` (default endpoint `https://openlibrary.org`, injectable for tests) → author, series (+ index), title, year, publisher. No key; files without an ISBN make no request. Can be enabled by id alone (`enabled = ["openlibrary"]`). | done |
-| **metron** (built-in, comics) | Login (§7.3). `GET {endpoint}/api/series/?name=<series>` (≤ 3 pages, `next` followed only on the same origin) → `GET /api/issue/?series_id=<id>&number=<n>` → `GET /api/issue/<id>/` (title, writer). Default endpoint `https://metron.cloud`. | done (mock-tested; not run against the live service) |
-| **comicvine** (built-in, comics) | API key (§7.3), sent as `api_key=` with `format=json` and a `field_list`: `GET {endpoint}/api/volumes/?filter=name:<series>` → `GET /api/issues/?filter=volume:<id>,issue_number:<n>`; publisher from the volume. Default endpoint `https://comicvine.gamespot.com`. | done (mock-tested; not run against the live service) |
+| **metron** (built-in, comics) | Login (§7.3). `GET {endpoint}/api/series/?name=<series>` (≤ 3 pages, `next` followed only on the same origin) → `GET /api/issue/?series_id=<id>&number=<n>` → `GET /api/issue/<id>/` (title, credits, arcs, characters, teams, universes, imprint, series genres). Default endpoint `https://metron.cloud`. | done (mock-tested; not run against the live service) |
+| **comicvine** (built-in, comics) | API key (§7.3), sent as `api_key=` with `format=json` and a `field_list`: `GET {endpoint}/api/volumes/?filter=name:<series>` → `GET /api/issues/?filter=volume:<id>,issue_number:<n>` → `GET /api/issue/4000-<id>/` (tags; `details = false` leaves it out); publisher and series start year from the volume. Default endpoint `https://comicvine.gamespot.com`. | done (mock-tested; not run against the live service) |
 | Google Books | needs a key | TODO |
 
 **Comic look-ups (metron, comicvine; `providers/comics.rs`).** Both take only the series
@@ -842,8 +953,19 @@ series makes no request. Only series whose normalized name equals the query's ar
 candidates (no fuzzy guesses); several are narrowed by series type (Metron: collected
 editions for volume numbers), publisher, then year (the series ran in it; then the
 latest started by then). Answer: `publisher` and `series` tags (series `parent` =
-publisher), fields `issue` (or `volume`), `year` (cover year), `title` (issues only),
-`writer` (Metron), `series_year`. Series are named without a year (`Batman`), like file
+publisher), fields `issue` (or `volume`), `year` (cover year: the release year),
+`title` (issues only), `writer`, `series_year` (the series' start year); and, when the
+issue was found (and its year does not contradict the file's), the issue's tags at the
+answer's confidence (§4.2), at most 25 characters, 10 artists, 8 genres, teams and
+concepts, 6 writers and arcs, 4 universes: Metron from the issue detail it reads anyway
+(`credits` by role: writers, and pencillers/inkers/colorists/artists as artists;
+`series.genres`, `arcs`, `universes`, `imprint`, `characters`, `teams`), ComicVine from
+`/api/issue/4000-<id>/` (`person_credits` by role, `character_credits`,
+`team_credits`, `story_arc_credits`, `concept_credits`): one more request per issue
+found, to the `issue` resource, which has its own hourly allowance (200), cached with
+the answer; `details = false` in `[providers.comicvine]` turns it off. Provider
+versions are `metron2-…` and `cv2-…`: answers cached before lack the tags, so asking
+again refreshes them; nothing asks again by itself. Series are named without a year (`Batman`), like file
 names and ComicInfo, unless the library already knows `Batman (2016)`. Confidence: exact
 name, one candidate, issue found, cover year within ±1 of the file's: 0.9 (0.85 without
 a year); chosen among several: 0.8 (0.7 without a year); series without the issue: 0.6;
@@ -1078,6 +1200,20 @@ journal_resume, journal_rollback, history_list, save_config}`.
   (so TTRPG `Maps/` subfolders survive) or the file name for single-file items;
   `{original_path}` drops the fallback's own literal prefix so `_Unsorted/…` stays put.
   The books preset template is now `{author}/{series?}/{series_index?} - {title}.{ext}`.
+- **Tag levels** (§4.2). `[schema] tag_levels = ["universe"]` marks levels that are tag
+  groups: `levels = ["universe", "publisher", "series"]` files `{universe?}/{publisher}/
+  {series}/…`. Places (analysis, review, the hierarchy tree, `item_assign_path`) use
+  only the other levels (`Schema::node_levels()`; node types follow them), so adding or
+  removing a tag level never changes an item's place or suggestion; only Organize
+  moves its files. The folder is the item's primary tag of that group (§4.2); a tag
+  level is always optional (the plan reads `{universe}` as `{universe?}`), so an item
+  without one skips that folder instead of falling back. A tag level must be an
+  existing tag group listed in `levels`, and at least one level must be a place
+  (`save_config` refuses otherwise); a group used as a level cannot be removed.
+  Limitations: one folder per item (the primary value; other values of the group stay
+  tags only); `{decade}` is available in templates but Decade is not offered as a
+  folder level in the app; changing the primary tag moves the files at the next
+  Organize, like any change of place.
 - **Sanitizer** (per component): NFC; control chars removed; `:` → ` -`; `<>"/\|?*` →
   `_`; whitespace collapsed; leading dots/spaces removed (a leading dot would hide the
   file and the scanner skips dotfiles); trailing dots/spaces removed; Windows device
@@ -1203,6 +1339,22 @@ Screens:
    dismissed per library. It never shows during a scan or on Review, and only when no
    other bar (scan progress, scan notice, look-up result, review nudge) is showing:
    one bar at a time.
+
+Tags in the UI (§4.2; the word "facet" never appears): the Details panel's **About**
+section lists the details (fields: release year, series start year, pages, issue…;
+folder levels and tag groups left out) and then each tag group that has tags, under its
+label, as chips; hovering a chip says where it came from ("Read from the comic's
+details", "From the file name", "From ComicVine", "Added by you"; look-up chips are
+tinted). A chip filters the list, its × removes the tag (for good), "+ Add" offers
+type-ahead over the group's values and creates a new one on Enter, "Add tags…" picks a
+group without tags first. The sidebar's **Browse by** lists the groups with values for
+the current list (collapsible, top 5 with counts, "Show all"); a value toggles a filter
+(OR within a group, AND across), shown as removable chips under the toolbar and
+cleared when the view changes. **Settings › Tags** lists the groups with counts: add,
+rename, remove (with a confirmation naming how many items lose tags), and per group its
+values with rename and "Merge into…"; Decade is read-only. **Settings › Folder
+structure** offers "Use tags as a folder…", which adds a group as an optional folder
+level; **Settings › Look-ups** offers "Remove all tags from ComicVine (N)…".
 
 UI notes (usability pass): when the window is wide enough for the Details panel to sit
 beside the items (≥ 1100 px), it is always there, showing "Nothing selected" when

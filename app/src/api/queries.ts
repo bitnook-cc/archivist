@@ -28,6 +28,10 @@ export const keys = {
   settings: (root: string) => [...libKey(root), "settings"] as const,
   backups: (root: string) => [...libKey(root), "backups"] as const,
   providers: (root: string) => [...libKey(root), "providers"] as const,
+  facets: (root: string) => [...libKey(root), "facets"] as const,
+  facetCounts: (root: string, q: ItemQuery, facet?: string, limit?: number) => [...libKey(root), "facetCounts", q, facet ?? null, limit ?? null] as const,
+  tagValues: (root: string, facet: string, search: string) => [...libKey(root), "tagValues", facet, search] as const,
+  tagSources: (root: string) => [...libKey(root), "tagSources"] as const,
 };
 
 /** Refresh everything that belongs to the open library. */
@@ -65,6 +69,33 @@ export function useSettings(enabled = true) {
 
 export function useItem(uid: string | null) {
   return useQuery({ queryKey: keys.item(useRoot(), uid ?? ""), queryFn: () => api.itemGet(uid!), enabled: !!uid });
+}
+
+/** Tag groups (all, also empty ones). */
+export const useFacets = () => useQuery({ queryKey: keys.facets(useRoot()), queryFn: () => api.facetsList() });
+
+/** "Browse by" counts for the items `q` lists. */
+export function useFacetCounts(q: ItemQuery, facet?: string, limit?: number, enabled = true) {
+  return useQuery({
+    queryKey: keys.facetCounts(useRoot(), q, facet, limit),
+    queryFn: () => api.facetCounts(q, facet, limit),
+    enabled,
+    // Keep the previous counts while filters change: the sidebar shouldn't flicker.
+    placeholderData: (prev) => prev,
+  });
+}
+
+export function useTagValues(facet: string | null, search: string, limit = 8) {
+  return useQuery({
+    queryKey: keys.tagValues(useRoot(), facet ?? "", search),
+    queryFn: () => api.tagValues(facet!, search || undefined, limit),
+    enabled: !!facet,
+    placeholderData: (prev) => prev,
+  });
+}
+
+export function useTagSources(enabled = true) {
+  return useQuery({ queryKey: keys.tagSources(useRoot()), queryFn: () => api.tagSourceCounts(), enabled });
 }
 
 const PAGE = 400;
@@ -109,6 +140,12 @@ export const useNodeCreate = () =>
 export const useUndo = () => useLibMutation((id: string) => api.planUndo(id));
 export const useResume = () => useLibMutation((id: string) => api.journalResume(id));
 export const useRollback = () => useLibMutation((id: string) => api.journalRollback(id));
+export const useItemTagAdd = () => useLibMutation(({ uid, facet, name }: { uid: string; facet: string; name: string }) => api.itemTagAdd(uid, facet, name));
+export const useItemTagRemove = () => useLibMutation(({ uid, id }: { uid: string; id: number }) => api.itemTagRemove(uid, id));
+export const useFacetAdd = () => useLibMutation((label: string) => api.facetAdd(label));
+export const useFacetRename = () => useLibMutation(({ id, label }: { id: string; label: string }) => api.facetRename(id, label));
+export const useFacetRemove = () => useLibMutation((id: string) => api.facetRemove(id));
+export const useTagsRemoveSource = () => useLibMutation((source: string) => api.tagsRemoveSource(source));
 export const useSaveSettings = () => useLibMutation((s: LibrarySettings) => api.settingsSave(s));
 
 /** Look-ups (tag providers) with this computer's permission. */

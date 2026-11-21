@@ -186,7 +186,7 @@ pub(crate) fn run(
     let (_, all) = entries(&root)?;
     let library_id = library.config().id.clone();
     let kind = library.config().kind.clone();
-    let levels = library.config().schema.levels.clone();
+    let levels = library.config().schema.node_levels();
 
     // Approved, enabled, valid providers, in order. Only the approval store grants
     // permission; `enabled` alone never does.
@@ -273,6 +273,8 @@ pub(crate) fn run(
         // anyway (no file is read), so suggestions written by an older resolution
         // follow the current rules without asking any service again.
         report.analysis = Some(library.refresh_suggestions()?);
+        // Tags from cached answers a library has not applied yet (an older version).
+        library.tags_refresh()?;
     }
     Ok(report)
 }

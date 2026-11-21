@@ -8,3 +8,128 @@ levels = ["author", "series"]
 item = "book"
 template = "{author}/{series?}/{series_index?} - {title}.{ext}"
 fallback = "_Unsorted/{original_path}"
+
+# ---------------------------------------------------------------------------------
+# Tags (design §4.2): groups of labels that describe items and filter the library
+# ("facets" in the code; the app says "tags" and shows the label as a heading). They
+# never decide folders unless a group is made a folder level. A group whose id is a
+# folder level (author here) only becomes a tag group when it stops being a level.
+# ---------------------------------------------------------------------------------
+[[facets]]
+id = "genre"
+label = "Genre"
+
+[[facets]]
+id = "author"
+label = "Author"
+
+[[facets]]
+id = "language"
+label = "Language"
+
+[[facets]]
+id = "subjects"
+label = "Subjects"
+
+# Tag vocabulary: spellings that mean the same tag ("Sci-Fi" = "Science Fiction").
+# Matched after normalization (case, accents, punctuation, "&" = "and").
+
+[[seed.genre]]
+name = "Fantasy"
+aliases = ["Epic Fantasy", "High Fantasy"]
+
+[[seed.genre]]
+name = "Science Fiction"
+aliases = ["Sci-Fi", "SciFi", "SF", "Science-Fiction"]
+
+[[seed.genre]]
+name = "Mystery"
+aliases = ["Detective", "Mysteries", "Crime Fiction"]
+
+[[seed.genre]]
+name = "Thriller"
+aliases = ["Thrillers", "Suspense"]
+
+[[seed.genre]]
+name = "Romance"
+aliases = ["Romantic"]
+
+[[seed.genre]]
+name = "Horror"
+aliases = []
+
+[[seed.genre]]
+name = "Historical Fiction"
+aliases = ["Historical"]
+
+[[seed.genre]]
+name = "Literary Fiction"
+aliases = ["Literary", "Literature"]
+
+[[seed.genre]]
+name = "Young Adult"
+aliases = ["YA", "Teen"]
+
+[[seed.genre]]
+name = "Children's"
+aliases = ["Children", "Childrens", "Juvenile Fiction", "Kids"]
+
+[[seed.genre]]
+name = "Biography"
+aliases = ["Biographies", "Memoir", "Autobiography", "Biography & Autobiography"]
+
+[[seed.genre]]
+name = "History"
+aliases = []
+
+[[seed.genre]]
+name = "Non-Fiction"
+aliases = ["Nonfiction", "Non Fiction"]
+
+[[seed.genre]]
+name = "Poetry"
+aliases = ["Poems"]
+
+[[seed.genre]]
+name = "Classics"
+aliases = ["Classic", "Classic Literature"]
+
+[[seed.genre]]
+name = "Self-Help"
+aliases = ["Self Help"]
+
+[[seed.genre]]
+name = "Philosophy"
+aliases = []
+
+[[seed.genre]]
+name = "Science"
+aliases = ["Popular Science"]
+
+[[seed.genre]]
+name = "Crime"
+aliases = ["True Crime"]
+
+[[seed.genre]]
+name = "Adventure"
+aliases = ["Action & Adventure", "Action and Adventure"]
+
+[[seed.genre]]
+name = "Humor"
+aliases = ["Humour", "Comedy"]
+
+[[seed.genre]]
+name = "Dystopian"
+aliases = ["Dystopia"]
+
+[[seed.genre]]
+name = "Graphic Novel"
+aliases = ["Comics", "Comics & Graphic Novels"]
+
+[[seed.genre]]
+name = "Short Stories"
+aliases = ["Short Fiction", "Anthology"]
+
+[[seed.genre]]
+name = "Drama"
+aliases = ["Plays"]

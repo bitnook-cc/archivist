@@ -178,14 +178,32 @@ pub fn is_sync_folder(root: &Path) -> bool {
 /// Folder hierarchy and naming rules (design §5).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Schema {
-    /// Node types that form the folder hierarchy, outermost first.
+    /// Folder levels, outermost first: node types that form the hierarchy (places),
+    /// and tag groups listed in `tag_levels`.
     pub levels: Vec<String>,
+    /// Levels that are tag groups (facets, design §4.2) rather than places: their
+    /// folder is the item's primary tag of that group ([`crate::tags::primary_tags`]),
+    /// and an item without one skips the folder. Analysis never proposes them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tag_levels: Vec<String>,
     /// What a leaf item is called in the UI ("volume", "product", …).
     pub item: String,
     /// Path template rendered for each item's files.
     pub template: String,
     /// Where items with missing levels are placed.
     pub fallback: String,
+}
+
+impl Schema {
+    /// The levels that are places in the hierarchy (node levels): `levels` without
+    /// the tag levels.
+    pub fn node_levels(&self) -> Vec<String> {
+        self.levels
+            .iter()
+            .filter(|l| !self.tag_levels.contains(l))
+            .cloned()
+            .collect()
+    }
 }
 
 /// What a scan includes (`[scan]` in `library.toml`).
@@ -352,7 +370,10 @@ impl Library {
             }
             Some(_) => {}
         }
-        catalog.sync_node_types(&config.schema.levels)?;
+        catalog.sync_node_types(&config.schema.node_levels())?;
+        if let Ok(preset) = Preset::get(&config.kind) {
+            crate::tags::seed_facets(catalog.conn(), &preset.facets)?;
+        }
         let absolute = std::path::absolute(root).unwrap_or_else(|_| root.to_owned());
         if crate::catalog::is_network_path(&absolute) {
             warnings.push(LibraryWarning::NetworkShare);
@@ -484,10 +505,29 @@ impl Library {
     pub fn save_config(&mut self, mut config: LibraryConfig) -> Result<()> {
         config.id.clone_from(&self.config.id);
         config.format = self.config.format;
-        if config.schema.levels.is_empty() || config.schema.template.trim().is_empty() {
+        if config.schema.node_levels().is_empty() || config.schema.template.trim().is_empty() {
             return Err(Error::Conflict(
-                "the schema needs at least one level and a template".into(),
+                "the schema needs at least one level that is not a tag group, and a template"
+                    .into(),
             ));
+        }
+        config.schema.tag_levels.dedup();
+        if let Some(stray) = config
+            .schema
+            .tag_levels
+            .iter()
+            .find(|t| !config.schema.levels.contains(t))
+        {
+            return Err(Error::Conflict(format!(
+                "the tag group '{stray}' is not one of the folder levels"
+            )));
+        }
+        for tag_level in &config.schema.tag_levels {
+            if !crate::tags::is_facet(self.catalog.conn(), tag_level)? {
+                return Err(Error::Conflict(format!(
+                    "'{tag_level}' is not a tag group of this library"
+                )));
+            }
         }
         crate::schema::Template::parse(&config.schema.template)?;
         crate::schema::Template::parse(&config.schema.fallback)?;
@@ -501,7 +541,7 @@ impl Library {
         let parsed: LibraryConfig = toml::from_str(&text)?;
         debug_assert_eq!(parsed, config);
         write_atomic(&path, text.as_bytes())?;
-        self.catalog.sync_node_types(&config.schema.levels)?;
+        self.catalog.sync_node_types(&config.schema.node_levels())?;
         self.config = config;
         Ok(())
     }
@@ -734,14 +774,43 @@ impl Library {
         cancel: &AtomicBool,
     ) -> Result<AnalyzeReport> {
         let seed = self.seed();
-        analyze::analyze(
+        let mut report = analyze::analyze(
             &mut self.catalog,
             &self.root,
             &self.config.schema,
             &seed,
             progress,
             cancel,
-        )
+        )?;
+        if !report.cancelled {
+            report.tags = self.catalog.tags_sync(&seed)?;
+        }
+        Ok(report)
+    }
+
+    /// Bring every item's tags in line with what its files and look-ups say (see
+    /// [`crate::tags`]): the user's own tags and removals are kept. Analysis does this
+    /// itself.
+    pub fn tags_refresh(&mut self) -> Result<crate::tags::TagSyncReport> {
+        let seed = self.seed();
+        self.catalog.tags_sync(&seed)
+    }
+
+    /// Add a tag to item `uid` as the user (see [`Catalog::item_tag_add`]).
+    pub fn item_tag_add(&mut self, uid: &str, facet: &str, name: &str) -> Result<crate::ItemTag> {
+        let seed = self.seed();
+        self.catalog.item_tag_add(uid, facet, name, &seed)
+    }
+
+    /// Tag groups of this library (see [`Catalog::facets`]).
+    pub fn facets(&self) -> Result<Vec<crate::FacetInfo>> {
+        self.catalog.facets(&self.config.schema.tag_levels)
+    }
+
+    /// Remove tag group `id` and its tags (see [`Catalog::facet_remove`]).
+    pub fn facet_remove(&mut self, id: &str) -> Result<usize> {
+        let tag_levels = self.config.schema.tag_levels.clone();
+        self.catalog.facet_remove(id, &tag_levels)
     }
 
     /// Suggest again for the undecided items from the stored signals (no file is read;
@@ -917,8 +986,10 @@ fn merge_toml(current: &str, config: &LibraryConfig) -> Result<String> {
 fn is_modelled(table: &str, key: &str) -> bool {
     matches!(
         (table, key),
-        ("schema", "levels" | "item" | "template" | "fallback")
-            | ("scan", "extensions" | "ignore")
+        (
+            "schema",
+            "levels" | "tag_levels" | "item" | "template" | "fallback"
+        ) | ("scan", "extensions" | "ignore")
             | ("filing", "mode" | "inbox")
             | ("backups", "keep")
     )

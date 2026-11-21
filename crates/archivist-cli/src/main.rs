@@ -198,6 +198,19 @@ enum Command {
         /// Optional library folder, the action and its arguments.
         args: Vec<String>,
     },
+    /// Tags grouped by facet: `tags [dir]` lists the tag groups with their use;
+    /// `tags [dir] show <uid>` an item's tags and where they came from;
+    /// `add <uid> <group> <name>` / `remove <uid> <group> <name>` edit them (a removed
+    /// tag stays removed); `remove-source <source>` removes every tag from one source
+    /// (`provider:comicvine`); `group-add <label>`, `group-remove <id>`; `refresh`
+    /// applies what files and look-ups say again.
+    Tags {
+        /// Optional library folder, then an action and its arguments.
+        args: Vec<String>,
+        /// Print JSON instead of text.
+        #[arg(long)]
+        json: bool,
+    },
     /// Show where accepted items would be filed (before → after), without moving.
     Plan {
         /// Any folder inside the library (defaults to the current directory).
@@ -666,6 +679,11 @@ fn main() -> Result<()> {
             let mut library = open_library(dir)?;
             node_command(&mut library, &rest)?;
         }
+        Command::Tags { args, json } => {
+            let (dir, rest) = split_dir(args, 0);
+            let mut library = open_library(dir)?;
+            tags_command(&mut library, &rest, json)?;
+        }
         Command::Plan { dir, json } => {
             let library = open_library(dir)?;
             warn_pending(&library)?;
@@ -789,6 +807,90 @@ fn split_dir(mut args: Vec<String>, min_rest: usize) -> (Option<PathBuf>, Vec<St
     } else {
         (None, args)
     }
+}
+
+/// `archivist tags …` (see [`Command::Tags`]).
+fn tags_command(library: &mut Library, args: &[String], json: bool) -> Result<()> {
+    let words: Vec<&str> = args.iter().map(String::as_str).collect();
+    let tag_id = |library: &Library, uid: &str, group: &str, name: &str| -> Result<i64> {
+        library
+            .catalog()
+            .tag_values(group, Some(name), 50)?
+            .into_iter()
+            .find(|v| v.name.eq_ignore_ascii_case(name))
+            .map(|v| v.id)
+            .with_context(|| format!("{} has no {group} tag '{name}'", short(uid)))
+    };
+    match words.as_slice() {
+        [] => {
+            let facets = library.facets()?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&facets)?);
+            } else {
+                for f in &facets {
+                    let note = match (f.derived, f.folder_level) {
+                        (true, _) => " (from the release year)",
+                        (_, true) => " (folder level)",
+                        _ => "",
+                    };
+                    println!(
+                        "{:<16} {:<18} {:>6} values {:>6} items{note}",
+                        f.id, f.label, f.values, f.items
+                    );
+                }
+            }
+        }
+        ["show", prefix] => {
+            let uid = library.catalog().item_resolve_uid(prefix)?;
+            let tags = library.catalog().item_tags(&uid)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&tags)?);
+            } else if tags.is_empty() {
+                println!("{} has no tags", short(&uid));
+            } else {
+                for t in &tags {
+                    println!("{:<16} {}  ({})", t.facet, t.name, t.source);
+                }
+            }
+        }
+        ["add", prefix, group, name @ ..] if !name.is_empty() => {
+            let uid = library.catalog().item_resolve_uid(prefix)?;
+            let tag = library.item_tag_add(&uid, group, &name.join(" "))?;
+            println!("Tagged {} {group} '{}'", short(&uid), tag.name);
+        }
+        ["remove", prefix, group, name @ ..] if !name.is_empty() => {
+            let uid = library.catalog().item_resolve_uid(prefix)?;
+            let name = name.join(" ");
+            let id = tag_id(library, &uid, group, &name)?;
+            library.catalog_mut().item_tag_remove(&uid, id)?;
+            println!("Removed {group} '{name}' from {}", short(&uid));
+        }
+        ["remove-source", source] => {
+            let n = library.catalog_mut().tags_remove_source(source)?;
+            println!("Removed {n} tags from {source}");
+        }
+        ["group-add", label @ ..] if !label.is_empty() => {
+            let facet = library.catalog_mut().facet_add(&label.join(" "))?;
+            println!("Added the tag group {} ({})", facet.label, facet.id);
+        }
+        ["group-remove", id] => {
+            let n = library.facet_remove(id)?;
+            println!("Removed the tag group {id} ({n} items had tags in it)");
+        }
+        ["refresh"] => {
+            let report = library.tags_refresh()?;
+            println!(
+                "{} tags added, {} dropped on {} items",
+                report.added, report.removed, report.items
+            );
+        }
+        _ => anyhow::bail!(
+            "usage: archivist tags [dir] [show <uid> | add <uid> <group> <name> | \
+             remove <uid> <group> <name> | remove-source <source> | group-add <label> | \
+             group-remove <id> | refresh]"
+        ),
+    }
+    Ok(())
 }
 
 fn short(uid: &str) -> &str {

@@ -1,7 +1,7 @@
-import { BookOpen, Bot, ChevronRight, ExternalLink, KeyRound, Library, Plus, ShieldAlert, Terminal, Trash2 } from "lucide-react";
+import { BookOpen, Bot, ChevronRight, ExternalLink, KeyRound, Library, Plus, ShieldAlert, Tags, Terminal, Trash2 } from "lucide-react";
 import { useEffect, useState } from "react";
 import { api, type Lookup, type LookupDraft, type ServicePage } from "../../api";
-import { useLookupChange, useProviders } from "../../api/queries";
+import { useLookupChange, useProviders, useTagSources, useTagsRemoveSource } from "../../api/queries";
 import { inSentence, nextStep } from "../../lib/lookups";
 import { useUI } from "../../state/store";
 import { Badge, Button, Dialog, Loading, Segmented, Switch, TextField, toast } from "../../ui";
@@ -277,8 +277,58 @@ function LookupRow({ lookup: l, busy, onAllow, onKey }: { lookup: Lookup; busy: 
             </Button>
           )}
         </div>
+        <LookupTags lookup={l} busy={busy} />
       </div>
     </li>
+  );
+}
+
+/** "120 tags from ComicVine are on your items · Remove all…": look-up tags can be taken back in one go. */
+function LookupTags({ lookup: l, busy }: { lookup: Lookup; busy: boolean }) {
+  const sources = useTagSources();
+  const remove = useTagsRemoveSource();
+  const [confirm, setConfirm] = useState(false);
+  const source = `provider:${l.id}`;
+  const n = sources.data?.[source] ?? 0;
+  if (!n) return null;
+  const tags = `${n.toLocaleString()} ${n === 1 ? "tag" : "tags"}`;
+  return (
+    <div className="lookup__tags">
+      <Tags size={12} aria-hidden />
+      {confirm ? (
+        <>
+          <span>Remove all {tags} from {inSentence(l.name)} in this library? Asking again won’t bring them back.</span>
+          <span className="lookup__tags-actions">
+            <Button size="sm" variant="ghost" onClick={() => setConfirm(false)}>
+              Cancel
+            </Button>
+            <Button
+              size="sm"
+              variant="danger"
+              loading={remove.isPending}
+              onClick={() =>
+                remove.mutate(source, {
+                  onSuccess: (count) => toast({ tone: "success", title: `Removed ${count.toLocaleString()} ${count === 1 ? "tag" : "tags"} from ${inSentence(l.name)}` }),
+                  onError: failed("Couldn’t remove those tags"),
+                  onSettled: () => setConfirm(false),
+                })
+              }
+            >
+              Remove all
+            </Button>
+          </span>
+        </>
+      ) : (
+        <>
+          <span>
+            {tags} from {inSentence(l.name)} on your items.
+          </span>
+          <button type="button" className="link" disabled={busy} onClick={() => setConfirm(true)}>
+            Remove all tags from {inSentence(l.name)}…
+          </button>
+        </>
+      )}
+    </div>
   );
 }
 

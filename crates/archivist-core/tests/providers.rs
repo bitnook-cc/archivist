@@ -832,7 +832,12 @@ fn metron_server() -> Mock {
                     serde_json::json!({"id": id, "number": (id - 100).to_string(),
                     "name": [format!("I Am Gotham, Part {}", id - 100)], "cover_date": "2016-08-01",
                     "publisher": {"id": 2, "name": "DC Comics"},
-                    "credits": [{"id": 1, "creator": "Tom King", "role": [{"id": 1, "name": "Writer"}]}]}),
+                    "series": {"id": 1, "name": "Batman", "genres": [{"id": 1, "name": "Super-Hero"}]},
+                    "arcs": [{"id": 9, "name": "I Am Gotham"}],
+                    "universes": [{"id": 2, "name": "DC Universe"}],
+                    "characters": [{"id": 1, "name": "Batman"}, {"id": 2, "name": "Gotham Girl"}],
+                    "credits": [{"id": 1, "creator": "Tom King", "role": [{"id": 1, "name": "Writer"}]},
+                                {"id": 2, "creator": "David Finch", "role": [{"id": 3, "name": "Penciller"}]}]}),
                 )
             }
             _ => return (404, Vec::new(), "{}".to_owned()),
@@ -917,6 +922,32 @@ fn metron_matches_exactly_memoizes_series_and_caches() {
         assert!(s.reasons.iter().any(|r| r.source == "provider:metron"));
         assert_eq!(s.fields["writer"], "Tom King");
     }
+
+    // Tags from the same answers, labelled with their source.
+    let uid = &page.suggestions[0].uid;
+    let tags = f.library.catalog().item_tags(uid).unwrap();
+    let names: Vec<String> = tags
+        .iter()
+        .map(|t| format!("{}:{}", t.facet, t.name))
+        .collect();
+    for expected in [
+        "genre:Superhero",
+        "universe:DC Universe",
+        "writer:Tom King",
+        "artist:David Finch",
+        "story_arc:I Am Gotham",
+        "characters:Batman",
+        "characters:Gotham Girl",
+    ] {
+        assert!(
+            names.contains(&expected.to_owned()),
+            "{expected} in {names:?}"
+        );
+    }
+    assert!(
+        tags.iter().all(|t| t.source == "provider:metron"),
+        "{tags:?}"
+    );
 
     // Cached: a second run asks nothing.
     let again = f.run();
@@ -1116,10 +1147,21 @@ fn comicvine_server() -> Mock {
             ]}),
             "/api/issues/" if filter.starts_with("volume:91273,issue_number:") => {
                 let n = filter.rsplit(':').next().unwrap().to_owned();
+                let id = 100 + n.parse::<i64>().unwrap_or(0);
                 serde_json::json!({"error": "OK", "status_code": 1, "results": [
-                    {"id": 1, "name": format!("Part {n}"), "issue_number": n, "cover_date": "2016-08-01"}
+                    {"id": id, "name": format!("Part {n}"), "issue_number": n, "cover_date": "2016-08-01"}
                 ]})
             }
+            detail if detail.starts_with("/api/issue/4000-") => serde_json::json!({
+                "error": "OK", "status_code": 1, "results": {
+                    "id": detail.trim_start_matches("/api/issue/4000-").trim_end_matches('/'),
+                    "person_credits": [{"id": 1, "name": "Tom King", "role": "writer"},
+                                       {"id": 2, "name": "David Finch", "role": "penciler, cover"},
+                                       {"id": 3, "name": "Deron Bennett", "role": "letterer"}],
+                    "character_credits": [{"id": 5, "name": "Batman"}, {"id": 6, "name": "Gotham Girl"}],
+                    "team_credits": [{"id": 7, "name": "Justice League"}],
+                    "story_arc_credits": [{"id": 8, "name": "I Am Gotham"}],
+                    "concept_credits": [{"id": 9, "name": "Super-Hero"}, {"id": 10, "name": "Legacy"}]}}),
             _ => {
                 return (
                     500,
@@ -1157,8 +1199,8 @@ fn comicvine_matches_with_its_key_and_memoizes_volumes() {
     let requests = server.requests();
     assert_eq!(
         requests.len(),
-        3,
-        "one volume query, one issue query per file"
+        5,
+        "one volume query, then an issue query and the issue's details per file"
     );
     for r in &requests {
         assert_eq!(param(&r.target, "api_key").as_deref(), Some(CV_KEY));
@@ -1166,6 +1208,13 @@ fn comicvine_matches_with_its_key_and_memoizes_volumes() {
         assert!(param(&r.target, "field_list").is_some());
         assert!(r.header("authorization").is_none());
     }
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|r| path_of(&r.target).starts_with("/api/issue/4000-10"))
+            .count(),
+        2
+    );
     let page = f
         .library
         .catalog()
@@ -1174,7 +1223,87 @@ fn comicvine_matches_with_its_key_and_memoizes_volumes() {
     for s in &page.suggestions {
         let names: Vec<&str> = s.path.iter().map(|n| n.name.as_str()).collect();
         assert_eq!(names, ["DC", "Batman"], "{:#?}", s.reasons);
+        // The volume's start year and the issue's cover year.
+        assert_eq!(s.fields["series_year"], 2016);
+        assert_eq!(s.fields["year"], 2016);
     }
+
+    // Tags of the issues' details, labelled with their source.
+    let uid = page.suggestions[0].uid.clone();
+    let names = |f: &Fixture| -> Vec<String> {
+        f.library
+            .catalog()
+            .item_tags(&uid)
+            .unwrap()
+            .iter()
+            .map(|t| format!("{}:{}:{}", t.facet, t.name, t.source))
+            .collect()
+    };
+    let cv = "provider:comicvine";
+    let found = names(&f);
+    for expected in [
+        // A concept that is a known genre ("Legacy" is not).
+        "genre:Superhero",
+        "writer:Tom King",
+        "artist:David Finch",
+        "story_arc:I Am Gotham",
+        "characters:Batman",
+        "characters:Gotham Girl",
+        // Teams go with the characters.
+        "characters:Justice League",
+    ] {
+        assert!(
+            found.contains(&format!("{expected}:{cv}")),
+            "{expected} in {found:?}"
+        );
+    }
+    assert_eq!(found.len(), 7, "no letterer, no other concept: {found:?}");
+    let counts = f.library.catalog().tag_source_counts().unwrap();
+    assert_eq!(counts.get(cv), Some(&14));
+
+    // Removing everything ComicVine said; asking again (from the cache) brings
+    // nothing back, and neither does analysis.
+    assert_eq!(f.library.catalog_mut().tags_remove_source(cv).unwrap(), 14);
+    assert!(names(&f).is_empty());
+    let again = f.run();
+    assert_eq!(again.providers[0].cached, 2, "{again:?}");
+    f.library
+        .analyze(&NoProgress, &AtomicBool::new(false))
+        .unwrap();
+    assert!(names(&f).is_empty(), "{:?}", names(&f));
+    assert!(!f
+        .library
+        .catalog()
+        .tag_source_counts()
+        .unwrap()
+        .contains_key(cv));
+}
+
+#[test]
+fn comicvine_issue_details_can_be_turned_off() {
+    archivist_core::home::isolate_for_tests();
+    let server = comicvine_server();
+    let mut f = comics_fixture(&["Batman 001 (2016).cbz"]);
+    f.set_providers(&format!(
+        "enabled = [\"comicvine\"]\n\n[providers.comicvine]\nkind = \"comicvine\"\nendpoint = \"{}\"\ndetails = false\n",
+        server.origin
+    ));
+    providers::set_key_in(f.secrets.as_ref(), &server.origin, CV_KEY).unwrap();
+    f.approve("comicvine");
+    let report = f.run();
+    assert_eq!(report.providers[0].failed, 0, "{report:?}");
+    assert_eq!(server.requests().len(), 2, "volume and issue only");
+    let page = f
+        .library
+        .catalog()
+        .suggestions_list(&Default::default(), None, 10)
+        .unwrap();
+    let tags = f
+        .library
+        .catalog()
+        .item_tags(&page.suggestions[0].uid)
+        .unwrap();
+    assert!(tags.is_empty(), "{tags:?}");
 }
 
 #[test]

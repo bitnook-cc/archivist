@@ -59,10 +59,13 @@ export function renderTemplate(template: string, values: Record<string, string>)
 /**
  * Keep the file path pattern in step with the folder order: when the pattern starts with the old
  * folders ("{publisher}/{series}/…"), that start is rewritten for the new ones. A pattern the
- * user shaped by hand is left alone.
+ * user shaped by hand is left alone. `tagLevels`: levels that are tag groups (old and new ones), written
+ * `{id?}/`.
  */
-export function syncTemplate(template: string, oldLevels: string[], newLevels: string[]): string {
-  const prefix = (levels: string[]) => levels.map((l) => `{${l}}/`).join("");
+export function syncTemplate(template: string, oldLevels: string[], newLevels: string[], tagLevels: string[] = []): string {
+  // Tag groups used as folders are always optional: items without such a tag skip that folder.
+  const tags = new Set(tagLevels);
+  const prefix = (levels: string[]) => levels.map((l) => (tags.has(l) ? `{${l}?}/` : `{${l}}/`)).join("");
   const old = prefix(oldLevels);
   if (!oldLevels.length || !template.startsWith(old)) return template;
   return prefix(newLevels) + template.slice(old.length);

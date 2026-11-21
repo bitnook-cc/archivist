@@ -5,8 +5,8 @@ pub mod query;
 mod schema;
 
 pub use query::{
-    BlobInfo, DuplicateGroup, ItemCursor, ItemDetail, ItemFilter, ItemList, ItemPage, ItemSort,
-    ItemSummary, LocationInfo, SignalInfo, SortKey, Stats,
+    BlobInfo, DuplicateGroup, FacetCount, FacetValueCount, ItemCursor, ItemDetail, ItemFilter,
+    ItemList, ItemPage, ItemSort, ItemSummary, LocationInfo, SignalInfo, SortKey, Stats,
 };
 pub use schema::MIGRATIONS;
 
@@ -243,7 +243,8 @@ fn label_for(id: &str) -> String {
 }
 
 /// Rebuild the derived text of the given items: their full-text rows (title, squashed
-/// title words, paths of present and pending locations (placeholders included), free tag names, names and
+/// title words, paths of present and pending locations (placeholders included), the
+/// names and aliases of applied tags, names and
 /// aliases of the assigned hierarchy path) and the natural sort key `items.sort_title`.
 /// Called after every change to an item's title, files, tags or placement, and for the
 /// items under a node whose name, aliases or position changed.
@@ -271,9 +272,12 @@ pub(crate) fn refresh_fts(
                           WHERE b.item_id = i.id AND l.state != 'missing'), '') || ' ' ||
                      COALESCE((SELECT group_concat(l.path, ' ') FROM locations l
                           WHERE l.item_id = i.id AND l.state != 'missing'), '')),
-                COALESCE((SELECT group_concat(n.name, ' ')
-                          FROM item_tags t JOIN nodes n ON n.id = t.node_id
-                          WHERE t.item_id = i.id), ''),
+                COALESCE((SELECT group_concat(x, ' ') FROM (
+                            SELECT n.name AS x FROM item_tags t JOIN nodes n ON n.id = t.node_id
+                            WHERE t.item_id = i.id AND t.state = 'applied'
+                            UNION SELECT a.alias FROM item_tags t
+                            JOIN node_aliases a ON a.node_id = t.node_id
+                            WHERE t.item_id = i.id AND t.state = 'applied')), ''),
                 ?3
          FROM items i WHERE i.id = ?1",
     )?;
@@ -300,7 +304,8 @@ pub(crate) fn refresh_fts(
     Ok(())
 }
 
-/// Rebuild the search rows of every item placed under `node` or its descendants.
+/// Rebuild the search rows of every item placed under `node` or its descendants, or
+/// tagged with one of them.
 pub(crate) fn refresh_fts_under(conn: &Connection, node: i64) -> Result<()> {
     let ids: Vec<i64> = conn
         .prepare_cached(
@@ -308,7 +313,8 @@ pub(crate) fn refresh_fts_under(conn: &Connection, node: i64) -> Result<()> {
                SELECT ?1, 0 UNION ALL
                SELECT n.id, sub.depth + 1 FROM nodes n JOIN sub ON n.parent_id = sub.id
                WHERE sub.depth < 64)
-             SELECT i.id FROM items i WHERE i.leaf_node IN (SELECT id FROM sub)",
+             SELECT i.id FROM items i WHERE i.leaf_node IN (SELECT id FROM sub)
+             UNION SELECT t.item_id FROM item_tags t WHERE t.node_id IN (SELECT id FROM sub)",
         )?
         .query_map([node], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?;
@@ -471,6 +477,7 @@ mod tests {
                 "blobs_supersedes",
                 "item_redirects_new",
                 "item_tags_node",
+                "item_tags_source",
                 "items_leaf_node",
                 "items_sort_title",
                 "items_status_title",
@@ -510,6 +517,58 @@ mod tests {
         assert_eq!(
             columns("items_fts"),
             ["title", "title_alt", "path_text", "tags_text", "nodes_text"]
+        );
+    }
+
+    #[test]
+    fn a_v3_catalog_migrates_to_tags_with_provenance() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(CATALOG_FILE);
+        {
+            let conn = Connection::open(&path).unwrap();
+            for sql in &MIGRATIONS[..3] {
+                conn.execute_batch(sql).unwrap();
+            }
+            conn.pragma_update(None, "user_version", 3).unwrap();
+            conn.execute_batch(
+                "INSERT INTO node_types(id, label, hierarchical) VALUES ('genre', 'Genre', 0);
+                 INSERT INTO nodes(type_id, name, sort_name) VALUES ('genre', 'Horror', 'horror');
+                 INSERT INTO items(uid, title) VALUES ('i1', 'Hellblazer');
+                 INSERT INTO item_tags(item_id, node_id) VALUES (1, 1);",
+            )
+            .unwrap();
+        }
+        let catalog = Catalog::open(&path).unwrap();
+        assert_eq!(catalog.schema_version().unwrap(), 4);
+        let row: (String, String, i64) = catalog
+            .conn()
+            .query_row("SELECT source, state, added FROM item_tags", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .unwrap();
+        assert_eq!(row, ("user".into(), "applied".into(), 0));
+        let (facet, position): (i64, i64) = catalog
+            .conn()
+            .query_row(
+                "SELECT facet, position FROM node_types WHERE id = 'genre'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((facet, position), (0, 0));
+        // The preset's groups are added once; a group that exists keeps its tags.
+        crate::tags::seed_facets(
+            catalog.conn(),
+            &[crate::preset::FacetDef {
+                id: "genre".into(),
+                label: "Genre".into(),
+            }],
+        )
+        .unwrap();
+        assert_eq!(
+            catalog.item_tags("i1").unwrap()[0].name,
+            "Horror",
+            "an active tag group now"
         );
     }
 

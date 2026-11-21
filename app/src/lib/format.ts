@@ -144,3 +144,57 @@ export function dirname(p: string) {
   parts.pop();
   return parts.join("/");
 }
+
+/** Plain labels for item details (one value per item). */
+export const DETAIL_LABELS: Record<string, string> = {
+  subtitle: "Subtitle",
+  year: "Release year",
+  series_year: "Series start year",
+  volume: "Volume",
+  issue: "Issue",
+  issue_count: "Issues",
+  series_index: "Number in series",
+  pages: "Pages",
+  isbn: "ISBN",
+  product_code: "Product code",
+};
+/** Details are shown in this order; others follow alphabetically. */
+const DETAIL_ORDER = Object.keys(DETAIL_LABELS);
+/** Keys that are the item's name or place, never shown as details. */
+const NOT_DETAILS = new Set(["title", "product", "series", "publisher", "system", "edition", "category", "author", "writer"]);
+
+/** The details worth showing, in order, without folder levels and tag groups. */
+export function detailRows(details: Record<string, string> | undefined, skip: Iterable<string>): { key: string; label: string; value: string }[] {
+  const hidden = new Set([...skip, ...NOT_DETAILS]);
+  const rank = (k: string) => (DETAIL_ORDER.includes(k) ? DETAIL_ORDER.indexOf(k) : DETAIL_ORDER.length);
+  return Object.entries(details ?? {})
+    .filter(([k, v]) => v && !hidden.has(k))
+    .sort(([a], [b]) => rank(a) - rank(b) || a.localeCompare(b))
+    .map(([key, value]) => ({ key, label: DETAIL_LABELS[key] ?? fieldLabel(key), value }));
+}
+
+const LOOKUP_NAMES: Record<string, string> = { comicvine: "ComicVine", metron: "Metron", openlibrary: "Open Library" };
+
+/** The look-up's name for a tag source "provider:<id>" ("ComicVine"), else null. */
+export function lookupName(source: string, names?: Record<string, string>): string | null {
+  if (!source.startsWith("provider:")) return null;
+  const id = source.slice("provider:".length);
+  return names?.[id] ?? LOOKUP_NAMES[id] ?? null;
+}
+
+/** Where a tag came from, in plain words ("Read from the comic's details", "From ComicVine", "Added by you"). */
+export function tagSourceLabel(source: string, names?: Record<string, string>): string {
+  if (source.startsWith("provider:")) {
+    const name = lookupName(source, names);
+    return name ? `From ${name}` : "From a look-up";
+  }
+  return (
+    {
+      comicinfo: "Read from the comic’s details",
+      opf: "Read from the eBook’s details",
+      pdfinfo: "Read from the PDF’s details",
+      filename: "From the file name",
+      user: "Added by you",
+    }[source] ?? "Read from the file"
+  );
+}

@@ -1894,3 +1894,216 @@ fn online_only_files_are_reported_and_listed_as_greyed_items() {
     );
     assert_eq!(saga["items"][0]["onlineOnly"], false, "{saga}");
 }
+
+#[test]
+fn tags_are_shown_browsed_edited_and_used_as_folders() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("Tagged");
+    let info = |genre: &str, series: &str| {
+        format!(
+            "<ComicInfo><Series>{series}</Series><Number>1</Number><Year>1994</Year>\
+             <Genre>{genre}</Genre><Writer>Grant Morrison</Writer><Imprint>Vertigo</Imprint>\
+             </ComicInfo>"
+        )
+    };
+    for (rel, genre, series) in [
+        (
+            "DC/The Invisibles/The Invisibles 001.cbz",
+            "Horror, Sci-Fi",
+            "The Invisibles",
+        ),
+        (
+            "DC/Doom Patrol/Doom Patrol 001.cbz",
+            "Superhero",
+            "Doom Patrol",
+        ),
+    ] {
+        let path = root.join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let xml = info(genre, series);
+        fs::write(
+            &path,
+            cbz(&[
+                ("page1.jpg", rel.as_bytes()),
+                ("ComicInfo.xml", xml.as_bytes()),
+            ]),
+        )
+        .unwrap();
+    }
+    let h = Harness::new(&tmp.path().join("config"));
+    let created = h.create(&root, "comics");
+    assert_eq!(created["tagLevels"], json!([]));
+    let list = h.ok(
+        "items_query",
+        json!({ "query": { "search": "Invisibles" } }),
+    );
+    let uid = list["items"][0]["uid"].clone();
+
+    // The item's tags with where they came from, and its details.
+    let item = h.ok("item_get", json!({ "uid": uid }));
+    let tags = item["tags"].as_array().unwrap();
+    let tag = |name: &str| {
+        tags.iter()
+            .find(|t| t["name"] == name)
+            .unwrap_or_else(|| panic!("no {name} in {tags:?}"))
+            .clone()
+    };
+    assert_eq!(tag("Horror")["facet"], "genre");
+    assert_eq!(tag("Horror")["source"], "comicinfo");
+    assert_eq!(tag("Science Fiction")["facet"], "genre");
+    assert_eq!(tag("Grant Morrison")["facet"], "writer");
+    assert_eq!(tag("Vertigo")["facet"], "imprint");
+    assert_eq!(item["details"]["year"], "1994");
+
+    // Tag groups, then "Browse by" counts and filtering by them.
+    let facets = h.ok("facets_list", json!({}));
+    let genre = facets
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["id"] == "genre")
+        .unwrap();
+    assert_eq!(
+        (genre["values"].as_u64(), genre["items"].as_u64()),
+        (Some(3), Some(2))
+    );
+    assert_eq!(genre["label"], "Genre");
+    assert_eq!(genre["folderLevel"], false);
+    let decade = facets.as_array().unwrap().last().unwrap();
+    assert_eq!(
+        (decade["id"].as_str(), decade["derived"].as_bool()),
+        (Some("decade"), Some(true))
+    );
+    let counts = h.ok(
+        "facet_counts",
+        json!({ "query": { "list": "all" }, "facet": null, "limit": null }),
+    );
+    let group = |id: &str| -> Value {
+        counts
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["id"] == id)
+            .cloned()
+            .unwrap_or_else(|| panic!("no {id} in {counts}"))
+    };
+    assert_eq!(group("writer")["values"][0]["count"], 2);
+    assert_eq!(group("decade")["values"][0]["key"], "d:1990");
+    assert_eq!(group("decade")["values"][0]["name"], "1990s");
+    let horror_key = group("genre")["values"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["name"] == "Horror")
+        .unwrap()["key"]
+        .clone();
+    assert!(horror_key.as_str().unwrap().starts_with("t:"));
+    let filtered = h.ok(
+        "items_query",
+        json!({ "query": { "list": "all", "tags": [horror_key, "d:1990"] } }),
+    );
+    assert_eq!(filtered["total"], 1);
+    let none = h.ok(
+        "items_query",
+        json!({ "query": { "list": "all", "tags": ["d:1950"] } }),
+    );
+    assert_eq!(none["total"], 0);
+    let one_group = h.ok(
+        "facet_counts",
+        json!({ "query": { "list": "all", "tags": [horror_key] }, "facet": "genre", "limit": 1 }),
+    );
+    assert_eq!(one_group.as_array().unwrap().len(), 1);
+    assert_eq!(one_group[0]["total"], 3);
+
+    // Type-ahead, adding and removing; search follows.
+    let values = h.ok(
+        "tag_values",
+        json!({ "facet": "genre", "search": "sci", "limit": null }),
+    );
+    assert_eq!(values[0]["name"], "Science Fiction");
+    let noir = h.ok(
+        "item_tag_add",
+        json!({ "uid": uid, "facet": "genre", "name": "noir" }),
+    );
+    assert_eq!(
+        (noir["name"].as_str(), noir["source"].as_str()),
+        (Some("Noir"), Some("user"))
+    );
+    let found = h.ok("items_query", json!({ "query": { "search": "noir" } }));
+    assert_eq!(found["total"], 1);
+    let horror_id = tag("Horror")["id"].clone();
+    h.ok("item_tag_remove", json!({ "uid": uid, "id": horror_id }));
+    let item = h.ok("item_get", json!({ "uid": uid }));
+    assert!(!item["tags"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|t| t["name"] == "Horror"));
+    let err = h
+        .call(
+            "item_tag_add",
+            json!({ "uid": uid, "facet": "nope", "name": "x" }),
+        )
+        .unwrap_err();
+    assert!(err.as_str().unwrap().contains("not a tag group"), "{err}");
+    let err = h
+        .call(
+            "item_tag_add",
+            json!({ "uid": uid, "facet": "genre", "name": "  " }),
+        )
+        .unwrap_err();
+    assert_eq!(err, "Type a name for the tag.");
+
+    // Remove everything one source said.
+    let sources = h.ok("tag_source_counts", json!({}));
+    assert_eq!(sources["user"], 1);
+    let removed = h.ok("tags_remove_source", json!({ "source": "comicinfo" }));
+    assert!(removed.as_u64().unwrap() >= 6, "{removed}");
+    let sources = h.ok("tag_source_counts", json!({}));
+    assert!(sources.get("comicinfo").is_none(), "{sources}");
+
+    // Settings › Tags.
+    let mood = h.ok("facet_add", json!({ "label": "Mood" }));
+    assert_eq!(
+        (mood["id"].as_str(), mood["values"].as_u64()),
+        (Some("mood"), Some(0))
+    );
+    h.ok("facet_rename", json!({ "id": "mood", "label": "Feel" }));
+    assert_eq!(h.ok("facet_remove", json!({ "id": "mood" })), 0);
+    let err = h
+        .call("facet_add", json!({ "label": "Genre" }))
+        .unwrap_err();
+    assert!(err.as_str().unwrap().contains("already"), "{err}");
+
+    // A tag group as a folder level.
+    let mut settings = h.ok("settings_get", json!({}));
+    assert_eq!(settings["tagLevels"], json!([]));
+    settings["levels"] = json!(["universe", "publisher", "series"]);
+    settings["tagLevels"] = json!(["universe"]);
+    settings["template"] = json!("{universe?}/{publisher}/{series}/{file}");
+    let saved = h.ok("settings_save", json!({ "settings": settings }));
+    assert_eq!(saved["tagLevels"], json!(["universe"]));
+    let facets = h.ok("facets_list", json!({}));
+    assert!(facets
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|f| f["id"] == "universe" && f["folderLevel"] == true));
+    let err = h
+        .call("facet_remove", json!({ "id": "universe" }))
+        .unwrap_err();
+    assert!(err.as_str().unwrap().contains("folder level"), "{err}");
+    settings["tagLevels"] = json!(["series"]);
+    assert!(h
+        .call("settings_save", json!({ "settings": settings }))
+        .is_err());
+    settings["levels"] = json!(["universe"]);
+    settings["tagLevels"] = json!(["universe"]);
+    let err = h
+        .call("settings_save", json!({ "settings": settings }))
+        .unwrap_err();
+    assert!(
+        err.as_str().unwrap().contains("at least one folder level"),
+        "{err}"
+    );
+}

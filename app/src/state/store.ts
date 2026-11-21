@@ -10,6 +10,18 @@ export type View =
   | { kind: "node"; id: number }
   | { kind: "history" };
 
+/** A tag the item list is filtered by ("Browse by" value or a chip in the Details panel). */
+export interface ActiveFilter {
+  /** `FacetValue.key`: "t:<tag id>" or "d:<decade>". */
+  key: string;
+  /** The value, e.g. "Horror". */
+  label: string;
+  /** Tag group id, e.g. "genre". */
+  facet: string;
+  /** Tag group label, e.g. "Genre". */
+  facetLabel: string;
+}
+
 export type Sheet = null | "create" | "organize" | "settings" | "preview";
 
 const load = <T,>(key: string, fallback: T): T => {
@@ -61,6 +73,10 @@ interface UIState {
   settingsSection: string | null;
   /** Settings › Look-ups: the look-up whose login or key to ask for when it opens (then cleared). */
   settingsLookup: string | null;
+  /** Tag filters on the current view: values of one group are ORed, groups ANDed. Cleared when the view changes. */
+  filters: ActiveFilter[];
+  /** "Browse by" groups the user collapsed (by group id), remembered. */
+  browseCollapsed: Record<string, boolean>;
 
   openLibrary: (lib: LibraryInfo, opts?: { firstRun?: boolean }) => void;
   closeLibrary: () => void;
@@ -82,6 +98,11 @@ interface UIState {
   setLastSkipped: (c: SkippedCounts | null) => void;
   setLookup: (p: LookupProgress | null) => void;
   setLookupDone: (p: LookupProgress | null) => void;
+  /** Add the filter, or take it away when it is already on. On History, goes to All items first. */
+  toggleFilter: (f: ActiveFilter) => void;
+  removeFilter: (key: string) => void;
+  clearFilters: () => void;
+  toggleBrowseGroup: (id: string) => void;
 }
 
 export interface SkippedCounts {
@@ -198,6 +219,8 @@ export const useUI = create<UIState>((set, get) => ({
   lookupDone: null,
   settingsSection: null,
   settingsLookup: null,
+  filters: [],
+  browseCollapsed: load<Record<string, boolean>>("browseCollapsed", {}),
 
   openLibrary: (library, opts) =>
     set({
@@ -213,11 +236,12 @@ export const useUI = create<UIState>((set, get) => ({
       lastSkipped: null,
       lookup: null,
       lookupDone: null,
+      filters: [],
       firstRun: !!opts?.firstRun,
     }),
-  closeLibrary: () => set({ library: null, sheet: null, sheetLocked: false, scan: null, scanNotice: null, selectedUid: null, firstRun: false, lookup: null, lookupDone: null }),
+  closeLibrary: () => set({ library: null, sheet: null, sheetLocked: false, scan: null, scanNotice: null, selectedUid: null, firstRun: false, lookup: null, lookupDone: null, filters: [] }),
   setLibrary: (library) => set({ library }),
-  go: (view) => set({ view, selectedUid: null }),
+  go: (view) => set({ view, selectedUid: null, filters: [] }),
   setViewMode: (viewMode) => {
     save("viewMode", viewMode);
     set({ viewMode, inspectorOpen: get().inspectorByMode[viewMode] });
@@ -248,6 +272,22 @@ export const useUI = create<UIState>((set, get) => ({
   setLastSkipped: (lastSkipped) => set({ lastSkipped }),
   setLookup: (lookup) => set({ lookup }),
   setLookupDone: (lookupDone) => set({ lookupDone }),
+  toggleFilter: (f) => {
+    const { filters, view } = get();
+    if (filters.some((x) => x.key === f.key)) {
+      set({ filters: filters.filter((x) => x.key !== f.key) });
+      return;
+    }
+    if (view.kind === "history") set({ view: { kind: "list", list: "all" }, selectedUid: null, filters: [f] });
+    else set({ filters: [...filters, f] });
+  },
+  removeFilter: (key) => set({ filters: get().filters.filter((x) => x.key !== key) }),
+  clearFilters: () => set({ filters: [] }),
+  toggleBrowseGroup: (id) => {
+    const browseCollapsed = { ...get().browseCollapsed, [id]: !get().browseCollapsed[id] };
+    save("browseCollapsed", browseCollapsed);
+    set({ browseCollapsed });
+  },
 }));
 
 /** True while a scan (or the sorting after it) runs; review changes wait until it is done. */

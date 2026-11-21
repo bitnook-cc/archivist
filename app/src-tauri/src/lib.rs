@@ -14,19 +14,22 @@ mod recent;
 mod review;
 mod settings;
 mod state;
+mod tags;
 mod thumbs;
 mod updates;
 
 use archivist_core::{Library, PlanScope, Preset};
 use dto::{
-    BackupRef, FilingResult, HistoryEntry, Item, ItemPage, ItemQuery, LibraryInfo, LibrarySettings,
-    LookupAdded, LookupDraft, LookupProgress, Lookups, OntologyNode, OntologyTree, OpenOutcome,
-    PlanPreview, PresetInfo, Proposals, ScanProgress, StatsOut,
+    BackupRef, Facet, FacetCounts, FilingResult, HistoryEntry, Item, ItemPage, ItemQuery, ItemTag,
+    LibraryInfo, LibrarySettings, LookupAdded, LookupDraft, LookupProgress, Lookups, OntologyNode,
+    OntologyTree, OpenOutcome, PlanPreview, PresetInfo, Proposals, ScanProgress, StatsOut,
+    TagValue,
 };
 use organize::Progress;
 use recent::{RecentLibrary, RecentStore};
 use state::{open_error, AppState, OpenLibrary};
 use std::{
+    collections::BTreeMap,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -446,6 +449,91 @@ fn reveal_path<R: Runtime>(
 ) -> CmdResult<()> {
     let abs = catalogued_path(&state, &path)?;
     open_with(&app, abs, true)
+}
+
+// ---- Tags (tag groups = facets) ---------------------------------------------------
+
+#[tauri::command(async)]
+fn facets_list(state: State<'_, AppState>) -> CmdResult<Vec<Facet>> {
+    state.with(|open| tags::facets_at(&open.reader, &open.config.schema.tag_levels))
+}
+
+#[tauri::command(async)]
+fn facet_add(state: State<'_, AppState>, label: String) -> CmdResult<Facet> {
+    state.with(|open| open.write(|lib| tags::facet_add(lib, &label)))
+}
+
+#[tauri::command(async)]
+fn facet_rename(state: State<'_, AppState>, id: String, label: String) -> CmdResult<()> {
+    state.with(|open| {
+        open.write(|lib| {
+            lib.catalog_mut()
+                .facet_rename(&id, &label)
+                .map_err(tags::tag_err)
+        })
+    })
+}
+
+#[tauri::command(async)]
+fn facet_remove(state: State<'_, AppState>, id: String) -> CmdResult<usize> {
+    state.with(|open| open.write(|lib| lib.facet_remove(&id).map_err(tags::tag_err)))
+}
+
+#[tauri::command(async)]
+fn facet_counts(
+    state: State<'_, AppState>,
+    query: ItemQuery,
+    facet: Option<String>,
+    limit: Option<usize>,
+) -> CmdResult<Vec<FacetCounts>> {
+    state.with(|open| tags::facet_counts(&open.reader, &query, facet.as_deref(), limit))
+}
+
+#[tauri::command(async)]
+fn tag_values(
+    state: State<'_, AppState>,
+    facet: String,
+    search: Option<String>,
+    limit: Option<usize>,
+) -> CmdResult<Vec<TagValue>> {
+    state.with(|open| tags::tag_values(&open.reader, &facet, search.as_deref(), limit))
+}
+
+#[tauri::command(async)]
+fn item_tag_add(
+    state: State<'_, AppState>,
+    uid: String,
+    facet: String,
+    name: String,
+) -> CmdResult<ItemTag> {
+    state.with(|open| open.write(|lib| tags::item_tag_add(lib, &uid, &facet, &name)))
+}
+
+#[tauri::command(async)]
+fn item_tag_remove(state: State<'_, AppState>, uid: String, id: i64) -> CmdResult<()> {
+    state.with(|open| {
+        open.write(|lib| {
+            lib.catalog_mut()
+                .item_tag_remove(&uid, id)
+                .map_err(tags::tag_err)
+        })
+    })
+}
+
+#[tauri::command(async)]
+fn tags_remove_source(state: State<'_, AppState>, source: String) -> CmdResult<usize> {
+    state.with(|open| {
+        open.write(|lib| {
+            lib.catalog_mut()
+                .tags_remove_source(&source)
+                .map_err(tags::tag_err)
+        })
+    })
+}
+
+#[tauri::command(async)]
+fn tag_source_counts(state: State<'_, AppState>) -> CmdResult<BTreeMap<String, u64>> {
+    state.with(|open| open.reader.tag_source_counts().map_err(items::db_err))
 }
 
 // ---- Ontology and review ----------------------------------------------------------
@@ -952,6 +1040,16 @@ fn with_commands<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
             proposal_reject,
             item_assign_path,
             item_unplace,
+            facets_list,
+            facet_add,
+            facet_rename,
+            facet_remove,
+            facet_counts,
+            tag_values,
+            item_tag_add,
+            item_tag_remove,
+            tags_remove_source,
+            tag_source_counts,
             plan_build,
             plan_apply,
             plan_undo,

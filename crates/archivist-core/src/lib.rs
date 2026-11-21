@@ -23,6 +23,7 @@ pub mod review;
 pub mod scan;
 pub mod schema;
 pub mod stamp;
+pub mod tags;
 pub mod thumbs;
 
 pub use analyze::{
@@ -51,6 +52,7 @@ pub use review::{
 };
 pub use scan::{NoProgress, ProgressSink, ScanPhase, ScanProgress, ScanReport};
 pub use stamp::StampHandle;
+pub use tags::{FacetInfo, ItemTag, TagSyncReport, TagValue};
 pub use thumbs::{ThumbReport, ThumbSink, ThumbSize, ThumbSource, Thumbs};
 
 /// Version of the core library, shown in the app's About box and `archivist --version`.

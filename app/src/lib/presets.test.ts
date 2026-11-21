@@ -11,6 +11,16 @@ describe("syncTemplate", () => {
     expect(syncTemplate("{publisher}/{series}/{file}", ["publisher", "series"], ["publisher", "series", "genre"])).toBe("{publisher}/{series}/{genre}/{file}");
     expect(syncTemplate("{publisher}/{series}/{file}", ["publisher", "series"], ["series"])).toBe("{series}/{file}");
   });
+  it("writes tag-group folders as optional", () => {
+    const t = "{publisher}/{series}/{series} v{volume:02}.{ext}";
+    const added = syncTemplate(t, ["publisher", "series"], ["universe", "publisher", "series"], ["universe"]);
+    expect(added).toBe("{universe?}/{publisher}/{series}/{series} v{volume:02}.{ext}");
+    // Moving and removing it again keeps the pattern in step.
+    expect(syncTemplate(added, ["universe", "publisher", "series"], ["publisher", "universe", "series"], ["universe"])).toBe(
+      "{publisher}/{universe?}/{series}/{series} v{volume:02}.{ext}",
+    );
+    expect(syncTemplate(added, ["universe", "publisher", "series"], ["publisher", "series"], ["universe"])).toBe(t);
+  });
   it("leaves a hand-made pattern alone", () => {
     expect(syncTemplate("Comics/{series}/{file}", ["publisher", "series"], ["series", "publisher"])).toBe("Comics/{series}/{file}");
   });

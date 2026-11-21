@@ -19,6 +19,7 @@ pub fn get(config: &LibraryConfig) -> LibrarySettings {
         name: config.name.clone(),
         kind: config.kind.clone(),
         levels: config.schema.levels.clone(),
+        tag_levels: config.schema.tag_levels.clone(),
         template: config.schema.template.clone(),
         fallback: config.schema.fallback.clone(),
         filing_mode: mode_id(config.filing.mode).to_owned(),
@@ -47,6 +48,16 @@ fn validate(s: &LibrarySettings) -> Res<FilingMode> {
             return Err(format!("The level “{level}” appears twice."));
         }
     }
+    if let Some(stray) = s.tag_levels.iter().find(|t| !s.levels.contains(t)) {
+        return Err(format!(
+            "The tag group “{stray}” isn't one of the folder levels."
+        ));
+    }
+    if s.levels.iter().all(|l| s.tag_levels.contains(l)) {
+        return Err(
+            "Keep at least one folder level that isn't a tag group (like the series).".into(),
+        );
+    }
     if s.template.trim().is_empty() {
         return Err("The file name template can't be empty.".into());
     }
@@ -71,6 +82,7 @@ fn save_err(e: archivist_core::Error) -> String {
         E::InvalidTemplate(msg) => format!("The file name template isn't valid ({msg})."),
         E::InvalidGlob(p) => format!("“{p}” isn't a valid ignore pattern."),
         E::Conflict(msg) => format!("These settings couldn't be saved ({msg})."),
+        E::InvalidOntology(msg) => format!("These settings couldn't be saved ({msg})."),
         other => format!("Couldn't save the library settings ({other})."),
     }
 }
@@ -81,6 +93,7 @@ pub fn save(library: &mut Library, settings: &LibrarySettings) -> Res<()> {
     let mut config = library.config().clone();
     config.name = settings.name.trim().to_owned();
     config.schema.levels.clone_from(&settings.levels);
+    config.schema.tag_levels.clone_from(&settings.tag_levels);
     config.schema.template = settings.template.trim().to_owned();
     config.schema.fallback = settings.fallback.trim().to_owned();
     config.filing.mode = mode;

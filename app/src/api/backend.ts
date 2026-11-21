@@ -1,11 +1,14 @@
 import type {
   BackupRef,
+  Facet,
+  FacetCounts,
   FilingResult,
   OpenOutcome,
   HistoryEntry,
   Item,
   ItemPage,
   ItemQuery,
+  ItemTag,
   LibraryInfo,
   LibrarySettings,
   LibraryStats,
@@ -22,6 +25,7 @@ import type {
   LookupProgress,
   LookupScope,
   ServicePage,
+  TagValue,
   ThumbReady,
   UpdateInfo,
 } from "./types";
@@ -83,6 +87,30 @@ export interface Backend {
   itemAssignPath(uid: string, names: string[], teach?: string[]): Promise<number | null>;
   /** Take back a placement that waits for Organize; the item gets a suggestion again. */
   itemUnplace(uid: string): Promise<void>;
+
+  /** All tag groups, also empty ones, in display order (Decade last: derived, not editable). */
+  facetsList(): Promise<Facet[]>;
+  /** Add a tag group by its label ("Universe"); resolves to the new group. */
+  facetAdd(label: string): Promise<Facet>;
+  facetRename(id: string, label: string): Promise<void>;
+  /** Remove a tag group and all its tags. Resolves to the number of items that lost tags. */
+  facetRemove(id: string): Promise<number>;
+  /**
+   * "Browse by": tag groups with value counts for the items `query` lists (its `tags` filters applied, except
+   * a group's own filters for that group's counts). Only groups with values. `facet`: only that group;
+   * `limit`: values per group (default 8).
+   */
+  facetCounts(query: ItemQuery, facet?: string, limit?: number): Promise<FacetCounts[]>;
+  /** Values of a tag group (type-ahead, Settings › Tags): names starting with `search` (words), most used first. */
+  tagValues(facet: string, search?: string, limit?: number): Promise<TagValue[]>;
+  /** Add a tag to an item (an existing value of the group, else a new one). */
+  itemTagAdd(uid: string, facet: string, name: string): Promise<ItemTag>;
+  /** Remove a tag from an item; it is never added back by re-reading the file or a look-up. */
+  itemTagRemove(uid: string, id: number): Promise<void>;
+  /** Remove every tag that came from `source` (e.g. "provider:comicvine"). Resolves to the number removed. */
+  tagsRemoveSource(source: string): Promise<number>;
+  /** Applied tags per source (e.g. { "provider:comicvine": 120, "comicinfo": 840 }). */
+  tagSourceCounts(): Promise<Record<string, number>>;
 
   planBuild(): Promise<PlanPreview>;
   /** Resolves when finished. `exclude`: item uids to leave out. */

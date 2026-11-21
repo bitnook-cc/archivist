@@ -272,6 +272,12 @@ pub(crate) fn join_items(
         // Online-only files never read (placeholder locations) follow too.
         conn.prepare_cached("UPDATE locations SET item_id = ?2 WHERE item_id = ?1")?
             .execute(params![source, target])?;
+        // Tags follow (the user's own ones and tombstones included).
+        conn.prepare_cached(
+            "INSERT OR IGNORE INTO item_tags(item_id, node_id, source, state, added)
+             SELECT ?2, node_id, source, state, added FROM item_tags WHERE item_id = ?1",
+        )?
+        .execute(params![source, target])?;
         conn.prepare_cached("DELETE FROM items_fts WHERE rowid = ?1")?
             .execute([source])?;
         // Remember where the item went (and re-point older redirects to it).

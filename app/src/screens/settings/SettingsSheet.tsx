@@ -1,25 +1,27 @@
-import { Archive, ChevronRight, EyeOff, FolderTree, GripVertical, Plus, Settings2, Sparkles, X } from "lucide-react";
+import { Archive, ChevronRight, EyeOff, FolderTree, GripVertical, Plus, Settings2, Sparkles, Tag, Tags, X } from "lucide-react";
 import { useEffect, useState, type DragEvent, type ReactNode } from "react";
 import type { LibrarySettings } from "../../api";
 import { api } from "../../api";
-import { useBackups, usePresets, useSaveSettings, useSettings, useVersion } from "../../api/queries";
+import { useBackups, useFacets, usePresets, useSaveSettings, useSettings, useVersion } from "../../api/queries";
 import { formatBytes, formatDate, levelLabel, relativeTime } from "../../lib/format";
 import { handleOutcome } from "../../state/openFlow";
 import { skippedText, useBusy } from "../../state/store";
 import { useUpdate } from "../../state/updates";
 import { PART_LABELS, presetMeta, renderTemplate, syncTemplate } from "../../lib/presets";
 import { useUI } from "../../state/store";
-import { Button, Dialog, ExamplePath, IconButton, Loading, Segmented, TextField, toast } from "../../ui";
+import { Button, Dialog, DropdownMenu, ExamplePath, IconButton, Loading, Segmented, TextField, toast } from "../../ui";
 import logo from "../../../app-icon.svg";
 import { LookupsPane } from "./LookupsPane";
+import { TagsPane } from "./TagsPane";
 import "./settings.css";
 
 // Look-ups (tag providers) take effect right away, outside the draft: each one needs
 // "Allow on this computer" (D1), and its definition lives in library.toml.
-type Section = "general" | "folders" | "ignore" | "lookups" | "backups";
+type Section = "general" | "folders" | "tags" | "ignore" | "lookups" | "backups";
 const SECTIONS: { id: Section; label: string; icon: ReactNode }[] = [
   { id: "general", label: "General", icon: <Settings2 size={16} /> },
   { id: "folders", label: "Folder structure", icon: <FolderTree size={16} /> },
+  { id: "tags", label: "Tags", icon: <Tag size={16} /> },
   { id: "ignore", label: "Skipped files", icon: <EyeOff size={16} /> },
   { id: "lookups", label: "Look-ups", icon: <Sparkles size={16} /> },
   { id: "backups", label: "Backups", icon: <Archive size={16} /> },
@@ -116,6 +118,7 @@ export function SettingsSheet() {
             {section === "general" && <General draft={draft} update={update} />}
             {section === "folders" && <Folders draft={draft} update={update} />}
             {section === "ignore" && <Ignore draft={draft} update={update} />}
+            {section === "tags" && <TagsPane />}
             {section === "lookups" && <LookupsPane />}
             {section === "backups" && <Backups />}
           </div>
@@ -188,14 +191,21 @@ function Folders({ draft, update }: PaneProps) {
   const [newLevel, setNewLevel] = useState("");
   const [dragIdx, setDragIdx] = useState<number | null>(null);
   const meta = presetMeta(draft.kind);
+  const facets = useFacets();
+  const tagLevels = draft.tagLevels ?? [];
+  const groups = (facets.data ?? []).filter((f) => !f.derived);
+  const groupLabel = (id: string) => groups.find((g) => g.id === id)?.label;
+  const label = (l: string) => groupLabel(l) ?? levelLabel(l);
   const sample: Record<string, string> = { ...meta.sample };
-  for (const l of draft.levels) if (!sample[l]) sample[l] = `My ${levelLabel(l)}`;
+  for (const l of draft.levels) if (!sample[l]) sample[l] = `My ${label(l)}`;
   const preview = renderTemplate(draft.template, sample);
   const parts = preview.path ? preview.path.split(" / ") : [];
-  const partLabel = (t: string) => PART_LABELS[t] ?? levelLabel(t);
+  const partLabel = (t: string) => PART_LABELS[t] ?? label(t);
+  const unusedGroups = groups.filter((g) => !draft.levels.includes(g.id));
 
   // Changing the folders keeps the path pattern in step, so the example updates right away.
-  const setLevels = (levels: string[]) => update({ levels, template: syncTemplate(draft.template, draft.levels, levels) });
+  const setLevels = (levels: string[], tags: string[] = tagLevels.filter((t) => levels.includes(t))) =>
+    update({ levels, tagLevels: tags, template: syncTemplate(draft.template, draft.levels, levels, [...new Set([...tagLevels, ...tags])]) });
   const move = (from: number, to: number) => {
     if (to < 0 || to >= draft.levels.length || from === to) return;
     const levels = [...draft.levels];
@@ -206,7 +216,8 @@ function Folders({ draft, update }: PaneProps) {
   const addLevel = () => {
     const id = newLevel.trim().toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_|_$/g, "");
     if (!id || draft.levels.includes(id)) return;
-    setLevels([...draft.levels, id]);
+    // A name that is a tag group makes folders by those tags.
+    setLevels([...draft.levels, id], groups.some((g) => g.id === id) ? [...tagLevels, id] : undefined);
     setNewLevel("");
   };
   const insert = (token: string) => update({ template: draft.template + token });
@@ -247,26 +258,27 @@ function Folders({ draft, update }: PaneProps) {
               onDragEnd={() => setDragIdx(null)}
             >
               {i > 0 && <ChevronRight size={13} className="level__sep" aria-hidden />}
-              <span className="level__chip">
+              <span className={["level__chip", tagLevels.includes(l) && "level__chip--tag"].filter(Boolean).join(" ")} title={tagLevels.includes(l) ? `Folders by ${label(l)} tag` : undefined}>
                 <GripVertical size={14} className="level__grip" aria-hidden />
+                {tagLevels.includes(l) && <Tags size={12} className="level__tag-icon" aria-hidden />}
                 <span
                   className="level__name"
                   tabIndex={0}
-                  aria-label={`${levelLabel(l)}, folder ${i + 1} of ${draft.levels.length}. Use Alt and the arrow keys to move it.`}
+                  aria-label={`${label(l)}${tagLevels.includes(l) ? " (tags)" : ""}, folder ${i + 1} of ${draft.levels.length}. Use Alt and the arrow keys to move it.`}
                   onKeyDown={(e) => {
                     if (!e.altKey) return;
                     if (e.key === "ArrowLeft" || e.key === "ArrowUp") { e.preventDefault(); move(i, i - 1); }
                     if (e.key === "ArrowRight" || e.key === "ArrowDown") { e.preventDefault(); move(i, i + 1); }
                   }}
                 >
-                  {levelLabel(l)}
+                  {label(l)}
                 </span>
                 <button
                   type="button"
                   className="level__remove"
-                  aria-label={`Remove ${levelLabel(l)}`}
+                  aria-label={`Remove ${label(l)}`}
                   onClick={() => setLevels(draft.levels.filter((x) => x !== l))}
-                  disabled={draft.levels.length <= 1}
+                  disabled={draft.levels.filter((x) => !tagLevels.includes(x)).length <= 1 && !tagLevels.includes(l)}
                 >
                   <X size={12} />
                 </button>
@@ -283,8 +295,26 @@ function Folders({ draft, update }: PaneProps) {
             />
             <IconButton label="Add" icon={<Plus size={14} />} size="sm" onClick={addLevel} disabled={!newLevel.trim()} />
           </li>
+          {unusedGroups.length > 0 && (
+            <li className="level-add level-add--tags">
+              <DropdownMenu
+                align="start"
+                trigger={
+                  <button type="button" className="level-tag-pick">
+                    <Tags size={13} aria-hidden /> Use tags as a folder…
+                  </button>
+                }
+                items={[{ heading: "Make folders by" }, ...unusedGroups.map((g) => ({ label: g.label, onSelect: () => setLevels([...draft.levels, g.id], [...tagLevels, g.id]) }))]}
+              />
+            </li>
+          )}
         </ol>
         <p className="field__hint">Outermost folder first. Drag to change the order.</p>
+        {tagLevels.filter((t) => draft.levels.includes(t)).map((t) => (
+          <p key={t} className="field__hint">
+            Items with several {label(t)} tags go into the folder of the first one; items without one skip this folder.
+          </p>
+        ))}
       </div>
 
       <details className="settings__more">

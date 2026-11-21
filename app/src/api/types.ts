@@ -8,8 +8,10 @@ export interface LibraryInfo {
   name: string;
   /** Preset id: "comics" | "ttrpg" | "books" | "custom" | … */
   kind: string;
-  /** Hierarchy levels (node type ids), e.g. ["publisher", "series"]. */
+  /** Folder levels, outermost first, e.g. ["publisher", "series"]. Includes tag groups used as folder levels. */
   levels: string[];
+  /** The levels that are tag groups (facets) rather than places, e.g. ["universe"]. */
+  tagLevels: string[];
   template: string;
   /** What the user should know about this library, found when it was opened. */
   warnings: LibraryWarning[];
@@ -142,8 +144,69 @@ export interface ItemSummary {
 export interface Item extends ItemSummary {
   files: FileEntry[];
   signals: Signal[];
-  /** Free (non-hierarchical) tags. */
-  tags: NodeRef[];
+  /** Tags on the item (applied ones only), all tag groups; group them by `facet`. */
+  tags: ItemTag[];
+  /**
+   * Details (one value per item): the item's fields over the suggested ones, string values. Keys like
+   * "year" (release year), "series_year" (series start year), "pages", "issue", "volume", "isbn", "subtitle".
+   */
+  details: Record<string, string>;
+}
+
+// ---- Tags (tag groups = "facets" internally; the UI says "tags" and uses the group's label) ----
+
+/**
+ * Where a tag came from: "comicinfo" | "opf" | "pdfinfo" | "filename" (read from the file itself, applied
+ * automatically) | "provider:<id>" (a look-up, e.g. "provider:comicvine") | "user" (added by you).
+ */
+export type TagSource = string;
+
+export interface ItemTag {
+  /** Tag value id (an ontology node). */
+  id: number;
+  /** Tag group id, e.g. "genre", "writer". */
+  facet: string;
+  name: string;
+  source: TagSource;
+}
+
+/** A tag group (Settings › Tags, the About section). */
+export interface Facet {
+  id: string;
+  label: string;
+  /** Distinct tag values in use. */
+  values: number;
+  /** Items with at least one tag of the group. */
+  items: number;
+  /** Used as a folder level (Settings › Folder structure). */
+  folderLevel: boolean;
+  /** Computed, not editable (Decade, from the release year). */
+  derived: boolean;
+}
+
+/** A tag value of one group, with the number of items that have it. */
+export interface TagValue {
+  id: number;
+  name: string;
+  count: number;
+}
+
+/** "Browse by": one tag group with its values for the current list and filters. */
+export interface FacetCounts {
+  id: string;
+  label: string;
+  /** Distinct values with items here (may be more than `values` holds). */
+  total: number;
+  /** Most items first. */
+  values: FacetValue[];
+}
+
+export interface FacetValue {
+  /** Filter key: "t:<tag id>" for a tag, "d:<decade>" for a decade ("d:1990"). */
+  key: string;
+  /** "Horror", "1990s". */
+  name: string;
+  count: number;
 }
 
 export type SmartList = "all" | "review" | "unsorted" | "duplicates" | "missing";
@@ -153,6 +216,10 @@ export interface ItemQuery {
   /** Restrict to a hierarchy node (includes descendants) or a free tag. */
   nodeId?: number;
   search?: string;
+  /**
+   * Tag filters (`FacetValue.key`s, "t:12" / "d:1990"): values of one group are ORed, groups are ANDed.
+   */
+  tags?: string[];
   sort?: "title" | "added" | "size";
   /** Opaque keyset cursor from a previous page. */
   cursor?: string | null;
@@ -359,7 +426,10 @@ export interface ScanProgress {
 export interface LibrarySettings {
   name: string;
   kind: string;
+  /** Folder levels, outermost first, including tag groups used as levels. */
   levels: string[];
+  /** The levels that are tag groups (facet ids); must be part of `levels`. */
+  tagLevels: string[];
   template: string;
   fallback: string;
   filingMode: "move" | "catalog-only";

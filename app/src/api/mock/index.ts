@@ -1,10 +1,12 @@
 // In-memory backend used when the UI runs outside Tauri (npm run dev in a browser).
 import type { Backend, Unlisten } from "../backend";
 import type {
+  Facet,
   FilingResult,
   HistoryEntry,
   Item,
   ItemProposal,
+  ItemQuery,
   ItemSummary,
   LibraryInfo,
   LibrarySettings,
@@ -30,6 +32,7 @@ import type {
 } from "../types";
 import { coverArt } from "./covers";
 import { buildComics, buildTtrpg, emptyLibrary, fakeHash, markFreshNodes, rng, type MItem, type MLibrary } from "./data";
+import { applied, decorate, DECADE, facetCounts, itemDecade, matchesTags } from "./tags";
 
 const delay = (ms = 140) => new Promise((r) => setTimeout(r, ms + Math.random() * 80));
 
@@ -386,6 +389,7 @@ const HIGH_CONFIDENCE = 0.8;
 
 function openSession(info: LibraryInfo, lib: MLibrary) {
   const seeded = lib.items.length > 0;
+  decorate(lib);
   stopThumbs();
   // An existing library has most covers cached already.
   covers = new Map(lib.items.filter((it, i) => i % 5 !== 0 && coverable(it)).map((it) => [it.uid, artFor(lib, it)]));
@@ -397,6 +401,7 @@ function openSession(info: LibraryInfo, lib: MLibrary) {
       name: info.name,
       kind: info.kind,
       levels: [...info.levels],
+      tagLevels: [...info.tagLevels],
       template: info.template,
       fallback: "_Unsorted/{original_path}",
       filingMode: "move",
@@ -436,6 +441,43 @@ function interruptedJournal(lib: MLibrary): MJournal {
     moves,
     prev: Object.fromEntries(its.map((it) => [it.uid, "accepted" as const])),
   };
+}
+
+/** Items of a list / node / search, before tag filters. */
+function baseList(lib: MLibrary, q: ItemQuery): MItem[] {
+  let list = lib.items;
+  switch (q.list ?? "all") {
+    case "review": list = list.filter((i) => i.status === "proposed"); break;
+    case "unsorted": list = list.filter((i) => i.status === "inbox"); break;
+    case "duplicates": list = list.filter((i) => i.duplicate); break;
+    case "missing": list = list.filter((i) => i.missing); break;
+  }
+  if (q.nodeId != null) {
+    const node = lib.nodes.get(q.nodeId);
+    if (node && (lib.facets ?? []).some((f) => f.id === node.type)) list = list.filter((i) => applied(i).some((t) => t.id === q.nodeId));
+    else list = list.filter((i) => isUnder(lib, i.leaf, q.nodeId!));
+  }
+  if (q.search?.trim()) {
+    const terms = q.search.toLowerCase().split(/\s+/).filter(Boolean);
+    list = list.filter((i) => {
+      const tags = applied(i).map((t) => lib.nodes.get(t.id)?.name ?? "").join(" ");
+      const hay = `${i.title} ${Object.values(i.fields).join(" ")} ${tags} ${i.files[0]?.path ?? ""}`.toLowerCase();
+      return terms.every((t) => hay.includes(t));
+    });
+  }
+  return list;
+}
+
+function facetInfo(s: Session, id: string, label: string): Facet {
+  const ids = new Set([...s.lib.nodes.values()].filter((n) => n.type === id).map((n) => n.id));
+  const values = new Set<number>();
+  let items = 0;
+  for (const it of s.lib.items) {
+    const mine = applied(it).filter((t) => ids.has(t.id));
+    mine.forEach((t) => values.add(t.id));
+    if (mine.length) items++;
+  }
+  return { id, label, values: values.size, items, folderLevel: s.settings.tagLevels.includes(id), derived: false };
 }
 
 function ancestors(lib: MLibrary, id: number | null): NodeRef[] {
@@ -558,6 +600,7 @@ async function runScan(confirm: boolean) {
         if (fresh) {
           const lib = s.info.kind === "ttrpg" ? buildTtrpg(true, 23) : s.info.kind === "comics" ? buildComics(1200, true, 31) : buildComics(400, true, 31);
           markFreshNodes(lib);
+          decorate(lib);
           s.lib = lib;
           added = lib.items.length;
         } else {
@@ -575,6 +618,7 @@ async function runScan(confirm: boolean) {
               missing: false,
               added: s.lib.items.length + 1,
               title: `${src.title} (new scan)`,
+              itags: src.itags?.filter((t) => !t.removed).map((t) => ({ ...t })),
               files: src.files.slice(0, 1).map((f) => ({ ...f, hash: fakeHash(r), path: `_Inbox/${f.path.split("/").pop()}` })),
               proposal: { id: s.lib.nextProposalId++, leaf: src.leaf!, confidence: 0.6 + r.next() * 0.38 },
             });
@@ -683,7 +727,7 @@ export const mockBackend: Backend = {
   async libraryCreate(root, name, kind) {
     await delay(300);
     const schema = PRESET_SCHEMA[kind] ?? PRESET_SCHEMA.custom;
-    const info: LibraryInfo = { root, name, kind, ...schema, warnings: warningsFor(root) };
+    const info: LibraryInfo = { root, name, kind, ...schema, tagLevels: [], warnings: warningsFor(root) };
     openSession(info, emptyLibrary(kind));
     // Like the app: the first scan starts by itself.
     setTimeout(() => mockBackend.scanStart().catch(() => undefined), 300);
@@ -699,7 +743,7 @@ export const mockBackend: Backend = {
     const schema = PRESET_SCHEMA[kind] ?? PRESET_SCHEMA.custom;
     if (known && !known.available) throw new Error("That folder can't be found. If it's on an external drive, check that the drive is connected.");
     if (filing) throw new Error("Archivist is organizing your files right now. Please wait until it's finished.");
-    const info: LibraryInfo = { root, name: known?.name ?? root.split(/[\\/]/).pop() ?? "Library", kind, ...schema, warnings: warningsFor(root) };
+    const info: LibraryInfo = { root, name: known?.name ?? root.split(/[\\/]/).pop() ?? "Library", kind, ...schema, tagLevels: [], warnings: warningsFor(root) };
     DEMO.delete("took-over");
     openSession(info, kind === "ttrpg" ? buildTtrpg(false) : buildComics(1950, false));
     // Like the app: opening a library checks for changes and sorts anything new, unless
@@ -777,27 +821,8 @@ export const mockBackend: Backend = {
 
   async itemsQuery(q) {
     await delay(90);
-    const s = need();
-    const { lib } = s;
-    let list = lib.items;
-    switch (q.list ?? "all") {
-      case "review": list = list.filter((i) => i.status === "proposed"); break;
-      case "unsorted": list = list.filter((i) => i.status === "inbox"); break;
-      case "duplicates": list = list.filter((i) => i.duplicate); break;
-      case "missing": list = list.filter((i) => i.missing); break;
-    }
-    if (q.nodeId != null) {
-      const node = lib.nodes.get(q.nodeId);
-      if (node?.type === "genre") list = list.filter((i) => i.tags.includes(q.nodeId!));
-      else list = list.filter((i) => isUnder(lib, i.leaf, q.nodeId!));
-    }
-    if (q.search?.trim()) {
-      const terms = q.search.toLowerCase().split(/\s+/).filter(Boolean);
-      list = list.filter((i) => {
-        const hay = `${i.title} ${Object.values(i.fields).join(" ")} ${i.files[0]?.path ?? ""}`.toLowerCase();
-        return terms.every((t) => hay.includes(t));
-      });
-    }
+    const { lib } = need();
+    const list = baseList(lib, q).filter((i) => matchesTags(lib, i, q.tags));
     const sorted = [...list].sort((a, b) =>
       q.sort === "added" ? b.added - a.added : q.sort === "size" ? b.files[0].size - a.files[0].size : collator.compare(a.title, b.title),
     );
@@ -819,7 +844,11 @@ export const mockBackend: Backend = {
       ...summary(lib, it),
       files: it.files,
       signals: it.signals,
-      tags: it.tags.map((id) => lib.nodes.get(id)!).filter(Boolean).map((n) => ({ id: n.id, type: n.type, name: n.name })),
+      tags: applied(it)
+        .map((t) => ({ t, n: lib.nodes.get(t.id) }))
+        .filter((x) => !!x.n)
+        .map(({ t, n }) => ({ id: n!.id, facet: n!.type, name: n!.name, source: t.source })),
+      details: { ...(it.details ?? {}) },
     };
     if (it.status === "proposed" && it.proposal) item.path = ancestors(lib, it.proposal.leaf);
     return item;
@@ -830,14 +859,17 @@ export const mockBackend: Backend = {
     const s = need();
     const counts = new Map<number, number>();
     for (const it of s.lib.items) {
-      for (const t of it.tags) counts.set(t, (counts.get(t) ?? 0) + 1);
+      for (const t of applied(it)) counts.set(t.id, (counts.get(t.id) ?? 0) + 1);
       let cur = it.leaf != null ? s.lib.nodes.get(it.leaf) : undefined;
       while (cur) {
         counts.set(cur.id, (counts.get(cur.id) ?? 0) + 1);
         cur = cur.parentId != null ? s.lib.nodes.get(cur.parentId) : undefined;
       }
     }
-    const types = [...s.info.levels.map((id) => ({ id, label: TYPE_LABELS[id] ?? id, hierarchical: true })), { id: "genre", label: "Genre", hierarchical: false }];
+    const types = [
+      ...s.info.levels.filter((id) => !s.info.tagLevels.includes(id)).map((id) => ({ id, label: TYPE_LABELS[id] ?? id, hierarchical: true })),
+      ...(s.lib.facets ?? []).map((f) => ({ id: f.id, label: f.label, hierarchical: false })),
+    ];
     const nodes: OntologyNode[] = [...s.lib.nodes.values()].map((n) => ({ ...n, count: counts.get(n.id) ?? 0 }));
     return { types, nodes };
   },
@@ -869,6 +901,10 @@ export const mockBackend: Backend = {
     const { lib } = needIdle();
     const merge = (from: number, into: number) => {
       for (const it of lib.items) {
+        if (it.itags?.some((t) => t.id === from)) {
+          const had = it.itags.find((t) => t.id === into);
+          it.itags = had ? it.itags.filter((t) => t.id !== from) : it.itags.map((t) => (t.id === from ? { ...t, id: into } : t));
+        }
         if (it.leaf === from) it.leaf = into;
         if (it.proposal?.leaf === from) it.proposal.leaf = into;
       }
@@ -1032,6 +1068,113 @@ export const mockBackend: Backend = {
     it.leaf = null;
   },
 
+  async facetsList() {
+    await delay(60);
+    const s = need();
+    const out: Facet[] = (s.lib.facets ?? []).map((f) => facetInfo(s, f.id, f.label));
+    const decades = s.lib.items.map(itemDecade).filter((d) => d != null);
+    out.push({ id: DECADE.id, label: DECADE.label, values: new Set(decades).size, items: decades.length, folderLevel: false, derived: true });
+    return out;
+  },
+  async facetAdd(label) {
+    await delay();
+    const s = needIdle();
+    const name = label.trim();
+    if (!name) throw new Error("Please give the group a name.");
+    const facets = (s.lib.facets ??= []);
+    if (facets.some((f) => f.label.toLowerCase() === name.toLowerCase())) throw new Error(`There is already a group called “${name}”.`);
+    const base = name.toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_|_$/g, "") || "tags";
+    let id = base;
+    for (let n = 2; facets.some((f) => f.id === id) || s.info.levels.includes(id) || id === DECADE.id; n++) id = `${base}_${n}`;
+    facets.push({ id, label: name });
+    return facetInfo(s, id, name);
+  },
+  async facetRename(id, label) {
+    await delay();
+    const f = needIdle().lib.facets?.find((x) => x.id === id);
+    if (!f) throw new Error("That group no longer exists. Try refreshing.");
+    if (!label.trim()) throw new Error("Please give the group a name.");
+    f.label = label.trim();
+  },
+  async facetRemove(id) {
+    await delay();
+    const s = needIdle();
+    if (s.settings.tagLevels.includes(id)) throw new Error("This group is used for folders. Take it out of Settings › Folder structure first.");
+    const ids = new Set([...s.lib.nodes.values()].filter((n) => n.type === id).map((n) => n.id));
+    let n = 0;
+    for (const it of s.lib.items) {
+      if (applied(it).some((t) => ids.has(t.id))) n++;
+      if (it.itags) it.itags = it.itags.filter((t) => !ids.has(t.id));
+      it.tags = it.tags.filter((t) => !ids.has(t));
+    }
+    for (const nid of ids) s.lib.nodes.delete(nid);
+    s.lib.facets = (s.lib.facets ?? []).filter((f) => f.id !== id);
+    return n;
+  },
+  async facetCounts(q, facet, limit) {
+    await delay(50);
+    const { lib } = need();
+    return facetCounts(lib, baseList(lib, q), q.tags, facet, limit ?? 8);
+  },
+  async tagValues(facet, search, limit = 8) {
+    await delay(40);
+    const { lib } = need();
+    const words = (search ?? "").toLowerCase().split(/\s+/).filter(Boolean);
+    const counts = new Map<number, number>();
+    for (const it of lib.items) for (const t of applied(it)) counts.set(t.id, (counts.get(t.id) ?? 0) + 1);
+    return [...lib.nodes.values()]
+      .filter((n) => n.type === facet && n.parentId == null)
+      .filter((n) => {
+        const nameWords = n.name.toLowerCase().split(/[^\p{L}\p{N}]+/u);
+        return words.every((w) => nameWords.some((x) => x.startsWith(w)));
+      })
+      .map((n) => ({ id: n.id, name: n.name, count: counts.get(n.id) ?? 0 }))
+      .sort((a, b) => b.count - a.count || collator.compare(a.name, b.name))
+      .slice(0, limit);
+  },
+  async itemTagAdd(uid, facet, name) {
+    await delay(80);
+    const s = needIdle();
+    const it = s.lib.items.find((i) => i.uid === uid);
+    if (!it) throw new Error("This item no longer exists. Try refreshing.");
+    const clean = name.trim().replace(/\s+/g, " ");
+    if (!clean) throw new Error("Please type a tag.");
+    if (!(s.lib.facets ?? []).some((f) => f.id === facet)) throw new Error("That tag group no longer exists. Try refreshing.");
+    let node = [...s.lib.nodes.values()].find((n) => n.type === facet && n.parentId == null && n.name.toLowerCase() === clean.toLowerCase());
+    if (!node) {
+      node = { id: s.lib.nextNodeId++, type: facet, name: clean, parentId: null, status: "confirmed" };
+      s.lib.nodes.set(node.id, node);
+    }
+    const tags = (it.itags ??= []);
+    const had = tags.find((t) => t.id === node!.id);
+    if (had) Object.assign(had, { removed: false, source: had.removed ? "user" : had.source });
+    else tags.push({ id: node.id, source: "user" });
+    return { id: node.id, facet, name: node.name, source: tags.find((t) => t.id === node!.id)!.source };
+  },
+  async itemTagRemove(uid, id) {
+    await delay(80);
+    const it = needIdle().lib.items.find((i) => i.uid === uid);
+    const t = it?.itags?.find((x) => x.id === id);
+    if (t) t.removed = true;
+  },
+  async tagsRemoveSource(source) {
+    await delay(200);
+    let n = 0;
+    for (const it of needIdle().lib.items)
+      for (const t of it.itags ?? [])
+        if (!t.removed && t.source === source) {
+          t.removed = true;
+          n++;
+        }
+    return n;
+  },
+  async tagSourceCounts() {
+    await delay(50);
+    const out: Record<string, number> = {};
+    for (const it of need().lib.items) for (const t of applied(it)) out[t.source] = (out[t.source] ?? 0) + 1;
+    return out;
+  },
+
   async planBuild() {
     await delay(500);
     const s = need();
@@ -1173,7 +1316,7 @@ export const mockBackend: Backend = {
     await delay(200);
     const s = need();
     s.settings = JSON.parse(JSON.stringify(settings)) as LibrarySettings;
-    s.info = { ...s.info, name: settings.name, levels: settings.levels, template: settings.template };
+    s.info = { ...s.info, name: settings.name, levels: settings.levels, tagLevels: settings.tagLevels ?? [], template: settings.template };
     const r = recent.find((x) => x.root === s.info.root);
     if (r) r.name = settings.name;
     return s.info;

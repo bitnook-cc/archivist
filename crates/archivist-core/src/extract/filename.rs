@@ -36,6 +36,12 @@ pub struct ParsedName {
     pub product_code: Option<String>,
     /// Bracketed groups that are neither noise nor a year (`Paizo`).
     pub tags: Vec<String>,
+    /// Format of a comic named in brackets (`[TPB]`, `(HC)`, `(Digital)`), canonical
+    /// (`TPB`, `Hardcover`, `Digital`, …). A tag (design §4.2), not a file name part.
+    pub format: Option<String>,
+    /// Character levels a TTRPG adventure is for (`Levels 1-5`, `lvl 3`), as
+    /// `Levels 1–5` / `Level 3`.
+    pub level_range: Option<String>,
     /// `series` is only the first ` - ` segment of a name without any number marker:
     /// a guess ("Wolverine - Origins" could be a series or a series and a title).
     pub series_guessed: bool,
@@ -294,6 +300,70 @@ const NOISE_WORDS: &[&str] = &[
     "final",
 ];
 
+/// Bracketed words naming a comic's format, normalized, and the canonical format.
+const FORMATS: &[(&str, &str)] = &[
+    ("tpb", "TPB"),
+    ("tp", "TPB"),
+    ("trade paperback", "TPB"),
+    ("hc", "Hardcover"),
+    ("hardcover", "Hardcover"),
+    ("hardback", "Hardcover"),
+    ("omnibus", "Omnibus"),
+    ("digital", "Digital"),
+    ("annual", "Annual"),
+    ("one shot", "One-Shot"),
+    ("oneshot", "One-Shot"),
+    ("gn", "Graphic Novel"),
+    ("ogn", "Graphic Novel"),
+    ("graphic novel", "Graphic Novel"),
+    ("deluxe", "Deluxe Edition"),
+    ("deluxe edition", "Deluxe Edition"),
+    ("absolute", "Absolute Edition"),
+    ("absolute edition", "Absolute Edition"),
+    ("compendium", "Compendium"),
+];
+
+/// The format a bracketed group names (`TPB`, `HC`, `Digital`, `Digital-Empire`).
+fn detect_format(group: &str) -> Option<&'static str> {
+    let norm = normalize_text(group);
+    if let Some((_, format)) = FORMATS.iter().find(|(word, _)| *word == norm) {
+        return Some(format);
+    }
+    // Scene tags: "(Digital-Empire)", "(digital) (Zone)".
+    norm.strip_prefix("digital ")
+        .filter(|rest| !rest.is_empty())
+        .map(|_| "Digital")
+}
+
+regex!(
+    re_level_range,
+    r"(?i)\b(?:levels?|lvls?|lv)\.?\s*(\d{1,2})(?:\s*(?:-|–|to)\s*(\d{1,2}))?\b"
+);
+regex!(
+    re_level_ordinal,
+    r"(?i)\b(\d{1,2})(?:st|nd|rd|th)?\s*(?:-|–|to)\s*(\d{1,2})(?:st|nd|rd|th)?[\s-]*level\b"
+);
+
+/// `Levels 1-5`, `lvl 3`, `(1st-4th level)` → `Levels 1–5`, `Level 3`, `Levels 1–4`.
+fn detect_level_range(texts: &[&str]) -> Option<String> {
+    let range = |a: &str, b: Option<&str>| -> Option<String> {
+        let a: u32 = a.parse().ok()?;
+        match b.and_then(|b| b.parse::<u32>().ok()) {
+            Some(b) if b > a && b <= 30 => Some(format!("Levels {a}–{b}")),
+            Some(_) => None,
+            None if (1..=30).contains(&a) => Some(format!("Level {a}")),
+            None => None,
+        }
+    };
+    texts.iter().find_map(|text| {
+        if let Some(caps) = re_level_ordinal().captures(text) {
+            return range(&caps[1], Some(&caps[2]));
+        }
+        let caps = re_level_range().captures(text)?;
+        range(&caps[1], caps.get(2).map(|m| m.as_str()))
+    })
+}
+
 /// Product-code prefixes that are really volume/issue words.
 const NOT_PRODUCT_PREFIXES: &[&str] = &["VOL", "NO", "ISSUE", "PART", "BOOK", "TOME", "PAGE"];
 
@@ -383,6 +453,8 @@ pub fn parse_filename(name: &str) -> ParsedName {
             }
         } else if let Some(caps) = re_of_count().captures(&group) {
             parsed.issue_count = caps[1].parse().ok();
+        } else if let Some(format) = detect_format(&group) {
+            parsed.format.get_or_insert_with(|| format.to_owned());
         } else if !is_noise_group(&group) {
             parsed.tags.push(group);
         }
@@ -441,6 +513,11 @@ pub fn parse_filename(name: &str) -> ParsedName {
                 }
             }
         }
+    }
+    {
+        let mut texts: Vec<&str> = vec![stem];
+        texts.extend(parsed.tags.iter().map(String::as_str));
+        parsed.level_range = detect_level_range(&texts);
     }
     parsed.category = detect_category(&parsed.cleaned);
     if parsed.category.is_none() {
@@ -687,6 +764,51 @@ mod tests {
         no_issue: bool,
         no_edition: bool,
         no_category: bool,
+    }
+
+    #[test]
+    fn formats_and_level_ranges_in_names() {
+        let format = |name: &str| parse_filename(name).format;
+        assert_eq!(format("Saga v01 [TPB].cbz").as_deref(), Some("TPB"));
+        assert_eq!(
+            format("Saga v01 (HC) (2014).cbz").as_deref(),
+            Some("Hardcover")
+        );
+        assert_eq!(
+            format("Batman 001 (2016) (Digital) (Zone-Empire).cbr").as_deref(),
+            Some("Digital")
+        );
+        assert_eq!(
+            format("Paper Girls v01 (2016) (digital-Empire).cbz").as_deref(),
+            Some("Digital")
+        );
+        assert_eq!(
+            format("X-Men Omnibus v01 (Omnibus).cbz").as_deref(),
+            Some("Omnibus")
+        );
+        assert_eq!(format("Saga v01 (2012).cbz"), None);
+        // A format is no tag, and the name parses as before.
+        let p = parse_filename("Saga v01 [TPB] (2012).cbz");
+        assert!(p.tags.is_empty());
+        assert_eq!(
+            (p.series.as_deref(), p.volume, p.year),
+            (Some("Saga"), Some(1), Some(2012))
+        );
+
+        let levels = |name: &str| parse_filename(name).level_range;
+        assert_eq!(
+            levels("Lost Mine of Phandelver (Levels 1-5).pdf").as_deref(),
+            Some("Levels 1–5")
+        );
+        assert_eq!(
+            levels("The Hidden Shrine lvl 3.pdf").as_deref(),
+            Some("Level 3")
+        );
+        assert_eq!(
+            levels("Sunless Citadel (1st-3rd level).pdf").as_deref(),
+            Some("Levels 1–3")
+        );
+        assert_eq!(levels("Player's Handbook 5e.pdf"), None);
     }
 
     #[test]

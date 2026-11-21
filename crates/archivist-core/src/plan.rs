@@ -192,6 +192,8 @@ struct Values<'a> {
     item: &'a ItemRow,
     path: &'a [PathNode],
     product_level: Option<&'a str>,
+    /// Primary tags by (item id, facet) of the tag levels.
+    tags: &'a HashMap<(i64, String), String>,
 }
 
 fn json_text(value: &Value) -> Option<String> {
@@ -223,8 +225,23 @@ impl Values<'_> {
         if let Some(node) = self.path.iter().rev().find(|n| n.type_id == name) {
             return Some(node.name.clone());
         }
+        if let Some(tag) = self.tags.get(&(self.item.id, name.to_owned())) {
+            return Some(tag.clone());
+        }
         if let Some(value) = self.item.fields.get(name).and_then(json_text) {
             return Some(value);
+        }
+        if name == crate::tags::DECADE {
+            let year: i64 = self
+                .item
+                .fields
+                .get("year")
+                .and_then(json_text)?
+                .parse()
+                .ok()?;
+            return (1800..2200)
+                .contains(&year)
+                .then(|| crate::tags::decade_name(year / 10 * 10));
         }
         if name == "title" || Some(name) == self.product_level {
             return Some(self.item.title.clone());
@@ -350,7 +367,7 @@ fn common_folder<'a>(paths: impl IntoIterator<Item = &'a str>) -> String {
 /// for placed items the template cannot render (a comic without a volume number).
 /// Levels the template marks optional stay optional.
 fn place_template(config: &LibraryConfig) -> Result<Template> {
-    let template = &config.schema.template;
+    let template = effective_template(&config.schema.template, &config.schema.tag_levels);
     let mut text = String::new();
     for level in &config.schema.levels {
         let optional = template.contains(&format!("{{{level}?"));
@@ -358,6 +375,44 @@ fn place_template(config: &LibraryConfig) -> Result<Template> {
     }
     text.push_str("{file}");
     Template::parse(&text)
+}
+
+/// `template` with every tag level made optional (`{universe}` → `{universe?}`): an
+/// item without a tag of that group skips its folder.
+pub(crate) fn effective_template(template: &str, tag_levels: &[String]) -> String {
+    if tag_levels.is_empty() {
+        return template.to_owned();
+    }
+    let mut out = String::with_capacity(template.len() + 8);
+    let mut rest = template;
+    while let Some(open) = rest.find('{') {
+        out.push_str(&rest[..open]);
+        let after = &rest[open..];
+        if let Some(escaped) = after.strip_prefix("{{") {
+            out.push_str("{{");
+            rest = escaped;
+            continue;
+        }
+        let Some(close) = after.find('}') else {
+            out.push_str(after);
+            return out;
+        };
+        let inner = &after[1..close];
+        let name: String = inner
+            .trim_start_matches(|c: char| !c.is_alphanumeric() && c != '_')
+            .chars()
+            .take_while(|c| c.is_alphanumeric() || *c == '_')
+            .collect();
+        out.push('{');
+        out.push_str(inner);
+        if tag_levels.contains(&name) && !inner.ends_with('?') {
+            out.push('?');
+        }
+        out.push('}');
+        rest = &after[close + 1..];
+    }
+    out.push_str(rest);
+    out
 }
 
 /// A move candidate before collision checks.
@@ -373,16 +428,17 @@ pub fn plan_build(
     root: &Path,
     scope: &PlanScope,
 ) -> Result<Plan> {
-    let template = Template::parse(&config.schema.template)?;
-    let fallback = Template::parse(&config.schema.fallback)?;
+    let tag_levels = &config.schema.tag_levels;
+    let template = Template::parse(&effective_template(&config.schema.template, tag_levels))?;
+    let fallback = Template::parse(&effective_template(&config.schema.fallback, tag_levels))?;
     let fallback_prefix = fallback.literal_prefix();
     let place = place_template(config)?;
-    let product_level = config
-        .schema
-        .levels
+    let node_levels = config.schema.node_levels();
+    let product_level = node_levels
         .last()
         .filter(|l| **l == config.schema.item)
         .map(String::as_str);
+    let primary = crate::tags::primary_tags(catalog.conn(), tag_levels)?;
 
     let mut plan = Plan {
         id: new_plan_id(),
@@ -416,6 +472,7 @@ pub fn plan_build(
             item: &item,
             path: &path,
             product_level,
+            tags: &primary,
         };
         let mut complete = true;
         // Online-only files never read are never moved (reading them would download

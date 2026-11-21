@@ -1,4 +1,4 @@
-import { ChevronsUpDown, Copy, FileQuestion, FolderX, History, Inbox, Layers, LogOut, RefreshCw, Settings, Sparkles, Tag } from "lucide-react";
+import { ChevronsUpDown, Copy, FileQuestion, FolderX, History, Inbox, Layers, LogOut, RefreshCw, Settings, Sparkles } from "lucide-react";
 import { Fragment, useMemo } from "react";
 import { api, type OntologyNode } from "../../api";
 import { useStats, useTree } from "../../api/queries";
@@ -7,6 +7,7 @@ import { mod, useUI } from "../../state/store";
 import logo from "../../../app-icon.svg";
 import { DropdownMenu, IconButton, Sidebar, SidebarItem, SidebarSection, toast, Truncate } from "../../ui";
 import { UpdateNotice } from "../UpdateNotice";
+import { BrowseBy } from "./BrowseBy";
 
 function pluralLevel(id: string) {
   const l = levelLabel(id);
@@ -27,7 +28,7 @@ export function LibrarySidebar() {
   const stats = useStats();
   const tree = useTree();
 
-  const { roots, children, tags, hierTypes } = useMemo(() => {
+  const { roots, children, hierTypes } = useMemo(() => {
     const nodes = tree.data?.nodes ?? [];
     const types = tree.data?.types ?? [];
     const levels = types.filter((t) => t.hierarchical).map((t) => t.id);
@@ -36,21 +37,20 @@ export function LibrarySidebar() {
     const hidden = levels.length > 2 ? levels[levels.length - 1] : null;
     const children = new Map<number, OntologyNode[]>();
     const roots: OntologyNode[] = [];
-    const tags: OntologyNode[] = [];
     const byName = (a: OntologyNode, b: OntologyNode) => a.name.localeCompare(b.name, undefined, { numeric: true });
     for (const n of nodes) {
       if (n.status !== "confirmed" || n.count === 0 || n.type === hidden) continue;
-      if (!hier.has(n.type)) tags.push(n);
-      else if (n.parentId == null) roots.push(n);
+      // Tags are browsed below ("Browse by"), not as folders.
+      if (!hier.has(n.type)) continue;
+      if (n.parentId == null) roots.push(n);
       else {
         if (!children.has(n.parentId)) children.set(n.parentId, []);
         children.get(n.parentId)!.push(n);
       }
     }
     roots.sort(byName);
-    tags.sort(byName);
     children.forEach((l) => l.sort(byName));
-    return { roots, children, tags, hierTypes: types.filter((t) => t.hierarchical) };
+    return { roots, children, hierTypes: types.filter((t) => t.hierarchical) };
   }, [tree.data]);
 
   const s = stats.data;
@@ -161,21 +161,7 @@ export function LibrarySidebar() {
         )
       )}
 
-      {tags.length > 0 && (
-        <SidebarSection title="Tags">
-          {tags.map((t) => (
-            <SidebarItem
-              key={t.id}
-              label={t.name}
-              icon={<Tag size={14} />}
-              count={t.count}
-              muted
-              active={view.kind === "node" && view.id === t.id}
-              onClick={() => go({ kind: "node", id: t.id })}
-            />
-          ))}
-        </SidebarSection>
-      )}
+      <BrowseBy />
     </Sidebar>
   );
 }

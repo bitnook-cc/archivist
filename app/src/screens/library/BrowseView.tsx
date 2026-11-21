@@ -1,4 +1,4 @@
-import { CheckCircle2, Copy, FileQuestion, FolderOpen, FolderSearch, LayoutGrid, List, PanelRight, RefreshCw, SearchX, Sparkles, TriangleAlert, Wand2 } from "lucide-react";
+import { CheckCircle2, Copy, FileQuestion, FolderOpen, FolderSearch, LayoutGrid, List, PanelRight, RefreshCw, SearchX, Sparkles, Tags, TriangleAlert, Wand2, X } from "lucide-react";
 import { forwardRef, useCallback, useMemo } from "react";
 import { api, type ItemSummary } from "../../api";
 import { useStats, useTree } from "../../api/queries";
@@ -42,6 +42,9 @@ export const BrowseView = forwardRef<HTMLInputElement>(function BrowseView(_prop
   const busy = useBusy();
   const title = useViewTitle(view);
   const list = useItemList();
+  const filters = useUI((s) => s.filters);
+  const removeFilter = useUI((s) => s.removeFilter);
+  const clearFilters = useUI((s) => s.clearFilters);
 
   const activate = useCallback((it: ItemSummary) => {
     api
@@ -69,6 +72,12 @@ export const BrowseView = forwardRef<HTMLInputElement>(function BrowseView(_prop
         </EmptyState>
       );
     if (!list.items.length) {
+      if (filters.length)
+        return (
+          <EmptyState icon={<Tags size={26} />} title="Nothing matches these tags" action={<Button onClick={clearFilters}>Clear filters</Button>}>
+            {search.trim() ? "Try fewer tags, or a shorter search." : "Try fewer tags, or look in All items."}
+          </EmptyState>
+        );
       if (search.trim())
         return (
           <EmptyState icon={<SearchX size={26} />} title={`No matches for “${search.trim()}”`} action={<Button onClick={() => setSearch("")}>Clear search</Button>}>
@@ -84,7 +93,7 @@ export const BrowseView = forwardRef<HTMLInputElement>(function BrowseView(_prop
     ) : (
       <ItemTable key={key} items={list.items} onActivate={activate} loadMoreNear={list.loadMoreNear} label={label} />
     );
-  }, [list, search, viewMode, activate, label, view, scan, setSearch]);
+  }, [list, search, viewMode, activate, label, view, scan, setSearch, filters.length, clearFilters]);
 
   return (
     <>
@@ -137,6 +146,26 @@ export const BrowseView = forwardRef<HTMLInputElement>(function BrowseView(_prop
           </Tooltip>
         )}
       </Toolbar>
+      {filters.length > 0 && (
+        <div className="filter-bar" role="region" aria-label="Tag filters">
+          <span className="filter-bar__label">Showing items with</span>
+          {filters.map((f) => (
+            <span key={f.key} className="filter-chip">
+              <span className="filter-chip__text">
+                <span className="filter-chip__group">{f.facetLabel}:</span> {f.label}
+              </span>
+              <button type="button" className="filter-chip__remove" aria-label={`Stop filtering by ${f.facetLabel} ${f.label}`} onClick={() => removeFilter(f.key)}>
+                <X size={12} />
+              </button>
+            </span>
+          ))}
+          {filters.length > 1 && (
+            <button type="button" className="link filter-bar__clear" onClick={clearFilters}>
+              Clear
+            </button>
+          )}
+        </div>
+      )}
       <ScanBanner />
       {/* Not while a scan runs: reviewing waits for it anyway, and one bar at a time is calmer. */}
       {nudge && (

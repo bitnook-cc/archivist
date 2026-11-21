@@ -1218,6 +1218,18 @@ fn perf_20k_items() {
         .analyze(&NoProgress, &AtomicBool::new(false))
         .unwrap();
     eprintln!("re-analysis in {:.2?}", started.elapsed());
+    // Tags (design §4.2): applying all of them again, and a pass that changes nothing.
+    let catalog = dir.path().join(".archivist").join("catalog.sqlite3");
+    rusqlite::Connection::open(catalog)
+        .unwrap()
+        .execute("DELETE FROM item_tags", [])
+        .unwrap();
+    let started = std::time::Instant::now();
+    let report = library.tags_refresh().unwrap();
+    eprintln!("tags applied in {:.2?}: {report:?}", started.elapsed());
+    let started = std::time::Instant::now();
+    library.tags_refresh().unwrap();
+    eprintln!("tags checked in {:.2?}", started.elapsed());
 }
 
 fn epub(title: &str, author: &str, series: Option<&str>) -> Vec<u8> {

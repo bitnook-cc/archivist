@@ -104,6 +104,8 @@ pub struct AnalyzeReport {
     pub nodes_created: usize,
     /// Proposed nodes removed because nothing uses them any more.
     pub nodes_pruned: usize,
+    /// Tags applied or dropped afterwards (`Library::analyze`, design §4.2).
+    pub tags: crate::tags::TagSyncReport,
     pub cancelled: bool,
 }
 
@@ -118,13 +120,14 @@ pub struct LevelSpec {
 impl LevelSpec {
     /// Node levels of a schema: `levels`, minus a last level that names the item
     /// itself (TTRPG `product`, whose name is the item title, not a node).
+    /// Tag levels (`schema.tag_levels`) are not node levels.
     pub fn from_schema(schema: &Schema) -> Vec<LevelSpec> {
-        let mut levels: Vec<&String> = schema.levels.iter().collect();
-        if levels.len() > 1 && levels.last().is_some_and(|l| **l == schema.item) {
+        let mut levels = schema.node_levels();
+        if levels.len() > 1 && levels.last().is_some_and(|l| *l == schema.item) {
             levels.pop();
         }
         levels
-            .into_iter()
+            .iter()
             .map(|level| LevelSpec {
                 type_id: level.clone(),
                 optional: schema.template.contains(&format!("{{{level}?")),
@@ -144,7 +147,8 @@ impl LevelSpec {
 
 /// Whether the schema's item is a product made of several files (TTRPG).
 pub(crate) fn product_items(schema: &Schema) -> bool {
-    schema.levels.last().is_some_and(|l| *l == schema.item) && schema.levels.len() > 1
+    let levels = schema.node_levels();
+    levels.last().is_some_and(|l| *l == schema.item) && levels.len() > 1
 }
 
 fn unix_now() -> i64 {

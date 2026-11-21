@@ -10,7 +10,10 @@ pub struct LibraryInfo {
     pub root: PathBuf,
     pub name: String,
     pub kind: String,
+    /// Folder levels, outermost first, tag groups used as levels included.
     pub levels: Vec<String>,
+    /// The levels that are tag groups (facets) rather than places.
+    pub tag_levels: Vec<String>,
     pub template: String,
     /// What the user should know about this library (location, conflict copies, a
     /// taken-over or uncleanly closed session), found when it was opened.
@@ -160,6 +163,9 @@ pub struct ItemQuery {
     pub list: Option<String>,
     pub node_id: Option<i64>,
     pub search: Option<String>,
+    /// Tag filters: `t:<node id>` or `d:<decade>` (values of one group ORed, groups
+    /// ANDed).
+    pub tags: Vec<String>,
     pub sort: Option<String>,
     pub cursor: Option<String>,
     pub limit: Option<usize>,
@@ -230,7 +236,61 @@ pub struct Item {
     pub summary: ItemSummary,
     pub files: Vec<FileEntry>,
     pub signals: Vec<Signal>,
-    pub tags: Vec<NodeRef>,
+    /// Applied tags of the item's tag groups.
+    pub tags: Vec<ItemTag>,
+    /// Details (one value per item): the item's fields over the suggested ones.
+    pub details: BTreeMap<String, String>,
+}
+
+/// A tag on an item.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ItemTag {
+    pub id: i64,
+    pub facet: String,
+    pub name: String,
+    /// `comicinfo` | `opf` | `pdfinfo` | `filename` | `provider:<id>` | `user`.
+    pub source: String,
+}
+
+/// A tag group.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Facet {
+    pub id: String,
+    pub label: String,
+    pub values: u64,
+    pub items: u64,
+    pub folder_level: bool,
+    pub derived: bool,
+}
+
+/// A value of a tag group.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TagValue {
+    pub id: i64,
+    pub name: String,
+    pub count: u64,
+}
+
+/// "Browse by": one tag group with value counts.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FacetCounts {
+    pub id: String,
+    pub label: String,
+    pub total: usize,
+    pub values: Vec<FacetValue>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FacetValue {
+    /// `t:<tag id>` or `d:<decade>`.
+    pub key: String,
+    pub name: String,
+    pub count: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -249,6 +309,9 @@ pub struct LibrarySettings {
     pub name: String,
     pub kind: String,
     pub levels: Vec<String>,
+    /// Levels that are tag groups; part of `levels`.
+    #[serde(default)]
+    pub tag_levels: Vec<String>,
     pub template: String,
     pub fallback: String,
     pub filing_mode: String,

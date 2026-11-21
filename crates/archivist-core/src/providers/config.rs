@@ -93,6 +93,10 @@ pub(crate) struct Def {
     /// Command providers: more library files or folders the command loads (modules,
     /// helpers), library-relative; part of the config hash.
     pub files: Vec<String>,
+    /// ComicVine: also read the issue's own page (characters, story arcs, teams,
+    /// concepts, credits): one more request per issue, to a resource with its own
+    /// hourly allowance. Default true.
+    pub details: Option<bool>,
 }
 
 /// Provider kinds.

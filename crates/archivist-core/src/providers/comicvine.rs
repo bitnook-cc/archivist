@@ -7,10 +7,18 @@
 //!
 //! 1. `/api/volumes/?filter=name:<series>`: candidates (`id`, `name`, `start_year`,
 //!    `publisher.name`), memoized per run ([`comics::Memo`]);
-//! 2. `/api/issues/?filter=volume:<id>,issue_number:<n>`: the issue (`issue_number`,
-//!    `name`, `cover_date`, `store_date`).
+//! 2. `/api/issues/?filter=volume:<id>,issue_number:<n>`: the issue (`id`,
+//!    `issue_number`, `name`, `cover_date`, `store_date`);
+//! 3. `/api/issue/4000-<id>/`: its tags (design §4.2): `character_credits`,
+//!    `team_credits`, `story_arc_credits`, `concept_credits` (only names of known
+//!    genres become tags) and `person_credits` (writers and artists by role). One
+//!    request per issue found, to the `issue` resource (its own hourly allowance), cached
+//!    with the answer like every request; `details = false` in `[providers.comicvine]`
+//!    leaves it out.
 //!
-//! The mapping from ComicVine's JSON is in [`volume_of`] and [`issue_of`] only.
+//! The volume's `start_year` is the series start year, the issue's `cover_date` its
+//! release year. The mapping from ComicVine's JSON is in [`volume_of`], [`issue_of`]
+//! and [`detail_tags`] only.
 //!
 //! Terms: non-commercial use with attribution; about 200 requests an hour per resource
 //! and "velocity" limits, so requests are at least a second apart and each resource
@@ -36,6 +44,8 @@ pub(crate) struct ComicVine {
     client: Client,
     volumes: RateLimiter,
     issues: RateLimiter,
+    issue: RateLimiter,
+    details: bool,
     memo: Memo,
 }
 
@@ -88,7 +98,8 @@ impl ComicVine {
         let agent = http::agent(&origin, Duration::from_secs(parsed.timeout_secs()));
         Ok(ComicVine {
             id: id.to_owned(),
-            version: format!("cv1-{version}"),
+            // 2: issue tags (characters, arcs, credits…); older answers lack them.
+            version: format!("cv2-{version}"),
             base: endpoint.trim().trim_end_matches('/').to_owned(),
             client: Client::new(
                 "ComicVine",
@@ -99,13 +110,24 @@ impl ComicVine {
             ),
             volumes: hourly(&origin),
             issues: hourly(&origin),
+            issue: hourly(&origin),
+            details: parsed.def.details.unwrap_or(true),
             key,
             memo: Memo::default(),
         })
     }
 
-    /// `GET /api/<resource>/?…` and its `results`.
+    /// `GET /api/<resource>/?…` and its `results` list.
     fn get(&self, resource: &str, limiter: &RateLimiter, query: &str) -> Result<Vec<Value>> {
+        Ok(self
+            .get_results(resource, limiter, query)?
+            .as_array()
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    /// `GET /api/<resource>/?…` and its `results` (a list, or one object for a detail).
+    fn get_results(&self, resource: &str, limiter: &RateLimiter, query: &str) -> Result<Value> {
         let url = format!(
             "{}/api/{resource}/?api_key={}&format=json&{query}",
             self.base,
@@ -134,7 +156,7 @@ impl ComicVine {
                 )));
             }
         }
-        Ok(value["results"].as_array().cloned().unwrap_or_default())
+        Ok(value["results"].clone())
     }
 }
 
@@ -159,11 +181,51 @@ pub(crate) fn issue_of(item: &Value) -> Option<Issue> {
     let number = comics::text(&item["issue_number"])?;
     let year = |key: &str| item[key].as_str().and_then(comics::year_of);
     Some(Issue {
+        id: comics::text(&item["id"]),
         number,
         year: year("cover_date").or_else(|| year("store_date")),
         title: comics::text(&item["name"]),
-        writer: None,
+        ..Issue::default()
     })
+}
+
+/// Tags of an issue's detail (`/api/issue/4000-<id>/`) added to `issue`.
+pub(crate) fn detail_tags(issue: &mut Issue, detail: &Value) {
+    let names = |key: &str| -> Vec<String> {
+        detail[key]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|v| comics::text(&v["name"]))
+            .collect()
+    };
+    for person in detail["person_credits"].as_array().into_iter().flatten() {
+        let Some(name) = comics::text(&person["name"]) else {
+            continue;
+        };
+        let roles = person["role"].as_str().unwrap_or_default();
+        let mut kinds: Vec<&'static str> =
+            roles.split(',').filter_map(comics::credit_kind).collect();
+        kinds.dedup();
+        for kind in kinds {
+            issue.tag(kind, &name);
+        }
+        if issue.writer.is_none() && roles.split(',').any(|r| r.trim() == "writer") {
+            issue.writer = Some(name.clone());
+        }
+    }
+    for arc in names("story_arc_credits") {
+        issue.tag("story_arc", &arc);
+    }
+    for character in names("character_credits") {
+        issue.tag("characters", &character);
+    }
+    for team in names("team_credits") {
+        issue.tag("team", &team);
+    }
+    for concept in names("concept_credits") {
+        issue.tag("concept", &concept);
+    }
 }
 
 impl ComicDb for ComicVine {
@@ -185,10 +247,24 @@ impl ComicDb for ComicVine {
             http::encode(&filter_value(&series.id)),
             http::encode(&filter_value(number))
         );
-        Ok(self
+        let Some(mut issue) = self
             .get("issues", &self.issues, &query)?
             .iter()
-            .find_map(issue_of))
+            .find_map(issue_of)
+        else {
+            return Ok(None);
+        };
+        if let Some(id) = issue.id.clone().filter(|_| self.details) {
+            let query = "field_list=id,character_credits,team_credits,story_arc_credits,\
+                         concept_credits,person_credits";
+            let detail = self.get_results(
+                &format!("issue/4000-{}", http::encode(&filter_value(&id))),
+                &self.issue,
+                query,
+            )?;
+            detail_tags(&mut issue, &detail);
+        }
+        Ok(Some(issue))
     }
 }
 
@@ -248,5 +324,33 @@ mod tests {
             filter_value("Batman: Year One, Part 2"),
             "Batman Year One Part 2"
         );
+        assert_eq!(i.id.as_deref(), Some("1"));
+
+        let detail: Value = serde_json::from_str(
+            r#"{"id": 1,
+                "person_credits": [{"id": 1, "name": "Tom King", "role": "writer"},
+                                   {"id": 2, "name": "David Finch", "role": "penciler, cover"},
+                                   {"id": 3, "name": "Deron Bennett", "role": "letterer"}],
+                "character_credits": [{"id": 5, "name": "Batman"}, {"id": 6, "name": "Gotham Girl"}],
+                "team_credits": [{"id": 7, "name": "Justice League"}],
+                "story_arc_credits": [{"id": 8, "name": "I Am Gotham"}],
+                "concept_credits": [{"id": 9, "name": "Superhero"}]}"#,
+        )
+        .unwrap();
+        let mut issue = i.clone();
+        detail_tags(&mut issue, &detail);
+        assert_eq!(
+            issue.tags,
+            [
+                ("writer", "Tom King".to_owned()),
+                ("artist", "David Finch".to_owned()),
+                ("story_arc", "I Am Gotham".to_owned()),
+                ("characters", "Batman".to_owned()),
+                ("characters", "Gotham Girl".to_owned()),
+                ("team", "Justice League".to_owned()),
+                ("concept", "Superhero".to_owned()),
+            ]
+        );
+        assert_eq!(issue.writer.as_deref(), Some("Tom King"));
     }
 }

@@ -38,10 +38,49 @@ pub(crate) fn parse(text: &str) -> Vec<Signal> {
         }
     };
     let mut collection_ids: Vec<(String, String)> = Vec::new();
+    // EPUB 3 gives a creator's role in a `<meta refines="#id" property="role">`.
+    let refined_roles: Vec<(String, String)> = elements
+        .iter()
+        .filter(|e| e.name == "meta" && e.attr("property") == Some("role"))
+        .filter_map(|e| Some((e.attr("refines")?.to_owned(), e.text.trim().to_owned())))
+        .collect();
+    let mut creators: Vec<(String, String)> = Vec::new();
+    let mut subjects: Vec<String> = Vec::new();
+    let mut languages: Vec<String> = Vec::new();
     for e in &elements {
         match e.name.as_str() {
             "title" => push("title", &e.text, 0.9),
-            "creator" => push("author", &e.text, 0.9),
+            "creator" => {
+                let role = e
+                    .attr("role")
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        let id = format!("#{}", e.attr("id")?);
+                        refined_roles
+                            .iter()
+                            .find(|(r, _)| *r == id)
+                            .map(|(_, role)| role.clone())
+                    })
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                let name = e.text.trim();
+                if !name.is_empty() {
+                    creators.push((role, name.to_owned()));
+                }
+            }
+            "subject" => {
+                let subject = e.text.trim();
+                if !subject.is_empty() && !subjects.iter().any(|s| s.eq_ignore_ascii_case(subject))
+                {
+                    subjects.push(subject.to_owned());
+                }
+            }
+            "language" => {
+                let language = e.text.trim();
+                if !language.is_empty() && !languages.iter().any(|l| l == language) {
+                    languages.push(language.to_owned());
+                }
+            }
             "publisher" => push("publisher", &e.text, 0.85),
             "date" => {
                 if let Some(year) = e
@@ -93,6 +132,28 @@ pub(crate) fn parse(text: &str) -> Vec<Signal> {
             _ => {}
         }
     }
+    // The author is the first creator with the author role (or none given); other
+    // authors and illustrators are tags (design §4.2).
+    let is_author = |role: &str| role.is_empty() || role == "aut";
+    let first_author = creators.iter().position(|(role, _)| is_author(role));
+    for (index, (role, name)) in creators.iter().enumerate() {
+        let key = match role.as_str() {
+            _ if Some(index) == first_author => "author",
+            r if is_author(r) => "co_author",
+            "ill" | "art" | "pht" => "illustrator",
+            _ => continue,
+        };
+        let confidence = if key == "author" { 0.9 } else { 0.85 };
+        if !signals.iter().any(|s| s.key == key && s.value == *name) {
+            signals.push(Signal::new(SOURCE_OPF, key, name, confidence));
+        }
+    }
+    for subject in subjects.iter().take(50) {
+        signals.push(Signal::new(SOURCE_OPF, "subject", subject, 0.8));
+    }
+    for language in languages.iter().take(5) {
+        signals.push(Signal::new(SOURCE_OPF, "language", language, 0.8));
+    }
     signals
 }
 
@@ -140,5 +201,36 @@ mod tests {
         );
         assert_eq!(get(&signals, "series"), Some("Discworld"));
         assert_eq!(get(&signals, "series_index"), Some("7"));
+    }
+
+    #[test]
+    fn reads_subjects_creator_roles_and_language() {
+        let signals = parse(
+            r##"<package xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:opf="http://www.idpf.org/2007/opf">
+              <metadata>
+                <dc:creator opf:role="ill">Alan Lee</dc:creator>
+                <dc:creator opf:role="aut">J. R. R. Tolkien</dc:creator>
+                <dc:creator id="c3">Christopher Tolkien</dc:creator>
+                <meta refines="#c3" property="role" scheme="marc:relators">edt</meta>
+                <dc:creator id="c4">Second Author</dc:creator>
+                <meta refines="#c4" property="role">aut</meta>
+                <dc:subject>Fantasy</dc:subject>
+                <dc:subject>FICTION / Fantasy / Epic</dc:subject>
+                <dc:subject>fantasy</dc:subject>
+                <dc:language>en-GB</dc:language>
+              </metadata></package>"##,
+        );
+        let all = |key: &str| -> Vec<&str> {
+            signals
+                .iter()
+                .filter(|s| s.key == key)
+                .map(|s| s.value.as_str())
+                .collect()
+        };
+        assert_eq!(all("author"), ["J. R. R. Tolkien"]);
+        assert_eq!(all("co_author"), ["Second Author"]);
+        assert_eq!(all("illustrator"), ["Alan Lee"]);
+        assert_eq!(all("subject"), ["Fantasy", "FICTION / Fantasy / Epic"]);
+        assert_eq!(all("language"), ["en-GB"]);
     }
 }

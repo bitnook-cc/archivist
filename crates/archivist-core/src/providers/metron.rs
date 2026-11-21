@@ -11,7 +11,9 @@
 //! 2. `/api/issue/?series_id=<id>&number=<n>`: the issue (`id`, `number`,
 //!    `cover_date`, `store_date`);
 //! 3. `/api/issue/<id>/`: its title (`name` = story titles, `title` = collection
-//!    title) and credits (`creator` with `role[].name == "Writer"`).
+//!    title), credits (`creator` with `role[].name`: writers and artists become tags),
+//!    and its tags: `series.genres`, `arcs`, `universes`, `imprint`, `characters`,
+//!    `teams` (design §4.2). No extra request: the detail was read already.
 //!
 //! The mapping from Metron's JSON is in [`series_of`] and [`issue_of`] only.
 //!
@@ -86,7 +88,8 @@ impl Metron {
         let agent = http::agent(&origin, Duration::from_secs(parsed.timeout_secs()));
         Ok(Metron {
             id: id.to_owned(),
-            version: format!("metron1-{version}"),
+            // 2: issue tags (arcs, credits, characters, genres…); older answers lack them.
+            version: format!("metron2-{version}"),
             base: endpoint.trim().trim_end_matches('/').to_owned(),
             client: Client::new(
                 "Metron",
@@ -132,6 +135,7 @@ pub(crate) fn issue_of(item: &Value, detail: Option<&Value>) -> Option<Issue> {
             .and_then(comics::year_of)
     };
     let mut issue = Issue {
+        id: comics::text(&item["id"]),
         number,
         year: date("cover_date").or_else(|| date("store_date")),
         ..Issue::default()
@@ -153,6 +157,48 @@ pub(crate) fn issue_of(item: &Value, detail: Option<&Value>) -> Option<Issue> {
                 writes.then(|| comics::text(&credit["creator"])).flatten()
             })
         });
+        // Tags, all from the same answer (design §4.2).
+        let names = |value: &Value| -> Vec<String> {
+            value
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|v| comics::text(&v["name"]).or_else(|| comics::text(v)))
+                .collect()
+        };
+        for credit in detail["credits"].as_array().into_iter().flatten() {
+            let Some(creator) = comics::text(&credit["creator"]) else {
+                continue;
+            };
+            let mut kinds: Vec<&'static str> = credit["role"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|r| r["name"].as_str().and_then(comics::credit_kind))
+                .collect();
+            kinds.dedup();
+            for kind in kinds {
+                issue.tag(kind, &creator);
+            }
+        }
+        for genre in names(&detail["series"]["genres"]) {
+            issue.tag("genre", &genre);
+        }
+        for arc in names(&detail["arcs"]) {
+            issue.tag("story_arc", &arc);
+        }
+        for universe in names(&detail["universes"]) {
+            issue.tag("universe", &universe);
+        }
+        if let Some(imprint) = comics::text(&detail["imprint"]["name"]) {
+            issue.tag("imprint", &imprint);
+        }
+        for character in names(&detail["characters"]) {
+            issue.tag("characters", &character);
+        }
+        for team in names(&detail["teams"]) {
+            issue.tag("team", &team);
+        }
     }
     Some(issue)
 }
@@ -263,6 +309,43 @@ mod tests {
         assert_eq!(issue.year, Some(2016));
         assert_eq!(issue.title.as_deref(), Some("I Am Gotham, Part One"));
         assert_eq!(issue.writer.as_deref(), Some("Tom King"));
+        assert_eq!(
+            issue.tags,
+            [
+                ("artist", "David Finch".to_owned()),
+                ("writer", "Tom King".to_owned())
+            ]
+        );
+        let full: Value = serde_json::from_str(
+            r#"{"id": 50, "number": "1", "name": ["Pilot"],
+                "series": {"id": 1, "name": "Batman", "genres": [{"id": 1, "name": "Super-Hero"}]},
+                "imprint": {"id": 4, "name": "Black Label"},
+                "arcs": [{"id": 9, "name": "I Am Gotham"}],
+                "universes": [{"id": 2, "name": "Earth 2"}],
+                "characters": [{"id": 1, "name": "Batman"}, {"id": 2, "name": "Alfred Pennyworth"}],
+                "teams": [{"id": 3, "name": "Justice League"}],
+                "credits": [{"id": 1, "creator": "Tom King",
+                             "role": [{"id": 1, "name": "Writer"}, {"id": 9, "name": "Cover"}]},
+                            {"id": 2, "creator": "Jordie Bellaire", "role": [{"id": 5, "name": "Colorist"}]}]}"#,
+        )
+        .unwrap();
+        let issue = issue_of(&list, Some(&full)).unwrap();
+        let of = |kind: &str| -> Vec<&str> {
+            issue
+                .tags
+                .iter()
+                .filter(|(k, _)| *k == kind)
+                .map(|(_, v)| v.as_str())
+                .collect()
+        };
+        assert_eq!(of("writer"), ["Tom King"]);
+        assert_eq!(of("artist"), ["Jordie Bellaire"]);
+        assert_eq!(of("genre"), ["Super-Hero"]);
+        assert_eq!(of("imprint"), ["Black Label"]);
+        assert_eq!(of("story_arc"), ["I Am Gotham"]);
+        assert_eq!(of("universe"), ["Earth 2"]);
+        assert_eq!(of("characters"), ["Batman", "Alfred Pennyworth"]);
+        assert_eq!(of("team"), ["Justice League"]);
         assert!(series_of(&serde_json::json!({"series": "x"})).is_none());
     }
 

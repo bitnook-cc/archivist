@@ -12,7 +12,7 @@
 //! TODO(core): an `items_query` that returns aggregates, counts, and supports these
 //! lists/sorts in SQL would make all of this a single query.
 
-use crate::dto::{FileEntry, Item, ItemPage, ItemQuery, ItemSummary, LibraryStats};
+use crate::dto::{FileEntry, Item, ItemPage, ItemQuery, ItemSummary, ItemTag, LibraryStats};
 use archivist_core::{
     catalog::{query::MAX_PAGE, ItemDetail, ItemSummary as CoreSummary},
     Catalog, ItemCursor, ItemFilter, SortKey,
@@ -66,8 +66,11 @@ fn list_status(list: &str) -> Option<&'static str> {
     }
 }
 
-fn base_filter(query: &ItemQuery) -> ItemFilter {
+pub fn base_filter(query: &ItemQuery) -> ItemFilter {
+    let (tags, decades) = crate::tags::filter_keys(&query.tags);
     ItemFilter {
+        tags,
+        decades,
         text: query
             .search
             .as_deref()
@@ -217,12 +220,29 @@ pub fn to_item(d: &ItemDetail) -> Item {
             state: l.state.clone(),
         }))
         .collect();
+    // Details: the item's own fields over the suggested ones.
+    let mut details = d
+        .suggestion
+        .as_ref()
+        .map(|s| string_fields(&s.fields))
+        .unwrap_or_default();
+    details.extend(string_fields(&d.fields));
     Item {
         summary: to_summary(d),
         files,
-        // TODO(M2): signals and free tags from the analysis tables.
+        // Filled in by `detail::enrich`.
         signals: Vec::new(),
-        tags: Vec::new(),
+        tags: d
+            .tags
+            .iter()
+            .map(|t| ItemTag {
+                id: t.id,
+                facet: t.facet.clone(),
+                name: t.name.clone(),
+                source: t.source.clone(),
+            })
+            .collect(),
+        details,
     }
 }
 

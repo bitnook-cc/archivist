@@ -417,16 +417,28 @@ pub(crate) fn build(vocab: &Vocab, depth: &DepthMap, input: &ItemInput<'_>) -> E
         "product_code",
         "publisher",
         "author",
+        "series_year",
     ] {
         if level_keys.contains(&key) {
             continue;
         }
         if let Some(s) = best(signals, key) {
             let value = match s.value.parse::<i64>() {
-                Ok(n) if matches!(key, "volume" | "issue_count" | "year") => Value::from(n),
+                Ok(n) if matches!(key, "volume" | "issue_count" | "year" | "series_year") => {
+                    Value::from(n)
+                }
                 _ => Value::from(s.value.trim()),
             };
             fields.insert(key.to_owned(), value);
+        }
+    }
+    // ComicInfo's <Volume> is often the year the series started (`Batman (2016)`).
+    if !fields.contains_key("series_year") {
+        if let Some(year) = first(signals, "comicinfo", "volume")
+            .and_then(|s| s.value.trim().parse::<i64>().ok())
+            .filter(|y| (1900..=2100).contains(y))
+        {
+            fields.insert("series_year".into(), Value::from(year));
         }
     }
     // A comic's subtitle ("Head Games" in "Locke & Key - Vol 02 - Head Games"): the

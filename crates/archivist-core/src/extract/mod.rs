@@ -14,6 +14,7 @@ mod pdf;
 pub(crate) mod pdfsafe;
 pub(crate) mod xml;
 
+pub(crate) use comicinfo::split_list;
 pub use filename::{parse_filename, ParsedName};
 pub(crate) use pdf::MAX_PDF_BYTES;
 
@@ -35,9 +36,9 @@ use std::{
 };
 
 /// Bump when content extractors change so cached content signals are re-extracted.
-pub const CONTENT_VERSION: i64 = 2;
+pub const CONTENT_VERSION: i64 = 3;
 /// Bump when path/filename parsing changes so those signals are recomputed.
-pub const PATH_VERSION: i64 = 3;
+pub const PATH_VERSION: i64 = 4;
 
 pub const SOURCE_PATH: &str = "path";
 pub const SOURCE_FILENAME: &str = "filename";
@@ -107,6 +108,8 @@ pub fn path_signals(rel: &str) -> Vec<Signal> {
     push("edition_prefix", p.edition_prefix, 0.6);
     push("category", p.category, 0.8);
     push("product_code", p.product_code, 0.7);
+    push("format", p.format, 0.8);
+    push("level_range", p.level_range, 0.7);
     for tag in p.tags {
         push("tag", Some(tag), 0.5);
     }

@@ -289,9 +289,15 @@ fn merge_one(conn: &Connection, source: i64, into: i64) -> Result<()> {
         .execute(params![source, into])?;
     conn.prepare_cached("UPDATE suggestions SET leaf_node = ?2 WHERE leaf_node = ?1")?
         .execute(params![source, into])?;
+    // Tags move over; where the item has both, applied wins over removed.
     conn.prepare_cached(
-        "INSERT OR IGNORE INTO item_tags(item_id, node_id)
-         SELECT item_id, ?2 FROM item_tags WHERE node_id = ?1",
+        "INSERT INTO item_tags(item_id, node_id, source, state, added)
+         SELECT item_id, ?2, source, state, added FROM item_tags WHERE node_id = ?1
+         ON CONFLICT(item_id, node_id) DO UPDATE SET
+           state = CASE WHEN item_tags.state = 'applied' OR excluded.state = 'applied'
+                        THEN 'applied' ELSE 'removed' END,
+           source = CASE WHEN item_tags.state = 'applied' THEN item_tags.source
+                         ELSE excluded.source END",
     )?
     .execute(params![source, into])?;
     conn.prepare_cached("DELETE FROM item_tags WHERE node_id = ?1")?

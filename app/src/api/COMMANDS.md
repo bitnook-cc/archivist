@@ -30,7 +30,7 @@ Status today: ✅ = implemented in `src-tauri/src/lib.rs`.
 | `core_version` | – | `string` | ✅ |
 | `presets` | – | `PresetInfo[]` `{ id, label, description }` | ✅ |
 | `folder_pick` | `{ title: string }` | `string \| null` — native folder dialog, shown by the core | ✅ |
-| `library_create` | `{ root: string, name: string, kind: string }` (`root` from `folder_pick`) | `LibraryInfo` `{ root, name, kind, levels: string[], template, warnings: LibraryWarning[] }` | ✅ |
+| `library_create` | `{ root: string, name: string, kind: string }` (`root` from `folder_pick`) | `LibraryInfo` `{ root, name, kind, levels: string[], tagLevels: string[], template, warnings: LibraryWarning[] }` | ✅ |
 | `library_open` | `{ root: string, force?: boolean }` (any folder inside the library; picked or on the recent list) | `OpenOutcome` | ✅ |
 | `library_restore_backup` | `{ root: string, id: string }` (library not open) | `OpenOutcome` — restores that snapshot, then opens | ✅ |
 | `library_close` | – | `null` (stops a running scan, releases the library lock); refused while organizing | ✅ |
@@ -150,7 +150,8 @@ runs. Reads keep working. The UI disables those buttons with that text as a tool
 // ItemQuery (all optional)
 { "list": "all" | "review" | "unsorted" | "duplicates" | "missing",
   "nodeId": 42,                // hierarchy node (includes descendants) or free tag
-  "search": "saga 2012",       // FTS over title, path, tags; terms are ANDed
+  "search": "saga 2012",       // FTS over title, path, places, tag names and aliases; terms are ANDed
+  "tags": ["t:12", "t:40", "d:1990"],   // tag filters (FacetValue.key): values of one group ORed, groups ANDed
   "sort": "title" | "added" | "size",   // default title (natural sort)
   "cursor": null | "opaque",   // keyset cursor from the previous page
   "limit": 400 }
@@ -178,7 +179,11 @@ runs. Reads keep working. The UI disables those buttons with that text as a tool
                // reveal_path doesn't.
   "signals": [ { "source": "comicinfo", "key": "series", "value": "Saga", "confidence": 0.95,
                  "text": "ComicInfo says series is “Saga”" } ],   // "Why here?" clues
-  "tags": [ { "id": 90, "type": "genre", "name": "Sci-Fi" } ] }
+  "tags": [ { "id": 90, "facet": "genre", "name": "Science Fiction", "source": "comicinfo" } ],
+          // applied tags of the active tag groups, in group order; source: comicinfo | opf |
+          // pdfinfo | filename (read from the file) | provider:<id> (a look-up) | user
+  "details": { "year": "1988", "series_year": "1988", "issue": "1", "pages": "24" } }
+          // fields (one value each): the item's own over the suggested ones, strings
 ```
 
 For `status = "proposed"` items, `item_get` and `items_query` return the *suggested* breadcrumb in
@@ -190,8 +195,40 @@ proposed items the reasons behind the suggestion (`source` may also be `"filenam
 name say. Confidence is never shown as a number: the UI maps it to words (`≥ 0.8` Sure, `≥ 0.5`
 Likely, else Unsure; clues: strong/good/weak).
 
-Not yet: `tags` is empty (no free-tag types in the presets, and no core reader for item tags). `sort: "title"` is case-insensitive, not natural. `sort: "added"` is newest first,
-`"size"` largest first.
+`sort: "title"` is natural (`v2` before `v10`), case- and accent-insensitive. `sort: "added"` is
+newest first, `"size"` largest first.
+
+## Tags
+
+Tag groups ("facets" in the code; the UI says "tags" and shows the group's label) and their tags,
+design §4.2. Tags read from the file itself (ComicInfo, EPUB OPF, PDF info, the file name) are applied
+by every analysis; look-up tags are applied when a look-up answers, labelled with their source. The
+user's own tags and removals always win: a removed tag is never added back by re-reading the file or
+asking a look-up again. Tag values are ontology nodes, so `node_rename` and `node_merge` rename and
+merge them (the old name stays an alias).
+
+| Command | Args | Returns | |
+|---|---|---|---|
+| `facets_list` | – | `Facet[]` `{ id, label, values, items, folderLevel, derived }`: all tag groups (empty ones too) in display order, then Decade (`derived: true`) | ✅ |
+| `facet_add` | `{ label: string }` | `Facet` (id made from the label, e.g. `story_arc`) | ✅ |
+| `facet_rename` | `{ id, label }` | `null` | ✅ |
+| `facet_remove` | `{ id }` | `number`: items that lost tags. Refused for a group used as a folder level | ✅ |
+| `facet_counts` | `{ query: ItemQuery, facet: string \| null, limit: number \| null }` | `FacetCounts[]` `{ id, label, total, values: { key, name, count }[] }` | ✅ |
+| `tag_values` | `{ facet, search: string \| null, limit: number \| null }` | `TagValue[]` `{ id, name, count }`, most used first | ✅ |
+| `item_tag_add` | `{ uid, facet, name }` | `ItemTag` (`source: "user"`): an existing value (by name, alias or known spelling), else a new one | ✅ |
+| `item_tag_remove` | `{ uid, id }` | `null`: removed for good (a tombstone) | ✅ |
+| `tags_remove_source` | `{ source }` (e.g. `"provider:comicvine"`) | `number` of tags removed (for good) | ✅ |
+| `tag_source_counts` | – | `{ [source]: number }` applied tags per source | ✅ |
+
+`facet_counts` ("Browse by") counts the items `query` lists (`list`, `nodeId`, `search` and its `tags`
+filters; `duplicates`/`missing` as the core defines them), except that a group's own selected values
+are left out for that group's counts, so its other values show what adding them (OR) would give. Only
+groups with values are returned; `limit` (default 8, at most 500) values per group, most items first,
+selected values always included; `total` is the number of distinct values. Keys: `t:<tag id>`,
+`d:<decade>` (`"d:1990"`, name `"1990s"`, from the release year). `tag_values.search` matches word
+starts of names and aliases (`"sci"` finds Science Fiction). Writes (`facet_add` … `tags_remove_source`)
+are refused while a scan, look-up run or organize is going on, like other changes. Errors are plain
+sentences ("'nope' is not a tag group of this library.", "Type a name for the tag.").
 
 ## Ontology
 
@@ -344,7 +381,8 @@ template path (0 in catalog-only mode).
 ```jsonc
 // LibrarySettings (mirrors library.toml)
 { "name": "My Comics", "kind": "comics",
-  "levels": ["publisher", "series"],
+  "levels": ["publisher", "series"],      // folder levels, outermost first
+  "tagLevels": [],                        // levels that are tag groups, e.g. ["universe"]
   "template": "{publisher}/{series}/{series} v{volume:02}.{ext}",
   "fallback": "_Unsorted/{original_path}",
   "filingMode": "move" | "catalog-only",
@@ -353,7 +391,13 @@ template path (0 in catalog-only mode).
 
 Secrets (API keys) are never part of this payload; they live in the OS keychain.
 
-`settings_save` validates (non-empty name, lowercase level ids, valid templates and ignore globs,
+A tag group in `tagLevels` makes folders from each item's primary tag of that group (the strongest
+source, then the first added; design §8.1); items without one skip that folder (the level is always
+optional; the app writes it as `{universe?}`). Places (review, the tree) use only the other levels, so
+changing tag levels never changes where items are placed, only where Organize moves their files.
+
+`settings_save` validates (non-empty name, lowercase level ids, `tagLevels` among the levels and
+existing tag groups, at least one level that is not a tag group, valid templates and ignore globs,
 known filing mode) and applies the settings to the open library through `Library::save_config`
 (atomic, keeps unknown sections and comments; no reopen). It is refused while a scan or organize
 runs. `kind` is not changed. Tag providers ("look-ups") are not part of this payload: they have
@@ -369,6 +413,10 @@ The UI calls tag providers **look-ups** ("Ask Open Library about 34 items"). Def
 `library.toml` (`[providers]`, design §7); a look-up runs only after *this computer* allowed it for
 exactly that definition (review D1). `[providers] enabled` is the order and an intent, never
 permission.
+
+Look-up tags (characters, story arcs, credits, genres…) are labelled `provider:<id>`; Settings ›
+Look-ups offers "Remove all tags from ComicVine" per library through `tags_remove_source` (see Tags),
+with the count from `tag_source_counts`.
 
 | Command | Args | Returns | |
 |---|---|---|---|

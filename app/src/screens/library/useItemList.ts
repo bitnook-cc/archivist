@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useState, type KeyboardEvent } from "react";
 import type { ItemQuery, ItemSummary } from "../../api";
 import { useItems } from "../../api/queries";
-import { useUI, type View } from "../../state/store";
+import { useUI, type ActiveFilter, type View } from "../../state/store";
 
 /** Debounce a fast-changing value (search typing). */
 export function useDebounced<T>(value: T, ms = 180): T {
@@ -13,18 +13,26 @@ export function useDebounced<T>(value: T, ms = 180): T {
   return v;
 }
 
-export function queryForView(view: View, search: string): ItemQuery {
+export function queryForView(view: View, search: string, filters: ActiveFilter[] = []): ItemQuery {
   const q: ItemQuery = { search: search.trim() || undefined };
   if (view.kind === "list") q.list = view.list;
   if (view.kind === "node") q.nodeId = view.id;
+  if (view.kind === "history") q.list = "all";
+  if (filters.length) q.tags = filters.map((f) => f.key);
   return q;
+}
+
+/** The query of the current view, search and tag filters (debounced search). */
+export function useViewQuery(): ItemQuery {
+  const view = useUI((s) => s.view);
+  const filters = useUI((s) => s.filters);
+  const search = useDebounced(useUI((s) => s.search));
+  return useMemo(() => queryForView(view, search, filters), [view, search, filters]);
 }
 
 /** Flattened, infinitely-loaded item list for the current view. */
 export function useItemList() {
-  const view = useUI((s) => s.view);
-  const search = useDebounced(useUI((s) => s.search));
-  const query = useMemo(() => queryForView(view, search), [view, search]);
+  const query = useViewQuery();
   const res = useItems(query);
   const items: ItemSummary[] = useMemo(() => res.data?.pages.flatMap((p) => p.items) ?? [], [res.data]);
   const total = res.data?.pages[0]?.total ?? 0;

@@ -16,10 +16,45 @@ const FIELDS: &[(&str, &str)] = &[
     ("publisher", "publisher"),
     ("imprint", "imprint"),
     ("year", "year"),
-    ("writer", "writer"),
     ("title", "title"),
     ("seriesgroup", "series_group"),
+    ("format", "format"),
+    ("agerating", "age_rating"),
+    ("languageiso", "language"),
 ];
+
+/// Comma-separated ComicInfo lists: (element, signal key), one signal per value (tags,
+/// design §4.2). Penciller, inker and colorist are all the item's artists.
+const LISTS: &[(&str, &str)] = &[
+    ("writer", "writer"),
+    ("genre", "genre"),
+    ("penciller", "artist"),
+    ("inker", "artist"),
+    ("colorist", "artist"),
+    ("characters", "characters"),
+    ("teams", "team"),
+    ("storyarc", "story_arc"),
+];
+
+/// Values of one list element kept at most.
+const MAX_LIST_VALUES: usize = 50;
+
+/// `"Horror, Mystery; Drama"` → `["Horror", "Mystery", "Drama"]`: split on commas and
+/// semicolons, trimmed, without repeats (case-insensitive) or empty parts.
+pub(crate) fn split_list(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for part in text.split([',', ';']) {
+        let part = part.split_whitespace().collect::<Vec<_>>().join(" ");
+        if part.is_empty() || out.iter().any(|o| o.eq_ignore_ascii_case(&part)) {
+            continue;
+        }
+        out.push(part);
+        if out.len() == MAX_LIST_VALUES {
+            break;
+        }
+    }
+    out
+}
 
 fn is_comicinfo(name: &str) -> bool {
     name.rsplit('/')
@@ -68,6 +103,18 @@ pub(crate) fn parse(text: &str) -> Vec<Signal> {
         }
         signals.push(Signal::new(SOURCE_COMICINFO, key, value, 0.95));
     }
+    for (element, key) in LISTS {
+        for found in elements.iter().filter(|e| e.name == *element) {
+            for value in split_list(&found.text) {
+                let duplicate = signals
+                    .iter()
+                    .any(|s| s.key == *key && s.value.eq_ignore_ascii_case(&value));
+                if !duplicate {
+                    signals.push(Signal::new(SOURCE_COMICINFO, key, &value, 0.95));
+                }
+            }
+        }
+    }
     signals
 }
 
@@ -98,5 +145,44 @@ mod tests {
         assert_eq!(get("writer"), Some("Robert Kirkman"));
         assert_eq!(get("year"), Some("2004"));
         assert_eq!(get("title"), Some("Days Gone Bye"));
+    }
+
+    #[test]
+    fn reads_lists_as_one_signal_per_value() {
+        let signals = parse(
+            r#"<ComicInfo>
+              <Series>Hellblazer</Series>
+              <Genre>Horror, Supernatural;  horror , Mystery</Genre>
+              <Writer>Jamie Delano, Garth Ennis</Writer>
+              <Penciller>John Ridgway</Penciller><Inker>Alfredo Alcala</Inker>
+              <Colorist>Tom Ziuko, John Ridgway</Colorist>
+              <Characters>John Constantine, Chas Chandler</Characters>
+              <Teams>Justice League Dark</Teams>
+              <StoryArc>Dangerous Habits</StoryArc>
+              <Imprint>Vertigo</Imprint><Format>TPB</Format>
+              <AgeRating>Mature 17+</AgeRating><LanguageISO>en</LanguageISO>
+            </ComicInfo>"#,
+        );
+        let all = |key: &str| -> Vec<&str> {
+            signals
+                .iter()
+                .filter(|s| s.key == key)
+                .map(|s| s.value.as_str())
+                .collect()
+        };
+        assert_eq!(all("genre"), ["Horror", "Supernatural", "Mystery"]);
+        assert_eq!(all("writer"), ["Jamie Delano", "Garth Ennis"]);
+        assert_eq!(
+            all("artist"),
+            ["John Ridgway", "Alfredo Alcala", "Tom Ziuko"]
+        );
+        assert_eq!(all("characters"), ["John Constantine", "Chas Chandler"]);
+        assert_eq!(all("team"), ["Justice League Dark"]);
+        assert_eq!(all("story_arc"), ["Dangerous Habits"]);
+        assert_eq!(all("imprint"), ["Vertigo"]);
+        assert_eq!(all("format"), ["TPB"]);
+        assert_eq!(all("age_rating"), ["Mature 17+"]);
+        assert_eq!(all("language"), ["en"]);
+        assert!(signals.iter().all(|s| s.source == SOURCE_COMICINFO));
     }
 }

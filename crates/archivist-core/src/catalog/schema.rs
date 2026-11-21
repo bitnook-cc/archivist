@@ -4,7 +4,23 @@
 //! Never edit a released migration: append a new one instead.
 
 /// All migrations, oldest first. `MIGRATIONS.len()` is the current schema version.
-pub const MIGRATIONS: &[&str] = &[V1, V2, V3];
+pub const MIGRATIONS: &[&str] = &[V1, V2, V3, V4];
+
+/// v4: tags grouped by facet (design §4.2). `item_tags` records where a tag came from
+/// (`source`: `comicinfo` | `opf` | `pdfinfo` | `filename` | `provider:<id>` | `user`),
+/// whether the user removed it (`state`: `applied` | `removed`; a removed row is a
+/// tombstone that keeps re-analysis from adding the tag again) and when it was added
+/// (unix seconds; the first applied value of a facet is its primary one). Rows from
+/// before v4 were made by the user (merges, joins). `node_types.facet` marks the types
+/// that are tag groups, `position` orders them.
+const V4: &str = r#"
+ALTER TABLE item_tags ADD COLUMN source TEXT NOT NULL DEFAULT 'user';
+ALTER TABLE item_tags ADD COLUMN state  TEXT NOT NULL DEFAULT 'applied';
+ALTER TABLE item_tags ADD COLUMN added  INTEGER NOT NULL DEFAULT 0;
+CREATE INDEX item_tags_source ON item_tags(source, state);
+ALTER TABLE node_types ADD COLUMN facet    INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE node_types ADD COLUMN position INTEGER NOT NULL DEFAULT 0;
+"#;
 
 /// v3: placeholder items (design §4.1). `locations.item_id` links an online-only cloud
 /// file that was never read (`hash` NULL, state `pending` or `missing`) to the item

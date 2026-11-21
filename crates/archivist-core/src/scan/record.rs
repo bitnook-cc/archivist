@@ -652,8 +652,8 @@ fn merge_placeholder(conn: &Connection, from: i64, into: i64, hash: ContentHash)
             .execute(params![into, reading])?;
     }
     conn.prepare_cached(
-        "INSERT OR IGNORE INTO item_tags(item_id, node_id)
-         SELECT ?2, node_id FROM item_tags WHERE item_id = ?1",
+        "INSERT OR IGNORE INTO item_tags(item_id, node_id, source, state, added)
+         SELECT ?2, node_id, source, state, added FROM item_tags WHERE item_id = ?1",
     )?
     .execute(params![from, into])?;
     crate::review::join_items(conn, into, &[from], &HashMap::new(), None)

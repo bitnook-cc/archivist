@@ -123,11 +123,61 @@ pub(crate) struct Series {
 /// An issue found in a series.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct Issue {
+    /// The database's id of the issue (to read its details).
+    pub id: Option<String>,
     pub number: String,
     /// Cover year (else store year).
     pub year: Option<i32>,
     pub title: Option<String>,
     pub writer: Option<String>,
+    /// Tags of the issue (design §4.2): `(type, value)`, with types `writer`, `artist`,
+    /// `characters`, `team`, `story_arc`, `universe`, `genre`, `concept`, `imprint`.
+    pub tags: Vec<(&'static str, String)>,
+}
+
+/// Most values of one tag type kept from an answer (an issue may list a hundred
+/// characters; an answer holds at most `MAX_TAGS` tags).
+const MAX_PER_TYPE: &[(&str, usize)] = &[
+    ("characters", 25),
+    ("team", 8),
+    ("concept", 8),
+    ("writer", 6),
+    ("artist", 10),
+    ("story_arc", 6),
+    ("universe", 4),
+    ("genre", 8),
+    ("imprint", 1),
+];
+
+impl Issue {
+    /// Add a tag unless it is there already or its type is full.
+    pub(crate) fn tag(&mut self, kind: &'static str, value: &str) {
+        let value = value.trim();
+        if value.is_empty() {
+            return;
+        }
+        let max = MAX_PER_TYPE
+            .iter()
+            .find(|(k, _)| *k == kind)
+            .map_or(5, |(_, n)| *n);
+        let same = self.tags.iter().filter(|(k, _)| *k == kind);
+        if same.clone().count() >= max || same.clone().any(|(_, v)| v.eq_ignore_ascii_case(value)) {
+            return;
+        }
+        self.tags.push((kind, value.to_owned()));
+    }
+}
+
+/// A credit's role as a tag type: writers and the people who draw (`penciler`,
+/// `inker`, `colorist`, `artist`); others (letterers, editors, covers) are left out.
+pub(crate) fn credit_kind(role: &str) -> Option<&'static str> {
+    let role = role.trim().to_ascii_lowercase();
+    match role.as_str() {
+        "writer" | "script" | "story" | "plot" | "scripter" => Some("writer"),
+        "artist" | "penciler" | "penciller" | "pencils" | "inker" | "inks" | "colorist"
+        | "colors" | "colourist" | "illustrator" => Some("artist"),
+        _ => None,
+    }
 }
 
 /// `Batman (2016)` → (`Batman`, 2016).
@@ -361,6 +411,14 @@ pub(crate) fn answer(
                 }
                 if let Some(year) = series.year_began {
                     fields.insert("series_year".into(), year.to_string());
+                }
+                for (kind, value) in &issue.tags {
+                    response.tags.push(Tag {
+                        kind: (*kind).to_owned(),
+                        value: value.clone(),
+                        parent: None,
+                        confidence,
+                    });
                 }
             }
         }
@@ -741,12 +799,20 @@ mod tests {
             year: Some(2016),
             publisher: None,
         };
-        let issue = Issue {
+        let mut issue = Issue {
             number: "1".into(),
             year: Some(2016),
             title: Some("I Am Gotham, Part One".into()),
             writer: Some("Tom King".into()),
+            ..Issue::default()
         };
+        issue.tag("writer", "Tom King");
+        issue.tag("characters", "Batman");
+        issue.tag("characters", "batman");
+        issue.tag("story_arc", "I Am Gotham");
+        for n in 0..40 {
+            issue.tag("characters", &format!("Extra {n}"));
+        }
         let one = Pick::One {
             index: 0,
             exact: true,
@@ -760,6 +826,21 @@ mod tests {
         assert_eq!(r.fields["year"], "2016");
         assert_eq!(r.fields["title"], "I Am Gotham, Part One");
         assert_eq!(r.fields["series_year"], "2016");
+        // The issue's tags, at the answer's confidence, capped per type.
+        let of = |kind: &str| -> Vec<&str> {
+            r.tags
+                .iter()
+                .filter(|t| t.kind == kind)
+                .map(|t| t.value.as_str())
+                .collect()
+        };
+        assert_eq!(of("writer"), ["Tom King"]);
+        assert_eq!(of("story_arc"), ["I Am Gotham"]);
+        assert_eq!(of("characters").len(), 25);
+        assert_eq!(of("characters")[0], "Batman");
+        assert!(r.tags.iter().all(|t| t.confidence == 0.9));
+        assert_eq!(credit_kind("Penciller"), Some("artist"));
+        assert_eq!(credit_kind("letterer"), None);
 
         // The library's own spelling with the year.
         let mut known = request(&[]);
@@ -780,6 +861,8 @@ mod tests {
         let r = answer(&q, &req, &s, &one, Some(&old));
         assert_eq!(r.tags[1].confidence, 0.5);
         assert!(r.fields.is_empty());
+        // Nor its tags: it may be another issue.
+        assert_eq!(r.tags.len(), 2);
         // Series without the issue.
         assert_eq!(answer(&q, &req, &s, &one, None).tags[1].confidence, 0.6);
         // Ambiguous: the name, the shared publisher, no guess at the volume.
