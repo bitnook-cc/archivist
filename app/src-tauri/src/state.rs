@@ -107,7 +107,9 @@ pub fn open_error(e: archivist_core::Error) -> String {
 impl OpenLibrary {
     pub fn new(library: Library) -> Result<Self, String> {
         let root = library.root().to_owned();
-        let reader = Catalog::open(&root.join(META_DIR).join(CATALOG_FILE)).map_err(open_error)?;
+        // Read-only: no migrations, and it can never take the write lock away from a scan.
+        let reader =
+            Catalog::open_readonly(&root.join(META_DIR).join(CATALOG_FILE)).map_err(open_error)?;
         Ok(OpenLibrary {
             config: library.config().clone(),
             root,
