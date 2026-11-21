@@ -146,6 +146,14 @@ impl Drop for OpenLibrary {
                 let _ = handle.join();
             }
         }
+        // An Organize/undo or look-up thread may have sent its final event but not yet
+        // dropped its handle on the library. Wait (bounded) until we hold the only one,
+        // so the library lock is released by the time close returns and reopening
+        // straight away works.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while Arc::strong_count(&self.library) > 1 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 }
 
