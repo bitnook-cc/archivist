@@ -4,7 +4,7 @@
 //! Never edit a released migration: append a new one instead.
 
 /// All migrations, oldest first. `MIGRATIONS.len()` is the current schema version.
-pub const MIGRATIONS: &[&str] = &[V1];
+pub const MIGRATIONS: &[&str] = &[V1, V2];
 
 /// v1: the full data model from design §4 plus `provider_cache` (§7.3) and `meta`.
 const V1: &str = r#"
@@ -112,4 +112,41 @@ CREATE TABLE provider_cache (
 -- rowid = items.id
 CREATE VIRTUAL TABLE items_fts USING fts5(title, path_text, tags_text,
   tokenize = 'unicode61 remove_diacritics 2');
+"#;
+
+/// v2 (M2, analysis): suggestions, extraction bookkeeping, rejected node names, and
+/// item columns recording how an item was grouped and assigned.
+const V2: &str = r#"
+-- One pending suggestion per item: where analysis thinks it belongs.
+CREATE TABLE suggestions (
+  item_id    INTEGER PRIMARY KEY REFERENCES items ON DELETE CASCADE,
+  leaf_node  INTEGER REFERENCES nodes ON DELETE SET NULL, -- deepest suggested node; the path is its ancestors
+  fields     TEXT NOT NULL DEFAULT '{}',                  -- JSON: title, volume, issue, year, product…
+  confidence REAL NOT NULL,                               -- 0..1, overall
+  reasons    TEXT NOT NULL DEFAULT '[]',                  -- JSON: [{level, value, source, confidence}]
+  created    INTEGER NOT NULL                             -- unix seconds
+);
+CREATE INDEX suggestions_leaf ON suggestions(leaf_node);
+CREATE INDEX suggestions_confidence ON suggestions(confidence DESC, item_id);
+
+-- Which extractors already ran for a blob. Content-derived signals are extracted once
+-- per (hash, version); path/filename signals are recomputed when `path_key` changes.
+CREATE TABLE extract_state (
+  hash        BLOB PRIMARY KEY REFERENCES blobs ON DELETE CASCADE,
+  content_ver INTEGER NOT NULL DEFAULT 0,
+  path_key    TEXT
+) WITHOUT ROWID;
+
+-- Normalized names the user rejected per node type; analysis never proposes them again.
+CREATE TABLE node_rejections (
+  type_id TEXT NOT NULL,
+  alias   TEXT NOT NULL,
+  PRIMARY KEY(type_id, alias)
+) WITHOUT ROWID;
+
+-- 'auto': analysis may join this item with others; 'user': grouping was set by hand.
+ALTER TABLE items ADD COLUMN grouping TEXT NOT NULL DEFAULT 'auto';
+-- NULL (not assigned) | 'accept' (suggestion accepted) | 'user' (assigned by hand).
+ALTER TABLE items ADD COLUMN assigned_by TEXT;
+CREATE INDEX signals_hash_source ON signals(hash, source);
 "#;

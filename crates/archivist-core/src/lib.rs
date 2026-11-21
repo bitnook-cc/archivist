@@ -3,17 +3,26 @@
 //! This crate is UI-agnostic: the desktop app and the CLI are thin layers over it.
 //! See `docs/design.md` for the overall design and milestones.
 
+pub mod analyze;
 pub mod catalog;
+pub mod extract;
 pub mod hash;
 pub mod library;
 pub mod lock;
+pub mod ontology;
 pub mod preset;
+pub mod review;
 pub mod scan;
 
+pub use analyze::{
+    AnalysisPhase, AnalysisProgress, AnalysisSink, AnalyzeReport, Reason, HIGH_CONFIDENCE,
+};
 pub use catalog::{Catalog, ItemCursor, ItemFilter};
 pub use hash::ContentHash;
 pub use library::{Library, LibraryConfig, ScanConfig, Schema, META_DIR};
-pub use preset::Preset;
+pub use ontology::{NodeInfo, PathNode, TreeNode};
+pub use preset::{Preset, SeedNode};
+pub use review::{Suggestion, SuggestionCursor, SuggestionFilter, SuggestionPage};
 pub use scan::{NoProgress, ProgressSink, ScanPhase, ScanProgress, ScanReport};
 
 /// Version of the core library, shown in the app's About box and `archivist --version`.
@@ -48,6 +57,14 @@ pub enum Error {
     HashNotFound(String),
     #[error("hash prefix {0} is ambiguous")]
     AmbiguousHash(String),
+    #[error("no item {0}")]
+    ItemNotFound(String),
+    #[error("no ontology node {0}")]
+    NodeNotFound(i64),
+    #[error("invalid ontology change: {0}")]
+    InvalidOntology(String),
+    #[error("{0}")]
+    Conflict(String),
     #[error("catalog error: {0}")]
     Sqlite(#[from] rusqlite::Error),
     #[error(transparent)]

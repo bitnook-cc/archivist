@@ -4,6 +4,7 @@
 
 use crate::{library::Schema, Error, Result};
 use serde::Deserialize;
+use std::collections::BTreeMap;
 
 const BUILT_IN: &[(&str, &str)] = &[
     ("comics", include_str!("../../../presets/comics.toml")),
@@ -20,6 +21,24 @@ pub struct Preset {
     pub schema: Schema,
     #[serde(default)]
     pub extensions: Vec<String>,
+    /// Known vocabulary per node type (`system`, `publisher`, `category`, …), used to
+    /// recognize names during analysis. Seed entries never appear in the ontology until
+    /// an item is actually suggested under them (see `analyze`).
+    #[serde(default)]
+    pub seed: BTreeMap<String, Vec<SeedNode>>,
+}
+
+/// A known name with its aliases and known children by node type. Top-level seed
+/// entries of a non-top level type (e.g. `category`) are templates that may appear
+/// under any parent.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+pub struct SeedNode {
+    pub name: String,
+    #[serde(default)]
+    pub aliases: Vec<String>,
+    /// Child entries by node type, e.g. `edition = [{ name = "5e" }]` under a system.
+    #[serde(flatten)]
+    pub children: BTreeMap<String, Vec<SeedNode>>,
 }
 
 impl Preset {

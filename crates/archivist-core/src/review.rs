@@ -1,0 +1,561 @@
+//! Review of analysis results (design §6.4): listing suggestions, accepting or
+//! rejecting them, user corrections, and joining/splitting items.
+//!
+//! Item statuses: `inbox` (nothing decided), `proposed` (has a suggestion),
+//! `accepted` (placed in the hierarchy, not yet filed on disk), `filed` (set by M3).
+//! `items.assigned_by` records how an item was placed: `accept` or `user`.
+
+use crate::{
+    analyze::Reason,
+    catalog::{self, Catalog},
+    extract::{insert_signals, Signal, SOURCE_USER},
+    hash::ContentHash,
+    ontology::{self, normalize::normalize_name, PathNode},
+    Error, Result,
+};
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use std::collections::HashMap;
+
+/// Largest page [`Catalog::suggestions_list`] returns.
+pub const MAX_PAGE: usize = 1000;
+
+/// A pending suggestion for an item.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Suggestion {
+    pub item_id: i64,
+    pub uid: String,
+    /// The item's current title.
+    pub title: String,
+    /// Suggested nodes, outermost first; may stop early when a level is unknown.
+    pub path: Vec<PathNode>,
+    /// Suggested fields (`title`, `volume`, `issue`, `year`, `product`, …).
+    pub fields: Value,
+    pub confidence: f64,
+    pub reasons: Vec<Reason>,
+    /// Unix seconds.
+    pub created: i64,
+}
+
+/// Which suggestions to list.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SuggestionFilter {
+    pub min_confidence: Option<f64>,
+    pub max_confidence: Option<f64>,
+}
+
+/// Position after the last suggestion of a page (sorted by confidence desc, item id).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SuggestionCursor {
+    pub confidence: f64,
+    pub item_id: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct SuggestionPage {
+    pub suggestions: Vec<Suggestion>,
+    pub next: Option<SuggestionCursor>,
+}
+
+fn item_id(conn: &Connection, uid: &str) -> Result<i64> {
+    conn.prepare_cached("SELECT id FROM items WHERE uid = ?1")?
+        .query_row([uid], |r| r.get(0))
+        .optional()?
+        .ok_or_else(|| Error::ItemNotFound(uid.to_owned()))
+}
+
+fn parse_object(text: &str) -> Map<String, Value> {
+    match serde_json::from_str(text) {
+        Ok(Value::Object(map)) => map,
+        _ => Map::new(),
+    }
+}
+
+/// Blobs of an item.
+fn item_hashes(conn: &Connection, item: i64) -> Result<Vec<ContentHash>> {
+    let hashes = conn
+        .prepare_cached("SELECT hash FROM blobs WHERE item_id = ?1 ORDER BY preferred DESC, hash")?
+        .query_map([item], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(hashes)
+}
+
+/// Place an item: set its leaf node, merge fields (and title), mark it accepted.
+fn place(
+    conn: &Connection,
+    item: i64,
+    leaf: Option<i64>,
+    fields: &Map<String, Value>,
+    assigned_by: &str,
+) -> Result<bool> {
+    let current: String = conn
+        .prepare_cached("SELECT fields FROM items WHERE id = ?1")?
+        .query_row([item], |r| r.get(0))?;
+    let mut merged = parse_object(&current);
+    for (key, value) in fields {
+        if value.is_null() {
+            merged.remove(key);
+        } else {
+            merged.insert(key.clone(), value.clone());
+        }
+    }
+    let title = merged
+        .get("title")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(str::to_owned);
+    conn.prepare_cached(
+        "UPDATE items SET leaf_node = ?2, fields = ?3, title = COALESCE(?4, title),
+           status = 'accepted', assigned_by = ?5 WHERE id = ?1",
+    )?
+    .execute(params![
+        item,
+        leaf,
+        Value::Object(merged).to_string(),
+        title,
+        assigned_by
+    ])?;
+    conn.prepare_cached("DELETE FROM suggestions WHERE item_id = ?1")?
+        .execute([item])?;
+    let confirmed = match leaf {
+        Some(leaf) => ontology::confirm_path(conn, leaf)?,
+        None => false,
+    };
+    catalog::refresh_fts(conn, [item])?;
+    Ok(confirmed)
+}
+
+/// Accept the suggestion of one item inside a transaction. `Ok(false)` if the item
+/// has no usable suggestion.
+fn accept_in(conn: &Connection, item: i64) -> Result<(bool, bool)> {
+    let row: Option<(Option<i64>, String)> = conn
+        .prepare_cached("SELECT leaf_node, fields FROM suggestions WHERE item_id = ?1")?
+        .query_row([item], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?;
+    let Some((Some(leaf), fields)) = row else {
+        return Ok((false, false));
+    };
+    let confirmed = place(conn, item, Some(leaf), &parse_object(&fields), "accept")?;
+    Ok((true, confirmed))
+}
+
+/// Join `sources` into `target`: their blobs move over (with `roles`, default
+/// `extra`) and the source items are deleted. `main` becomes the preferred blob.
+pub(crate) fn join_items(
+    conn: &Connection,
+    target: i64,
+    sources: &[i64],
+    roles: &HashMap<ContentHash, &str>,
+    main: Option<ContentHash>,
+) -> Result<()> {
+    for &source in sources {
+        if source == target {
+            continue;
+        }
+        for hash in item_hashes(conn, source)? {
+            let role = roles.get(&hash).copied().unwrap_or("extra");
+            conn.prepare_cached(
+                "UPDATE blobs SET item_id = ?2, role = ?3, preferred = 0 WHERE hash = ?1",
+            )?
+            .execute(params![hash, target, role])?;
+        }
+        conn.prepare_cached("DELETE FROM items_fts WHERE rowid = ?1")?
+            .execute([source])?;
+        conn.prepare_cached("DELETE FROM items WHERE id = ?1")?
+            .execute([source])?;
+    }
+    for hash in item_hashes(conn, target)? {
+        if let Some(role) = roles.get(&hash) {
+            conn.prepare_cached("UPDATE blobs SET role = ?2 WHERE hash = ?1")?
+                .execute(params![hash, role])?;
+        }
+    }
+    if let Some(main) = main {
+        conn.prepare_cached("UPDATE blobs SET preferred = 0 WHERE item_id = ?1")?
+            .execute([target])?;
+        conn.prepare_cached(
+            "UPDATE blobs SET preferred = 1, role = 'main' WHERE hash = ?1 AND item_id = ?2",
+        )?
+        .execute(params![main, target])?;
+    }
+    catalog::refresh_fts(conn, [target])?;
+    Ok(())
+}
+
+impl Catalog {
+    /// Resolve a full item uid or a unique prefix of one (as `ls` shows them).
+    pub fn item_resolve_uid(&self, prefix: &str) -> Result<String> {
+        let prefix = prefix.trim();
+        if prefix.is_empty() {
+            return Err(Error::ItemNotFound(prefix.to_owned()));
+        }
+        let found: Vec<String> = self
+            .conn()
+            .prepare_cached(
+                "SELECT uid FROM items WHERE substr(uid, 1, length(?1)) = ?1 ORDER BY uid LIMIT 2",
+            )?
+            .query_map([prefix], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        match found.as_slice() {
+            [uid] => Ok(uid.clone()),
+            [] => Err(Error::ItemNotFound(prefix.to_owned())),
+            _ => Err(Error::Conflict(format!(
+                "item prefix {prefix} is ambiguous"
+            ))),
+        }
+    }
+    /// Pending suggestions, most confident first. Pass the previous page's `next` as
+    /// `after` to continue.
+    pub fn suggestions_list(
+        &self,
+        filter: &SuggestionFilter,
+        after: Option<&SuggestionCursor>,
+        limit: usize,
+    ) -> Result<SuggestionPage> {
+        let limit = limit.clamp(1, MAX_PAGE);
+        let conn = self.conn();
+        let mut stmt = conn.prepare_cached(
+            "SELECT s.item_id, i.uid, i.title, s.leaf_node, s.fields, s.confidence, s.reasons, s.created
+             FROM suggestions s JOIN items i ON i.id = s.item_id
+             WHERE s.confidence >= ?1 AND s.confidence <= ?2
+               AND (?3 IS NULL OR s.confidence < ?3 OR (s.confidence = ?3 AND s.item_id > ?4))
+             ORDER BY s.confidence DESC, s.item_id
+             LIMIT ?5",
+        )?;
+        let rows: Vec<(Option<i64>, Suggestion)> = stmt
+            .query_map(
+                params![
+                    filter.min_confidence.unwrap_or(f64::NEG_INFINITY),
+                    filter.max_confidence.unwrap_or(f64::INFINITY),
+                    after.map(|c| c.confidence),
+                    after.map_or(0, |c| c.item_id),
+                    i64::try_from(limit + 1).unwrap_or(i64::MAX),
+                ],
+                |r| {
+                    let fields: String = r.get(4)?;
+                    let reasons: String = r.get(6)?;
+                    Ok((
+                        r.get(3)?,
+                        Suggestion {
+                            item_id: r.get(0)?,
+                            uid: r.get(1)?,
+                            title: r.get(2)?,
+                            path: Vec::new(),
+                            fields: Value::Object(parse_object(&fields)),
+                            confidence: r.get(5)?,
+                            reasons: serde_json::from_str(&reasons).unwrap_or_default(),
+                            created: r.get(7)?,
+                        },
+                    ))
+                },
+            )?
+            .collect::<rusqlite::Result<_>>()?;
+        let mut paths: HashMap<i64, Vec<PathNode>> = HashMap::new();
+        let mut suggestions = Vec::with_capacity(rows.len().min(limit));
+        for (leaf, mut suggestion) in rows {
+            suggestion.path = match leaf {
+                Some(leaf) => match paths.get(&leaf) {
+                    Some(path) => path.clone(),
+                    None => {
+                        let path = ontology::node_path(conn, leaf)?;
+                        paths.insert(leaf, path.clone());
+                        path
+                    }
+                },
+                None => Vec::new(),
+            };
+            suggestions.push(suggestion);
+        }
+        let next = if suggestions.len() > limit {
+            suggestions.truncate(limit);
+            suggestions.last().map(|s| SuggestionCursor {
+                confidence: s.confidence,
+                item_id: s.item_id,
+            })
+        } else {
+            None
+        };
+        Ok(SuggestionPage { suggestions, next })
+    }
+
+    /// The pending suggestion of one item.
+    pub fn suggestion_get(&self, uid: &str) -> Result<Option<Suggestion>> {
+        let id = item_id(self.conn(), uid)?;
+        let confidence: Option<f64> = self
+            .conn()
+            .query_row(
+                "SELECT confidence FROM suggestions WHERE item_id = ?1",
+                [id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(confidence) = confidence else {
+            return Ok(None);
+        };
+        // The page that starts right before this item holds exactly it.
+        let filter = SuggestionFilter {
+            min_confidence: Some(confidence),
+            max_confidence: Some(confidence),
+        };
+        let cursor = SuggestionCursor {
+            confidence,
+            item_id: id - 1,
+        };
+        let page = self.suggestions_list(&filter, Some(&cursor), 1)?;
+        Ok(page.suggestions.into_iter().find(|s| s.item_id == id))
+    }
+
+    /// Accept an item's suggestion: assign its leaf node and fields, set status
+    /// `accepted` and confirm the proposed nodes on the path.
+    pub fn suggestion_accept(&mut self, uid: &str) -> Result<()> {
+        let tx = self.conn_mut().transaction()?;
+        let id = item_id(&tx, uid)?;
+        let (accepted, confirmed) = accept_in(&tx, id)?;
+        if !accepted {
+            return Err(Error::Conflict(format!(
+                "item {uid} has no suggestion to accept"
+            )));
+        }
+        if confirmed {
+            ontology::bump_rev(&tx)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Accept every suggestion with confidence ≥ `min_confidence` (and a place).
+    /// Returns the number accepted.
+    pub fn accept_all(&mut self, min_confidence: f64) -> Result<usize> {
+        let tx = self.conn_mut().transaction()?;
+        let ids: Vec<i64> = tx
+            .prepare(
+                "SELECT item_id FROM suggestions
+                 WHERE confidence >= ?1 AND leaf_node IS NOT NULL ORDER BY item_id",
+            )?
+            .query_map([min_confidence], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        let mut count = 0;
+        let mut any_confirmed = false;
+        for id in ids {
+            let (accepted, confirmed) = accept_in(&tx, id)?;
+            count += usize::from(accepted);
+            any_confirmed |= confirmed;
+        }
+        if any_confirmed {
+            ontology::bump_rev(&tx)?;
+        }
+        tx.commit()?;
+        Ok(count)
+    }
+
+    /// Reject an item's suggestion: it goes back to the inbox, and the rejected path
+    /// is remembered as a user signal so re-analysis does not suggest it confidently
+    /// again.
+    pub fn suggestion_reject(&mut self, uid: &str) -> Result<()> {
+        let tx = self.conn_mut().transaction()?;
+        let id = item_id(&tx, uid)?;
+        let leaf: Option<Option<i64>> = tx
+            .query_row(
+                "SELECT leaf_node FROM suggestions WHERE item_id = ?1",
+                [id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(leaf) = leaf else {
+            return Err(Error::Conflict(format!(
+                "item {uid} has no suggestion to reject"
+            )));
+        };
+        if let Some(leaf) = leaf {
+            let names: Vec<String> = ontology::node_path(&tx, leaf)?
+                .into_iter()
+                .map(|n| n.name)
+                .collect();
+            let signal = Signal::new(SOURCE_USER, "rejected_path", &names.join("/"), 1.0);
+            for hash in item_hashes(&tx, id)? {
+                tx.execute(
+                    "DELETE FROM signals WHERE hash = ?1 AND source = 'user' AND key = 'rejected_path'",
+                    [hash],
+                )?;
+                insert_signals(&tx, hash, std::slice::from_ref(&signal))?;
+            }
+        }
+        tx.execute("DELETE FROM suggestions WHERE item_id = ?1", [id])?;
+        tx.execute(
+            "UPDATE items SET status = 'inbox' WHERE id = ?1 AND status = 'proposed'",
+            [id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Assign an item by hand (a user correction): place it under `leaf` (or nowhere)
+    /// with `fields`, record the choice as `user` signals, and add the values analysis
+    /// had extracted as aliases of the chosen nodes where they differ, so re-analysis of
+    /// similar items converges on the user's choice.
+    pub fn item_assign(
+        &mut self,
+        uid: &str,
+        leaf: Option<i64>,
+        fields: &Map<String, Value>,
+    ) -> Result<()> {
+        let tx = self.conn_mut().transaction()?;
+        let id = item_id(&tx, uid)?;
+        let path = match leaf {
+            Some(leaf) => {
+                let path = ontology::node_path(&tx, leaf)?;
+                if path.is_empty() {
+                    return Err(Error::NodeNotFound(leaf));
+                }
+                path
+            }
+            None => Vec::new(),
+        };
+        // Extracted values from the pending suggestion become aliases.
+        let reasons: Vec<Reason> = tx
+            .query_row(
+                "SELECT reasons FROM suggestions WHERE item_id = ?1",
+                [id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_default();
+        for node in &path {
+            let parent: Option<i64> = tx.query_row(
+                "SELECT parent_id FROM nodes WHERE id = ?1",
+                [node.id],
+                |r| r.get(0),
+            )?;
+            for reason in reasons.iter().filter(|r| {
+                r.level == node.type_id
+                    && !r.matched
+                    && r.source != SOURCE_USER
+                    && r.source != "inferred"
+            }) {
+                let alias = normalize_name(&reason.value);
+                if alias.is_empty() {
+                    continue;
+                }
+                // Never re-route a confirmed node's name; a proposed node with that name
+                // loses to the confirmed choice when matching.
+                let taken = ontology::find_sibling(&tx, &node.type_id, parent, &reason.value)?;
+                let taken_by_confirmed = match taken {
+                    Some(other) if other != node.id => {
+                        tx.query_row("SELECT status FROM nodes WHERE id = ?1", [other], |r| {
+                            r.get::<_, String>(0)
+                        })? == ontology::CONFIRMED
+                    }
+                    _ => false,
+                };
+                if !taken_by_confirmed {
+                    ontology::add_alias(&tx, node.id, &alias)?;
+                }
+            }
+        }
+        // The choice itself, as strong signals on the item's content.
+        let signals: Vec<Signal> = path
+            .iter()
+            .map(|n| Signal::new(SOURCE_USER, &n.type_id, &n.name, 1.0))
+            .collect();
+        for hash in item_hashes(&tx, id)? {
+            tx.execute(
+                "DELETE FROM signals WHERE hash = ?1 AND source = 'user' AND key != 'rejected_path'",
+                [hash],
+            )?;
+            insert_signals(&tx, hash, &signals)?;
+        }
+        place(&tx, id, leaf, fields, "user")?;
+        tx.execute("UPDATE items SET grouping = 'user' WHERE id = ?1", [id])?;
+        ontology::bump_rev(&tx)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Join items: all files of `others` move into `target` (as `extra` files) and the
+    /// other items are deleted. Analysis will not regroup the result.
+    pub fn item_join(&mut self, target: &str, others: &[&str]) -> Result<()> {
+        let tx = self.conn_mut().transaction()?;
+        let target_id = item_id(&tx, target)?;
+        let mut sources = Vec::new();
+        for uid in others {
+            let id = item_id(&tx, uid)?;
+            if id != target_id {
+                sources.push(id);
+            }
+        }
+        join_items(&tx, target_id, &sources, &HashMap::new(), None)?;
+        tx.execute(
+            "UPDATE items SET grouping = 'user' WHERE id = ?1",
+            [target_id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Split files off an item: each blob in `hashes` becomes its own new inbox item.
+    /// Returns the new items' uids.
+    pub fn item_split(&mut self, uid: &str, hashes: &[ContentHash]) -> Result<Vec<String>> {
+        let tx = self.conn_mut().transaction()?;
+        let id = item_id(&tx, uid)?;
+        let owned = item_hashes(&tx, id)?;
+        if hashes.iter().any(|h| !owned.contains(h)) {
+            return Err(Error::Conflict(format!(
+                "not every file belongs to item {uid}"
+            )));
+        }
+        if owned.iter().all(|h| hashes.contains(h)) {
+            return Err(Error::Conflict(
+                "cannot split off every file of an item".into(),
+            ));
+        }
+        let mut uids = Vec::new();
+        for hash in hashes {
+            let path: Option<String> = tx
+                .query_row(
+                    "SELECT min(path) FROM locations WHERE hash = ?1",
+                    [hash],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .flatten();
+            let title = path
+                .as_deref()
+                .map(crate::scan::title_from_path)
+                .unwrap_or_else(|| hash.short(12));
+            let new_uid = uuid::Uuid::new_v4().to_string();
+            tx.execute(
+                "INSERT INTO items(uid, title, grouping) VALUES (?1, ?2, 'user')",
+                params![new_uid, title],
+            )?;
+            let new_id = tx.last_insert_rowid();
+            tx.execute(
+                "UPDATE blobs SET item_id = ?2, role = 'main', preferred = 1 WHERE hash = ?1",
+                params![hash, new_id],
+            )?;
+            catalog::refresh_fts(&tx, [new_id])?;
+            uids.push(new_uid);
+        }
+        // Keep one preferred main blob on the original item.
+        let has_preferred: bool = tx.query_row(
+            "SELECT count(*) > 0 FROM blobs WHERE item_id = ?1 AND preferred = 1",
+            [id],
+            |r| r.get(0),
+        )?;
+        if !has_preferred {
+            tx.execute(
+                "UPDATE blobs SET preferred = 1, role = 'main' WHERE hash = (
+                   SELECT hash FROM blobs WHERE item_id = ?1
+                   ORDER BY role = 'main' DESC, media_type IN ('application/pdf', 'application/epub+zip') DESC, hash
+                   LIMIT 1)",
+                [id],
+            )?;
+        }
+        tx.execute("UPDATE items SET grouping = 'user' WHERE id = ?1", [id])?;
+        catalog::refresh_fts(&tx, [id])?;
+        tx.commit()?;
+        Ok(uids)
+    }
+}

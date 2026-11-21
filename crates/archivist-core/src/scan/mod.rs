@@ -12,6 +12,7 @@ mod walk;
 
 use crate::{catalog::Catalog, library::ScanConfig, Result};
 use rayon::prelude::*;
+pub(crate) use record::title_from_path;
 use record::Recorder;
 use serde::Serialize;
 use std::{

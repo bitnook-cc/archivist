@@ -2,6 +2,7 @@
 //! (config + schema), the catalog and a lock file. See design §3.
 
 use crate::{
+    analyze::{self, AnalysisSink, AnalyzeReport},
     catalog::{Catalog, CATALOG_FILE},
     lock::LibraryLock,
     preset::Preset,
@@ -9,7 +10,9 @@ use crate::{
     Error, Result,
 };
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 use std::{
+    collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
     sync::atomic::AtomicBool,
@@ -193,6 +196,56 @@ impl Library {
             progress,
             cancel,
         )
+    }
+
+    /// Known vocabulary of this library's type (empty for types without a preset).
+    pub fn seed(&self) -> BTreeMap<String, Vec<crate::preset::SeedNode>> {
+        Preset::get(&self.config.kind)
+            .map(|preset| preset.seed)
+            .unwrap_or_default()
+    }
+
+    /// Analyze the library (see [`crate::analyze`]): extract signals, group files into
+    /// items, propose ontology nodes and write a suggestion for every undecided item.
+    /// Set `cancel` to stop early; a cancelled run writes no suggestions.
+    pub fn analyze(
+        &mut self,
+        progress: &dyn AnalysisSink,
+        cancel: &AtomicBool,
+    ) -> Result<AnalyzeReport> {
+        let seed = self.seed();
+        analyze::analyze(
+            &mut self.catalog,
+            &self.root,
+            &self.config.schema,
+            &seed,
+            progress,
+            cancel,
+        )
+    }
+
+    /// Assign an item by a path of names, outermost first
+    /// (`["D&D", "5e", "Adventures", "Curse of Strahd"]`). Missing nodes are created
+    /// (confirmed); in product libraries a name past the last node level is the product
+    /// title. This is a user correction (see [`Catalog::item_assign`]). Returns the leaf.
+    pub fn item_assign_path(
+        &mut self,
+        uid: &str,
+        names: &[&str],
+        mut fields: Map<String, Value>,
+    ) -> Result<Option<i64>> {
+        if self.catalog.item_get(uid)?.is_none() {
+            return Err(Error::ItemNotFound(uid.to_owned()));
+        }
+        let seed = self.seed();
+        let (leaf, product) =
+            analyze::resolve_user_path(&mut self.catalog, &self.config.schema, &seed, names)?;
+        if let Some(product) = product {
+            fields.insert("product".into(), Value::from(product.clone()));
+            fields.insert("title".into(), Value::from(product));
+        }
+        self.catalog.item_assign(uid, leaf, &fields)?;
+        Ok(leaf)
     }
 }
 

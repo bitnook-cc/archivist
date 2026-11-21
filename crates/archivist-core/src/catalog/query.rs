@@ -14,7 +14,7 @@ pub const MAX_PAGE: usize = 1000;
 pub struct ItemFilter {
     /// Full-text search over title and paths; every word must match (as a prefix).
     pub text: Option<String>,
-    /// Item status: `inbox`, `proposed` or `filed`.
+    /// Item status: `inbox`, `proposed`, `accepted` or `filed`.
     pub status: Option<String>,
     /// Items under this ontology node (leaf node or any descendant), or tagged with it.
     pub node: Option<i64>,
@@ -36,7 +36,7 @@ pub struct ItemSummary {
     /// Stable id, also used by sidecars.
     pub uid: String,
     pub title: String,
-    /// `inbox` | `proposed` | `filed`.
+    /// `inbox` | `proposed` | `accepted` | `filed`.
     pub status: String,
     /// Reading status, e.g. `unmarked`.
     pub reading: String,

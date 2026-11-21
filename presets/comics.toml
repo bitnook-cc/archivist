@@ -8,3 +8,155 @@ levels = ["publisher", "series"]
 item = "volume"
 template = "{publisher}/{series}/{series} v{volume:02}.{ext}"
 fallback = "_Unsorted/{original_path}"
+
+# Seed vocabulary: known publishers and their aliases. Used only to recognize names
+# during analysis; a publisher shows up in the ontology once an item is suggested
+# under it.
+
+[[seed.publisher]]
+name = "Marvel"
+aliases = ["Marvel Comics", "Marvel Entertainment", "Marvel Worldwide", "Marvel Publishing"]
+
+[[seed.publisher]]
+name = "DC"
+aliases = ["DC Comics", "DC Entertainment", "DC Black Label", "National Periodical Publications"]
+
+[[seed.publisher]]
+name = "Image"
+aliases = ["Image Comics", "Skybound", "Top Cow", "Shadowline"]
+
+[[seed.publisher]]
+name = "Dark Horse"
+aliases = ["Dark Horse Comics", "Dark Horse Books", "Dark Horse Manga", "DarkHorse"]
+
+[[seed.publisher]]
+name = "IDW"
+aliases = ["IDW Publishing", "Idea and Design Works"]
+
+[[seed.publisher]]
+name = "Boom! Studios"
+aliases = ["Boom", "BOOM! Studios", "Boom Studios", "BOOM! Box", "Boom Box", "KaBOOM!"]
+
+[[seed.publisher]]
+name = "Dynamite"
+aliases = ["Dynamite Entertainment", "Dynamite Comics"]
+
+[[seed.publisher]]
+name = "Viz"
+aliases = ["Viz Media", "VIZ", "Viz Signature", "Shonen Jump"]
+
+[[seed.publisher]]
+name = "Kodansha"
+aliases = ["Kodansha Comics", "Kodansha USA", "Kodansha International"]
+
+[[seed.publisher]]
+name = "Yen Press"
+aliases = ["Yen On"]
+
+[[seed.publisher]]
+name = "Vertigo"
+aliases = ["Vertigo Comics", "DC Vertigo"]
+
+[[seed.publisher]]
+name = "Valiant"
+aliases = ["Valiant Comics", "Valiant Entertainment"]
+
+[[seed.publisher]]
+name = "Oni Press"
+aliases = ["Oni"]
+
+[[seed.publisher]]
+name = "Titan"
+aliases = ["Titan Comics", "Titan Books"]
+
+[[seed.publisher]]
+name = "Archie"
+aliases = ["Archie Comics"]
+
+[[seed.publisher]]
+name = "Fantagraphics"
+aliases = ["Fantagraphics Books"]
+
+[[seed.publisher]]
+name = "Drawn & Quarterly"
+aliases = ["D&Q", "Drawn and Quarterly"]
+
+[[seed.publisher]]
+name = "Top Shelf"
+aliases = ["Top Shelf Productions"]
+
+[[seed.publisher]]
+name = "Seven Seas"
+aliases = ["Seven Seas Entertainment"]
+
+[[seed.publisher]]
+name = "Tokyopop"
+aliases = ["TokyoPop"]
+
+[[seed.publisher]]
+name = "AfterShock"
+aliases = ["AfterShock Comics"]
+
+[[seed.publisher]]
+name = "Avatar Press"
+aliases = []
+
+[[seed.publisher]]
+name = "Humanoids"
+aliases = ["Les Humanoïdes Associés", "Humanoids Publishing"]
+
+[[seed.publisher]]
+name = "Mad Cave"
+aliases = ["Mad Cave Studios"]
+
+[[seed.publisher]]
+name = "Vault"
+aliases = ["Vault Comics"]
+
+[[seed.publisher]]
+name = "Zenescope"
+aliases = ["Zenescope Entertainment"]
+
+[[seed.publisher]]
+name = "Rebellion"
+aliases = ["2000 AD", "Rebellion Developments"]
+
+[[seed.publisher]]
+name = "Abstract Studio"
+aliases = []
+
+[[seed.publisher]]
+name = "Dargaud"
+aliases = []
+
+[[seed.publisher]]
+name = "Dupuis"
+aliases = []
+
+[[seed.publisher]]
+name = "Glénat"
+aliases = ["Glenat"]
+
+[[seed.publisher]]
+name = "Casterman"
+aliases = []
+
+[[seed.publisher]]
+name = "Delcourt"
+aliases = []
+
+[[seed.publisher]]
+name = "Carlsen"
+aliases = ["Carlsen Comics"]
+
+[[seed.publisher]]
+name = "Panini"
+aliases = ["Panini Comics"]
+
+[[seed.publisher]]
+name = "Egmont"
+aliases = ["Egmont Ehapa"]
+
+[[seed.publisher]]
+name = "Shueisha"
+aliases = []

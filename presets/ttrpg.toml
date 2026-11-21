@@ -6,5 +6,236 @@ extensions = ["pdf", "epub", "zip", "png", "jpg", "webp"]
 [schema]
 levels = ["system", "edition", "category", "product"]
 item = "product"
-template = "{system}/{edition}/{category}/{product}/{file}"
+# Edition is optional: games without editions go straight to their categories.
+template = "{system}/{edition?}/{category}/{product}/{file}"
 fallback = "_Unsorted/{original_path}"
+
+# ---------------------------------------------------------------------------------
+# Seed vocabulary. Used only to recognize names during analysis; an entry shows up in
+# the ontology once an item is suggested under it. Aliases are matched after
+# normalization (case, accents, punctuation, "&" = "and"); edition aliases also match
+# by canonical edition key ("5th Edition" = "5E" = "5e").
+# ---------------------------------------------------------------------------------
+
+[[seed.system]]
+name = "D&D"
+aliases = ["Dungeons & Dragons", "DnD", "D and D", "AD&D", "ADnD", "Advanced Dungeons & Dragons", "OD&D", "Dungeons and Dragons RPG"]
+edition = [
+  { name = "5e", aliases = ["D&D 5e", "DnD 5e", "5e 2014", "D&D 2014", "dnd5e"] },
+  { name = "2024", aliases = ["5.5e", "D&D 2024", "DnD 2024", "5e 2024", "One D&D", "5.24"] },
+  { name = "4e", aliases = ["D&D 4e", "DnD 4e", "dnd4e"] },
+  { name = "3.5e", aliases = ["D&D 3.5", "DnD 3.5", "v3.5", "3.5"] },
+  { name = "3e", aliases = ["D&D 3e", "3.0"] },
+  { name = "AD&D 2e", aliases = ["AD&D 2nd Edition", "ADnD 2e", "AD&D2e", "Advanced Dungeons & Dragons 2nd Edition", "2e"] },
+  { name = "AD&D 1e", aliases = ["AD&D 1st Edition", "ADnD 1e", "1e"] },
+  { name = "OD&D", aliases = ["Original D&D", "OD&D 1974", "BECMI", "B/X", "Basic D&D", "0e"] },
+]
+
+[[seed.system]]
+name = "Pathfinder"
+aliases = ["PF", "PFRPG", "Pathfinder RPG", "Pathfinder Roleplaying Game", "Pathfinder Society"]
+edition = [
+  { name = "1e", aliases = ["PF1e", "PF1", "PF 1e", "Pathfinder 1e", "Pathfinder First Edition"] },
+  { name = "2e", aliases = ["PF2e", "PF2", "PF 2e", "Pathfinder 2e", "Pathfinder Second Edition", "PF2e Remastered", "Remastered"] },
+]
+
+[[seed.system]]
+name = "Starfinder"
+aliases = ["SFRPG", "Starfinder RPG", "Starfinder Roleplaying Game"]
+edition = [
+  { name = "1e", aliases = ["SF1e", "Starfinder 1e"] },
+  { name = "2e", aliases = ["SF2e", "Starfinder 2e", "Starfinder Second Edition"] },
+]
+
+[[seed.system]]
+name = "Call of Cthulhu"
+aliases = ["CoC", "Call of Cthulhu RPG"]
+edition = [
+  { name = "7e", aliases = ["CoC 7e", "CoC7", "coc7e", "7th Edition"] },
+  { name = "6e", aliases = ["CoC 6e", "CoC6"] },
+]
+
+[[seed.system]]
+name = "Shadowrun"
+aliases = ["SR", "Shadowrun RPG"]
+edition = [
+  { name = "6e", aliases = ["SR6", "SR6e", "Shadowrun 6e", "Sixth World"] },
+  { name = "5e", aliases = ["SR5", "SR5e", "Shadowrun 5e"] },
+  { name = "4e", aliases = ["SR4", "SR4e", "SR4A", "20th Anniversary"] },
+  { name = "3e", aliases = ["SR3", "SR3e"] },
+]
+
+[[seed.system]]
+name = "Warhammer Fantasy Roleplay"
+aliases = ["WFRP", "WFRP4", "Warhammer Fantasy Role-Play", "Warhammer Fantasy RPG", "Warhammer Fantasy Roleplay"]
+edition = [
+  { name = "4e", aliases = ["WFRP4e", "WFRP 4e"] },
+  { name = "2e", aliases = ["WFRP2e", "WFRP 2e"] },
+]
+
+[[seed.system]]
+name = "Warhammer 40,000 Roleplay"
+aliases = ["Wrath & Glory", "Wrath and Glory", "Dark Heresy", "Rogue Trader", "Imperium Maledictum", "Warhammer 40k Roleplay"]
+
+[[seed.system]]
+name = "Blades in the Dark"
+aliases = ["BitD", "Blades in the Dark RPG"]
+
+[[seed.system]]
+name = "Savage Worlds"
+aliases = ["SWADE", "Savage Worlds RPG", "SWD"]
+edition = [
+  { name = "SWADE", aliases = ["Adventure Edition", "Savage Worlds Adventure Edition"] },
+  { name = "Deluxe", aliases = ["SWD", "Deluxe Edition", "Savage Worlds Deluxe"] },
+]
+
+[[seed.system]]
+name = "GURPS"
+aliases = ["Generic Universal RolePlaying System"]
+edition = [
+  { name = "4e", aliases = ["GURPS 4e", "GURPS Fourth Edition"] },
+  { name = "3e", aliases = ["GURPS 3e", "GURPS Third Edition"] },
+]
+
+[[seed.system]]
+name = "Cyberpunk"
+aliases = ["Cyberpunk RPG", "CP2020", "CPRED", "Cyberpunk Red", "Cyberpunk 2020"]
+edition = [
+  { name = "RED", aliases = ["Cyberpunk RED", "CPRED", "CP RED", "CPR"] },
+  { name = "2020", aliases = ["Cyberpunk 2020", "CP2020", "CP 2020"] },
+  { name = "V3", aliases = ["Cyberpunk V3", "Cyberpunk v3.0"] },
+]
+
+[[seed.system]]
+name = "Vampire: The Masquerade"
+aliases = ["VtM", "Vampire the Masquerade", "Vampire - The Masquerade", "V5", "V20"]
+edition = [
+  { name = "V5", aliases = ["VtM V5", "VtM 5e", "5th Edition", "5e"] },
+  { name = "V20", aliases = ["20th Anniversary", "20th Anniversary Edition", "VtM 20th", "V20 Anniversary"] },
+  { name = "Revised", aliases = ["Revised Edition", "VtM Revised"] },
+]
+
+[[seed.system]]
+name = "Mothership"
+aliases = ["Mothership RPG", "Mothership Sci-Fi Horror"]
+edition = [
+  { name = "1e", aliases = ["Mothership 1e", "Mothership 1st Edition"] },
+]
+
+[[seed.system]]
+name = "Old-School Essentials"
+aliases = ["OSE", "Old School Essentials", "OSE Classic Fantasy", "OSE Advanced Fantasy"]
+
+[[seed.system]]
+name = "Dungeon Crawl Classics"
+aliases = ["DCC", "DCC RPG", "Dungeon Crawl Classics RPG"]
+
+[[seed.system]]
+name = "Fate"
+aliases = ["Fate Core", "Fate Accelerated", "Fate Condensed", "FAE", "Fate Core System"]
+
+[[seed.system]]
+name = "Powered by the Apocalypse"
+aliases = ["PbtA", "Apocalypse World", "Dungeon World", "Monster of the Week"]
+
+[[seed.system]]
+name = "OSR"
+aliases = ["Old School Renaissance", "Old-School Revival", "Old School Revival"]
+
+[[seed.system]]
+name = "Traveller"
+aliases = ["Mongoose Traveller", "Traveller RPG", "Cepheus Engine"]
+
+[[seed.system]]
+name = "Delta Green"
+aliases = ["Delta Green RPG"]
+
+[[seed.system]]
+name = "13th Age"
+aliases = ["13th Age RPG"]
+
+[[seed.system]]
+name = "Lancer"
+aliases = ["Lancer RPG"]
+
+[[seed.system]]
+name = "Mutants & Masterminds"
+aliases = ["M&M", "MnM", "Mutants and Masterminds"]
+
+[[seed.system]]
+name = "Shadow of the Demon Lord"
+aliases = ["SotDL", "Shadow of the Weird Wizard", "SotWW"]
+
+[[seed.system]]
+name = "Alien RPG"
+aliases = ["ALIEN The Roleplaying Game", "Alien Roleplaying Game"]
+
+[[seed.system]]
+name = "Forbidden Lands"
+aliases = ["Forbidden Lands RPG"]
+
+[[seed.system]]
+name = "The One Ring"
+aliases = ["TOR", "The One Ring RPG", "One Ring Roleplaying Game"]
+
+[[seed.system]]
+name = "Cypher System"
+aliases = ["Numenera", "The Strange", "Cypher"]
+
+[[seed.system]]
+name = "Star Wars RPG"
+aliases = ["Star Wars Roleplaying Game", "Edge of the Empire", "Age of Rebellion", "Force and Destiny", "Star Wars FFG"]
+
+[[seed.system]]
+name = "Genesys"
+aliases = ["Genesys RPG"]
+
+[[seed.system]]
+name = "Kids on Bikes"
+aliases = []
+
+[[seed.system]]
+name = "Into the Odd"
+aliases = ["Electric Bastionland", "Mythic Bastionland"]
+
+[[seed.system]]
+name = "Mörk Borg"
+aliases = ["Mork Borg", "MÖRK BORG", "Cy_Borg", "CY BORG"]
+
+[[seed.system]]
+name = "Root RPG"
+aliases = ["Root The Roleplaying Game"]
+
+# Categories may appear under any edition (or system). Their names match the
+# categories the filename parser detects; aliases add more words.
+[[seed.category]]
+name = "Core Rules"
+aliases = ["Core Rulebook", "Core", "Rulebooks", "Corebooks", "Player's Handbook", "Dungeon Master's Guide"]
+
+[[seed.category]]
+name = "Adventures"
+aliases = ["Adventure", "Modules", "Module", "Scenarios", "Campaigns", "Adventure Paths", "One-Shots"]
+
+[[seed.category]]
+name = "Supplements"
+aliases = ["Supplement", "Sourcebooks", "Sourcebook", "Expansions", "Accessories"]
+
+[[seed.category]]
+name = "Settings"
+aliases = ["Setting", "Campaign Settings", "Worlds", "Gazetteers"]
+
+[[seed.category]]
+name = "Bestiaries"
+aliases = ["Bestiary", "Monsters", "Monster Manuals", "Creatures"]
+
+[[seed.category]]
+name = "Maps & Handouts"
+aliases = ["Maps", "Handouts", "Maps and Handouts", "Battlemaps", "Tokens"]
+
+[[seed.category]]
+name = "Character Sheets"
+aliases = ["Character Sheet", "Sheets", "Char Sheets"]
+
+[[seed.category]]
+name = "Quickstarts"
+aliases = ["Quickstart", "Quick Start", "Quick-Start Rules", "Starter Sets", "Starter Set", "Beginner Box"]

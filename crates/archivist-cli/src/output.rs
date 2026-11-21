@@ -2,7 +2,8 @@
 
 use archivist_core::{
     catalog::{DuplicateGroup, ItemSummary, Stats},
-    ProgressSink, ScanPhase, ScanProgress, ScanReport,
+    AnalysisPhase, AnalysisProgress, AnalysisSink, AnalyzeReport, ProgressSink, ScanPhase,
+    ScanProgress, ScanReport, Suggestion, TreeNode, HIGH_CONFIDENCE,
 };
 use std::{
     io::{IsTerminal, Write},
@@ -37,8 +38,9 @@ impl StderrProgress {
     }
 }
 
-impl ProgressSink for StderrProgress {
-    fn progress(&self, update: ScanProgress) {
+impl StderrProgress {
+    /// Draw one progress line, at most every [`PROGRESS_INTERVAL`].
+    fn show(&self, counts: &str, path: Option<&str>, finished_phase: bool) {
         if !self.enabled {
             return;
         }
@@ -46,20 +48,39 @@ impl ProgressSink for StderrProgress {
             return;
         };
         let now = Instant::now();
-        let finished_phase = update.total > 0 && update.done == update.total;
         if last.is_some_and(|t| now - t < PROGRESS_INTERVAL) && !finished_phase {
             return;
         }
         *last = Some(now);
+        let path = path.map(tail).unwrap_or_default();
+        let mut err = std::io::stderr().lock();
+        let _ = write!(err, "\r\x1b[2K{counts}  {path}");
+        let _ = err.flush();
+    }
+}
+
+impl ProgressSink for StderrProgress {
+    fn progress(&self, update: ScanProgress) {
         let counts = match update.phase {
             ScanPhase::Walking => format!("listing   {}", update.done),
             ScanPhase::Hashing => format!("hashing   {}/{}", update.done, update.total),
             ScanPhase::Finishing => "finishing".to_owned(),
         };
-        let path = update.current_path.as_deref().map(tail).unwrap_or_default();
-        let mut err = std::io::stderr().lock();
-        let _ = write!(err, "\r\x1b[2K{counts}  {path}");
-        let _ = err.flush();
+        let finished = update.total > 0 && update.done == update.total;
+        self.show(&counts, update.current_path.as_deref(), finished);
+    }
+}
+
+impl AnalysisSink for StderrProgress {
+    fn progress(&self, update: AnalysisProgress) {
+        let counts = match update.phase {
+            AnalysisPhase::Extracting => format!("reading   {}/{}", update.done, update.total),
+            AnalysisPhase::Grouping => "grouping".to_owned(),
+            AnalysisPhase::Resolving => format!("resolving {}/{}", update.done, update.total),
+            AnalysisPhase::Writing => "writing".to_owned(),
+        };
+        let finished = update.total > 0 && update.done == update.total;
+        self.show(&counts, update.current_path.as_deref(), finished);
     }
 }
 
@@ -161,6 +182,97 @@ pub fn print_stats(stats: &Stats) {
         human_bytes(stats.unique_bytes)
     );
     println!("Duplicates: {}", stats.duplicate_groups);
+}
+
+pub fn print_analyze_report(report: &AnalyzeReport, elapsed: Duration) {
+    let status = if report.cancelled {
+        "cancelled"
+    } else {
+        "done"
+    };
+    println!("Analysis {status} in {:.2?}", elapsed);
+    println!(
+        "  metadata read   {} files ({} paths updated)",
+        report.extract.content, report.extract.paths
+    );
+    println!("  items joined    {}", report.joined);
+    println!("  items analyzed  {}", report.items);
+    println!(
+        "  suggestions     {} ({} confident, ≥ {HIGH_CONFIDENCE})",
+        report.suggestions, report.confident
+    );
+    println!(
+        "  nodes           {} proposed, {} pruned",
+        report.nodes_created, report.nodes_pruned
+    );
+    if !report.extract.errors.is_empty() {
+        println!(
+            "  unreadable      {} files (no embedded metadata used)",
+            report.extract.errors.len()
+        );
+    }
+    if report.confident > 0 {
+        println!(
+            "Review with `archivist suggestions`, accept with `archivist accept --all-above {HIGH_CONFIDENCE}`."
+        );
+    }
+}
+
+pub fn print_tree(nodes: &[TreeNode], ids: bool) {
+    if nodes.is_empty() {
+        println!("(empty ontology; run `archivist analyze`)");
+    }
+    fn walk(node: &TreeNode, depth: usize, ids: bool) {
+        let mark = if node.status == "proposed" { "?" } else { " " };
+        let id = if ids {
+            format!(" [{}]", node.id)
+        } else {
+            String::new()
+        };
+        let counts = match (node.items, node.suggested) {
+            (0, 0) => String::new(),
+            (items, 0) => format!(" ({items})"),
+            (0, suggested) => format!(" (+{suggested} suggested)"),
+            (items, suggested) => format!(" ({items}, +{suggested} suggested)"),
+        };
+        println!(
+            "{mark} {}{}{id}{counts}  ·{}",
+            "  ".repeat(depth),
+            node.name,
+            node.type_id
+        );
+        for child in &node.children {
+            walk(child, depth + 1, ids);
+        }
+    }
+    for node in nodes {
+        walk(node, 0, ids);
+    }
+}
+
+pub fn print_suggestions(suggestions: &[Suggestion]) {
+    if suggestions.is_empty() {
+        println!("No pending suggestions.");
+        return;
+    }
+    for s in suggestions {
+        let uid = s.uid.get(..8).unwrap_or(&s.uid);
+        let path = if s.path.is_empty() {
+            "(unknown)".to_owned()
+        } else {
+            s.path
+                .iter()
+                .map(|n| n.name.as_str())
+                .collect::<Vec<_>>()
+                .join(" › ")
+        };
+        let title = s
+            .fields
+            .get("title")
+            .and_then(|t| t.as_str())
+            .unwrap_or(&s.title);
+        println!("{uid}  {:.2}  {path} › {title}", s.confidence);
+    }
 }
 
 #[cfg(test)]

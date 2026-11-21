@@ -1,0 +1,164 @@
+//! Text normalization and fuzzy similarity for matching extracted values against
+//! ontology nodes and aliases (design §6.2).
+
+use std::sync::OnceLock;
+use unicode_normalization::{char::is_combining_mark, UnicodeNormalization};
+
+/// Lower-case, compatibility-decomposed, accent-free text with `&` spelled out as
+/// `and`, apostrophes dropped (`Player's` → `players`) and every other run of
+/// punctuation or whitespace collapsed to one space. Dots between digits are kept
+/// (`3.5e`).
+///
+/// This is the form used for spotting known names inside longer text.
+pub fn normalize_text(text: &str) -> String {
+    let chars: Vec<char> = text
+        .nfkd()
+        .filter(|c| !is_combining_mark(*c))
+        .flat_map(char::to_lowercase)
+        .collect();
+    let mut out = String::with_capacity(chars.len());
+    let mut pending_space = false;
+    for (i, &c) in chars.iter().enumerate() {
+        let keep_dot = c == '.'
+            && i > 0
+            && chars[i - 1].is_ascii_digit()
+            && chars.get(i + 1).is_some_and(char::is_ascii_digit);
+        if c.is_alphanumeric() || keep_dot {
+            if pending_space && !out.is_empty() {
+                out.push(' ');
+            }
+            pending_space = false;
+            out.push(c);
+        } else if c == '&' || c == '+' {
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            out.push_str(if c == '&' { "and" } else { "plus" });
+            pending_space = true;
+        } else if matches!(c, '\'' | '’' | '‘' | '`' | '´') {
+            // Dropped without a break: "Player's" → "players".
+        } else {
+            pending_space = true;
+        }
+    }
+    out
+}
+
+/// [`normalize_text`] plus a leading article stripped (`The Walking Dead` →
+/// `walking dead`). This is the form stored in `node_aliases`.
+pub fn normalize_name(text: &str) -> String {
+    let norm = normalize_text(text);
+    match norm.strip_prefix("the ") {
+        Some(rest) if !rest.is_empty() => rest.to_owned(),
+        _ => norm,
+    }
+}
+
+/// Canonical key for an edition marker: `5E`, `5th Edition`, `Fifth Edition`, `5th ed.`
+/// → `5e`; `3.5` → `3.5e`. Other values are returned as [`normalize_name`] gives them
+/// (`V5` → `v5`, `RED` → `red`).
+pub fn edition_key(text: &str) -> String {
+    static RE: OnceLock<regex::Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        regex::Regex::new(
+            r"^(?:(\d{1,2}(?:\.\d)?)(?:st|nd|rd|th)?\s?(?:e|ed|edition)?|(first|second|third|fourth|fifth|sixth|seventh|eighth)\s(?:ed|edition))$",
+        )
+        .expect("valid regex")
+    });
+    let norm = normalize_name(text);
+    let Some(caps) = re.captures(&norm) else {
+        return norm;
+    };
+    if let Some(number) = caps.get(1) {
+        return format!("{}e", number.as_str());
+    }
+    let ordinal = match caps.get(2).map(|m| m.as_str()) {
+        Some("first") => 1,
+        Some("second") => 2,
+        Some("third") => 3,
+        Some("fourth") => 4,
+        Some("fifth") => 5,
+        Some("sixth") => 6,
+        Some("seventh") => 7,
+        _ => 8,
+    };
+    format!("{ordinal}e")
+}
+
+/// Similarity of two normalized names in `0..=1`: the better of the normalized
+/// Levenshtein similarity of the strings as given and with their words sorted (so word
+/// order does not matter). Very short names only match exactly.
+pub fn similarity(a: &str, b: &str) -> f64 {
+    if a == b {
+        return 1.0;
+    }
+    if a.chars().count() <= 4 || b.chars().count() <= 4 {
+        return 0.0;
+    }
+    let direct = strsim::normalized_levenshtein(a, b);
+    let sorted = |s: &str| {
+        let mut words: Vec<&str> = s.split(' ').collect();
+        words.sort_unstable();
+        words.join(" ")
+    };
+    direct.max(strsim::normalized_levenshtein(&sorted(a), &sorted(b)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn text_is_normalized() {
+        assert_eq!(normalize_text("Dungeons & Dragons"), "dungeons and dragons");
+        assert_eq!(normalize_text("D&D 5E"), "d and d 5e");
+        assert_eq!(normalize_text("Player's Handbook"), "players handbook");
+        assert_eq!(normalize_text("Player’s  Handbook!"), "players handbook");
+        assert_eq!(normalize_text("Spider-Man"), "spider man");
+        assert_eq!(normalize_text("D&D 3.5e"), "d and d 3.5e");
+        assert_eq!(normalize_text("Vol. 3"), "vol 3");
+        assert_eq!(normalize_text("Glénat"), "glenat");
+        assert_eq!(normalize_text("Ｆｕｌｌｗｉｄｔｈ"), "fullwidth");
+        assert_eq!(normalize_text("Boom! Studios"), "boom studios");
+        assert_eq!(normalize_text("  "), "");
+    }
+
+    #[test]
+    fn names_drop_leading_articles() {
+        assert_eq!(normalize_name("The Walking Dead"), "walking dead");
+        assert_eq!(
+            normalize_name("Vampire: The Masquerade"),
+            "vampire the masquerade"
+        );
+        assert_eq!(normalize_name("The"), "the");
+    }
+
+    #[test]
+    fn editions_have_canonical_keys() {
+        for raw in [
+            "5e",
+            "5E",
+            "5th Edition",
+            "Fifth Edition",
+            "5th ed.",
+            "5 ed",
+            "5",
+        ] {
+            assert_eq!(edition_key(raw), "5e", "{raw}");
+        }
+        assert_eq!(edition_key("2nd Edition"), "2e");
+        assert_eq!(edition_key("3.5"), "3.5e");
+        assert_eq!(edition_key("3.5e"), "3.5e");
+        assert_eq!(edition_key("V5"), "v5");
+        assert_eq!(edition_key("RED"), "red");
+    }
+
+    #[test]
+    fn similarity_tolerates_typos_and_order() {
+        assert!(similarity("dungeons and dragons", "dungeon and dragons") > 0.9);
+        assert!(similarity("dragons and dungeons", "dungeons and dragons") > 0.99);
+        assert!(similarity("spider man", "spider woman") < 0.88);
+        assert!(similarity("avengers", "new avengers") < 0.88);
+        assert_eq!(similarity("saga", "sage"), 0.0);
+    }
+}

@@ -228,7 +228,7 @@ CREATE TABLE items (
   leaf_node INTEGER REFERENCES nodes,      -- deepest hierarchy node (series / product parent)
   fields    TEXT NOT NULL DEFAULT '{}',    -- JSON: volume, year, issue, isbn, category…
   reading   TEXT NOT NULL DEFAULT 'unmarked',
-  status    TEXT NOT NULL DEFAULT 'inbox'  -- 'inbox' | 'proposed' | 'filed'
+  status    TEXT NOT NULL DEFAULT 'inbox'  -- 'inbox' | 'proposed' | 'accepted' | 'filed'
 );
 CREATE TABLE item_tags (                    -- free (non-hierarchical) tags
   item_id INTEGER NOT NULL REFERENCES items ON DELETE CASCADE,
@@ -295,7 +295,7 @@ version's preset.
 | Preset  | Levels (folders)                        | Item     | Template |
 |---------|-----------------------------------------|----------|----------|
 | Comics  | publisher › series                      | volume   | `{publisher}/{series}/{series} v{volume:02}.{ext}` |
-| TTRPG   | system › edition › category › product   | file set | `{system}/{edition}/{category}/{product}/{file}` |
+| TTRPG   | system › edition? › category › product  | file set | `{system}/{edition?}/{category}/{product}/{file}` |
 | Books   | author › series?                        | book     | `{author}/{series?}/{series_index?} - {title}.{ext}` |
 | Custom  | user-defined                            | user     | user-defined |
 
@@ -342,6 +342,7 @@ filename parsing.
    should land in one cluster → one system node + one edition node.
 3. Parent constraints are enforced: an edition proposal must attach to a system.
 4. Seed ontology from the preset (known systems/editions/publishers) boosts matches.
+   Seeds stay invisible until used (see §6.5).
 
 ### 6.3 Optional enrichment (tag providers, off by default)
 
@@ -359,6 +360,83 @@ tags are stored as signals and resolved exactly like the built-in ones above.
   re-analysis converges instead of repeating mistakes.
 - Tags from providers land in the **same review queue** as rule-based ones, labelled with
   their source.
+
+### 6.5 Implementation notes (M2)
+
+What `archivist analyze` / `Library::analyze` actually does (modules `extract`,
+`ontology`, `analyze`, `review` in `archivist-core`):
+
+- **Catalog v2 migration.** `suggestions(item_id PK, leaf_node, fields JSON, confidence,
+  reasons JSON, created)`: one pending suggestion per item; the suggested path is the
+  ancestor chain of `leaf_node` (so merging/rejecting nodes re-points or drops
+  suggestions with plain SQL). `extract_state(hash, content_ver, path_key)` records which
+  extractors ran. `node_rejections(type_id, alias)` remembers rejected names.
+  `items.grouping` (`auto` | `user`) and `items.assigned_by` (`accept` | `user`). New item
+  status `accepted` (placed in the hierarchy, not yet filed; M3 sets `filed`).
+- **Extraction.** Content signals (`comicinfo`, `opf`, `pdfinfo`) are extracted once per
+  hash and `CONTENT_VERSION`, in parallel, best-effort (errors and panics → no signals +
+  a `tracing::debug!` line, listed in the report). PDFs go through `lopdf` with page
+  content streams dropped while loading; files > 500 MB are skipped; encrypted files
+  without an empty password yield nothing. CBR/CB7 are not read yet. Path signals (`dir`)
+  and filename signals (`cleaned`, `series`, `volume`, `issue`, `year`, `edition`,
+  `edition_prefix`, `category`, `product_code`, `tag`) are recomputed when the blob's
+  first present path (or `PATH_VERSION`) changes.
+- **Levels.** Node levels are the schema levels minus a last level equal to
+  `schema.item` (TTRPG `product` is the item title, stored as field `product`). A level
+  written `{level?}` in the template is optional; the TTRPG template is now
+  `{system}/{edition?}/{category}/{product}/{file}` so edition-less games skip it.
+  Parent constraints allow skipping optional levels (a category may sit under a system).
+- **Seed vocabulary** (`[[seed.<type>]]` in presets, with `aliases` and child lists such
+  as `edition = [...]`) is read from the built-in preset at analysis time, not copied
+  into `library.toml`. It is matching vocabulary only: a seed entry becomes a
+  `proposed` node (with its aliases) the first time an item is suggested under it, so
+  the visible ontology never shows unused seeds. Top-level seeds of a deeper type
+  (TTRPG `category`) are templates that can appear under any parent.
+- **Matching.** Values are normalized (NFKD, accents and case folded, `&` → `and`,
+  apostrophes dropped, punctuation → spaces, leading "The" stripped); editions match
+  by canonical key (`5th Edition` = `5E` = `5e`). Known names are *spotted* inside file
+  names, folder names, bracket tags and PDF titles (longest alias wins; one-word aliases
+  only at a segment start, on acronym-like words or when ≥ 7 letters). Distinct seeded
+  edition aliases (`PF2e`, `SR5`, `Cyberpunk RED`) imply their system. Unmatched values
+  are matched fuzzily (normalized Levenshtein, word order ignored; ≥ 0.88, categories
+  ≥ 0.86, editions exact only) and otherwise become new proposed nodes, so later items
+  cluster onto them.
+- **Folders.** Each folder name is spotted against the vocabulary; a folder right below
+  a recognized one is taken as the next level (`Marvel/Daredevil`); a folder matching
+  the item's series is the series. Library-wide statistics map folder depth → level when
+  ≥ 30% of the folders at that depth are recognized, so partially organized libraries
+  work and flat ones (`Downloads/`, junk names) add no evidence.
+- **Scoring.** Per level, candidates are grouped by target; sources combine as a
+  noisy-or (best confidence per source), a match to a known node adds a bonus, and a
+  competing target lowers the result (half as much when it only comes from weaker
+  sources: user > ComicInfo/OPF > folders > file names > PDF info). Missing optional
+  levels with known children cost 0.5; a missing required level caps the item at 0.3.
+  Overall confidence = 0.7·min + 0.3·mean over levels. When a level has no evidence, a
+  deeper value that matches exactly one known node anywhere supplies its ancestor (a
+  flat `Saga v03.cbz` → Image, because `Image/Saga` exists). Items are resolved
+  strongest evidence first. Suggestions ≥ 0.8 (`HIGH_CONFIDENCE`) are bulk-acceptable.
+- **Grouping.** TTRPG products: a folder holding a PDF named like the folder (and no
+  other standalone documents), or a single PDF next to `Maps/`, `Handouts/`…, becomes
+  one item (PDF `main`, the rest `extra`); in one folder, `X - Maps.zip` /
+  `X - Player Handouts.pdf` join `X.pdf`. Other presets: same folder + same cleaned name
+  + different extension → `alt-format`. Only `auto`-grouped undecided items are joined;
+  nothing is split automatically.
+- **Review API** (`Catalog`): `suggestions_list(filter, cursor, limit)` (keyset by
+  confidence desc), `suggestion_get`, `suggestion_accept`, `accept_all(min)`,
+  `suggestion_reject` (stores a `user` signal `rejected_path`; the same path is then
+  suggested at ×0.3), `item_assign(uid, leaf, fields)` / `Library::item_assign_path`
+  (user correction: `user` signals plus the extracted raw values as aliases of the
+  chosen nodes unless a confirmed node owns them; confirmed nodes win alias ties),
+  `item_join`, `item_split`. Ontology: `node_create/rename/merge/move/confirm/reject`,
+  `alias_add`, `node_find`, `node_resolve_path`, `ontology_tree` (counts of assigned and
+  suggested items per subtree), `ontology_rev` (bumped on every change). Renaming,
+  moving or merging into a node confirms it; the old name stays an alias. Re-analysis
+  skips accepted/user-assigned/filed items and prunes proposed nodes nothing uses.
+- **Measured:** the comics fixture (34 items, flat + organized + ComicInfo) and the
+  TTRPG fixture (48 items) in `tests/analyze.rs` get every confident expectation right
+  (29/29, 43/43) with all ambiguous items below 0.8; 20k items analyze in ~3.5 s
+  (release, synthetic files).
+
 
 ## 7. Tag providers
 
