@@ -2,18 +2,21 @@
 //! All filesystem access happens here in Rust; the webview has none.
 //! The command contract is `app/src/api/COMMANDS.md`.
 
+mod clues;
+mod detail;
 mod dto;
 mod files;
 mod items;
 mod menu;
 mod recent;
+mod review;
 mod settings;
 mod state;
 
 use archivist_core::{Library, Preset};
 use dto::{
-    HistoryEntry, Item, ItemPage, ItemQuery, LibraryInfo, LibrarySettings, LibraryStats,
-    OntologyNode, OntologyTree, PlanPreview, PresetInfo, Proposals,
+    HistoryEntry, Item, ItemPage, ItemQuery, LibraryInfo, LibrarySettings, OntologyNode,
+    OntologyTree, PlanPreview, PresetInfo, Proposals, StatsOut,
 };
 use recent::{RecentLibrary, RecentStore};
 use state::{open_error, AppState, OpenLibrary};
@@ -109,6 +112,9 @@ fn library_open<R: Runtime>(
         Ok(info) => {
             let count = state.with(|o| Ok(item_count(o))).ok().flatten();
             opened(&app, &info, count);
+            // Pick up changes made while the library was closed (fast with a warm
+            // stat cache), and sort anything new.
+            state.with(|open| open.start_scan(&app))?;
             Ok(info)
         }
         Err(e) => {
@@ -130,8 +136,20 @@ fn library_recent<R: Runtime>(app: AppHandle<R>) -> Vec<RecentLibrary> {
 }
 
 #[tauri::command(async)]
-fn library_stats(state: State<'_, AppState>) -> CmdResult<LibraryStats> {
-    state.with(|open| items::stats(&open.reader))
+fn library_stats(state: State<'_, AppState>) -> CmdResult<StatsOut> {
+    state.with(|open| {
+        let accepted = items::count(
+            &open.reader,
+            &archivist_core::ItemFilter {
+                status: Some("accepted".into()),
+                ..Default::default()
+            },
+        )?;
+        Ok(StatsOut {
+            base: items::stats(&open.reader)?,
+            accepted,
+        })
+    })
 }
 
 #[tauri::command(async)]
@@ -149,12 +167,20 @@ fn scan_cancel(state: State<'_, AppState>) -> CmdResult<()> {
 
 #[tauri::command(async)]
 fn items_query(state: State<'_, AppState>, query: ItemQuery) -> CmdResult<ItemPage> {
-    state.with(|open| items::items_query(&open.reader, &query))
+    state.with(|open| {
+        let mut page = items::items_query(&open.reader, &query)?;
+        detail::fill_paths(&open.reader, &mut page.items)?;
+        Ok(page)
+    })
 }
 
 #[tauri::command(async)]
 fn item_get(state: State<'_, AppState>, uid: String) -> CmdResult<Item> {
-    state.with(|open| items::item_get(&open.reader, &uid))
+    state.with(|open| {
+        let mut item = items::item_get(&open.reader, &uid)?;
+        detail::enrich(&open.reader, &mut item)?;
+        Ok(item)
+    })
 }
 
 #[tauri::command(async)]
@@ -226,6 +252,102 @@ fn reveal_path<R: Runtime>(
         .map_err(|e| format!("Couldn't show the file ({e})."))
 }
 
+// ---- Ontology and review ----------------------------------------------------------
+
+#[tauri::command(async)]
+fn ontology_tree(state: State<'_, AppState>) -> CmdResult<OntologyTree> {
+    state.with(|open| review::ontology_tree(&open.reader, &open.config))
+}
+
+#[tauri::command(async)]
+fn node_create(
+    state: State<'_, AppState>,
+    r#type: String,
+    name: String,
+    parent_id: Option<i64>,
+) -> CmdResult<OntologyNode> {
+    state.with(|open| {
+        open.write(|lib| review::node_create(lib.catalog_mut(), &r#type, &name, parent_id))
+    })
+}
+
+#[tauri::command(async)]
+fn node_confirm(state: State<'_, AppState>, id: i64) -> CmdResult<()> {
+    state.with(|open| {
+        open.write(|lib| {
+            lib.catalog_mut()
+                .node_confirm(id)
+                .map_err(review::write_err)
+        })
+    })
+}
+
+#[tauri::command(async)]
+fn node_rename(state: State<'_, AppState>, id: i64, name: String) -> CmdResult<()> {
+    state.with(|open| open.write(|lib| review::node_rename(lib.catalog_mut(), id, &name)))
+}
+
+#[tauri::command(async)]
+fn node_merge(state: State<'_, AppState>, id: i64, into_id: i64) -> CmdResult<()> {
+    state.with(|open| open.write(|lib| review::node_merge(lib.catalog_mut(), id, into_id)))
+}
+
+#[tauri::command(async)]
+fn node_move(state: State<'_, AppState>, id: i64, parent_id: Option<i64>) -> CmdResult<()> {
+    state.with(|open| {
+        open.write(|lib| {
+            lib.catalog_mut()
+                .node_move(id, parent_id)
+                .map_err(review::write_err)
+        })
+    })
+}
+
+#[tauri::command(async)]
+fn node_reject(state: State<'_, AppState>, id: i64) -> CmdResult<()> {
+    state.with(|open| {
+        open.write(|lib| {
+            lib.catalog_mut()
+                .node_reject(id)
+                .map(drop)
+                .map_err(review::write_err)
+        })
+    })
+}
+
+#[tauri::command(async)]
+fn proposals_list(state: State<'_, AppState>) -> CmdResult<Proposals> {
+    state.with(|open| review::proposals_list(&open.reader))
+}
+
+/// Returns how many items were placed.
+#[tauri::command(async)]
+fn proposal_accept(
+    state: State<'_, AppState>,
+    ids: Vec<i64>,
+    node_id: Option<i64>,
+) -> CmdResult<usize> {
+    state.with(|open| open.write(|lib| review::proposal_accept(lib.catalog_mut(), &ids, node_id)))
+}
+
+/// Accept every suggestion at or above `min_confidence` (default: the core's "sure"
+/// threshold). Returns how many were accepted.
+#[tauri::command(async)]
+fn proposal_accept_all(
+    state: State<'_, AppState>,
+    min_confidence: Option<f64>,
+) -> CmdResult<usize> {
+    let min = min_confidence.unwrap_or(archivist_core::HIGH_CONFIDENCE);
+    state
+        .with(|open| open.write(|lib| lib.catalog_mut().accept_all(min).map_err(review::write_err)))
+}
+
+/// Returns how many items went back to Unsorted.
+#[tauri::command(async)]
+fn proposal_reject(state: State<'_, AppState>, ids: Vec<i64>) -> CmdResult<usize> {
+    state.with(|open| open.write(|lib| review::proposal_reject(lib.catalog_mut(), &ids)))
+}
+
 // ---- Not backed by the core yet: empty results so the UI shows empty states. -------
 
 /// Requires an open library, like the real commands will.
@@ -234,85 +356,6 @@ fn need_library(state: &AppState) -> CmdResult<()> {
 }
 
 const NOT_YET: &str = "This isn't available in this version of Archivist yet.";
-
-// TODO(M2): ontology tree from the catalog (node types + nodes with counts).
-#[tauri::command(async)]
-fn ontology_tree(state: State<'_, AppState>) -> CmdResult<OntologyTree> {
-    need_library(&state)?;
-    Ok(OntologyTree::default())
-}
-
-// TODO(M2): ontology editing.
-#[tauri::command(async)]
-fn node_create(
-    state: State<'_, AppState>,
-    r#type: String,
-    name: String,
-    parent_id: Option<i64>,
-) -> CmdResult<OntologyNode> {
-    need_library(&state)?;
-    let _ = (r#type, name, parent_id);
-    Err(NOT_YET.into())
-}
-
-// TODO(M2)
-#[tauri::command(async)]
-fn node_confirm(state: State<'_, AppState>, id: i64) -> CmdResult<()> {
-    need_library(&state)?;
-    let _ = id;
-    Err(NOT_YET.into())
-}
-
-// TODO(M2)
-#[tauri::command(async)]
-fn node_rename(state: State<'_, AppState>, id: i64, name: String) -> CmdResult<()> {
-    need_library(&state)?;
-    let _ = (id, name);
-    Err(NOT_YET.into())
-}
-
-// TODO(M2)
-#[tauri::command(async)]
-fn node_merge(state: State<'_, AppState>, id: i64, into_id: i64) -> CmdResult<()> {
-    need_library(&state)?;
-    let _ = (id, into_id);
-    Err(NOT_YET.into())
-}
-
-// TODO(M2)
-#[tauri::command(async)]
-fn node_reject(state: State<'_, AppState>, id: i64) -> CmdResult<()> {
-    need_library(&state)?;
-    let _ = id;
-    Err(NOT_YET.into())
-}
-
-// TODO(M2): suggestions awaiting review.
-#[tauri::command(async)]
-fn proposals_list(state: State<'_, AppState>) -> CmdResult<Proposals> {
-    need_library(&state)?;
-    Ok(Proposals::default())
-}
-
-// TODO(M2)
-#[tauri::command(async)]
-fn proposal_accept(
-    state: State<'_, AppState>,
-    ids: Vec<i64>,
-    node_id: Option<i64>,
-) -> CmdResult<()> {
-    need_library(&state)?;
-    let _ = (ids, node_id);
-    Err(NOT_YET.into())
-}
-
-// TODO(M2)
-#[tauri::command(async)]
-fn proposal_reject(state: State<'_, AppState>, ids: Vec<i64>) -> CmdResult<()> {
-    need_library(&state)?;
-    let _ = ids;
-    Err(NOT_YET.into())
-}
 
 // TODO(M3): build a real filing plan. An empty plan shows "nothing to organize".
 #[tauri::command(async)]
@@ -374,9 +417,11 @@ fn with_commands<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
             node_confirm,
             node_rename,
             node_merge,
+            node_move,
             node_reject,
             proposals_list,
             proposal_accept,
+            proposal_accept_all,
             proposal_reject,
             plan_build,
             plan_apply,

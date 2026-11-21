@@ -18,7 +18,7 @@ import type {
   RecentLibrary,
   ScanProgress,
 } from "../types";
-import { buildComics, buildTtrpg, emptyLibrary, fakeHash, rng, type MItem, type MLibrary } from "./data";
+import { buildComics, buildTtrpg, emptyLibrary, fakeHash, markFreshNodes, rng, type MItem, type MLibrary } from "./data";
 
 const delay = (ms = 140) => new Promise((r) => setTimeout(r, ms + Math.random() * 80));
 
@@ -60,6 +60,15 @@ function need(): Session {
   if (!session) throw new Error("No library is open");
   return session;
 }
+
+/** Like the real backend: review changes wait until scanning and sorting finish. */
+function needIdle(): Session {
+  const s = need();
+  if (scanTimer) throw new Error("Archivist is still sorting your files. You can make changes as soon as it's done.");
+  return s;
+}
+
+const HIGH_CONFIDENCE = 0.8;
 
 function openSession(info: LibraryInfo, lib: MLibrary) {
   const seeded = lib.items.length > 0;
@@ -151,6 +160,19 @@ function nodeRefIsNew(s: Session, id: number) {
   return s.lib.nodes.get(id)?.status === "proposed";
 }
 
+/** Place an item (accepted, not yet organized on disk) and confirm its path. */
+function acceptOne(lib: MLibrary, it: MItem, leaf: number) {
+  it.leaf = leaf;
+  it.status = "accepted";
+  it.placed = false;
+  it.proposal = null;
+  let cur = lib.nodes.get(leaf);
+  while (cur) {
+    cur.status = "confirmed";
+    cur = cur.parentId != null ? lib.nodes.get(cur.parentId) : undefined;
+  }
+}
+
 export const mockBackend: Backend = {
   kind: "mock",
 
@@ -180,6 +202,8 @@ export const mockBackend: Backend = {
     const schema = PRESET_SCHEMA[kind] ?? PRESET_SCHEMA.custom;
     const info: LibraryInfo = { root, name: known?.name ?? root.split(/[\\/]/).pop() ?? "Library", kind, ...schema };
     openSession(info, kind === "ttrpg" ? buildTtrpg(false) : buildComics(1950, false));
+    // Like the app: opening a library checks for changes and sorts anything new.
+    setTimeout(() => mockBackend.scanStart().catch(() => undefined), 300);
     return info;
   },
   async libraryClose() {
@@ -192,15 +216,16 @@ export const mockBackend: Backend = {
   async libraryStats() {
     await delay(60);
     const { lib } = need();
-    let review = 0, unsorted = 0, duplicates = 0, missing = 0, toOrganize = 0;
+    let review = 0, unsorted = 0, duplicates = 0, missing = 0, toOrganize = 0, accepted = 0;
     for (const it of lib.items) {
       if (it.status === "proposed") review++;
       if (it.status === "inbox") unsorted++;
+      if (it.status === "accepted") accepted++;
       if (it.duplicate) duplicates++;
       if (it.missing) missing++;
       if (it.status === "filed" && !it.placed) toOrganize++;
     }
-    return { all: lib.items.length, review, unsorted, duplicates, missing, toOrganize };
+    return { all: lib.items.length, review, unsorted, duplicates, missing, toOrganize, accepted };
   },
 
   async scanStart() {
@@ -212,14 +237,19 @@ export const mockBackend: Backend = {
     emit(scanListeners, { phase: "walking", done: 0, total, currentPath: null, newItems: 0, needsReview: 0 });
     scanTimer = setInterval(() => {
       done = Math.min(total, done + Math.ceil(total / 60));
-      const phase = done < total * 0.15 ? "walking" : done < total * 0.8 ? "hashing" : "analyzing";
-      emit(scanListeners, { phase, done, total, currentPath: `Downloads/file_${done}.cbz`, newItems: 0, needsReview: 0 });
+      const f = done / total;
+      const phase = f < 0.15 ? "walking" : f < 0.6 ? "hashing" : "analyzing";
+      const step = phase !== "analyzing" ? undefined : f < 0.75 ? "extracting" : f < 0.8 ? "grouping" : f < 0.97 ? "resolving" : "writing";
+      // Analysis counts files while extracting and items while resolving.
+      const [d, t] = step === "extracting" ? [Math.round(((f - 0.6) / 0.15) * total), total] : step === "resolving" ? [Math.round(((f - 0.8) / 0.17) * total * 0.9), Math.round(total * 0.9)] : [done, total];
+      emit(scanListeners, { phase, step, done: d, total: step === "grouping" || step === "writing" ? 0 : t, currentPath: `Downloads/file_${done}.cbz`, newItems: 0, needsReview: 0 });
       if (done >= total) {
         clearInterval(scanTimer!);
         scanTimer = null;
         let added = 0;
         if (fresh) {
           const lib = s.info.kind === "ttrpg" ? buildTtrpg(true, 23) : s.info.kind === "comics" ? buildComics(1200, true, 31) : buildComics(400, true, 31);
+          markFreshNodes(lib);
           s.lib = lib;
           added = lib.items.length;
         } else {
@@ -241,7 +271,8 @@ export const mockBackend: Backend = {
               proposal: { id: s.lib.nextProposalId++, leaf: src.leaf!, confidence: 0.6 + r.next() * 0.38 },
             });
           }
-          added = 12;
+          added = r.chance(0.5) ? 12 : 0;
+          if (!added) s.lib.items.splice(-12);
         }
         const needsReview = s.lib.items.filter((i) => i.status === "proposed").length;
         emit(scanListeners, { phase: "done", done: total, total, currentPath: null, newItems: added, needsReview });
@@ -328,7 +359,7 @@ export const mockBackend: Backend = {
   },
   async nodeCreate(type, name, parentId) {
     await delay();
-    const { lib } = need();
+    const { lib } = needIdle();
     const id = lib.nextNodeId++;
     const node = { id, type, name, parentId, status: "confirmed" as const };
     lib.nodes.set(id, node);
@@ -336,17 +367,22 @@ export const mockBackend: Backend = {
   },
   async nodeConfirm(id) {
     await delay();
-    const n = need().lib.nodes.get(id);
+    const n = needIdle().lib.nodes.get(id);
     if (n) n.status = "confirmed";
   },
   async nodeRename(id, name) {
     await delay();
-    const n = need().lib.nodes.get(id);
+    const n = needIdle().lib.nodes.get(id);
     if (n) { n.name = name; n.status = "confirmed"; }
+  },
+  async nodeMove(id, parentId) {
+    await delay();
+    const n = needIdle().lib.nodes.get(id);
+    if (n) { n.parentId = parentId; n.status = "confirmed"; }
   },
   async nodeMerge(id, intoId) {
     await delay();
-    const { lib } = need();
+    const { lib } = needIdle();
     const merge = (from: number, into: number) => {
       for (const it of lib.items) {
         if (it.leaf === from) it.leaf = into;
@@ -361,10 +397,12 @@ export const mockBackend: Backend = {
       lib.nodes.delete(from);
     };
     merge(id, intoId);
+    const into = lib.nodes.get(intoId);
+    if (into) into.status = "confirmed";
   },
   async nodeReject(id) {
     await delay();
-    const { lib } = need();
+    const { lib } = needIdle();
     for (const it of lib.items) {
       if (it.proposal && isUnder(lib, it.proposal.leaf, id)) { it.proposal = null; it.status = "inbox"; }
     }
@@ -379,7 +417,7 @@ export const mockBackend: Backend = {
       .filter((i) => i.status === "proposed" && i.proposal)
       .map((i) => ({
         id: i.proposal!.id,
-        item: summary(lib, i),
+        item: { ...summary(lib, i), path: ancestors(lib, i.proposal!.leaf) },
         suggestion: ancestors(lib, i.proposal!.leaf).map((n) => ({ ...n, isNew: nodeRefIsNew(s, n.id) })),
         confidence: i.proposal!.confidence,
         signals: i.signals,
@@ -392,38 +430,57 @@ export const mockBackend: Backend = {
         const users = lib.items.filter((i) => i.proposal && isUnder(lib, i.proposal.leaf, n.id));
         const norm = (x: string) => x.toLowerCase().replace(/[^a-z0-9]/g, "").replace(/^the/, "").replace("dungeonsanddragons", "dd");
         const similar = [...lib.nodes.values()]
-          .filter((o) => o.id !== n.id && o.type === n.type && o.status === "confirmed" && (norm(o.name) === norm(n.name) || norm(o.name).startsWith(norm(n.name).slice(0, 4))))
+          .filter((o) => o.id !== n.id && o.type === n.type && o.parentId === n.parentId && o.status === "confirmed" && (norm(o.name) === norm(n.name) || norm(o.name).startsWith(norm(n.name).slice(0, 4))))
           .slice(0, 3)
           .map((o) => ({ id: o.id, type: o.type, name: o.name }));
         return {
-          node: { ...n, count: users.length },
+          node: { ...n, count: 0, pending: users.length },
           parentPath: ancestors(lib, n.parentId),
           itemCount: users.length,
           examples: users.slice(0, 3).map((u) => u.title),
           similar,
         };
-      });
+      })
+      .filter((n) => n.itemCount > 0)
+      .sort((a, b) => Number(b.similar.length > 0) - Number(a.similar.length > 0) || b.itemCount - a.itemCount);
     return { items, nodes };
   },
   async proposalAccept(ids, nodeId) {
     await delay(ids.length > 20 ? 400 : 120);
-    const { lib } = need();
+    const { lib } = needIdle();
     const set = new Set(ids);
+    let n = 0;
     for (const it of lib.items) {
       if (it.proposal && set.has(it.proposal.id)) {
-        it.leaf = nodeId ?? it.proposal.leaf;
-        it.status = "filed";
-        it.placed = false;
-        it.proposal = null;
-        let cur = lib.nodes.get(it.leaf);
-        while (cur) { cur.status = "confirmed"; cur = cur.parentId != null ? lib.nodes.get(cur.parentId) : undefined; }
+        acceptOne(lib, it, nodeId ?? it.proposal.leaf);
+        n++;
       }
     }
+    return n;
+  },
+  async proposalAcceptAll(minConfidence = HIGH_CONFIDENCE) {
+    await delay(400);
+    const { lib } = needIdle();
+    let n = 0;
+    for (const it of lib.items) {
+      if (it.proposal && it.proposal.confidence >= minConfidence) {
+        acceptOne(lib, it, it.proposal.leaf);
+        n++;
+      }
+    }
+    return n;
   },
   async proposalReject(ids) {
     await delay();
     const set = new Set(ids);
-    for (const it of need().lib.items) if (it.proposal && set.has(it.proposal.id)) { it.proposal = null; it.status = "inbox"; }
+    let n = 0;
+    for (const it of needIdle().lib.items)
+      if (it.proposal && set.has(it.proposal.id)) {
+        it.proposal = null;
+        it.status = "inbox";
+        n++;
+      }
+    return n;
   },
 
   async planBuild() {
@@ -431,7 +488,7 @@ export const mockBackend: Backend = {
     const s = need();
     const byTarget = new Map<string, { it: MItem; from: string; hash: string; size: number }[]>();
     for (const it of s.lib.items) {
-      if (it.status !== "filed" || it.placed || it.missing) continue;
+      if (!(it.status === "accepted" || it.status === "filed") || it.placed || it.missing) continue;
       for (const f of it.files) {
         if (f.path.startsWith("Backup/")) continue;
         const to = renderTarget(s, it, f.path);
@@ -476,6 +533,7 @@ export const mockBackend: Backend = {
       if (!undo.has(it.uid)) undo.set(it.uid, it.files.map((f) => f.path));
       it.files = it.files.map((f) => (f.hash === m.hash ? { ...f, path: m.to } : f));
       it.placed = true;
+      it.status = "filed";
     }
     emit(planListeners, { planId, done: total, total, current: null, phase: "done" });
     const pubs = new Set(moves.map((m) => m.to.split("/")[0]));

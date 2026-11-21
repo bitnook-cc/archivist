@@ -49,11 +49,13 @@ export const tauriBackend: Backend = {
   nodeConfirm: (id) => invoke<void>("node_confirm", { id }),
   nodeRename: (id, name) => invoke<void>("node_rename", { id, name }),
   nodeMerge: (id, intoId) => invoke<void>("node_merge", { id, intoId }),
+  nodeMove: (id, parentId) => invoke<void>("node_move", { id, parentId }),
   nodeReject: (id) => invoke<void>("node_reject", { id }),
 
   proposalsList: () => invoke<Proposals>("proposals_list"),
-  proposalAccept: (ids, nodeId) => invoke<void>("proposal_accept", { ids, nodeId: nodeId ?? null }),
-  proposalReject: (ids) => invoke<void>("proposal_reject", { ids }),
+  proposalAccept: (ids, nodeId) => invoke<number>("proposal_accept", { ids, nodeId: nodeId ?? null }),
+  proposalAcceptAll: (minConfidence) => invoke<number>("proposal_accept_all", { minConfidence: minConfidence ?? null }),
+  proposalReject: (ids) => invoke<number>("proposal_reject", { ids }),
 
   planBuild: () => invoke<PlanPreview>("plan_build"),
   planApply: (planId, exclude) => invoke<HistoryEntry>("plan_apply", { planId, exclude: exclude ?? [] }),

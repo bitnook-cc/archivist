@@ -28,8 +28,12 @@ export interface RecentLibrary {
   itemCount?: number;
 }
 
-/** inbox = not analyzed yet, proposed = has a suggestion awaiting review, filed = assigned. */
-export type ItemStatus = "inbox" | "proposed" | "filed";
+/**
+ * inbox = no suggestion (unsorted), proposed = has a suggestion awaiting review,
+ * accepted = has a place in the hierarchy but its files have not been moved yet,
+ * filed = organized on disk.
+ */
+export type ItemStatus = "inbox" | "proposed" | "accepted" | "filed";
 
 export interface NodeRef {
   id: number;
@@ -53,12 +57,15 @@ export interface FileEntry {
 }
 
 export interface Signal {
-  /** "path" | "filename" | "comicinfo" | "opf" | "pdfinfo" | "provider:<id>" | "user" */
+  /** "path" | "filename" | "filename tag" | "comicinfo" | "opf" | "pdfinfo" | "inferred" | "provider:<id>" | "user" */
   source: string;
+  /** Level or field the clue is about: "publisher", "series", "volume", … */
   key: string;
   value: string;
   /** 0..1 */
   confidence: number;
+  /** The clue in plain language, e.g. "Found “Marvel” in the folder name". */
+  text?: string;
 }
 
 /** Lightweight row for grids and tables. */
@@ -113,6 +120,8 @@ export interface LibraryStats {
   missing: number;
   /** Items whose files are not where the template says they belong. */
   toOrganize: number;
+  /** Items that have a place (accepted in review) but whose files were not moved yet. */
+  accepted?: number;
 }
 
 export interface NodeType {
@@ -127,8 +136,10 @@ export interface OntologyNode {
   type: string;
   name: string;
   parentId: number | null;
-  /** Number of items at or below this node. */
+  /** Number of items placed at or below this node. */
   count: number;
+  /** Items with a pending suggestion at or below this node. */
+  pending?: number;
   status: "confirmed" | "proposed";
 }
 
@@ -139,7 +150,9 @@ export interface OntologyTree {
 
 /** A suggested place in the hierarchy for one item. */
 export interface ItemProposal {
+  /** Item id (one suggestion per item). */
   id: number;
+  /** The item as it will look once accepted (suggested title and fields). */
   item: ItemSummary;
   /** Suggested breadcrumb, root first. Nodes may be "proposed" (new). */
   suggestion: (NodeRef & { isNew: boolean })[];
@@ -215,6 +228,8 @@ export interface ScanProgress {
   currentPath: string | null;
   newItems: number;
   needsReview: number;
+  /** Finer stage while "analyzing": "finishing" | "extracting" | "grouping" | "resolving" | "writing". */
+  step?: string;
   error?: string;
 }
 

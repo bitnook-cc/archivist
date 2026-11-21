@@ -58,6 +58,10 @@ pub struct ScanProgress {
     pub current_path: Option<String>,
     pub new_items: u64,
     pub needs_review: u64,
+    /// Finer stage inside a phase (`extracting` | `grouping` | `resolving` | `writing`
+    /// during "analyzing"), for friendlier progress text.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub step: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
@@ -71,6 +75,7 @@ impl ScanProgress {
             current_path: None,
             new_items: 0,
             needs_review: 0,
+            step: None,
             error: None,
         }
     }
@@ -131,6 +136,8 @@ pub struct Signal {
     pub key: String,
     pub value: String,
     pub confidence: f64,
+    /// The clue in plain language ("Found “Marvel” in the folder name").
+    pub text: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -167,7 +174,15 @@ pub struct LibrarySettings {
     pub providers: Vec<serde_json::Value>,
 }
 
-// ---- Stubs for M2/M3 (shapes only; always empty for now) -------------------------
+/// `library_stats` result: the item-list counts plus review progress.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StatsOut {
+    #[serde(flatten)]
+    pub base: LibraryStats,
+    /// Items placed in the hierarchy (accepted or assigned) but not yet filed on disk.
+    pub accepted: u64,
+}
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -185,7 +200,10 @@ pub struct OntologyNode {
     pub kind: String,
     pub name: String,
     pub parent_id: Option<i64>,
+    /// Items placed at or below this node.
     pub count: u64,
+    /// Items with a pending suggestion at or below this node.
+    pub pending: u64,
     pub status: String,
 }
 
@@ -196,12 +214,48 @@ pub struct OntologyTree {
     pub nodes: Vec<OntologyNode>,
 }
 
+/// One step of a suggested breadcrumb.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SuggestedNode {
+    pub id: i64,
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub name: String,
+    /// A proposed node: it is created (confirmed) when the suggestion is accepted.
+    pub is_new: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ItemProposal {
+    /// The item's catalog id (one suggestion per item).
+    pub id: i64,
+    pub item: ItemSummary,
+    pub suggestion: Vec<SuggestedNode>,
+    pub confidence: f64,
+    pub signals: Vec<Signal>,
+    pub file_name: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NodeProposal {
+    pub node: OntologyNode,
+    pub parent_path: Vec<NodeRef>,
+    pub item_count: u64,
+    pub examples: Vec<String>,
+    pub similar: Vec<NodeRef>,
+}
+
 #[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Proposals {
-    pub items: Vec<serde_json::Value>,
-    pub nodes: Vec<serde_json::Value>,
+    pub items: Vec<ItemProposal>,
+    pub nodes: Vec<NodeProposal>,
 }
+
+// ---- Stubs for M3 (shapes only; always empty for now) ----------------------------
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]

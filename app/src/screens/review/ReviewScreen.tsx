@@ -1,52 +1,91 @@
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { ArrowLeft, Check, CheckCheck, ChevronRight, LayoutList, Pencil, PartyPopper, RectangleVertical, SkipForward, Sparkles, TriangleAlert, Wand2 } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { ArrowLeft, Check, CheckCheck, ChevronRight, Inbox, LayoutList, ListChecks, PartyPopper, Pencil, RectangleVertical, SkipForward, Sparkles, TriangleAlert, Wand2 } from "lucide-react";
+import { useEffect, useMemo, useRef, useState, type ReactElement } from "react";
 import type { ItemProposal } from "../../api";
-import { useAccept, useProposals, useStats } from "../../api/queries";
-import { confidenceLabel, coverSeed, fieldLabel, HIGH_CONFIDENCE, plural, sourceLabel } from "../../lib/format";
-import { useUI } from "../../state/store";
+import { useAccept, useAcceptAll, useProposals, useReject, useStats } from "../../api/queries";
+import { clueStrength, clueText, confidenceLabel, coverSeed, HIGH_CONFIDENCE, plural } from "../../lib/format";
+import { BUSY_HINT, useBusy, useUI } from "../../state/store";
 import { Badge, Button, Count, Cover, EmptyState, IconButton, Loading, ProgressBar, Segmented, toast, Toolbar, Tooltip, Truncate } from "../../ui";
+import { ScanBanner, scanLabel } from "../library/ScanBanner";
 import { HierarchyPicker } from "./HierarchyPicker";
 import { NewTags } from "./NewTags";
 import "./review.css";
 
 type Tab = "items" | "tags";
 
+/** Wraps a control that is disabled while Archivist is busy, explaining why. */
+function BusyTip({ busy, children }: { busy: boolean; children: ReactElement }) {
+  if (!busy) return children;
+  return (
+    <Tooltip content={BUSY_HINT}>
+      <span className="busy-tip" tabIndex={0}>
+        {children}
+      </span>
+    </Tooltip>
+  );
+}
+
 export function ReviewScreen() {
   const proposals = useProposals();
   const accept = useAccept();
+  const acceptAll = useAcceptAll();
+  const reject = useReject();
+  const busy = useBusy();
+  const scan = useUI((s) => s.scan);
   const [tab, setTab] = useState<Tab>("items");
   const [mode, setMode] = useState<"cards" | "list">("cards");
-  const [accepted, setAccepted] = useState<Set<number>>(new Set());
+  const [handled, setHandled] = useState<Set<number>>(new Set());
+  const [heroDismissed, setHeroDismissed] = useState(false);
   const [pickerFor, setPickerFor] = useState<ItemProposal | null>(null);
 
-  const items = useMemo(() => (proposals.data?.items ?? []).filter((p) => !accepted.has(p.id)), [proposals.data, accepted]);
+  const items = useMemo(() => (proposals.data?.items ?? []).filter((p) => !handled.has(p.id)), [proposals.data, handled]);
   const nodes = proposals.data?.nodes ?? [];
-  const high = items.filter((p) => p.confidence >= HIGH_CONFIDENCE);
+  const sure = useMemo(() => items.filter((p) => p.confidence >= HIGH_CONFIDENCE && p.suggestion.length > 0), [items]);
+  const showHero = !heroDismissed && sure.length > 0 && mode === "cards";
 
-  // Auto-switch to tags tab if only tags are pending.
+  // Auto-switch to the tags tab if only tags are pending.
   useEffect(() => {
-    if (proposals.isSuccess && items.length === 0 && nodes.length > 0 && tab === "items" && accepted.size === 0) setTab("tags");
-  }, [proposals.isSuccess, items.length, nodes.length, tab, accepted.size]);
+    if (proposals.isSuccess && items.length === 0 && nodes.length > 0 && tab === "items" && handled.size === 0) setTab("tags");
+  }, [proposals.isSuccess, items.length, nodes.length, tab, handled.size]);
+
+  const hide = (ids: number[]) => setHandled((s) => new Set([...s, ...ids]));
+  const unhide = (ids: number[]) =>
+    setHandled((s) => {
+      const n = new Set(s);
+      ids.forEach((i) => n.delete(i));
+      return n;
+    });
+  const failed = (ids: number[]) => (e: unknown) => {
+    unhide(ids);
+    toast({ tone: "error", title: "Couldn't save that", description: String(e) });
+  };
 
   function doAccept(ps: ItemProposal[], nodeId?: number, path?: string[]) {
+    if (busy) return toast({ title: BUSY_HINT });
     const ids = ps.map((p) => p.id);
-    setAccepted((s) => new Set([...s, ...ids]));
-    accept.mutate(
-      { ids, nodeId },
-      {
-        onError: (e) => {
-          setAccepted((s) => {
-            const n = new Set(s);
-            ids.forEach((i) => n.delete(i));
-            return n;
-          });
-          toast({ tone: "error", title: "Couldn't save that", description: String(e) });
-        },
-      },
-    );
-    if (ps.length > 1) toast({ tone: "success", title: `Accepted ${plural(ps.length, "item")}` });
-    else if (path) toast({ tone: "success", title: "Moved to a new place", description: path.join(" › ") });
+    hide(ids);
+    accept.mutate({ ids, nodeId }, { onError: failed(ids) });
+    if (path) toast({ tone: "success", title: "Moved to a new place", description: path.join(" › ") });
+  }
+
+  function doAcceptSure() {
+    if (busy) return toast({ title: BUSY_HINT });
+    const ids = sure.map((p) => p.id);
+    hide(ids);
+    setHeroDismissed(true);
+    acceptAll.mutate(HIGH_CONFIDENCE, {
+      onError: failed(ids),
+      onSuccess: (n) => toast({ tone: "success", title: `Accepted ${plural(n, "item")}`, description: items.length > ids.length ? "Now let’s look at the rest." : undefined }),
+    });
+  }
+
+  function doLeave(p: ItemProposal) {
+    if (busy) return toast({ title: BUSY_HINT });
+    hide([p.id]);
+    reject.mutate([p.id], {
+      onError: failed([p.id]),
+      onSuccess: () => toast({ title: `Left “${p.item.title}” unsorted`, description: "You can place it later from Unsorted." }),
+    });
   }
 
   return (
@@ -60,7 +99,7 @@ export function ReviewScreen() {
             Items <Count value={items.length} tone={tab === "items" ? "primary" : "neutral"} />
           </button>
           <button type="button" role="tab" aria-selected={tab === "tags"} className={["tab", tab === "tags" && "is-active"].filter(Boolean).join(" ")} onClick={() => setTab("tags")}>
-            New tags <Count value={nodes.length} tone={tab === "tags" ? "primary" : "neutral"} />
+            New names <Count value={nodes.length} tone={tab === "tags" ? "primary" : "neutral"} />
           </button>
         </div>
         <div className="spacer" />
@@ -75,15 +114,20 @@ export function ReviewScreen() {
                 { value: "list", label: "List", icon: <LayoutList size={15} />, iconOnly: true },
               ]}
             />
-            <Tooltip content={`Accept every suggestion Archivist is at least ${Math.round(HIGH_CONFIDENCE * 100)}% sure about`}>
-              <Button variant="secondary" icon={<CheckCheck size={15} />} disabled={!high.length} onClick={() => doAccept(high)}>
-                <span className="wide-only">Accept all high-confidence ({high.length})</span>
-                <span className="narrow-only">Accept {high.length} sure</span>
-              </Button>
-            </Tooltip>
+            {!showHero && sure.length > 0 && (
+              <BusyTip busy={busy}>
+                <Tooltip content={busy ? null : "Accept every suggestion Archivist is sure about"}>
+                  <Button variant="secondary" icon={<CheckCheck size={15} />} disabled={busy} onClick={doAcceptSure}>
+                    <span className="wide-only">Accept all sure ones ({sure.length})</span>
+                    <span className="narrow-only">Accept {sure.length} sure</span>
+                  </Button>
+                </Tooltip>
+              </BusyTip>
+            )}
           </>
         )}
       </Toolbar>
+      <ScanBanner />
       <div className="review__body">
         {proposals.isLoading ? (
           <Loading label="Gathering suggestions…" />
@@ -94,11 +138,22 @@ export function ReviewScreen() {
         ) : tab === "tags" ? (
           <NewTags nodes={nodes} />
         ) : items.length === 0 ? (
-          <AllCaughtUp />
+          busy && scan ? <Loading label={scanLabel(scan)} /> : <AllCaughtUp newNames={nodes.length} onShowNames={() => setTab("tags")} />
+        ) : showHero ? (
+          <BulkHero items={items} sure={sure} busy={busy} onAccept={doAcceptSure} onReviewAll={() => setHeroDismissed(true)} />
         ) : mode === "cards" ? (
-          <CardFlow items={items} total={items.length + accepted.size} done={accepted.size} onAccept={(p) => doAccept([p])} onChange={setPickerFor} pickerOpen={!!pickerFor} />
+          <CardFlow
+            items={items}
+            total={items.length + handled.size}
+            done={handled.size}
+            busy={busy}
+            onAccept={(p) => doAccept([p])}
+            onChange={setPickerFor}
+            onLeave={doLeave}
+            pickerOpen={!!pickerFor}
+          />
         ) : (
-          <ReviewList items={items} onAccept={(p) => doAccept([p])} onChange={setPickerFor} />
+          <ReviewList items={items} busy={busy} onAccept={(p) => doAccept([p])} onChange={setPickerFor} />
         )}
       </div>
       <HierarchyPicker
@@ -115,41 +170,121 @@ export function ReviewScreen() {
   );
 }
 
-function AllCaughtUp() {
+/** "We sorted 340 items. 312 look right — accept them?" */
+function BulkHero({ items, sure, busy, onAccept, onReviewAll }: { items: ItemProposal[]; sure: ItemProposal[]; busy: boolean; onAccept: () => void; onReviewAll: () => void }) {
+  const rest = items.length - sure.length;
+  const acceptRef = useRef<HTMLButtonElement>(null);
+  const examples = useMemo(() => {
+    // A few different places, so the user sees the shape of what will happen.
+    const seen = new Set<string>();
+    const out: ItemProposal[] = [];
+    for (const p of sure) {
+      const key = p.suggestion.map((n) => n.id).join("/");
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(p);
+      if (out.length === 4) break;
+    }
+    return out;
+  }, [sure]);
+
+  useEffect(() => {
+    acceptRef.current?.focus({ preventScroll: true });
+    const onKey = (e: KeyboardEvent) => {
+      const t = e.target as HTMLElement;
+      if (e.key !== "Enter" || t.closest("button, input, textarea, [role=dialog]") || useUI.getState().sheet) return;
+      e.preventDefault();
+      onAccept();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onAccept]);
+
+  return (
+    <div className="hero">
+      <div className="hero__card card">
+        <div className="hero__icon" aria-hidden><Sparkles size={22} /></div>
+        <h2 className="hero__title">
+          {rest === 0 ? `We sorted ${plural(items.length, "item")}. They all look right.` : `We sorted ${plural(items.length, "item")}. ${sure.length.toLocaleString()} look right.`}
+        </h2>
+        <p className="hero__text">
+          {rest === 0
+            ? "Accept them and they get their place in your library. Nothing is moved on disk until you organize."
+            : `Accept those in one go, then we’ll look at the other ${rest.toLocaleString()} together. Nothing is moved on disk until you organize.`}
+        </p>
+        <ul className="hero__examples" role="list" aria-label="For example">
+          {examples.map((p) => (
+            <li key={p.id}>
+              <Truncate className="hero__ex-title">{p.item.title}</Truncate>
+              <ChevronRight size={13} className="hero__ex-arrow" aria-hidden />
+              <Breadcrumb path={p.suggestion} />
+            </li>
+          ))}
+          {sure.length > examples.length && <li className="hero__more">and {plural(sure.length - examples.length, "more item")}</li>}
+        </ul>
+        <div className="hero__actions">
+          <Button variant="ghost" icon={<ListChecks size={15} />} onClick={onReviewAll}>
+            Check them one by one
+          </Button>
+          <BusyTip busy={busy}>
+            <Button ref={acceptRef} variant="primary" size="lg" icon={<CheckCheck size={16} />} shortcut="↵" disabled={busy} onClick={onAccept}>
+              Accept {sure.length.toLocaleString()}
+            </Button>
+          </BusyTip>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function AllCaughtUp({ newNames, onShowNames }: { newNames: number; onShowNames: () => void }) {
   const stats = useStats();
   const openSheet = useUI((s) => s.openSheet);
   const go = useUI((s) => s.go);
-  const n = stats.data?.toOrganize ?? 0;
+  const n = (stats.data?.toOrganize ?? 0) + (stats.data?.accepted ?? 0);
+  const unsorted = stats.data?.unsorted ?? 0;
   return (
     <EmptyState
       icon={<PartyPopper size={26} />}
-      title="All caught up"
+      title={n > 0 ? "All caught up — ready to organize" : "All caught up"}
       action={
-        n > 0 ? (
-          <Button variant="primary" icon={<Wand2 size={15} />} onClick={() => openSheet("organize")}>
-            Organize {plural(n, "item")}…
-          </Button>
-        ) : (
-          <Button onClick={() => go({ kind: "list", list: "all" })}>Back to library</Button>
-        )
+        <div className="caught-up__actions">
+          {newNames > 0 && <Button onClick={onShowNames}>Check {plural(newNames, "new name")}</Button>}
+          {n > 0 ? (
+            <Button variant="primary" icon={<Wand2 size={15} />} onClick={() => openSheet("organize")}>
+              Organize {plural(n, "item")}…
+            </Button>
+          ) : (
+            <Button onClick={() => go({ kind: "list", list: "all" })}>Back to library</Button>
+          )}
+        </div>
       }
     >
       {n > 0
-        ? "Nice. Next, let Archivist move the accepted files into their folders. You’ll see a preview first."
+        ? `${plural(n, "item")} ${n === 1 ? "has" : "have"} a place now. Next, Archivist can move the files into matching folders. You’ll see a preview first.`
         : "Nothing needs your review. New files will show up here with a suggested place."}
+      {unsorted > 0 && (
+        <>
+          {" "}
+          <button type="button" className="link" onClick={() => go({ kind: "list", list: "unsorted" })}>
+            {plural(unsorted, "item")} {unsorted === 1 ? "is" : "are"} still unsorted.
+          </button>
+        </>
+      )}
     </EmptyState>
   );
 }
 
 export function Breadcrumb({ path, size = "md" }: { path: ItemProposal["suggestion"]; size?: "md" | "lg" }) {
+  if (!path.length) return <span className="crumbs__none">No place found yet</span>;
   return (
-    <div className={`crumbs crumbs--${size}`} aria-label={`Suggested place: ${path.map((p) => p.name).join(", then ")}`}>
+    <div className={`crumbs crumbs--${size}`} aria-label={`Suggested place: ${path.map((p) => p.name + (p.isNew ? " (new)" : "")).join(", then ")}`}>
       {path.map((n, i) => (
         <span key={n.id} className="crumbs__part">
           {i > 0 && <ChevronRight size={size === "lg" ? 14 : 12} className="crumbs__sep" aria-hidden />}
-          <span className={["chip", n.isNew && "chip--new"].filter(Boolean).join(" ")} title={n.isNew ? "New — will be created" : undefined}>
-            {n.isNew && <Sparkles size={11} aria-hidden />}
+          <span className={["chip", n.isNew && "chip--fresh"].filter(Boolean).join(" ")} title={n.isNew ? "New in your library: added when you accept" : undefined}>
             {n.name}
+            {n.isNew && <Sparkles size={10} className="chip__new" aria-hidden />}
           </span>
         </span>
       ))}
@@ -159,56 +294,79 @@ export function Breadcrumb({ path, size = "md" }: { path: ItemProposal["suggesti
 
 function ConfidenceBadge({ value }: { value: number }) {
   const c = confidenceLabel(value);
-  return <Badge tone={c.tone}>{c.label} · {Math.round(value * 100)}%</Badge>;
+  return (
+    <Tooltip content={c.hint}>
+      <span className="conf-wrap">
+        <Badge tone={c.tone}>{c.label}</Badge>
+      </span>
+    </Tooltip>
+  );
 }
 
 function CardFlow({
   items,
   total,
   done,
+  busy,
   onAccept,
   onChange,
+  onLeave,
   pickerOpen,
 }: {
   items: ItemProposal[];
   total: number;
   done: number;
+  busy: boolean;
   onAccept: (p: ItemProposal) => void;
   onChange: (p: ItemProposal) => void;
+  onLeave: (p: ItemProposal) => void;
   pickerOpen: boolean;
 }) {
   const [index, setIndex] = useState(0);
   const i = Math.min(index, items.length - 1);
   const p = items[i];
   const acceptRef = useRef<HTMLButtonElement>(null);
+  const changeRef = useRef<HTMLButtonElement>(null);
+  const canAccept = !!p && p.suggestion.length > 0;
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (pickerOpen || useUI.getState().sheet) return;
+      if (pickerOpen || useUI.getState().sheet || !p) return;
       const t = e.target as HTMLElement;
-      if (t.tagName === "INPUT" || t.tagName === "TEXTAREA") return;
-      if (e.key === "Enter" && !t.closest("button")) { e.preventDefault(); onAccept(p); }
-      else if (e.key === "ArrowRight") { e.preventDefault(); setIndex((x) => (x + 1) % items.length); }
-      else if (e.key === "ArrowLeft") { e.preventDefault(); setIndex((x) => (x - 1 + items.length) % items.length); }
-      else if (e.key.toLowerCase() === "c" && !e.metaKey && !e.ctrlKey) { e.preventDefault(); onChange(p); }
+      if (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || e.metaKey || e.ctrlKey || e.altKey) return;
+      if (e.key === "Enter" && !t.closest("button")) {
+        e.preventDefault();
+        if (canAccept) onAccept(p);
+        else onChange(p);
+      } else if (e.key === "ArrowRight") {
+        e.preventDefault();
+        setIndex((x) => (x + 1) % items.length);
+      } else if (e.key === "ArrowLeft") {
+        e.preventDefault();
+        setIndex((x) => (x - 1 + items.length) % items.length);
+      } else if (e.key.toLowerCase() === "c") {
+        e.preventDefault();
+        if (busy) toast({ title: BUSY_HINT });
+        else onChange(p);
+      }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [p, items.length, onAccept, onChange, pickerOpen]);
+  }, [p, items.length, onAccept, onChange, pickerOpen, canAccept, busy]);
 
   useEffect(() => {
-    acceptRef.current?.focus({ preventScroll: true });
-  }, [p?.id]);
+    (canAccept ? acceptRef : changeRef).current?.focus({ preventScroll: true });
+  }, [p?.id, canAccept]);
 
   if (!p) return null;
-  const isNew = p.suggestion.some((n) => n.isNew);
+  const c = confidenceLabel(p.confidence);
 
   return (
     <div className="flow">
       <div className="flow__progress">
         <span>
-          {done > 0 ? `${done} done · ` : ""}
-          {plural(items.length, "item")} left
+          {done > 0 ? `${done.toLocaleString()} done · ` : ""}
+          {items.length.toLocaleString()} to check
         </span>
         <ProgressBar value={done} max={total} size="sm" tone="success" label="Review progress" />
       </div>
@@ -221,23 +379,23 @@ function CardFlow({
             <Truncate className="flow-card__file mono">{p.fileName}</Truncate>
             <div className="flow-card__badges">
               <ConfidenceBadge value={p.confidence} />
-              {isNew && <Badge tone="accent">Includes a new tag</Badge>}
             </div>
           </div>
         </div>
 
         <div className="flow-card__suggest">
-          <span className="flow-card__label">Suggested place</span>
+          <span className="flow-card__label">{canAccept ? (c.label === "Unsure" ? "Best guess" : "Suggested place") : "Where does it go?"}</span>
           <Breadcrumb path={p.suggestion} size="lg" />
         </div>
 
         {p.signals.length > 0 && (
           <div className="flow-card__why">
-            <span className="flow-card__label">Why</span>
+            <span className="flow-card__label">Clues</span>
             <ul role="list">
               {p.signals.slice(0, 4).map((s, k) => (
-                <li key={k}>
-                  {fieldLabel(s.key)} <strong>{s.value}</strong> <span className="muted">· {sourceLabel(s.source).toLowerCase()}</span>
+                <li key={k} title={clueStrength(s.confidence)}>
+                  <span className={`clue-dot clue-dot--${s.confidence >= 0.85 ? "strong" : s.confidence >= 0.6 ? "good" : "weak"}`} aria-hidden />
+                  {clueText(s)}
                 </li>
               ))}
             </ul>
@@ -246,23 +404,37 @@ function CardFlow({
 
         <div className="flow-card__actions">
           <IconButton label="Previous" shortcut="←" icon={<ArrowLeft size={16} />} variant="secondary" onClick={() => setIndex((x) => (x - 1 + items.length) % items.length)} disabled={items.length < 2} />
-          <div className="spacer" />
           <Button variant="ghost" icon={<SkipForward size={15} />} shortcut="→" onClick={() => setIndex((x) => (x + 1) % items.length)} disabled={items.length < 2}>
             Skip
           </Button>
-          <Button variant="secondary" icon={<Pencil size={14} />} shortcut="C" onClick={() => onChange(p)}>
-            Change
-          </Button>
-          <Button ref={acceptRef} variant="primary" icon={<Check size={15} />} shortcut="↵" onClick={() => onAccept(p)}>
-            Accept
-          </Button>
+          <div className="spacer" />
+          <BusyTip busy={busy}>
+            <Button variant="ghost" icon={<Inbox size={14} />} disabled={busy} onClick={() => onLeave(p)} className="flow-card__leave">
+              Leave unsorted
+            </Button>
+          </BusyTip>
+          <BusyTip busy={busy}>
+            <Button ref={changeRef} variant={canAccept ? "secondary" : "primary"} icon={<Pencil size={14} />} shortcut="C" disabled={busy} onClick={() => onChange(p)}>
+              {canAccept ? "Change" : "Choose a place"}
+            </Button>
+          </BusyTip>
+          {canAccept && (
+            <BusyTip busy={busy}>
+              <Button ref={acceptRef} variant="primary" icon={<Check size={15} />} shortcut="↵" disabled={busy} onClick={() => onAccept(p)}>
+                Accept
+              </Button>
+            </BusyTip>
+          )}
         </div>
       </article>
+      <p className="flow__keys" aria-hidden>
+        <kbd>↵</kbd> accept · <kbd>→</kbd> skip · <kbd>C</kbd> change
+      </p>
     </div>
   );
 }
 
-function ReviewList({ items, onAccept, onChange }: { items: ItemProposal[]; onAccept: (p: ItemProposal) => void; onChange: (p: ItemProposal) => void }) {
+function ReviewList({ items, busy, onAccept, onChange }: { items: ItemProposal[]; busy: boolean; onAccept: (p: ItemProposal) => void; onChange: (p: ItemProposal) => void }) {
   const ref = useRef<HTMLDivElement>(null);
   const v = useVirtualizer({ count: items.length, getScrollElement: () => ref.current, estimateSize: () => 68, overscan: 8 });
   return (
@@ -281,12 +453,18 @@ function ReviewList({ items, onAccept, onChange }: { items: ItemProposal[]; onAc
                 <Breadcrumb path={p.suggestion} />
               </div>
               <div className="rlist__actions">
-                <Button size="sm" variant="ghost" onClick={() => onChange(p)}>
-                  Change
-                </Button>
-                <Button size="sm" variant="secondary" icon={<Check size={14} />} onClick={() => onAccept(p)}>
-                  Accept
-                </Button>
+                <BusyTip busy={busy}>
+                  <Button size="sm" variant="ghost" disabled={busy} onClick={() => onChange(p)}>
+                    Change
+                  </Button>
+                </BusyTip>
+                {p.suggestion.length > 0 && (
+                  <BusyTip busy={busy}>
+                    <Button size="sm" variant="secondary" icon={<Check size={14} />} disabled={busy} onClick={() => onAccept(p)}>
+                      Accept
+                    </Button>
+                  </BusyTip>
+                )}
               </div>
             </li>
           );

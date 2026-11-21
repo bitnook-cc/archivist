@@ -41,7 +41,10 @@ export function HierarchyPicker({
   }, [open]);
 
   const leafType = tree.data?.types.filter((t) => t.hierarchical).slice(-1)[0]?.id;
-  const parent = current.length > 1 ? current[current.length - 2] : null;
+  // A new leaf goes next to the suggested one, or under the deepest suggested node
+  // when the suggestion stopped above the leaf level.
+  const last = current[current.length - 1];
+  const parent = !last ? null : last.type === leafType ? (current.length > 1 ? current[current.length - 2] : null) : last;
 
   const all = useMemo(() => {
     const nodes = tree.data?.nodes ?? [];
@@ -67,7 +70,8 @@ export function HierarchyPicker({
     const out: Option[] = matches.map((m) => ({ kind: "node", id: m.id, path: m.path, label: m.path[m.path.length - 1] }));
     const name = q.trim();
     if (name && leafType && !all.some((o) => o.path[o.path.length - 1].toLowerCase() === name.toLowerCase() && (!parent || o.path.includes(parent.name)))) {
-      out.push({ kind: "create", path: parent ? [...current.slice(0, -1).map((n) => n.name), name] : [name], label: name });
+      const base = parent ? current.slice(0, current.findIndex((n) => n.id === parent.id) + 1).map((n) => n.name) : [];
+      out.push({ kind: "create", path: [...base, name], label: name });
     }
     return out;
   }, [all, q, leafType, parent, current]);

@@ -58,6 +58,7 @@ function useLibMutation<A, R>(fn: (a: A) => Promise<R>) {
 
 export const useAccept = () =>
   useLibMutation(({ ids, nodeId }: { ids: number[]; nodeId?: number }) => api.proposalAccept(ids, nodeId));
+export const useAcceptAll = () => useLibMutation((minConfidence?: number) => api.proposalAcceptAll(minConfidence));
 export const useReject = () => useLibMutation((ids: number[]) => api.proposalReject(ids));
 export const useNodeConfirm = () => useLibMutation((id: number) => api.nodeConfirm(id));
 export const useNodeRename = () => useLibMutation(({ id, name }: { id: number; name: string }) => api.nodeRename(id, name));

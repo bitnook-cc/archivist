@@ -1,15 +1,37 @@
 import { useEffect } from "react";
 import { api } from "../../api";
 import { invalidateLibrary } from "../../api/queries";
+import type { ScanProgress } from "../../api";
 import { plural } from "../../lib/format";
 import { useUI } from "../../state/store";
 import { Button, ProgressBar, Spinner, toast } from "../../ui";
 
-const PHASE: Record<string, string> = {
-  walking: "Looking for files…",
-  hashing: "Scanning",
-  analyzing: "Figuring out where things belong…",
-};
+const of = (p: ScanProgress) => (p.total ? ` ${p.done.toLocaleString()} of ${p.total.toLocaleString()}` : "");
+
+/** What the scan is doing, in plain words. */
+export function scanLabel(p: ScanProgress) {
+  switch (p.phase) {
+    case "walking":
+      return "Looking for files…";
+    case "hashing":
+      return `Reading files…${of(p)}`;
+    case "analyzing":
+      switch (p.step) {
+        case "finishing":
+          return "Wrapping up the scan…";
+        case "extracting":
+          return `Reading titles and series info…${of(p)}`;
+        case "grouping":
+          return "Grouping files that belong together…";
+        case "writing":
+          return "Saving suggestions…";
+        default:
+          return `Figuring out where things belong…${of(p)}`;
+      }
+    default:
+      return "Working…";
+  }
+}
 
 /** Subscribes to scan progress events for the open library. Mount once. */
 export function useScanEvents() {
@@ -24,13 +46,23 @@ export function useScanEvents() {
         if (p.phase === "done") {
           setScan(null);
           invalidateLibrary();
+          const { firstRun, setFirstRun, view } = useUI.getState();
+          if (firstRun) {
+            // First scan of a new library: lead straight to review.
+            setFirstRun(false);
+            if (p.needsReview) {
+              if (!(view.kind === "list" && view.list === "review")) go({ kind: "list", list: "review" });
+              return;
+            }
+          }
+          // Rescans that found nothing new stay quiet.
+          if (!p.newItems) return;
+          const onReview = view.kind === "list" && view.list === "review";
           toast({
             tone: "success",
-            title: "Scan finished",
-            description: p.needsReview
-              ? `${plural(p.newItems, "new item")} found. ${plural(p.needsReview, "item")} need${p.needsReview === 1 ? "s" : ""} a quick review.`
-              : `${plural(p.newItems, "new item")} found.`,
-            action: p.needsReview ? { label: "Review", onClick: () => go({ kind: "list", list: "review" }) } : undefined,
+            title: `Found ${plural(p.newItems, "new item")}`,
+            description: p.needsReview && !onReview ? `${plural(p.needsReview, "item")} ${p.needsReview === 1 ? "is" : "are"} waiting for a quick look.` : undefined,
+            action: p.needsReview && !onReview ? { label: "Review", onClick: () => go({ kind: "list", list: "review" }) } : undefined,
           });
         } else if (p.phase === "cancelled") {
           setScan(null);
@@ -60,16 +92,14 @@ export function useScanEvents() {
 export function ScanBanner() {
   const scan = useUI((s) => s.scan);
   if (!scan) return null;
-  const label =
-    scan.phase === "hashing"
-      ? `Scanning… ${scan.done.toLocaleString()} of ${scan.total.toLocaleString()} files`
-      : PHASE[scan.phase] ?? "Working…";
+  const label = scanLabel(scan);
+  const indeterminate = scan.phase === "walking" || !scan.total;
   return (
     <div className="scan-banner" role="status" aria-live="polite">
       <Spinner size={14} />
       <span className="scan-banner__label">{label}</span>
       <div className="scan-banner__bar">
-        <ProgressBar value={scan.phase === "walking" ? undefined : scan.done} max={scan.total || 1} size="sm" label="Scan progress" />
+        <ProgressBar value={indeterminate ? undefined : scan.done} max={scan.total || 1} size="sm" label="Scan progress" />
       </div>
       <Button size="sm" variant="ghost" onClick={() => api.scanCancel()}>
         Cancel

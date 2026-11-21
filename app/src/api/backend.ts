@@ -45,12 +45,16 @@ export interface Backend {
   nodeConfirm(id: number): Promise<void>;
   nodeRename(id: number, name: string): Promise<void>;
   nodeMerge(id: number, intoId: number): Promise<void>;
+  nodeMove(id: number, parentId: number | null): Promise<void>;
   nodeReject(id: number): Promise<void>;
 
   proposalsList(): Promise<Proposals>;
-  /** Accept a proposal, optionally overriding the destination with a different leaf node. */
-  proposalAccept(ids: number[], nodeId?: number): Promise<void>;
-  proposalReject(ids: number[]): Promise<void>;
+  /** Accept proposals, optionally placing them under a different leaf node. Resolves to the number placed. */
+  proposalAccept(ids: number[], nodeId?: number): Promise<number>;
+  /** Accept every suggestion at least this confident (default: "Sure"). Resolves to the number accepted. */
+  proposalAcceptAll(minConfidence?: number): Promise<number>;
+  /** Leave items unsorted. Resolves to the number changed. */
+  proposalReject(ids: number[]): Promise<number>;
 
   planBuild(): Promise<PlanPreview>;
   planApply(planId: string, exclude?: string[]): Promise<HistoryEntry>;

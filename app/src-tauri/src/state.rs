@@ -5,6 +5,10 @@
 //! use a second, read-only-by-convention `Catalog` connection on the same file, which
 //! WAL lets read while the scan writes. Opening another library drops this one, which
 //! cancels and joins a running scan and releases the lock.
+//!
+//! Every scan is followed by an analysis (`Library::analyze`) on the same thread, so
+//! new files get a suggested place without the user asking. Review and ontology
+//! changes go through [`OpenLibrary::write`] and are refused while that runs.
 
 use crate::{
     dto::{LibraryInfo, ScanProgress},
@@ -12,7 +16,8 @@ use crate::{
     recent::RecentStore,
 };
 use archivist_core::{
-    catalog::CATALOG_FILE, scan::ScanPhase, Catalog, ItemFilter, Library, LibraryConfig, META_DIR,
+    catalog::CATALOG_FILE, scan::ScanPhase, AnalysisPhase, AnalysisProgress, Catalog, ItemFilter,
+    Library, LibraryConfig, META_DIR,
 };
 use std::{
     path::PathBuf,
@@ -27,6 +32,9 @@ use tauri::{AppHandle, Emitter, Manager, Runtime};
 
 pub const SCAN_EVENT: &str = "scan://progress";
 const NO_LIBRARY: &str = "No library is open";
+/// Writes wait for the scan thread, which holds the library while it scans and sorts.
+pub const BUSY: &str =
+    "Archivist is still sorting your files. You can make changes as soon as it's done.";
 /// At most ~10 progress events per second.
 const EMIT_EVERY: Duration = Duration::from_millis(100);
 
@@ -158,6 +166,16 @@ impl OpenLibrary {
         Ok(())
     }
 
+    /// Run a change through the library's write connection. Refused while a scan (or
+    /// the analysis after it) runs: it holds the library, and analysis would race
+    /// with review decisions.
+    pub fn write<T>(&self, f: impl FnOnce(&mut Library) -> Result<T, String>) -> Result<T, String> {
+        if self.scanning() {
+            return Err(BUSY.into());
+        }
+        f(&mut lock(&self.library))
+    }
+
     /// Drop the library (stopping any scan), returning its root.
     pub fn close(self) -> PathBuf {
         self.root.clone()
@@ -172,10 +190,10 @@ struct ScanJob<R: Runtime> {
     finished: Arc<AtomicBool>,
 }
 
-/// Rate-limits `scan://progress` events; phase changes always go out.
+/// Rate-limits `scan://progress` events; phase (and step) changes always go out.
 struct Throttle<R: Runtime> {
     app: AppHandle<R>,
-    last: Mutex<(Option<Instant>, &'static str)>,
+    last: Mutex<(Option<Instant>, &'static str, Option<&'static str>)>,
 }
 
 impl<R: Runtime> Throttle<R> {
@@ -183,20 +201,26 @@ impl<R: Runtime> Throttle<R> {
         let _ = self.app.emit(SCAN_EVENT, p);
     }
 
+    /// Whether an update for `phase`/`step` should go out now.
+    fn due(&self, phase: &'static str, step: Option<&'static str>) -> bool {
+        let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
+        let due = last.0.map_or(true, |t| t.elapsed() >= EMIT_EVERY);
+        if !due && last.1 == phase && last.2 == step {
+            return false;
+        }
+        *last = (Some(Instant::now()), phase, step);
+        true
+    }
+
     fn progress(&self, update: archivist_core::ScanProgress) {
-        let phase = match update.phase {
-            ScanPhase::Walking => "walking",
-            ScanPhase::Hashing => "hashing",
-            // Marking vanished files and wrapping up; analysis (M2) will slot in here.
-            ScanPhase::Finishing => "analyzing",
+        let (phase, step) = match update.phase {
+            ScanPhase::Walking => ("walking", None),
+            ScanPhase::Hashing => ("hashing", None),
+            // Marking vanished files; analysis follows right after.
+            ScanPhase::Finishing => ("analyzing", Some("finishing")),
         };
-        {
-            let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
-            let due = last.0.map_or(true, |t| t.elapsed() >= EMIT_EVERY);
-            if !due && last.1 == phase {
-                return;
-            }
-            *last = (Some(Instant::now()), phase);
+        if !self.due(phase, step) {
+            return;
         }
         let total = if update.total == 0 && phase == "walking" {
             update.done // total grows while walking
@@ -207,52 +231,108 @@ impl<R: Runtime> Throttle<R> {
             done: update.done,
             total,
             current_path: update.current_path,
+            step,
             ..ScanProgress::phase(phase)
+        });
+    }
+
+    fn analysis(&self, update: AnalysisProgress) {
+        let step = match update.phase {
+            AnalysisPhase::Extracting => "extracting",
+            AnalysisPhase::Grouping => "grouping",
+            AnalysisPhase::Resolving => "resolving",
+            AnalysisPhase::Writing => "writing",
+        };
+        if !self.due("analyzing", Some(step)) {
+            return;
+        }
+        self.emit(ScanProgress {
+            done: update.done,
+            total: update.total,
+            current_path: update.current_path,
+            step: Some(step),
+            ..ScanProgress::phase("analyzing")
         });
     }
 }
 
+/// How a scan (+ analysis) ended.
+enum Outcome {
+    Cancelled,
+    Done {
+        files: u64,
+        new_items: u64,
+        needs_review: u64,
+        items: u64,
+    },
+}
+
 impl<R: Runtime> ScanJob<R> {
+    /// Scan, then analyze, holding the library for both.
+    fn work(&self, throttle: &Throttle<R>) -> Result<Outcome, String> {
+        let mut library = lock(&self.library);
+        let before = library.catalog().stats().map(|s| s.items).unwrap_or(0);
+        let report = library
+            .scan(
+                &|p: archivist_core::ScanProgress| throttle.progress(p),
+                &self.cancel,
+            )
+            .map_err(|e| format!("The scan stopped because of an error ({e})."))?;
+        if report.cancelled {
+            return Ok(Outcome::Cancelled);
+        }
+        throttle.emit(ScanProgress {
+            step: Some("extracting"),
+            ..ScanProgress::phase("analyzing")
+        });
+        let analysis = library
+            .analyze(&|p: AnalysisProgress| throttle.analysis(p), &self.cancel)
+            .map_err(|e| {
+                format!("Your files were scanned, but Archivist couldn't sort them ({e}).")
+            })?;
+        if analysis.cancelled {
+            return Ok(Outcome::Cancelled);
+        }
+        let catalog = library.catalog();
+        let after = catalog.stats().map_err(items::db_err)?.items;
+        let needs_review = items::count(
+            catalog,
+            &ItemFilter {
+                status: Some("proposed".into()),
+                ..ItemFilter::default()
+            },
+        )?;
+        let files = (report.added
+            + report.renamed
+            + report.changed
+            + report.unchanged
+            + report.duplicates
+            + report.pending) as u64;
+        Ok(Outcome::Done {
+            files,
+            new_items: after.saturating_sub(before),
+            needs_review,
+            items: after,
+        })
+    }
+
     fn run(self) {
         let throttle = Throttle {
             app: self.app.clone(),
-            last: Mutex::new((None, "")),
+            last: Mutex::new((None, "", None)),
         };
         throttle.emit(ScanProgress::phase("walking"));
-        let outcome = {
-            let mut library = lock(&self.library);
-            let before = library.catalog().stats().map(|s| s.items).unwrap_or(0);
-            library
-                .scan(
-                    &|p: archivist_core::ScanProgress| throttle.progress(p),
-                    &self.cancel,
-                )
-                .map_err(|e| format!("The scan stopped because of an error ({e})."))
-                .and_then(|report| {
-                    let catalog = library.catalog();
-                    let after = catalog.stats().map_err(items::db_err)?.items;
-                    let review = items::count(
-                        catalog,
-                        &ItemFilter {
-                            status: Some("proposed".into()),
-                            ..ItemFilter::default()
-                        },
-                    )?;
-                    Ok((report, after.saturating_sub(before), review, after))
-                })
-        };
-        let event = match outcome {
-            Ok((report, _, _, _)) if report.cancelled => ScanProgress::phase("cancelled"),
-            Ok((report, new_items, needs_review, items)) => {
+        let event = match self.work(&throttle) {
+            Ok(Outcome::Cancelled) => ScanProgress::phase("cancelled"),
+            Ok(Outcome::Done {
+                files,
+                new_items,
+                needs_review,
+                items,
+            }) => {
                 if let Some(store) = self.app.try_state::<RecentStore>() {
                     store.update(&self.root, None, Some(items));
                 }
-                let files = (report.added
-                    + report.renamed
-                    + report.changed
-                    + report.unchanged
-                    + report.duplicates
-                    + report.pending) as u64;
                 ScanProgress {
                     done: files,
                     total: files,

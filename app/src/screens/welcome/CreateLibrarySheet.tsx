@@ -32,8 +32,8 @@ export function CreateLibrarySheet({ open, onOpenChange }: { open: boolean; onOp
     mutationFn: () => api.libraryCreate(folder!, name.trim(), kind),
     onSuccess: async (lib) => {
       await invalidateLibrary();
-      openLibrary(lib);
-      // Kick off the first scan; the library window shows its progress.
+      openLibrary(lib, { firstRun: true });
+      // The first scan (and sorting) starts by itself; this is a no-op then.
       api.scanStart().catch(() => undefined);
     },
   });

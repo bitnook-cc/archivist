@@ -36,7 +36,7 @@ export interface MNode {
 export interface MItem {
   uid: string;
   title: string;
-  status: "inbox" | "proposed" | "filed";
+  status: "inbox" | "proposed" | "accepted" | "filed";
   leaf: number | null;
   fields: Record<string, string>;
   files: FileEntry[];
@@ -391,6 +391,19 @@ function finishExtras(b: Builder) {
     });
     twin.title = victim.title;
   }
+}
+
+/** On a first scan nothing is confirmed yet: nodes only used by suggestions are proposed. */
+export function markFreshNodes(lib: MLibrary) {
+  const used = new Set<number>();
+  for (const it of lib.items) {
+    let cur = it.leaf != null ? lib.nodes.get(it.leaf) : undefined;
+    while (cur) {
+      used.add(cur.id);
+      cur = cur.parentId != null ? lib.nodes.get(cur.parentId) : undefined;
+    }
+  }
+  for (const n of lib.nodes.values()) if (n.type !== "genre" && !used.has(n.id)) n.status = "proposed";
 }
 
 export function emptyLibrary(kind: string): MLibrary {

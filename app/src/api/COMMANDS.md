@@ -34,16 +34,19 @@ implemented yet.
 | `library_open` | `{ root: string }` (any folder inside the library works) | `LibraryInfo` | ✅ |
 | `library_close` | – | `null` (stops a running scan, releases the library lock) | ✅ |
 | `library_recent` | – | `RecentLibrary[]` `{ root, name, kind, openedAt: ISO string, itemCount?: number }`, most recent first | ✅ |
-| `library_stats` | – | `LibraryStats` `{ all, review, unsorted, duplicates, missing, toOrganize }` (all numbers) | ✅ |
+| `library_stats` | – | `LibraryStats` `{ all, review, unsorted, duplicates, missing, toOrganize, accepted }` (all numbers) | ✅ |
 
 `library_create` and `library_open` should also make that library the "open" one and add it to the
-recent list. `library_create` starts the first scan itself; the UI also calls `scan_start` right
-after, which is a no-op while a scan is running. Opening a library closes the previous one.
+recent list. Both start a scan (followed by analysis) themselves, so new files get a suggested place
+without the user asking; the UI may also call `scan_start` right after, which is a no-op while a scan
+is running. Opening a library closes the previous one.
 The recent list keeps 10 entries and drops folders that no longer contain `.archivist/`.
 
 Smart-list definitions used by `library_stats` and `items_query.list`:
 
 - `review`: items with `status = "proposed"`
+- `accepted` (stat only): items with `status = "accepted"`: placed in the hierarchy in review, files
+  not moved yet (M3's plan picks them up)
 - `unsorted`: items with `status = "inbox"` (no suggestion)
 - `duplicates`: items with a blob that has more than one location
 - `missing`: items with content whose path is `missing` and that has no other present (or pending)
@@ -62,7 +65,9 @@ Event **`scan://progress`**, payload `ScanProgress`:
 ```jsonc
 {
   "phase": "walking" | "hashing" | "analyzing" | "done" | "cancelled" | "error",
-  "done": 1240, "total": 5000,          // files; total may grow during "walking"
+  "step": "finishing" | "extracting" | "grouping" | "resolving" | "writing",  // only while "analyzing"
+  "done": 1240, "total": 5000,          // files (items while "resolving"); 0 = unknown;
+                                        // total may grow during "walking"
   "currentPath": "Marvel/…/x.cbz",      // or null
   "newItems": 12,                       // on "done": items added by this scan
   "needsReview": 48,                    // on "done": items now in Needs review
@@ -70,9 +75,19 @@ Event **`scan://progress`**, payload `ScanProgress`:
 }
 ```
 
-Emit at most ~10 events per second. Exactly one terminal event (`done`, `cancelled` or `error`).
-`scan_start` while a scan runs is a no-op. Until analysis lands (M2), `analyzing` is the short
-wrap-up phase (marking vanished files) and `needsReview` is always 0.
+Emit at most ~10 events per second (phase/step changes always go out). Exactly one terminal event
+(`done`, `cancelled` or `error`). `scan_start` while a scan runs is a no-op.
+
+Every successful scan is followed by analysis on the same background thread (`Library::analyze`):
+`analyzing` with `step` `finishing` (marking vanished files), then `extracting` (reading embedded
+metadata; done/total = files), `grouping`, `resolving` (done/total = items), `writing`. `scan_cancel`
+stops either part; a cancelled analysis ends with `cancelled` (the scan's results are kept). An
+analysis failure ends with `error`.
+
+**Writes while scanning.** The scan thread holds the library (write connection) for scan + analysis,
+and analysis would race with review decisions, so every ontology/review *write* command fails with
+"Archivist is still sorting your files. You can make changes as soon as it's done." while a scan
+runs. Reads keep working. The UI disables those buttons with that text as a tooltip.
 
 ## Items
 
@@ -94,7 +109,7 @@ wrap-up phase (marking vanished files) and `needsReview` is always 0.
 { "items": ItemSummary[], "total": 2003, "nextCursor": "opaque" | null }
 
 // ItemSummary
-{ "uid": "itm_…", "title": "Saga v01", "status": "inbox" | "proposed" | "filed",
+{ "uid": "itm_…", "title": "Saga v01", "status": "inbox" | "proposed" | "accepted" | "filed",
   "path": [ { "id": 1, "type": "publisher", "name": "Image" }, { "id": 7, "type": "series", "name": "Saga" } ],
   "fields": { "volume": "1", "year": "2012" },     // string values
   "thumb": "asset://…" | null,
@@ -103,57 +118,84 @@ wrap-up phase (marking vanished files) and `needsReview` is always 0.
 // Item = ItemSummary + 
 { "files": [ { "hash": "b3:…", "path": "Image/Saga/Saga v01.cbz", "size": 123, "role": "main" | "alt-format" | "supplement" | "extra",
                "preferred": true, "mediaType": "application/zip", "state": "present" | "pending" | "missing" } ],
-  "signals": [ { "source": "comicinfo", "key": "series", "value": "Saga", "confidence": 0.95 } ],
+  "signals": [ { "source": "comicinfo", "key": "series", "value": "Saga", "confidence": 0.95,
+                 "text": "ComicInfo says series is “Saga”" } ],   // "Why here?" clues
   "tags": [ { "id": 90, "type": "genre", "name": "Sci-Fi" } ] }
 ```
 
-For `status = "proposed"` items, `item_get` returns the *suggested* breadcrumb in `path`.
+For `status = "proposed"` items, `item_get` and `items_query` return the *suggested* breadcrumb in
+`path`; for placed items the node path of their leaf.
 
-Until M2: `path`, `signals` and `tags` are empty, `thumb` is null. `sort: "title"` is
-case-insensitive, not natural. `sort: "added"` is newest first, `"size"` largest first.
+`signals` are plain-language clues (`text`, plus the raw `source`/`key`/`value`/`confidence`): for
+proposed items the reasons behind the suggestion (`source` may also be `"filename tag"` or
+`"inferred"` = implied by an already known deeper node), otherwise what the main file's folder and
+name say. Confidence is never shown as a number: the UI maps it to words (`≥ 0.8` Sure, `≥ 0.5`
+Likely, else Unsure; clues: strong/good/weak).
+
+Not yet: `tags` is empty (no free-tag types in the presets, and no core reader for item tags),
+`thumb` is null. `sort: "title"` is case-insensitive, not natural. `sort: "added"` is newest first,
+`"size"` largest first.
 
 ## Ontology
 
 | Command | Args | Returns | |
 |---|---|---|---|
-| `ontology_tree` | – | `OntologyTree` | 🧩 M2 |
-| `node_create` | `{ type: string, name: string, parentId: number \| null }` | `OntologyNode` (status `confirmed`) | 🧩 M2 |
-| `node_confirm` | `{ id: number }` | `null` | 🧩 M2 |
-| `node_rename` | `{ id: number, name: string }` | `null` (also confirms; old name becomes an alias) | 🧩 M2 |
-| `node_merge` | `{ id: number, intoId: number }` | `null` (items + children move to `intoId`, same-name children merge recursively, `id`'s name becomes an alias) | 🧩 M2 |
-| `node_reject` | `{ id: number }` | `null` (node + descendants removed; affected items go back to `inbox`) | 🧩 M2 |
+| `ontology_tree` | – | `OntologyTree` | ✅ |
+| `node_create` | `{ type: string, name: string, parentId: number \| null }` | `OntologyNode` (status `confirmed`; an existing node with that name/alias there is returned instead) | ✅ |
+| `node_confirm` | `{ id: number }` | `null` (also confirms its ancestors) | ✅ |
+| `node_rename` | `{ id: number, name: string }` | `null` (also confirms; old name becomes an alias; fails if a sibling has that name → merge instead) | ✅ |
+| `node_merge` | `{ id: number, intoId: number }` | `null` (items, suggestions + children move to `intoId`, same-name children merge recursively, `id`'s name becomes an alias, `intoId` is confirmed; same type only) | ✅ |
+| `node_move` | `{ id: number, parentId: number \| null }` | `null` (with its subtree; confirms it) | ✅ |
+| `node_reject` | `{ id: number }` | `null` (node + descendants removed; affected items go back to `inbox`; the name is not proposed again) | ✅ |
 
 ```jsonc
 // OntologyTree — flat list, the UI builds the tree
 { "types": [ { "id": "publisher", "label": "Publisher", "hierarchical": true },
              { "id": "genre", "label": "Genre", "hierarchical": false } ],   // hierarchical types in level order
   "nodes": [ { "id": 1, "type": "publisher", "name": "Image", "parentId": null,
-               "count": 412,                 // items at or below this node (free tags: tagged items)
+               "count": 412,                 // items placed at or below this node (free tags: tagged items)
+               "pending": 12,                // items with a pending suggestion at or below this node
                "status": "confirmed" | "proposed" } ] }
 ```
+
+Analysis creates `proposed` nodes only for names some item is suggested under (unused seed
+vocabulary never appears). Accepting an item confirms the nodes on its path. Node types are the
+schema levels minus a last level that names the item itself (TTRPG `product` is a field).
 
 ## Review
 
 | Command | Args | Returns | |
 |---|---|---|---|
-| `proposals_list` | – | `Proposals` | 🧩 M2 |
-| `proposal_accept` | `{ ids: number[], nodeId: number \| null }` | `null` | 🧩 M2 |
-| `proposal_reject` | `{ ids: number[] }` | `null` (items go back to `inbox`) | 🧩 M2 |
+| `proposals_list` | – | `Proposals` | ✅ |
+| `proposal_accept` | `{ ids: number[], nodeId: number \| null }` | `number` (items placed) | ✅ |
+| `proposal_accept_all` | `{ minConfidence: number \| null }` (default 0.8 = "Sure") | `number` (items accepted) | ✅ |
+| `proposal_reject` | `{ ids: number[] }` | `number` (items go back to `inbox`; the rejected path is remembered) | ✅ |
 
-`proposal_accept` sets each item's leaf node to the suggestion (or to `nodeId` when the user picked a
-different place), confirms any proposed ancestor nodes, records a `user` signal, and sets
-`status = "filed"`. It does **not** move files; that is `plan_*`.
+Proposal ids are item ids (one pending suggestion per item). `proposal_accept` with `nodeId: null`
+accepts each item's suggestion (its leaf node and fields, e.g. the cleaned-up title and volume) and
+confirms the proposed nodes on the path. With `nodeId` it is a user correction: the item goes under
+that node with the suggested fields, a `user` signal is recorded and the extracted names become
+aliases, so re-analysis learns from it. Either way the item's status becomes `"accepted"`; it does
+**not** move files, that is `plan_*`. Ids without a pending suggestion (already reviewed) are
+skipped; suggestions without any path are only accepted with a `nodeId`.
 
 ```jsonc
 // Proposals
-{ "items": [ { "id": 17, "item": ItemSummary, "confidence": 0.93,
-               "suggestion": [ { "id": 1, "type": "system", "name": "D&D", "isNew": false }, … ],
-               "signals": Signal[], "fileName": "PHB.pdf" } ],          // sorted by confidence desc
+{ "items": [ { "id": 17, "item": ItemSummary,      // with the suggested title, fields and path
+               "confidence": 0.93,
+               "suggestion": [ { "id": 1, "type": "system", "name": "D&D", "isNew": false }, … ],  // may be []
+               "signals": Signal[],                   // clues with `text`, strongest first
+               "fileName": "PHB.pdf" } ],             // sorted by confidence desc
   "nodes": [ { "node": OntologyNode,               // status "proposed"
                "parentPath": NodeRef[], "itemCount": 4,
                "examples": ["Battlecats v01", "…"],   // up to 3 item titles
-               "similar": NodeRef[] } ] }             // confirmed nodes of the same type that look alike (merge hints)
+               "similar": NodeRef[] } ] }             // look-alike siblings (same type and parent) to merge into
 ```
+
+`similar` uses the core's name similarity (normalized Levenshtein, word order ignored) or one name
+being the other plus words ("Sprocket Press" / "Sprocket Press Comics"); confirmed nodes come first,
+and between two proposed look-alikes only the smaller one gets the hint. Nodes with hints are listed
+first, then by item count.
 
 ## Organize (plan → apply → undo)
 

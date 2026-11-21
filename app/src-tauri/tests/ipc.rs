@@ -161,14 +161,24 @@ fn create_scan_browse_reopen() {
     let done = events.last().unwrap();
     assert_eq!(done["phase"], "done", "{events:?}");
     assert_eq!(done["newItems"], 24); // 25 files, one duplicate, .txt excluded
-    assert_eq!(done["needsReview"], 0);
     assert!(events.iter().any(|e| e["phase"] == "walking"));
+    // The scan is followed by analysis, reported through the same event.
+    assert!(events
+        .iter()
+        .any(|e| e["phase"] == "analyzing" && e["step"] == "resolving"));
+    let review = done["needsReview"].as_u64().unwrap();
+    assert!(review > 0, "{done}");
 
     let stats = h.ok("library_stats", json!({}));
+    assert_eq!(stats["all"], 24);
+    assert_eq!(stats["review"], review);
+    assert_eq!(stats["accepted"], 0);
     assert_eq!(
-        stats,
-        json!({ "all": 24, "review": 0, "unsorted": 24, "duplicates": 1, "missing": 0, "toOrganize": 0 })
+        stats["review"].as_u64().unwrap() + stats["unsorted"].as_u64().unwrap(),
+        24
     );
+    assert_eq!(stats["duplicates"], 1);
+    assert_eq!(stats["missing"], 0);
 
     // Paged listing with an opaque cursor and a stable total.
     let first = h.ok(
@@ -193,7 +203,8 @@ fn create_scan_browse_reopen() {
     let summary = &dup["items"][0];
     assert_eq!(summary["duplicate"], true);
     assert_eq!(summary["fileCount"], 1);
-    assert_eq!(summary["status"], "inbox");
+    assert_eq!(summary["status"], "proposed");
+    assert_eq!(summary["path"][1]["name"], "Saga", "{summary}");
     let by_size = h.ok(
         "items_query",
         json!({ "query": { "sort": "size", "limit": 3 } }),
@@ -213,7 +224,7 @@ fn create_scan_browse_reopen() {
     assert!(files[0]["hash"].as_str().unwrap().starts_with("b3:"));
     assert!(files[0]["mediaType"].is_string());
     assert_eq!(files[0]["state"], "present");
-    assert_eq!(item["signals"], json!([]));
+    assert!(item["signals"][0]["text"].is_string(), "{item}");
 
     // reveal/open path validation (refusals happen before the opener is involved).
     for bad in [
@@ -228,25 +239,11 @@ fn create_scan_browse_reopen() {
     }
 
     // Stubs answer with empty results.
-    assert_eq!(
-        h.ok("ontology_tree", json!({})),
-        json!({ "types": [], "nodes": [] })
-    );
-    assert_eq!(
-        h.ok("proposals_list", json!({})),
-        json!({ "items": [], "nodes": [] })
-    );
     assert_eq!(h.ok("history_list", json!({})), json!([]));
     assert_eq!(h.ok("plan_build", json!({}))["moves"], json!([]));
     // Unimplemented actions fail with a plain message (and their camelCase args parse).
     let not_yet = json!("This isn't available in this version of Archivist yet.");
     let calls = [
-        (
-            "node_create",
-            json!({ "type": "series", "name": "X", "parentId": null }),
-        ),
-        ("node_merge", json!({ "id": 1, "intoId": 2 })),
-        ("proposal_accept", json!({ "ids": [1], "nodeId": null })),
         (
             "plan_apply",
             json!({ "planId": "plan_empty", "exclude": [] }),
@@ -322,4 +319,284 @@ fn cancel_scan_emits_cancelled() {
     // Small machines may finish before the cancel lands; either way exactly one
     // terminal event arrives.
     assert!(["cancelled", "done"].contains(&last["phase"].as_str().unwrap()));
+}
+
+/// A small, realistic comics folder: organized publishers, a flat Downloads folder and
+/// a publisher spelled two ways.
+fn comics_fixture(root: &std::path::Path) {
+    let mut n = 0u8;
+    let mut file = |rel: &str| {
+        n = n.wrapping_add(1);
+        let path = root.join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let bytes: Vec<u8> = (0..(1000 + n as usize * 7))
+            .map(|i| (i as u8) ^ n)
+            .collect();
+        fs::write(path, bytes).unwrap();
+    };
+    for i in 1..=6 {
+        file(&format!("Image/Saga/Saga v0{i} ({}).cbz", 2011 + i));
+    }
+    for i in 1..=4 {
+        file(&format!("Marvel/Daredevil/Daredevil v0{i} (2019).cbz"));
+    }
+    for i in 1..=3 {
+        file(&format!("DC Comics/Batman/Batman v0{i}.cbz"));
+    }
+    for i in 1..=3 {
+        file(&format!("Sprocket Press/Moonward/Moonward v0{i}.cbz"));
+    }
+    file("Sprocket Press Comics/Tidewater/Tidewater v01.cbz");
+    file("Downloads/Saga v07 (2017).cbz");
+    file("Downloads/Daredevil v05 (2019).cbz");
+    file("Downloads/scan_0042.cbz");
+}
+
+#[test]
+fn scan_analyze_review() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("Comics");
+    fs::create_dir_all(&root).unwrap();
+    comics_fixture(&root);
+    let h = Harness::new(&tmp.path().join("config"));
+    h.ok(
+        "library_create",
+        json!({ "root": root.to_string_lossy(), "name": "Comics", "kind": "comics" }),
+    );
+    let events = h.wait_scan();
+    let done = events.last().unwrap();
+    assert_eq!(done["phase"], "done", "{events:?}");
+    assert_eq!(done["newItems"], 20);
+    assert_eq!(done["needsReview"], 20);
+    let steps: Vec<&str> = events.iter().filter_map(|e| e["step"].as_str()).collect();
+    for step in ["extracting", "grouping", "resolving", "writing"] {
+        assert!(steps.contains(&step), "{steps:?}");
+    }
+
+    // Proposals: suggested breadcrumbs with new nodes, plain-language clues.
+    let proposals = h.ok("proposals_list", json!({}));
+    let items = proposals["items"].as_array().unwrap();
+    assert_eq!(items.len(), 20);
+    let by_title = |t: &str| {
+        items
+            .iter()
+            .find(|p| p["item"]["title"] == t)
+            .unwrap_or_else(|| panic!("no proposal for {t}"))
+            .clone()
+    };
+    let saga7 = by_title("Saga v07");
+    let names = |p: &Value| -> Vec<String> {
+        p["suggestion"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|n| n["name"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    assert_eq!(names(&saga7), ["Image", "Saga"]); // flat file, placed by its series
+    assert_eq!(saga7["suggestion"][0]["isNew"], true);
+    assert_eq!(saga7["fileName"], "Saga v07 (2017).cbz");
+    assert_eq!(saga7["item"]["path"][1]["name"], "Saga");
+    let batman = by_title("Batman v01");
+    assert_eq!(names(&batman), ["DC", "Batman"]);
+    let texts: Vec<&str> = batman["signals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["text"].as_str().unwrap())
+        .collect();
+    assert!(
+        texts.contains(&"Found “DC Comics” in the folder name"),
+        "{texts:?}"
+    );
+    assert!(texts.contains(&"Looks like volume 1"), "{texts:?}");
+    let sure = items
+        .iter()
+        .filter(|p| p["confidence"].as_f64().unwrap() >= 0.8)
+        .count();
+    assert!(sure >= 10, "{sure}");
+    let scan42 = by_title("scan #42");
+    assert_eq!(scan42["suggestion"], json!([]));
+
+    // Look-alike publishers get a merge hint.
+    let nodes = proposals["nodes"].as_array().unwrap();
+    let comics = nodes
+        .iter()
+        .find(|n| n["node"]["name"] == "Sprocket Press Comics")
+        .unwrap();
+    assert_eq!(comics["similar"][0]["name"], "Sprocket Press");
+    assert_eq!(comics["examples"], json!(["Tidewater v01"]));
+    assert_eq!(nodes[0]["node"]["name"], "Sprocket Press Comics"); // hints first
+
+    // Ontology tree: flat, typed, with counts; only names that are used.
+    let tree = h.ok("ontology_tree", json!({}));
+    assert_eq!(
+        tree["types"],
+        json!([
+            { "id": "publisher", "label": "Publisher", "hierarchical": true },
+            { "id": "series", "label": "Series", "hierarchical": true }
+        ])
+    );
+    let node = |tree: &Value, name: &str| {
+        tree["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["name"] == name)
+            .cloned()
+    };
+    let image = node(&tree, "Image").unwrap();
+    assert_eq!(
+        (image["count"].as_u64(), image["pending"].as_u64()),
+        (Some(0), Some(7))
+    );
+    assert_eq!(image["status"], "proposed");
+    assert!(
+        node(&tree, "Dark Horse").is_none(),
+        "unused seeds stay hidden"
+    );
+    let saga = node(&tree, "Saga").unwrap();
+    assert_eq!(saga["parentId"], image["id"]);
+
+    // Accept one: it gets a place and its path is confirmed.
+    assert_eq!(
+        h.ok(
+            "proposal_accept",
+            json!({ "ids": [saga7["id"]], "nodeId": null })
+        ),
+        1
+    );
+    let tree = h.ok("ontology_tree", json!({}));
+    let image = node(&tree, "Image").unwrap();
+    assert_eq!(image["status"], "confirmed");
+    assert_eq!(
+        (image["count"].as_u64(), image["pending"].as_u64()),
+        (Some(1), Some(6))
+    );
+    let stats = h.ok("library_stats", json!({}));
+    assert_eq!(
+        (stats["accepted"].as_u64(), stats["review"].as_u64()),
+        (Some(1), Some(19))
+    );
+    let uid = saga7["item"]["uid"].clone();
+    let item = h.ok("item_get", json!({ "uid": uid }));
+    assert_eq!(item["status"], "accepted");
+    assert_eq!(item["path"][0]["name"], "Image");
+    assert!(item["signals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|s| s["text"] == "File name mentions volume 7"));
+    // Accepting it again is harmless.
+    assert_eq!(
+        h.ok(
+            "proposal_accept",
+            json!({ "ids": [saga7["id"]], "nodeId": null })
+        ),
+        0
+    );
+
+    // "Change": put the unknown scan under Saga (a user correction).
+    assert_eq!(
+        h.ok(
+            "proposal_accept",
+            json!({ "ids": [scan42["id"]], "nodeId": saga["id"] })
+        ),
+        1
+    );
+    let scan_item = h.ok("item_get", json!({ "uid": scan42["item"]["uid"] }));
+    assert_eq!(scan_item["path"][1]["name"], "Saga");
+
+    // Leave one unsorted.
+    let tide = by_title("Tidewater v01");
+    assert_eq!(h.ok("proposal_reject", json!({ "ids": [tide["id"]] })), 1);
+    assert_eq!(h.ok("library_stats", json!({}))["unsorted"], 1);
+
+    // Bulk-accept everything Archivist is sure about.
+    let n = h
+        .ok("proposal_accept_all", json!({ "minConfidence": 0.8 }))
+        .as_u64()
+        .unwrap();
+    assert!(n as usize >= sure - 1, "{n} of {sure}");
+    let left = h.ok("proposals_list", json!({}));
+    assert!(left["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|p| p["confidence"].as_f64().unwrap() < 0.8));
+
+    // Ontology edits: merge the look-alike, rename, create, move, reject.
+    let tree = h.ok("ontology_tree", json!({}));
+    let sprocket = node(&tree, "Sprocket Press").unwrap();
+    h.ok(
+        "node_create",
+        json!({ "type": "publisher", "name": "Sprocket Press Comics", "parentId": null }),
+    ); // existing name: returns it, no error
+    let moonward = node(&tree, "Moonward").unwrap();
+    let err = h
+        .call("node_rename", json!({ "id": moonward["id"], "name": "  " }))
+        .unwrap_err();
+    assert_eq!(err, "Please type a name.");
+    h.ok(
+        "node_rename",
+        json!({ "id": sprocket["id"], "name": "Sprocket Press Inc" }),
+    );
+    let tree = h.ok("ontology_tree", json!({}));
+    let renamed = node(&tree, "Sprocket Press Inc").unwrap();
+    assert_eq!(renamed["status"], "confirmed");
+    let created = h.ok(
+        "node_create",
+        json!({ "type": "series", "name": "Night Train", "parentId": renamed["id"] }),
+    );
+    assert_eq!(created["status"], "confirmed");
+    assert_eq!(created["parentId"], renamed["id"]);
+    let dc = node(&tree, "DC").unwrap();
+    h.ok(
+        "node_move",
+        json!({ "id": created["id"], "parentId": dc["id"] }),
+    );
+    let err = h
+        .call(
+            "node_merge",
+            json!({ "id": created["id"], "intoId": renamed["id"] }),
+        )
+        .unwrap_err();
+    assert!(err.as_str().unwrap().starts_with("Cannot merge"), "{err}");
+    h.ok("node_reject", json!({ "id": created["id"] }));
+    // Merging moves the series and confirms the target; the old name stays an alias.
+    let tree = h.ok("ontology_tree", json!({}));
+    let marvel = node(&tree, "Marvel").unwrap();
+    h.ok(
+        "node_merge",
+        json!({ "id": renamed["id"], "intoId": marvel["id"] }),
+    );
+    let tree = h.ok("ontology_tree", json!({}));
+    assert!(node(&tree, "Sprocket Press Inc").is_none());
+    let moonward = node(&tree, "Moonward").unwrap();
+    assert_eq!(moonward["parentId"], marvel["id"]);
+    let marvel = node(&tree, "Marvel").unwrap();
+    assert_eq!(
+        marvel["count"].as_u64().unwrap() + marvel["pending"].as_u64().unwrap(),
+        5 + 3
+    );
+    assert_eq!(
+        h.call("node_confirm", json!({ "id": 99_999 })).unwrap_err(),
+        "That tag no longer exists. Try refreshing."
+    );
+
+    // While a scan runs, review changes are refused with a plain message.
+    h.ok("scan_start", json!({}));
+    let busy = h.call("proposal_accept_all", json!({ "minConfidence": 0.0 }));
+    let events = h.wait_scan();
+    assert_eq!(events.last().unwrap()["phase"], "done");
+    if let Err(e) = busy {
+        assert!(e.as_str().unwrap().contains("still sorting"), "{e}");
+    }
+    // Re-analysis leaves accepted items alone.
+    assert!(
+        h.ok("library_stats", json!({}))["accepted"]
+            .as_u64()
+            .unwrap()
+            >= 12
+    );
 }

@@ -2,7 +2,7 @@ import { ChevronRight, ExternalLink, FileText, FolderSearch, HelpCircle, PanelRi
 import { useState } from "react";
 import { api, type FileEntry, type Item } from "../../api";
 import { useItem } from "../../api/queries";
-import { basename, confidenceLabel, coverSeed, dirname, fieldLabel, formatBytes, itemSubtitle, sourceLabel, STATUS } from "../../lib/format";
+import { basename, clueStrength, clueText, coverSeed, dirname, fieldLabel, formatBytes, itemSubtitle, sourceLabel, STATUS } from "../../lib/format";
 import { fileManager, useUI } from "../../state/store";
 import { Badge, Cover, EmptyState, IconButton, Loading, toast, Truncate } from "../../ui";
 
@@ -158,20 +158,21 @@ function WhyHere({ item }: { item: Item }) {
       </button>
       {open && (
         <div className="why">
-          <p className="insp__muted">Archivist found these clues. Stronger clues count for more.</p>
+          <p className="insp__muted">
+            {item.status === "proposed" ? "Archivist suggested this place because of these clues. Stronger clues count for more." : "What Archivist reads from this file’s name and folder."}
+          </p>
           <ul role="list">
             {item.signals.map((s, i) => {
-              const c = confidenceLabel(s.confidence);
+              const strength = clueStrength(s.confidence);
+              const tone = s.confidence >= 0.85 ? "success" : s.confidence >= 0.6 ? "primary" : "warning";
               return (
                 <li key={i} className="why__row">
                   <div className="why__text">
-                    <span>
-                      <span className="why__key">{fieldLabel(s.key)}:</span> <strong data-selectable>{s.value}</strong>
-                    </span>
-                    <span className="why__source">from {sourceLabel(s.source).toLowerCase()}</span>
+                    <span data-selectable>{clueText(s)}</span>
+                    <span className="why__source">{sourceLabel(s.source)}</span>
                   </div>
-                  <span className={`why__conf why__conf--${c.tone}`} title={`${c.label} (${Math.round(s.confidence * 100)}%)`}>
-                    {Math.round(s.confidence * 100)}%
+                  <span className={`why__conf why__conf--${tone}`} title={`${fieldLabel(s.key)}: ${s.value}`}>
+                    {strength.replace(" clue", "")}
                   </span>
                 </li>
               );

@@ -1,4 +1,4 @@
-import type { ItemStatus, ItemSummary } from "../api";
+import type { ItemStatus, ItemSummary, Signal } from "../api";
 import type { Tone } from "../ui";
 
 export function formatBytes(n: number) {
@@ -37,6 +37,7 @@ export function formatDate(iso: string) {
 export const STATUS: Record<ItemStatus, { label: string; tone: Tone }> = {
   inbox: { label: "Unsorted", tone: "neutral" },
   proposed: { label: "Needs review", tone: "accent" },
+  accepted: { label: "Ready to organize", tone: "primary" },
   filed: { label: "Organized", tone: "success" },
 };
 
@@ -50,17 +51,55 @@ export function sourceLabel(source: string) {
       opf: "eBook metadata",
       pdfinfo: "PDF metadata",
       user: "Your choice",
+      "filename tag": "File name tag",
+      inferred: "Similar items",
     }[source] ?? source
   );
 }
 
-export function confidenceLabel(c: number): { label: string; tone: Tone } {
-  if (c >= 0.85) return { label: "High confidence", tone: "success" };
-  if (c >= 0.6) return { label: "Likely", tone: "primary" };
-  return { label: "Unsure", tone: "warning" };
+/** Suggestions at least this confident are "Sure" and can be accepted in bulk (matches the core). */
+export const HIGH_CONFIDENCE = 0.8;
+const LIKELY = 0.5;
+
+/** Confidence in words: we never show raw percentages. */
+export function confidenceLabel(c: number): { label: "Sure" | "Likely" | "Unsure"; tone: Tone; hint: string } {
+  if (c >= HIGH_CONFIDENCE) return { label: "Sure", tone: "success", hint: "Strong clues agree on this place." };
+  if (c >= LIKELY) return { label: "Likely", tone: "primary", hint: "Good clues, but worth a quick look." };
+  return { label: "Unsure", tone: "warning", hint: "Few or conflicting clues. Please check." };
 }
 
-export const HIGH_CONFIDENCE = 0.85;
+/** Plain-language clue. The core sends `text`; this covers older data and the mock. */
+export function clueText(s: Signal): string {
+  if (s.text) return s.text;
+  const what = s.key === "system" ? "game system" : s.key;
+  switch (s.source) {
+    case "path":
+      return `Found “${s.value}” in the folder name`;
+    case "filename":
+      if (s.key === "volume") return `File name mentions volume ${s.value}`;
+      if (s.key === "issue") return `File name mentions issue #${s.value}`;
+      if (s.key === "year") return `File name mentions the year ${s.value}`;
+      if (s.key === "edition") return `File name mentions the ${s.value} edition`;
+      return `File name mentions “${s.value}”`;
+    case "comicinfo":
+      return `ComicInfo says ${what} is “${s.value}”`;
+    case "opf":
+      return `The eBook’s details say ${what} is “${s.value}”`;
+    case "pdfinfo":
+      return `The PDF’s details say ${what} is “${s.value}”`;
+    case "user":
+      return `You chose “${s.value}” for this before`;
+    case "inferred":
+      return `Similar items are already under “${s.value}”`;
+  }
+  if (s.source.startsWith("provider:")) return `${s.source.slice(9)} suggests ${what} “${s.value}”`;
+  return `${fieldLabel(s.key)}: ${s.value}`;
+}
+
+/** Strength of a single clue in words. */
+export function clueStrength(c: number) {
+  return c >= 0.85 ? "Strong clue" : c >= 0.6 ? "Good clue" : "Weak clue";
+}
 
 export function fieldLabel(key: string) {
   return (
