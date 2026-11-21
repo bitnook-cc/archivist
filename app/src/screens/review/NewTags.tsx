@@ -1,4 +1,4 @@
-import { Check, GitMerge, Pencil, Sparkles, Tags, X } from "lucide-react";
+import { Check, MoreHorizontal, Pencil, Sparkles, Tags, Undo2 } from "lucide-react";
 import { useState } from "react";
 import type { NodeProposal } from "../../api";
 import { useNodeConfirm, useNodeMerge, useNodeReject, useNodeRename, useTree } from "../../api/queries";
@@ -16,7 +16,7 @@ export function NewTags({ nodes }: { nodes: NodeProposal[] }) {
   return (
     <div className="ntags">
       <p className="ntags__intro">
-        Archivist found these new names in your files. Confirm the ones that look right, fix the spelling, or merge look-alikes. Accepting an item confirms its names too.
+        Archivist found these new names in your files. If a name looks right, say so. If it’s misspelled or the same as one you already have, use the menu next to it. Accepting an item confirms its names too.
       </p>
       <ul role="list" className="ntags__list">
         {nodes.map((n) => (
@@ -46,10 +46,17 @@ function NodeRow({ p }: { p: NodeProposal }) {
     .slice(0, 8);
   const mergeTo = (id: number, target: string) =>
     merge.mutate({ id: p.node.id, intoId: id }, { onError: onErr, onSuccess: () => toast({ tone: "success", title: `Merged into ${target}` }) });
+  const doReject = () =>
+    reject.mutate(p.node.id, { onError: onErr, onSuccess: () => toast({ title: `Removed “${p.node.name}”`, description: "Its items went back to Unsorted." }) });
+  // Everything but the main answer sits in one menu: rename, merge into another name, or drop it.
+  const mergeTargets = [...p.similar, ...siblings];
   const menu: MenuEntry[] = [
-    ...(p.similar.length ? [{ heading: "Looks similar" } as const, ...p.similar.map((s) => ({ label: s.name, onSelect: () => mergeTo(s.id, s.name) }))] : []),
-    ...(p.similar.length && siblings.length ? (["separator"] as const) : []),
-    ...(siblings.length ? [{ heading: `Other ${levelLabel(p.node.type).toLowerCase()}` } as const, ...siblings.map((s) => ({ label: s.name, onSelect: () => mergeTo(s.id, s.name) }))] : []),
+    { label: "Rename…", icon: <Pencil size={15} />, onSelect: () => setEditing(true) },
+    ...(mergeTargets.length
+      ? ["separator" as const, { heading: `Same as another ${levelLabel(p.node.type).toLowerCase()}` } as const, ...mergeTargets.map((s) => ({ label: s.name, onSelect: () => mergeTo(s.id, s.name) }))]
+      : []),
+    "separator",
+    { label: "Not a real name", icon: <Undo2 size={15} />, onSelect: doReject },
   ];
 
   return (
@@ -84,21 +91,17 @@ function NodeRow({ p }: { p: NodeProposal }) {
           <p className="ntag__similar">
             Looks like <strong>{p.similar[0].name}</strong>.{" "}
             <button type="button" className="link" onClick={() => mergeTo(p.similar[0].id, p.similar[0].name)} disabled={busy}>
-              Merge into “{p.similar[0].name}”
+              Use “{p.similar[0].name}” instead
             </button>
           </p>
         )}
       </div>
       {!editing && (
         <div className="ntag__actions">
-          <IconButton label="Rename" icon={<Pencil size={15} />} onClick={() => setEditing(true)} disabled={busy} />
-          {menu.length > 0 && (
-            <DropdownMenu trigger={<IconButton label="Merge into…" icon={<GitMerge size={15} />} disabled={busy} />} items={menu} />
-          )}
-          <IconButton label="Reject" icon={<X size={16} />} disabled={busy} onClick={() => reject.mutate(p.node.id, { onError: onErr, onSuccess: () => toast({ title: `Rejected “${p.node.name}”`, description: "Its items went back to Unsorted." }) })} />
-          <Button size="sm" variant="primary" icon={<Check size={14} />} loading={confirm.isPending} disabled={busy} onClick={() => confirm.mutate(p.node.id, { onError: onErr })}>
-            Confirm
+          <Button size="sm" variant="secondary" icon={<Check size={14} />} loading={confirm.isPending} disabled={busy} onClick={() => confirm.mutate(p.node.id, { onError: onErr })}>
+            Looks right
           </Button>
+          <DropdownMenu trigger={<IconButton label={`More for “${p.node.name}”`} icon={<MoreHorizontal size={16} />} disabled={busy} />} items={menu} />
         </div>
       )}
     </li>

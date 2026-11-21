@@ -308,8 +308,10 @@ function Preview({ plan, excluded, setExcluded }: { plan: PlanPreview; excluded:
           <TriangleAlert size={16} />
           <div>
             <strong>{plural(plan.collisions.reduce((a, c) => a + c.titles.length, 0), "item")} will stay where they are</strong>
-            <p>Their files would end up with a name that’s already taken, and Archivist never overwrites anything. Rename or remove one of them, then organize again.</p>
-            <ul role="list">
+            <p>Their new names would clash, and Archivist never overwrites anything. Everything else is organized as usual.</p>
+            <details className="org__warn-details">
+              <summary>Show which</summary>
+              <ul role="list">
               {plan.collisions.map((c) => (
                 <li key={c.target}>
                   <Truncate className="mono">{c.target}</Truncate>
@@ -319,7 +321,8 @@ function Preview({ plan, excluded, setExcluded }: { plan: PlanPreview; excluded:
                   </span>
                 </li>
               ))}
-            </ul>
+              </ul>
+            </details>
           </div>
         </div>
       )}

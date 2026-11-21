@@ -58,12 +58,8 @@ export function OpenProblemDialog() {
       onOpenChange={(o) => !o && close()}
       size="sm"
       locked={working}
-      title={outcome.wrongLibrary ? "This library’s catalog belongs to another library" : "This library’s catalog can’t be read"}
-      description={
-        b
-          ? `Archivist keeps backups of the catalog. The latest one is from ${relativeTime(b.createdAt)} (${formatDate(b.createdAt)}). Your files are not touched; a scan afterwards catches up with anything newer.`
-          : "Archivist has no backup of it yet. Your files are safe; ask for help before removing anything in the .archivist folder."
-      }
+      title={outcome.wrongLibrary ? "This folder has another library’s records" : "Archivist can’t read its records for this library"}
+      description="These records are where Archivist remembers your decisions: places, names and what you’ve organized. Your files themselves are safe."
       footer={
         <>
           <Button variant="secondary" onClick={close} autoFocus={!b}>
@@ -92,7 +88,9 @@ export function OpenProblemDialog() {
       }
     >
       <p className="muted" style={{ fontSize: "var(--text-md)" }}>
-        The catalog is where Archivist remembers your decisions: places, names and what you’ve organized.
+        {b
+          ? `Archivist can go back to its latest backup, from ${relativeTime(b.createdAt)} (${formatDate(b.createdAt)}), and then check your files for anything newer.`
+          : "There is no backup yet. Please ask for help before removing anything in the .archivist folder."}
       </p>
     </Dialog>
   );

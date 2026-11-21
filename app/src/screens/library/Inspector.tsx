@@ -63,7 +63,14 @@ function InspectorBody({ item }: { item: Item }) {
       </div>
 
       <section className="insp__section">
-        <h3>{item.status === "proposed" ? "Suggested place" : "Location"}</h3>
+        <div className="insp__section-head">
+          <h3>{item.status === "proposed" ? "Suggested place" : "Place in library"}</h3>
+          {item.path.length > 0 && (
+            <button type="button" className="link insp__change" disabled={busy || assign.isPending} title={busy ? BUSY_HINT : undefined} onClick={() => setPicking(true)}>
+              Change…
+            </button>
+          )}
+        </div>
         {item.path.length ? (
           <div className="crumbs" aria-label="Location in library">
             {item.path.map((n, i) => (
@@ -95,7 +102,7 @@ function InspectorBody({ item }: { item: Item }) {
       <HierarchyPicker
         open={picking}
         onOpenChange={setPicking}
-        current={[]}
+        current={item.path}
         title={`Where does “${item.title}” belong?`}
         onPick={(pick) => {
           setPicking(false);

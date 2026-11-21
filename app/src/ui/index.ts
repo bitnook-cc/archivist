@@ -12,3 +12,4 @@ export * from "./Tooltip";
 export * from "./Layout";
 export * from "./Cover";
 export * from "./ErrorBoundary";
+export * from "./ExamplePath";

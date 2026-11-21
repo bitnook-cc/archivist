@@ -3,8 +3,8 @@ import { Fragment, useMemo } from "react";
 import { api, type OntologyNode } from "../../api";
 import { useStats, useTree } from "../../api/queries";
 import { levelLabel } from "../../lib/format";
-import { presetMeta } from "../../lib/presets";
 import { mod, useUI } from "../../state/store";
+import logo from "../../../app-icon.svg";
 import { DropdownMenu, IconButton, Sidebar, SidebarItem, SidebarSection, toast, Truncate } from "../../ui";
 
 function pluralLevel(id: string) {
@@ -54,7 +54,6 @@ export function LibrarySidebar() {
 
   const s = stats.data;
   const isList = (l: string) => view.kind === "list" && view.list === l;
-  const Icon = presetMeta(library.kind).icon;
 
   const renderNode = (n: OntologyNode, depth: number): JSX.Element => {
     const kids = children.get(n.id);
@@ -90,7 +89,7 @@ export function LibrarySidebar() {
           align="start"
           trigger={
             <button type="button" className="lib-switch" aria-label={`Library: ${library.name}. Open library menu`}>
-              <span className="lib-switch__icon"><Icon size={16} /></span>
+              <img src={logo} alt="" className="lib-switch__logo" width={24} height={24} />
               <Truncate className="lib-switch__name">{library.name}</Truncate>
               <ChevronsUpDown size={14} className="lib-switch__chev" />
             </button>
@@ -126,7 +125,7 @@ export function LibrarySidebar() {
         </div>
       }
     >
-      <SidebarSection title="Library">
+      <SidebarSection>
         <SidebarItem label="All items" icon={<Layers size={16} />} count={s?.all} active={isList("all")} onClick={() => go({ kind: "list", list: "all" })} />
         <SidebarItem
           label="Needs review"

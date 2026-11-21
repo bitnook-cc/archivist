@@ -51,15 +51,9 @@
 .lib-switch[data-state="open"] {
   background: var(--surface-2);
 }
-.lib-switch__icon {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  width: 26px;
-  height: 26px;
-  border-radius: 7px;
-  background: var(--primary);
-  color: var(--on-primary);
+.lib-switch__logo {
+  display: block;
+  border-radius: 6px;
   flex-shrink: 0;
 }
 .lib-switch__name {
@@ -406,7 +400,17 @@
   flex-direction: column;
   gap: var(--space-2);
 }
-.insp__section > h3 {
+.insp__section-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+.insp__change {
+  font-size: var(--text-sm);
+}
+.insp__section > h3,
+.insp__section-head h3 {
   font-size: var(--text-xs);
   font-weight: var(--weight-semibold);
   color: var(--text-3);

@@ -1,34 +1,27 @@
 import { useMutation } from "@tanstack/react-query";
-import { ArrowLeft, Check, Folder, FolderOpen } from "lucide-react";
-import { useEffect, useState } from "react";
+import { Check, Folder } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
 import { api } from "../../api";
 import { invalidateLibrary, usePresets } from "../../api/queries";
 import { basename } from "../../lib/format";
 import { presetMeta } from "../../lib/presets";
 import { useUI } from "../../state/store";
-import { Button, Dialog, TextField, Truncate } from "../../ui";
+import { Button, Dialog, ExamplePath, TextField, toast, Truncate } from "../../ui";
+import logo from "../../../app-icon.svg";
 
 const ORDER = ["comics", "ttrpg", "books", "custom"];
 
+/**
+ * Create a library. "Create a library" goes straight to the system folder picker; the sheet
+ * itself only appears once a folder is chosen, with one question: what kind of library is this?
+ */
 export function CreateLibrarySheet({ open, onOpenChange }: { open: boolean; onOpenChange: (o: boolean) => void }) {
   const presets = usePresets();
   const openLibrary = useUI((s) => s.openLibrary);
-  const [step, setStep] = useState<1 | 2>(1);
   const [folder, setFolder] = useState<string | null>(null);
   const [kind, setKind] = useState("comics");
   const [name, setName] = useState("");
-  const [picking, setPicking] = useState(false);
-
-  useEffect(() => {
-    if (open) {
-      setStep(1);
-      setFolder(null);
-      setName("");
-      setKind("comics");
-      create.reset(); // no stale error from last time (F9)
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- reset only when the sheet opens
-  }, [open]);
+  const picking = useRef(false);
 
   const create = useMutation({
     mutationFn: () => api.libraryCreate(folder!, name.trim(), kind),
@@ -39,122 +32,113 @@ export function CreateLibrarySheet({ open, onOpenChange }: { open: boolean; onOp
     },
   });
 
-  async function pick() {
-    setPicking(true);
+  async function pick(initial: boolean) {
+    if (picking.current) return;
+    picking.current = true;
     try {
-      const dir = await api.pickFolder("Choose a folder for the new library");
+      const dir = await api.pickFolder("Choose the folder that holds your files");
       if (dir) {
         setFolder(dir);
         setName(basename(dir));
-        setStep(2);
+      } else if (initial) {
+        onOpenChange(false);
       }
+    } catch (e) {
+      toast({ tone: "error", title: "Couldn’t show the folder picker", description: String(e) });
+      if (initial) onOpenChange(false);
     } finally {
-      setPicking(false);
+      picking.current = false;
     }
   }
 
-  const list = [...(presets.data ?? [])].sort((a, b) => (ORDER.indexOf(a.id) + 99) % 99 - (ORDER.indexOf(b.id) + 99) % 99);
+  useEffect(() => {
+    if (open) {
+      setFolder(null);
+      setName("");
+      setKind("comics");
+      create.reset(); // no stale error from last time (F9)
+      void pick(true);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- reset only when the sheet opens
+  }, [open]);
+
+  const submit = () => {
+    // One create per click: a double Enter must not send it twice (S1).
+    if (name.trim() && !create.isPending) create.mutate();
+  };
+
+  const list = [...(presets.data ?? [])].sort((a, b) => ((ORDER.indexOf(a.id) + 99) % 99) - ((ORDER.indexOf(b.id) + 99) % 99));
 
   return (
     <Dialog
-      open={open}
+      open={open && !!folder}
       onOpenChange={onOpenChange}
       size="lg"
       locked={create.isPending}
-      title={step === 1 ? "Create a library" : "What kind of library is this?"}
-      description={step === 1 ? "Step 1 of 2 · Choose the folder that holds your files." : "Step 2 of 2 · This decides how folders are arranged. You can change it later."}
+      icon={<img src={logo} alt="" width={36} height={36} />}
+      title="What’s in this folder?"
+      description="Archivist uses this to suggest tidy folders. Nothing moves until you say so."
       footer={
-        step === 2 ? (
-          <>
-            <Button variant="ghost" icon={<ArrowLeft size={15} />} onClick={() => setStep(1)} disabled={create.isPending}>
-              Back
-            </Button>
-            <div className="spacer" />
-            <Button variant="secondary" onClick={() => onOpenChange(false)} disabled={create.isPending}>
-              Cancel
-            </Button>
-            <Button variant="primary" onClick={() => !create.isPending && create.mutate()} loading={create.isPending} disabled={!name.trim()}>
-              Create library
-            </Button>
-          </>
-        ) : undefined
+        <>
+          <div className="spacer" />
+          <Button variant="secondary" onClick={() => onOpenChange(false)} disabled={create.isPending}>
+            Cancel
+          </Button>
+          <Button variant="primary" onClick={submit} loading={create.isPending} disabled={!name.trim()}>
+            Create library
+          </Button>
+        </>
       }
     >
-      {step === 1 ? (
-        <div className="create__pick">
-          <div className="create__drop">
-            <FolderOpen size={36} strokeWidth={1.5} />
-            <p>Your files stay where they are until you choose to organize them.</p>
-            <Button variant="primary" size="lg" onClick={pick} loading={picking}>
-              Choose folder…
-            </Button>
-          </div>
-          {folder && (
-            <p className="create__chosen">
-              <Folder size={14} /> <Truncate>{folder}</Truncate>
-            </p>
-          )}
+      <form
+        className="create__form"
+        onSubmit={(e) => {
+          e.preventDefault();
+          submit();
+        }}
+      >
+        <div className="type-grid" role="radiogroup" aria-label="Kind of library">
+          {list.map((p) => {
+            const meta = presetMeta(p.id);
+            const Icon = meta.icon;
+            const selected = p.id === kind;
+            return (
+              <button
+                key={p.id}
+                type="button"
+                role="radio"
+                aria-checked={selected}
+                data-autofocus={selected || undefined}
+                className={["type-card", selected && "is-selected"].filter(Boolean).join(" ")}
+                onClick={() => setKind(p.id)}
+                onKeyDown={(e) => {
+                  const i = list.findIndex((x) => x.id === kind);
+                  const d = e.key === "ArrowRight" || e.key === "ArrowDown" ? 1 : e.key === "ArrowLeft" || e.key === "ArrowUp" ? -1 : 0;
+                  if (d) {
+                    e.preventDefault();
+                    const n = list[(i + d + list.length) % list.length];
+                    setKind(n.id);
+                    (e.currentTarget.parentElement?.querySelector(`[data-id="${n.id}"]`) as HTMLElement | null)?.focus();
+                  }
+                }}
+                data-id={p.id}
+                tabIndex={selected ? 0 : -1}
+              >
+                <span className="type-card__head">
+                  <span className="type-card__icon"><Icon size={18} /></span>
+                  <strong>{p.label}</strong>
+                  <span className={["type-card__check", selected && "is-on"].filter(Boolean).join(" ")} aria-hidden>
+                    {selected && <Check size={12} strokeWidth={3} />}
+                  </span>
+                </span>
+                <span className="type-card__blurb">{meta.blurb}</span>
+                <ExamplePath parts={meta.example} />
+              </button>
+            );
+          })}
         </div>
-      ) : (
-        <form
-          className="create__form"
-          onSubmit={(e) => {
-            e.preventDefault();
-            // One create per click: a double Enter must not send it twice (S1).
-            if (name.trim() && !create.isPending) create.mutate();
-          }}
-        >
-          <div className="create__folder">
-            <Folder size={14} />
-            <Truncate>{folder ?? ""}</Truncate>
-            <button type="button" className="link" onClick={pick}>Change</button>
-          </div>
 
-          <div className="type-grid" role="radiogroup" aria-label="Library type">
-            {list.map((p) => {
-              const meta = presetMeta(p.id);
-              const Icon = meta.icon;
-              const selected = p.id === kind;
-              return (
-                <button
-                  key={p.id}
-                  type="button"
-                  role="radio"
-                  aria-checked={selected}
-                  className={["type-card", selected && "is-selected"].filter(Boolean).join(" ")}
-                  onClick={() => setKind(p.id)}
-                  onKeyDown={(e) => {
-                    const i = list.findIndex((x) => x.id === kind);
-                    const d = e.key === "ArrowRight" || e.key === "ArrowDown" ? 1 : e.key === "ArrowLeft" || e.key === "ArrowUp" ? -1 : 0;
-                    if (d) {
-                      e.preventDefault();
-                      const n = list[(i + d + list.length) % list.length];
-                      setKind(n.id);
-                      (e.currentTarget.parentElement?.querySelector(`[data-id="${n.id}"]`) as HTMLElement | null)?.focus();
-                    }
-                  }}
-                  data-id={p.id}
-                  tabIndex={selected ? 0 : -1}
-                >
-                  <span className="type-card__head">
-                    <span className="type-card__icon"><Icon size={18} /></span>
-                    <strong>{p.label}</strong>
-                    {selected && <Check size={16} className="type-card__check" />}
-                  </span>
-                  <span className="type-card__blurb">{meta.blurb}</span>
-                  <span className="type-card__example" aria-label={`Example: ${meta.example.join(" / ")}`}>
-                    {meta.example.map((seg, i) => (
-                      <span key={i} className={i === meta.example.length - 1 ? "is-file" : undefined}>
-                        {seg}
-                        {i < meta.example.length - 1 && <span className="sep"> / </span>}
-                      </span>
-                    ))}
-                  </span>
-                </button>
-              );
-            })}
-          </div>
-
+        <div className="create__details">
           <TextField
             label="Library name"
             value={name}
@@ -162,9 +146,19 @@ export function CreateLibrarySheet({ open, onOpenChange }: { open: boolean; onOp
             placeholder="My Library"
             error={create.isError ? String(create.error) : undefined}
           />
-          <button type="submit" hidden />
-        </form>
-      )}
+          <div className="field">
+            <span className="field__label">Folder</span>
+            <div className="create__folder">
+              <Folder size={14} aria-hidden />
+              <Truncate>{folder ?? ""}</Truncate>
+              <button type="button" className="link" onClick={() => pick(false)} disabled={create.isPending}>
+                Change…
+              </button>
+            </div>
+          </div>
+        </div>
+        <button type="submit" hidden />
+      </form>
     </Dialog>
   );
 }

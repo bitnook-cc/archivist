@@ -1,10 +1,10 @@
-import { CheckCircle2, Copy, FileQuestion, FolderOpen, LayoutGrid, List, MoreHorizontal, PanelRight, RefreshCw, SearchX, Settings, Sparkles, TriangleAlert, Wand2, History } from "lucide-react";
+import { CheckCircle2, Copy, FileQuestion, FolderOpen, FolderSearch, LayoutGrid, List, PanelRight, RefreshCw, SearchX, Sparkles, TriangleAlert, Wand2 } from "lucide-react";
 import { forwardRef, useCallback, useMemo } from "react";
 import { api, type ItemSummary } from "../../api";
 import { useStats, useTree } from "../../api/queries";
 import { plural } from "../../lib/format";
 import { mod, useBusy, useUI, type View } from "../../state/store";
-import { Button, DropdownMenu, EmptyState, IconButton, Loading, SearchField, Segmented, toast, Tooltip, Truncate, Toolbar } from "../../ui";
+import { Button, EmptyState, IconButton, Loading, SearchField, Segmented, toast, Tooltip, Truncate, Toolbar } from "../../ui";
 import { ItemGrid } from "./ItemGrid";
 import { ItemTable } from "./ItemTable";
 import { ScanBanner } from "./ScanBanner";
@@ -105,24 +105,27 @@ export const BrowseView = forwardRef<HTMLInputElement>(function BrowseView(_prop
           ]}
         />
         <IconButton label={inspectorOpen ? "Hide details" : "Show details"} icon={<PanelRight size={17} />} active={inspectorOpen} onClick={() => toggleInspector()} shortcut={`${mod}I`} />
-        <DropdownMenu
-          trigger={<IconButton label="More" icon={<MoreHorizontal size={17} />} />}
-          items={[
-            { label: "Scan for changes", icon: <RefreshCw size={15} />, onSelect: () => api.scanStart().catch((e) => toast({ tone: "error", title: "Couldn't start a scan", description: String(e) })), disabled: !!scan },
-            { label: "History", icon: <History size={15} />, onSelect: () => go({ kind: "history" }) },
-            { label: "Library settings…", icon: <Settings size={15} />, shortcut: `${mod},`, onSelect: () => openSheet("settings") },
-          ]}
+        {/* History and Settings live in the sidebar; only the one action that belongs here stays. */}
+        <IconButton
+          label={scan ? "Checking for changes…" : "Scan for changes"}
+          icon={<RefreshCw size={16} />}
+          disabled={!!scan}
+          onClick={() => api.scanStart().catch((e) => toast({ tone: "error", title: "Couldn’t start a scan", description: String(e) }))}
         />
-        <Tooltip content={busy ? "You can organize as soon as Archivist has finished looking through your files." : ready ? `${plural(ready, "item")} ready to move into place` : "Everything is in place"}>
-          <span>
-            <Button variant="primary" icon={<Wand2 size={15} />} disabled={busy} onClick={() => openSheet("organize")}>
-              Organize…
-            </Button>
-          </span>
-        </Tooltip>
+        {/* The primary action appears only when there is something to organize. */}
+        {ready > 0 && (
+          <Tooltip content={busy ? "You can organize as soon as Archivist has finished looking through your files." : `${plural(ready, "item")} ready to move into place`}>
+            <span>
+              <Button variant="primary" icon={<Wand2 size={15} />} disabled={busy} onClick={() => openSheet("organize")}>
+                Organize…
+              </Button>
+            </span>
+          </Tooltip>
+        )}
       </Toolbar>
       <ScanBanner />
-      {(stats.data?.review ?? 0) > 0 && view.kind === "list" && view.list === "all" && !search && (
+      {/* Not while a scan runs: reviewing waits for it anyway, and one bar at a time is calmer. */}
+      {(stats.data?.review ?? 0) > 0 && !busy && view.kind === "list" && view.list === "all" && !search && (
         <div className="review-nudge">
           <Sparkles size={15} />
           <span>
@@ -139,7 +142,12 @@ export const BrowseView = forwardRef<HTMLInputElement>(function BrowseView(_prop
 });
 
 function ViewEmpty({ view, scanning }: { view: View; scanning: boolean }) {
-  if (scanning) return <Loading label="Looking for files… items will appear here as they’re found." />;
+  if (scanning)
+    return (
+      <EmptyState icon={<FolderSearch size={26} />} title="Archivist is looking through your files">
+        Items appear here as they’re found. A big folder can take a few minutes. When it’s done, you’ll check where everything goes.
+      </EmptyState>
+    );
   if (view.kind === "list") {
     switch (view.list) {
       case "unsorted":

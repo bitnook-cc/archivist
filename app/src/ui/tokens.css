@@ -94,8 +94,9 @@
   --shadow-lg: 0 12px 32px rgba(0, 0, 0, 0.14), 0 2px 8px rgba(0, 0, 0, 0.06);
   --shadow-xl: 0 24px 64px rgba(0, 0, 0, 0.2), 0 4px 12px rgba(0, 0, 0, 0.08);
 
-  --cover-l: 48%;
-  --cover-s: 42%;
+  /* Placeholder covers: muted, so a wall of them stays calm. */
+  --cover-l: 52%;
+  --cover-s: 30%;
 }
 
 @media (prefers-color-scheme: dark) {
@@ -140,7 +141,7 @@
     --shadow-lg: 0 12px 32px rgba(0, 0, 0, 0.45), 0 0 0 1px rgba(255, 255, 255, 0.05);
     --shadow-xl: 0 24px 64px rgba(0, 0, 0, 0.55), 0 0 0 1px rgba(255, 255, 255, 0.06);
 
-    --cover-l: 40%;
-    --cover-s: 34%;
+    --cover-l: 38%;
+    --cover-s: 24%;
   }
 }

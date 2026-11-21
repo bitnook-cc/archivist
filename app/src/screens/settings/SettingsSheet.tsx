@@ -1,23 +1,24 @@
-import { Archive, EyeOff, FolderTree, GripVertical, Plus, Settings2, X } from "lucide-react";
+import { Archive, ChevronRight, EyeOff, FolderTree, GripVertical, Plus, Settings2, X } from "lucide-react";
 import { useEffect, useState, type DragEvent, type ReactNode } from "react";
 import type { LibrarySettings } from "../../api";
 import { api } from "../../api";
-import { useBackups, usePresets, useSaveSettings, useSettings } from "../../api/queries";
+import { useBackups, usePresets, useSaveSettings, useSettings, useVersion } from "../../api/queries";
 import { formatBytes, formatDate, levelLabel, relativeTime } from "../../lib/format";
 import { handleOutcome } from "../../state/openFlow";
 import { useBusy } from "../../state/store";
-import { presetMeta, renderTemplate } from "../../lib/presets";
+import { PART_LABELS, presetMeta, renderTemplate, syncTemplate } from "../../lib/presets";
 import { useUI } from "../../state/store";
-import { Button, Dialog, IconButton, Loading, Segmented, TextField, toast } from "../../ui";
+import { Button, Dialog, ExamplePath, IconButton, Loading, Segmented, TextField, toast } from "../../ui";
+import logo from "../../../app-icon.svg";
 import "./settings.css";
 
 // Tag providers are hidden until M7: they need per-machine consent first (D1, S8).
-type Section = "general" | "folders" | "ignore" | "advanced";
+type Section = "general" | "folders" | "ignore" | "backups";
 const SECTIONS: { id: Section; label: string; icon: ReactNode }[] = [
   { id: "general", label: "General", icon: <Settings2 size={16} /> },
   { id: "folders", label: "Folder structure", icon: <FolderTree size={16} /> },
-  { id: "ignore", label: "Ignore rules", icon: <EyeOff size={16} /> },
-  { id: "advanced", label: "Advanced", icon: <Archive size={16} /> },
+  { id: "ignore", label: "Skipped files", icon: <EyeOff size={16} /> },
+  { id: "backups", label: "Backups", icon: <Archive size={16} /> },
 ];
 
 export function SettingsSheet() {
@@ -27,6 +28,7 @@ export function SettingsSheet() {
   const open = sheet === "settings";
   const settings = useSettings(open);
   const save = useSaveSettings();
+  const version = useVersion();
   const [draft, setDraft] = useState<LibrarySettings | null>(null);
   const [section, setSection] = useState<Section>("general");
 
@@ -47,7 +49,7 @@ export function SettingsSheet() {
         toast({ tone: "success", title: "Settings saved" });
         openSheet(null);
       },
-      onError: (e) => toast({ tone: "error", title: "Couldn't save settings", description: String(e) }),
+      onError: (e) => toast({ tone: "error", title: "Couldn’t save settings", description: String(e) }),
     });
   }
 
@@ -69,7 +71,7 @@ export function SettingsSheet() {
     >
       {!draft ? (
         settings.isError ? (
-          <p className="muted">Couldn't load settings: {String(settings.error)}</p>
+          <p className="muted settings__error">Couldn’t load settings: {String(settings.error)}</p>
         ) : (
           <Loading />
         )
@@ -88,12 +90,19 @@ export function SettingsSheet() {
                 {s.label}
               </button>
             ))}
+            <div className="settings__about">
+              <img src={logo} alt="" width={20} height={20} />
+              <span>
+                Archivist
+                {version.data && <span className="settings__version"> {version.data}</span>}
+              </span>
+            </div>
           </nav>
           <div className="settings__pane">
             {section === "general" && <General draft={draft} update={update} />}
             {section === "folders" && <Folders draft={draft} update={update} />}
             {section === "ignore" && <Ignore draft={draft} update={update} />}
-            {section === "advanced" && <Advanced />}
+            {section === "backups" && <Backups />}
           </div>
         </div>
       )}
@@ -126,7 +135,7 @@ function General({ draft, update }: PaneProps) {
       <PaneHead title="General" />
       <TextField label="Library name" value={draft.name} onChange={(e) => update({ name: e.target.value })} error={!draft.name.trim() ? "Give your library a name." : undefined} />
       <div className="field">
-        <span className="field__label">Type</span>
+        <span className="field__label">Kind of library</span>
         <div className="kv-card">
           <span className="kv-card__icon"><Icon size={16} /></span>
           <div>
@@ -137,12 +146,12 @@ function General({ draft, update }: PaneProps) {
       </div>
       <div className="field">
         <span className="field__label">Folder</span>
-        <p className="mono settings__path" data-selectable>{library.root}</p>
+        <p className="settings__path" data-selectable>{library.root}</p>
       </div>
       <div className="field">
-        <span className="field__label">When organizing</span>
+        <span className="field__label">When you organize</span>
         <Segmented
-          label="When organizing"
+          label="When you organize"
           value={draft.filingMode}
           onChange={(v) => update({ filingMode: v })}
           options={[
@@ -153,7 +162,7 @@ function General({ draft, update }: PaneProps) {
         <p className="field__hint">
           {draft.filingMode === "move"
             ? "Files are moved on disk to match your folder structure. Everything can be undone."
-            : "Files never move. The folder structure exists only inside Archivist."}
+            : "Files never move. The folders exist only inside Archivist."}
         </p>
       </div>
     </div>
@@ -167,29 +176,43 @@ function Folders({ draft, update }: PaneProps) {
   const sample: Record<string, string> = { ...meta.sample };
   for (const l of draft.levels) if (!sample[l]) sample[l] = `My ${levelLabel(l)}`;
   const preview = renderTemplate(draft.template, sample);
+  const parts = preview.path ? preview.path.split(" / ") : [];
+  const partLabel = (t: string) => PART_LABELS[t] ?? levelLabel(t);
 
+  // Changing the folders keeps the path pattern in step, so the example updates right away.
+  const setLevels = (levels: string[]) => update({ levels, template: syncTemplate(draft.template, draft.levels, levels) });
   const move = (from: number, to: number) => {
     if (to < 0 || to >= draft.levels.length || from === to) return;
     const levels = [...draft.levels];
     const [x] = levels.splice(from, 1);
     levels.splice(to, 0, x);
-    update({ levels });
+    setLevels(levels);
   };
   const addLevel = () => {
     const id = newLevel.trim().toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_|_$/g, "");
     if (!id || draft.levels.includes(id)) return;
-    update({ levels: [...draft.levels, id] });
+    setLevels([...draft.levels, id]);
     setNewLevel("");
   };
   const insert = (token: string) => update({ template: draft.template + token });
 
   return (
     <div className="pane">
-      <PaneHead title="Folder structure">Choose the levels your library is sorted by, from the outermost folder inwards.</PaneHead>
+      <PaneHead title="Folder structure">How Archivist arranges your files when you organize.</PaneHead>
 
       <div className="field">
-        <span className="field__label">Levels</span>
-        <ol className="levels" aria-label="Levels, drag to reorder">
+        <span className="field__label">For example</span>
+        {parts.length ? <ExamplePath parts={parts} size="lg" /> : <p className="muted">—</p>}
+        {preview.missing.length > 0 && (
+          <p className="tpl-preview__warn">
+            Archivist doesn’t know what to put in for: {preview.missing.map(partLabel).join(", ")}
+          </p>
+        )}
+      </div>
+
+      <div className="field">
+        <span className="field__label">Sorted into folders by</span>
+        <ol className="levels" aria-label="Folders, from the outside in. Drag to change the order.">
           {draft.levels.map((l, i) => (
             <li
               key={l}
@@ -208,76 +231,70 @@ function Folders({ draft, update }: PaneProps) {
               }}
               onDragEnd={() => setDragIdx(null)}
             >
-              <span className="level__n">{i + 1}</span>
-              <GripVertical size={14} className="level__grip" aria-hidden />
-              <button
-                type="button"
-                className="level__name"
-                aria-label={`${levelLabel(l)}, level ${i + 1}. Use Alt + arrow keys to reorder.`}
-                onKeyDown={(e) => {
-                  if (!e.altKey) return;
-                  if (e.key === "ArrowLeft" || e.key === "ArrowUp") { e.preventDefault(); move(i, i - 1); }
-                  if (e.key === "ArrowRight" || e.key === "ArrowDown") { e.preventDefault(); move(i, i + 1); }
-                }}
-                onClick={() => insert(`{${l}}`)}
-                title="Click to add to the name template"
-              >
-                {levelLabel(l)}
-              </button>
-              <button
-                type="button"
-                className="level__remove"
-                aria-label={`Remove ${levelLabel(l)}`}
-                onClick={() => update({ levels: draft.levels.filter((x) => x !== l) })}
-                disabled={draft.levels.length <= 1}
-              >
-                <X size={12} />
-              </button>
+              {i > 0 && <ChevronRight size={13} className="level__sep" aria-hidden />}
+              <span className="level__chip">
+                <GripVertical size={14} className="level__grip" aria-hidden />
+                <span
+                  className="level__name"
+                  tabIndex={0}
+                  aria-label={`${levelLabel(l)}, folder ${i + 1} of ${draft.levels.length}. Use Alt and the arrow keys to move it.`}
+                  onKeyDown={(e) => {
+                    if (!e.altKey) return;
+                    if (e.key === "ArrowLeft" || e.key === "ArrowUp") { e.preventDefault(); move(i, i - 1); }
+                    if (e.key === "ArrowRight" || e.key === "ArrowDown") { e.preventDefault(); move(i, i + 1); }
+                  }}
+                >
+                  {levelLabel(l)}
+                </span>
+                <button
+                  type="button"
+                  className="level__remove"
+                  aria-label={`Remove ${levelLabel(l)}`}
+                  onClick={() => setLevels(draft.levels.filter((x) => x !== l))}
+                  disabled={draft.levels.length <= 1}
+                >
+                  <X size={12} />
+                </button>
+              </span>
             </li>
           ))}
           <li className="level-add">
             <input
-              aria-label="New level name"
-              placeholder="Add level…"
+              aria-label="Add another folder, for example Genre"
+              placeholder="Add another…"
               value={newLevel}
               onChange={(e) => setNewLevel(e.target.value)}
               onKeyDown={(e) => e.key === "Enter" && (e.preventDefault(), addLevel())}
             />
-            <IconButton label="Add level" icon={<Plus size={14} />} size="sm" onClick={addLevel} disabled={!newLevel.trim()} />
+            <IconButton label="Add" icon={<Plus size={14} />} size="sm" onClick={addLevel} disabled={!newLevel.trim()} />
           </li>
         </ol>
-        <p className="field__hint">Drag to reorder (or focus a level and press Alt + arrow keys).</p>
+        <p className="field__hint">Outermost folder first. Drag to change the order.</p>
       </div>
 
-      <TextField
-        label="File path template"
-        mono
-        value={draft.template}
-        onChange={(e) => update({ template: e.target.value })}
-        hint={
-          <>
-            Use <code>{"{level}"}</code> for names, <code>{"{volume:02}"}</code> to pad numbers, <code>{"{series?}"}</code> for optional parts.
-          </>
-        }
-      />
-      <div className="tokens" aria-label="Insert a field">
-        {[...draft.levels, "title", "volume", "year", "file", "ext"].filter((v, i, a) => a.indexOf(v) === i).map((t) => (
-          <button key={t} type="button" className="chip chip--soft" onClick={() => insert(`{${t}}`)}>
-            + {t}
-          </button>
-        ))}
-      </div>
-      <div className="tpl-preview" aria-live="polite">
-        <span className="tpl-preview__label">Example</span>
-        <code className="tpl-preview__path">{preview.path || "—"}</code>
-        {preview.missing.length > 0 && (
-          <p className="tpl-preview__warn">
-            Unknown field{preview.missing.length > 1 ? "s" : ""}: {preview.missing.join(", ")}
-          </p>
-        )}
-      </div>
-
-      <TextField label="Items without enough information go to" mono value={draft.fallback} onChange={(e) => update({ fallback: e.target.value })} />
+      <details className="settings__more">
+        <summary>
+          <ChevronRight size={14} className="settings__more-chev" aria-hidden />
+          Customize file names
+        </summary>
+        <div className="settings__more-body">
+          <TextField
+            label="File path pattern"
+            mono
+            value={draft.template}
+            onChange={(e) => update({ template: e.target.value })}
+            hint="Words in curly brackets are filled in for each file. Click a part below to add it."
+          />
+          <div className="tokens" aria-label="Add a part">
+            {[...draft.levels, "title", "volume", "year", "file", "ext"].filter((v, i, a) => a.indexOf(v) === i).map((t) => (
+              <button key={t} type="button" className="chip chip--soft" onClick={() => insert(`{${t}}`)}>
+                + {partLabel(t)}
+              </button>
+            ))}
+          </div>
+          <TextField label="Files Archivist can’t place go to" mono value={draft.fallback} onChange={(e) => update({ fallback: e.target.value })} />
+        </div>
+      </details>
     </div>
   );
 }
@@ -292,15 +309,15 @@ function Ignore({ draft, update }: PaneProps) {
   };
   return (
     <div className="pane">
-      <PaneHead title="Ignore rules">
-        Files and folders matching these patterns are skipped when scanning. Hidden files and system junk are always ignored.
+      <PaneHead title="Skipped files">
+        Archivist leaves files and folders that match these alone. Hidden files and system files are always skipped.
       </PaneHead>
       <ul role="list" className="rules">
-        {draft.ignore.length === 0 && <li className="rules__empty">No custom rules.</li>}
+        {draft.ignore.length === 0 && <li className="rules__empty">Nothing extra is skipped.</li>}
         {draft.ignore.map((r) => (
           <li key={r} className="rule">
             <code>{r}</code>
-            <IconButton label={`Remove rule ${r}`} icon={<X size={14} />} size="sm" onClick={() => update({ ignore: draft.ignore.filter((x) => x !== r) })} />
+            <IconButton label={`Stop skipping ${r}`} icon={<X size={14} />} size="sm" onClick={() => update({ ignore: draft.ignore.filter((x) => x !== r) })} />
           </li>
         ))}
       </ul>
@@ -311,18 +328,18 @@ function Ignore({ draft, update }: PaneProps) {
           add();
         }}
       >
-        <TextField aria-label="New ignore rule" mono value={rule} onChange={(e) => setRule(e.target.value)} placeholder="**/Work in progress/**" wrapClassName="rules__field" />
-        <Button type="submit" icon={<Plus size={15} />} disabled={!rule.trim()}>Add rule</Button>
+        <TextField aria-label="Something to skip" mono value={rule} onChange={(e) => setRule(e.target.value)} placeholder="**/Work in progress/**" wrapClassName="rules__field" />
+        <Button type="submit" icon={<Plus size={15} />} disabled={!rule.trim()}>Skip</Button>
       </form>
       <p className="field__hint">
-        <code>*</code> matches any name, <code>**</code> matches any number of folders.
+        <code>*</code> stands for any name and <code>**</code> for any number of folders. For example, <code>**/Scans/**</code> skips every folder called Scans.
       </p>
     </div>
   );
 }
 
-/** Catalog backups (D3): listed with dates, each can be restored. Out of the way on purpose. */
-function Advanced() {
+/** Backups of Archivist's records (D3): listed with dates, each can be restored. Out of the way on purpose. */
+function Backups() {
   const backups = useBackups();
   const library = useUI((s) => s.library)!;
   const openSheet = useUI((s) => s.openSheet);
@@ -338,7 +355,7 @@ function Advanced() {
       openSheet(null);
       if (await handleOutcome(library.root, outcome)) toast({ tone: "success", title: "Backup restored", description: "Checking your files for anything newer…" });
     } catch (e) {
-      toast({ tone: "error", title: "Couldn't restore the backup", description: String(e) });
+      toast({ tone: "error", title: "Couldn’t restore the backup", description: String(e) });
     } finally {
       setRestoring(null);
     }
@@ -347,7 +364,7 @@ function Advanced() {
   return (
     <div className="pane">
       <PaneHead title="Backups">
-        Archivist keeps a copy of its catalog (your places, names and decisions) each time you open this library. Your files themselves are not part of it.
+        Each time you open this library, Archivist saves a copy of what it knows about it: places, names and your decisions. Your files themselves are not part of it.
       </PaneHead>
       {backups.isLoading ? (
         <Loading />
@@ -364,7 +381,7 @@ function Advanced() {
               </span>
               {confirm === b.id ? (
                 <span className="backup__confirm">
-                  <span className="muted">Replace the current catalog?</span>
+                  <span className="muted">Go back to this copy?</span>
                   <Button size="sm" variant="ghost" onClick={() => setConfirm(null)}>
                     Cancel
                   </Button>
@@ -381,7 +398,7 @@ function Advanced() {
           ))}
         </ul>
       )}
-      <p className="field__hint">Restoring puts back the catalog from that moment. The current one is set aside, not deleted, and a scan afterwards catches up with your files.</p>
+      <p className="field__hint">Restoring goes back to what Archivist knew at that moment. The current copy is kept aside, not deleted, and Archivist then checks your files for anything newer.</p>
     </div>
   );
 }

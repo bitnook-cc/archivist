@@ -130,7 +130,7 @@ function warningText(w: LibraryWarning): { icon: JSX.Element; title: string; tex
     case "conflict-copy":
       return {
         icon: icon(Copy),
-        title: "Your sync service made a second copy of the catalog",
+        title: "Your sync service made a second copy of Archivist’s records",
         text: `Archivist is using this computer’s copy. Changes made on another computer may be in .archivist/${w.file}.`,
       };
     case "took-over":

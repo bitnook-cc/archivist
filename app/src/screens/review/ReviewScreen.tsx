@@ -1,5 +1,5 @@
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { ArrowLeft, Check, CheckCheck, ChevronRight, Inbox, LayoutList, ListChecks, PartyPopper, Pencil, RectangleVertical, SkipForward, Sparkles, TriangleAlert, Wand2 } from "lucide-react";
+import { ArrowLeft, Check, CheckCheck, ChevronRight, Inbox, ListChecks, PartyPopper, Pencil, SkipForward, Sparkles, TriangleAlert, Wand2 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type ReactElement } from "react";
 import type { ItemProposal } from "../../api";
 import { useAccept, useAcceptAll, useAssignPath, useProposals, useReject, useStats } from "../../api/queries";
@@ -111,8 +111,8 @@ export function ReviewScreen() {
               value={mode}
               onChange={setMode}
               options={[
-                { value: "cards", label: "One at a time", icon: <RectangleVertical size={15} />, iconOnly: true },
-                { value: "list", label: "List", icon: <LayoutList size={15} />, iconOnly: true },
+                { value: "cards", label: "One by one" },
+                { value: "list", label: "List" },
               ]}
             />
             {!showHero && sure.length > 0 && (
@@ -407,7 +407,7 @@ function CardFlow({
 
         <div className="flow-card__actions">
           <IconButton label="Previous" shortcut="←" icon={<ArrowLeft size={16} />} variant="secondary" onClick={() => setIndex((x) => (x - 1 + items.length) % items.length)} disabled={items.length < 2} />
-          <Button variant="ghost" icon={<SkipForward size={15} />} shortcut="→" onClick={() => setIndex((x) => (x + 1) % items.length)} disabled={items.length < 2}>
+          <Button variant="ghost" icon={<SkipForward size={15} />} onClick={() => setIndex((x) => (x + 1) % items.length)} disabled={items.length < 2}>
             Skip
           </Button>
           <div className="spacer" />
@@ -417,7 +417,7 @@ function CardFlow({
             </Button>
           </BusyTip>
           <BusyTip busy={busy}>
-            <Button ref={changeRef} variant={canAccept ? "secondary" : "primary"} icon={<Pencil size={14} />} shortcut="C" disabled={busy} onClick={() => onChange(p)}>
+            <Button ref={changeRef} variant={canAccept ? "secondary" : "primary"} icon={<Pencil size={14} />} disabled={busy} onClick={() => onChange(p)}>
               {canAccept ? "Change" : "Choose a place"}
             </Button>
           </BusyTip>

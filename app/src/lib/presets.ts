@@ -52,3 +52,24 @@ export function renderTemplate(template: string, values: Record<string, string>)
   });
   return { path: segments.filter((s): s is string => s != null && s !== "").join(" / "), missing };
 }
+
+/**
+ * Keep the file path pattern in step with the folder order: when the pattern starts with the old
+ * folders ("{publisher}/{series}/…"), that start is rewritten for the new ones. A pattern the
+ * user shaped by hand is left alone.
+ */
+export function syncTemplate(template: string, oldLevels: string[], newLevels: string[]): string {
+  const prefix = (levels: string[]) => levels.map((l) => `{${l}}/`).join("");
+  const old = prefix(oldLevels);
+  if (!oldLevels.length || !template.startsWith(old)) return template;
+  return prefix(newLevels) + template.slice(old.length);
+}
+
+/** Plain names for the parts of a file path pattern. */
+export const PART_LABELS: Record<string, string> = {
+  title: "Title",
+  volume: "Volume",
+  year: "Year",
+  file: "Original file name",
+  ext: "File type",
+};

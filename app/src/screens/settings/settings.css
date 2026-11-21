@@ -49,6 +49,7 @@
   color: var(--text-2);
 }
 .settings__path {
+  font-family: var(--font-mono);
   padding: var(--space-2) var(--space-3);
   background: var(--surface-1);
   border-radius: var(--radius-md);
@@ -112,6 +113,14 @@
 .level {
   display: flex;
   align-items: center;
+  gap: var(--space-2);
+}
+.level__sep {
+  color: var(--text-3);
+}
+.level__chip {
+  display: flex;
+  align-items: center;
   gap: 2px;
   height: 32px;
   padding: 0 4px 0 6px;
@@ -120,34 +129,19 @@
   background: var(--bg-elevated);
   box-shadow: var(--shadow-sm);
   cursor: grab;
-  transition: opacity var(--dur-fast) var(--ease), transform var(--dur-fast) var(--ease);
+  transition: opacity var(--dur-fast) var(--ease);
 }
-.level.is-dragging {
+.level.is-dragging .level__chip {
   opacity: 0.5;
-}
-.level__n {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  width: 18px;
-  height: 18px;
-  border-radius: 50%;
-  background: var(--primary);
-  color: var(--on-primary);
-  font-size: 10px;
-  font-weight: 700;
 }
 .level__grip {
   color: var(--text-3);
 }
 .level__name {
-  border: 0;
-  background: transparent;
   font-size: var(--text-md);
   font-weight: var(--weight-medium);
   padding: 0 4px;
   border-radius: 4px;
-  cursor: inherit;
 }
 .level__remove {
   display: flex;
@@ -172,6 +166,7 @@
   display: flex;
   align-items: center;
   height: 32px;
+  margin-left: var(--space-1);
   padding: 0 2px 0 12px;
   border: 1px dashed var(--border-strong);
   border-radius: var(--radius-full);
@@ -181,6 +176,7 @@
   background: transparent;
   width: 110px;
   font-size: var(--text-md);
+  color: var(--text);
   outline: none;
 }
 .level-add input::placeholder {
@@ -188,41 +184,75 @@
 }
 .level-add:focus-within {
   border-color: var(--primary);
+  box-shadow: 0 0 0 2px var(--focus-ring);
 }
 .tokens {
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
-  margin-top: calc(var(--space-3) * -1);
+  margin-top: calc(var(--space-2) * -1);
 }
 .tokens .chip {
-  height: 22px;
-  font-family: var(--font-mono);
-  font-size: var(--text-xs);
-}
-.tpl-preview {
-  padding: var(--space-3) var(--space-4);
-  background: var(--surface-1);
-  border-radius: var(--radius-md);
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-.tpl-preview__label {
-  font-size: var(--text-xs);
-  font-weight: var(--weight-semibold);
-  color: var(--text-3);
-}
-.tpl-preview__path {
-  font-family: var(--font-mono);
-  font-size: var(--text-md);
-  overflow-wrap: anywhere;
-  background: transparent !important;
-  padding: 0 !important;
+  height: 24px;
+  font-size: var(--text-sm);
 }
 .tpl-preview__warn {
   font-size: var(--text-sm);
   color: var(--warning);
+}
+
+/* "Customize file names": the technical part, folded away until asked for. */
+.settings__more {
+  border-top: 1px solid var(--border);
+  padding-top: var(--space-4);
+}
+.settings__more summary {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  font-size: var(--text-md);
+  font-weight: var(--weight-medium);
+  color: var(--text-2);
+  cursor: pointer;
+  list-style: none;
+  border-radius: var(--radius-sm);
+}
+.settings__more summary::-webkit-details-marker {
+  display: none;
+}
+.settings__more summary:hover {
+  color: var(--text);
+}
+.settings__more-chev {
+  transition: transform var(--dur-fast) var(--ease);
+}
+.settings__more[open] .settings__more-chev {
+  transform: rotate(90deg);
+}
+.settings__more-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-5);
+  margin-top: var(--space-4);
+}
+.settings__about {
+  margin-top: auto;
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  font-size: var(--text-sm);
+  color: var(--text-2);
+}
+.settings__about img {
+  border-radius: 5px;
+  flex-shrink: 0;
+}
+.settings__version {
+  color: var(--text-3);
+}
+.settings__error {
+  padding: var(--space-6);
 }
 
 /* ignore */

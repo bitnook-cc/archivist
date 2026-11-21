@@ -42,16 +42,16 @@ export const STATUS: Record<ItemStatus, { label: string; tone: Tone }> = {
 };
 
 export function sourceLabel(source: string) {
-  if (source.startsWith("provider:")) return `Tag provider · ${source.slice(9)}`;
+  if (source.startsWith("provider:")) return `Looked up online · ${source.slice(9)}`;
   return (
     {
       path: "Folder name",
       filename: "File name",
-      comicinfo: "Comic metadata",
-      opf: "eBook metadata",
-      pdfinfo: "PDF metadata",
+      comicinfo: "Details inside the comic",
+      opf: "Details inside the eBook",
+      pdfinfo: "Details inside the PDF",
       user: "Your choice",
-      "filename tag": "File name tag",
+      "filename tag": "Tag in the file name",
       inferred: "Similar items",
     }[source] ?? source
   );
@@ -82,7 +82,7 @@ export function clueText(s: Signal): string {
       if (s.key === "edition") return `File name mentions the ${s.value} edition`;
       return `File name mentions “${s.value}”`;
     case "comicinfo":
-      return `ComicInfo says ${what} is “${s.value}”`;
+      return `The comic’s details say ${what} is “${s.value}”`;
     case "opf":
       return `The eBook’s details say ${what} is “${s.value}”`;
     case "pdfinfo":

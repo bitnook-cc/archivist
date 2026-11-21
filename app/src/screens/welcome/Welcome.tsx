@@ -6,10 +6,16 @@ import { openLibraryAt } from "../../state/openFlow";
 import { relativeTime, plural } from "../../lib/format";
 import { presetMeta } from "../../lib/presets";
 import { useUI } from "../../state/store";
-import { Spinner, Truncate } from "../../ui";
+import { Button, Truncate } from "../../ui";
 import { CreateLibrarySheet } from "./CreateLibrarySheet";
 import logo from "../../../app-icon.svg";
 import "./welcome.css";
+
+const STEPS = [
+  { title: "Choose a folder", text: "Point Archivist at your comics, game books or documents." },
+  { title: "Check the suggestions", text: "Archivist suggests a place for every file. You say yes or change it." },
+  { title: "Organize", text: "Files move into tidy folders. You can always undo." },
+];
 
 export function Welcome() {
   const openSheet = useUI((s) => s.openSheet);
@@ -40,38 +46,30 @@ export function Welcome() {
     <div className="welcome">
       <div className="welcome__inner">
         <header className="welcome__hero">
-          <img src={logo} alt="" className="welcome__logo" width={72} height={72} />
+          <img src={logo} alt="" className="welcome__logo" width={88} height={88} />
           <h1>Welcome to Archivist</h1>
-          <p className="muted">Bring order to your comics, game books and documents.</p>
+          <p>A calm home for your comics, game books and documents.</p>
         </header>
 
         <div className="welcome__actions">
-          <button type="button" className="welcome__action welcome__action--primary" onClick={() => openSheet("create")}>
-            <span className="welcome__action-icon"><Plus size={22} /></span>
-            <span className="welcome__action-text">
-              <strong>Create a library</strong>
-              <span>Choose a folder and Archivist will sort out what’s inside.</span>
-            </span>
-          </button>
-          <button type="button" className="welcome__action" onClick={openExisting} disabled={open.isPending}>
-            <span className="welcome__action-icon">{open.isPending ? <Spinner size={20} /> : <FolderOpen size={22} />}</span>
-            <span className="welcome__action-text">
-              <strong>Open a library</strong>
-              <span>Pick a folder you’ve already set up with Archivist.</span>
-            </span>
-          </button>
+          <Button variant="primary" size="lg" icon={<Plus size={17} />} onClick={() => openSheet("create")} className="welcome__cta">
+            Create a library
+          </Button>
+          <Button variant="ghost" size="lg" icon={<FolderOpen size={17} />} onClick={openExisting} loading={open.isPending}>
+            Open existing…
+          </Button>
         </div>
 
-        {recents.length > 0 && (
+        {recents.length > 0 ? (
           <section className="welcome__recent" aria-labelledby="recent-h">
-            <h2 id="recent-h">Recent</h2>
+            <h2 id="recent-h">Recent libraries</h2>
             <ul role="list">
               {recents.map((r) => {
                 const Icon = presetMeta(r.kind).icon;
                 return (
                   <li key={r.root} className={["recent-row", !r.available && "is-unavailable"].filter(Boolean).join(" ")}>
                     <button type="button" className="recent" onClick={() => open.mutate(r.root)} disabled={open.isPending}>
-                      <span className="recent__icon">{r.available ? <Icon size={18} /> : <Unplug size={18} />}</span>
+                      <span className="recent__icon" aria-hidden>{r.available ? <Icon size={18} /> : <Unplug size={18} />}</span>
                       <span className="recent__text">
                         <Truncate className="recent__name">{r.name}</Truncate>
                         <Truncate className="recent__path">{r.available ? r.root : `Not connected · ${r.root}`}</Truncate>
@@ -80,7 +78,7 @@ export function Welcome() {
                         {r.itemCount != null && <span>{plural(r.itemCount, "item")}</span>}
                         <span>{relativeTime(r.openedAt)}</span>
                       </span>
-                      <ChevronRight size={16} className="recent__chevron" />
+                      <ChevronRight size={16} className="recent__chevron" aria-hidden />
                     </button>
                     {!r.available && (
                       <button type="button" className="recent__forget icon-btn icon-btn--sm icon-btn--ghost" aria-label={`Remove ${r.name} from this list`} title="Remove from this list" onClick={() => forget(r.root)}>
@@ -92,6 +90,18 @@ export function Welcome() {
               })}
             </ul>
           </section>
+        ) : (
+          recent.isSuccess && (
+            <ol className="welcome__steps" aria-label="How it works">
+              {STEPS.map((s, i) => (
+                <li key={s.title}>
+                  <span className="welcome__step-n" aria-hidden>{i + 1}</span>
+                  <strong>{s.title}</strong>
+                  <span>{s.text}</span>
+                </li>
+              ))}
+            </ol>
+          )
         )}
 
         <footer className="welcome__footer">

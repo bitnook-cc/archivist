@@ -17,20 +17,32 @@ export interface DialogProps {
   className?: string;
   /** Extra content placed in the header row, right of the title. */
   headerExtra?: ReactNode;
+  /** A small picture left of the title (e.g. the app logo). */
+  icon?: ReactNode;
 }
 
 /** Modal sheet. Header with title + close, scrollable body, optional sticky footer. */
-export function Dialog({ open, onOpenChange, title, description, size = "md", children, footer, locked, hideClose, className, headerExtra }: DialogProps) {
+export function Dialog({ open, onOpenChange, title, description, size = "md", children, footer, locked, hideClose, className, headerExtra, icon }: DialogProps) {
   return (
     <RD.Root open={open} onOpenChange={(o) => (!locked || o) && onOpenChange(o)}>
       <RD.Portal>
         <RD.Overlay className="dialog__overlay" />
         <RD.Content
           className={["dialog", `dialog--${size}`, className].filter(Boolean).join(" ")}
+          onOpenAutoFocus={(e) => {
+            // Never start on the close button: prefer a [data-autofocus] target, an element React
+            // already focused (autoFocus), or else the sheet itself.
+            const el = e.currentTarget as HTMLElement;
+            e.preventDefault();
+            if (el.contains(document.activeElement) && document.activeElement !== el) return;
+            const target = el.querySelector<HTMLElement>("[data-autofocus]");
+            (target ?? el).focus({ preventScroll: true });
+          }}
           onEscapeKeyDown={(e) => locked && e.preventDefault()}
           onPointerDownOutside={(e) => locked && e.preventDefault()}
         >
           <header className="dialog__header">
+            {icon && <span className="dialog__icon" aria-hidden>{icon}</span>}
             <div className="dialog__titles">
               <RD.Title className="dialog__title">{title}</RD.Title>
               {description ? (

@@ -10,6 +10,8 @@ interface Option {
   id?: number;
   path: string[];
   label: string;
+  /** The place Archivist suggested: listed first so it is easy to find again. */
+  suggested?: boolean;
 }
 
 /** What the user picked: an existing place, or a new one by its full path (created on save). */
@@ -106,8 +108,15 @@ export function HierarchyPicker({
   const depth = tree.data?.types.filter((t) => t.hierarchical).length ?? 1;
   const options: Option[] = useMemo(() => {
     const terms = q.toLowerCase().replace(/[/›>]/g, " ").split(/\s+/).filter(Boolean);
-    const matches = (terms.length ? all.filter((o) => terms.every((t) => o.hay.includes(t))) : all).slice(0, 80);
-    const out: Option[] = matches.map((m) => ({ kind: "node", id: m.id, path: m.path, label: m.path[m.path.length - 1] }));
+    let matches = terms.length ? all.filter((o) => terms.every((t) => o.hay.includes(t))) : all;
+    const suggestedId = last && last.type === leafType ? last.id : undefined;
+    if (!terms.length && suggestedId != null) {
+      const s = matches.find((m) => m.id === suggestedId);
+      if (s) matches = [s, ...matches.filter((m) => m !== s)];
+    }
+    const out: Option[] = matches
+      .slice(0, 80)
+      .map((m) => ({ kind: "node", id: m.id, path: m.path, label: m.path[m.path.length - 1], suggested: m.id === suggestedId }));
     const typed = splitPath(q);
     if (typed.length && leafType) {
       // A whole path ("Image / Saga") is taken as typed; a single name goes next to the
@@ -118,7 +127,7 @@ export function HierarchyPicker({
       if (!all.some((o) => o.path.join("/").toLowerCase() === key)) out.push({ kind: "create", path, label: path[path.length - 1] });
     }
     return out;
-  }, [all, q, leafType, parent, current]);
+  }, [all, q, leafType, parent, current, last]);
 
   useEffect(() => {
     setActive(0);
@@ -194,6 +203,7 @@ export function HierarchyPicker({
                       </span>
                     ))}
                     <strong>{o.label}</strong>
+                    {o.suggested && <span className="picker__tag">Suggested</span>}
                   </span>
                 )}
                 {i === active && <CornerDownLeft size={13} className="picker__enter" aria-hidden />}
