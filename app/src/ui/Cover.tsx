@@ -1,4 +1,5 @@
-import { memo } from "react";
+import { memo, useState } from "react";
+import { useCovers } from "../state/covers";
 
 function hash(s: string) {
   let h = 2166136261;
@@ -25,32 +26,60 @@ export function initials(title: string) {
   return (words[0][0] + (words[1]?.[0] ?? "")).toUpperCase();
 }
 
-/** Cover image, or a generated placeholder from title initials with a deterministic color. */
+/** What an item knows about its cover (an `ItemSummary` fits). */
+export interface CoverSource {
+  uid: string;
+  thumb: string | null;
+  thumbLarge: string | null;
+}
+
+/**
+ * The item's cover image over a generated placeholder (title initials on a deterministic color).
+ * The image fades in once loaded; until then, or if it can't be loaded, the placeholder shows.
+ * The box has a fixed aspect ratio, so nothing shifts when the image arrives.
+ */
 export const Cover = memo(function Cover({
   title,
   seed,
-  thumb,
+  cover,
   size = "md",
   badge,
 }: {
   title: string;
   /** Color seed (e.g. series name) so related items share a hue. */
   seed?: string;
-  thumb?: string | null;
+  cover?: CoverSource;
   size?: "sm" | "md" | "lg";
   badge?: string;
 }) {
   const h = hash(seed ?? title) % 360;
+  // A cover generated after this row was fetched.
+  const live = useCovers((s) => (cover ? s.byUid[cover.uid] : undefined));
+  const small = cover?.thumb ?? live?.thumb ?? null;
+  const large = cover?.thumbLarge ?? live?.thumbLarge ?? null;
+  const src = size === "lg" ? (large ?? small) : small;
   return (
     <div className={`cover cover--${size}`} style={{ ["--cover-h" as string]: h }} aria-hidden>
-      {thumb ? (
-        <img src={thumb} alt="" loading="lazy" draggable={false} />
-      ) : (
-        <>
-          <span className="cover__initials">{initials(title)}</span>
-          {badge && <span className="cover__badge">{badge}</span>}
-        </>
-      )}
+      <span className="cover__initials">{initials(title)}</span>
+      {src && <CoverImage key={src} src={src} />}
+      {badge && <span className="cover__badge">{badge}</span>}
     </div>
   );
 });
+
+function CoverImage({ src }: { src: string }) {
+  const [state, setState] = useState<"loading" | "loaded" | "failed">("loading");
+  if (state === "failed") return null;
+  return (
+    <img
+      src={src}
+      alt=""
+      loading="lazy"
+      decoding="async"
+      draggable={false}
+      className={["cover__img", state === "loaded" && "is-loaded"].filter(Boolean).join(" ")}
+      onLoad={() => setState("loaded")}
+      onError={() => setState("failed")}
+    />
+  );
+}

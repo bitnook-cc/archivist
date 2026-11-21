@@ -5,7 +5,8 @@ import { api } from "../../api";
 import { useBackups, usePresets, useSaveSettings, useSettings, useVersion } from "../../api/queries";
 import { formatBytes, formatDate, levelLabel, relativeTime } from "../../lib/format";
 import { handleOutcome } from "../../state/openFlow";
-import { useBusy } from "../../state/store";
+import { skippedText, useBusy } from "../../state/store";
+import { useUpdate } from "../../state/updates";
 import { PART_LABELS, presetMeta, renderTemplate, syncTemplate } from "../../lib/presets";
 import { useUI } from "../../state/store";
 import { Button, Dialog, ExamplePath, IconButton, Loading, Segmented, TextField, toast } from "../../ui";
@@ -96,6 +97,7 @@ export function SettingsSheet() {
                 Archivist
                 {version.data && <span className="settings__version"> {version.data}</span>}
               </span>
+              <UpdateCheck />
             </div>
           </nav>
           <div className="settings__pane">
@@ -301,6 +303,7 @@ function Folders({ draft, update }: PaneProps) {
 
 function Ignore({ draft, update }: PaneProps) {
   const [rule, setRule] = useState("");
+  const lastSkipped = skippedText(useUI((s) => s.lastSkipped));
   const add = () => {
     const r = rule.trim();
     if (!r || draft.ignore.includes(r)) return;
@@ -331,6 +334,7 @@ function Ignore({ draft, update }: PaneProps) {
         <TextField aria-label="Something to skip" mono value={rule} onChange={(e) => setRule(e.target.value)} placeholder="**/Work in progress/**" wrapClassName="rules__field" />
         <Button type="submit" icon={<Plus size={15} />} disabled={!rule.trim()}>Skip</Button>
       </form>
+      {lastSkipped && <p className="rules__last">After the last scan: {lastSkipped}.</p>}
       <p className="field__hint">
         <code>*</code> stands for any name and <code>**</code> for any number of folders. For example, <code>**/Scans/**</code> skips every folder called Scans.
       </p>
@@ -399,6 +403,47 @@ function Backups() {
         </ul>
       )}
       <p className="field__hint">Restoring goes back to what Archivist knew at that moment. The current copy is kept aside, not deleted, and Archivist then checks your files for anything newer.</p>
+    </div>
+  );
+}
+
+/** "Check for updates" under the version: says how it went, in a few words. */
+function UpdateCheck() {
+  const status = useUpdate((s) => s.status);
+  const version = useUpdate((s) => s.version);
+  const error = useUpdate((s) => s.error);
+  const check = useUpdate((s) => s.check);
+  const restart = useUpdate((s) => s.restart);
+  const line =
+    status === "checking"
+      ? "Checking…"
+      : status === "up-to-date"
+        ? "You have the latest version."
+        : status === "downloading"
+          ? `Downloading ${version ?? "the update"}…`
+          : status === "failed"
+            ? "Couldn’t check right now. Please try again later."
+            : null;
+  return (
+    <div className="settings__update">
+      {status === "ready" ? (
+        <button
+          type="button"
+          className="link"
+          onClick={() => restart().catch((e) => toast({ title: "Not right now", description: String(e) }))}
+        >
+          Restart to update{version ? ` to ${version}` : ""}
+        </button>
+      ) : (
+        <button type="button" className="link" disabled={status === "checking" || status === "downloading"} onClick={() => void check(true)}>
+          Check for updates
+        </button>
+      )}
+      {line && (
+        <span className="settings__update-status" role="status" title={error ?? undefined}>
+          {line}
+        </span>
+      )}
     </div>
   );
 }

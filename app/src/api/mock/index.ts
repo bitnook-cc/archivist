@@ -3,6 +3,8 @@ import type { Backend, Unlisten } from "../backend";
 import type {
   FilingResult,
   HistoryEntry,
+  ImportProgress,
+  ImportResult,
   Item,
   ItemProposal,
   ItemSummary,
@@ -21,7 +23,9 @@ import type {
   PresetInfo,
   RecentLibrary,
   ScanProgress,
+  ThumbReady,
 } from "../types";
+import { coverArt } from "./covers";
 import { buildComics, buildTtrpg, emptyLibrary, fakeHash, markFreshNodes, rng, type MItem, type MLibrary } from "./data";
 
 const delay = (ms = 140) => new Promise((r) => setTimeout(r, ms + Math.random() * 80));
@@ -51,6 +55,8 @@ const TYPE_LABELS: Record<string, string> = {
  * - sync: libraries are in a sync folder (location warning)
  * - elsewhere: opening a library finds it open on another computer ("Open anyway")
  * - damaged: opening a library finds its catalog damaged ("Restore the latest backup")
+ * - legacy: the folder picker returns a Library Desk library ("Bring it into Archivist?")
+ * - update: a newer version is available ("Restart to update"; the daily check runs 8 s after start)
  */
 const DEMO = new Set(
   (typeof location !== "undefined" ? new URLSearchParams(location.search).get("demo") ?? "" : "")
@@ -100,6 +106,54 @@ let filingCancel = false;
 let filing = false;
 const scanListeners = new Set<(p: ScanProgress) => void>();
 const planListeners = new Set<(p: PlanProgress) => void>();
+const thumbListeners = new Set<(items: ThumbReady[]) => void>();
+const importListeners = new Set<(p: ImportProgress) => void>();
+
+// ---------------------------------------------------------------- covers
+// Like the app: covers already rendered are part of the item rows; the rest are rendered in the
+// background after a scan and announced in batches (`thumbs://ready`).
+
+/** uid → cover URL, for this session's library. */
+let covers = new Map<string, string>();
+let thumbTimer: ReturnType<typeof setInterval> | null = null;
+
+/** About one in eight files has no cover the app can read (a text-only PDF, an odd archive). */
+const hasCover = (uid: string) => [...uid].reduce((a, c) => a + c.charCodeAt(0), 0) % 8 !== 0;
+
+function artFor(lib: MLibrary, it: MItem) {
+  const series = it.fields.series ?? ancestors(lib, it.leaf ?? it.proposal?.leaf ?? null).pop()?.name ?? it.title;
+  return coverArt(it.title, series, lib.kind);
+}
+
+function stopThumbs() {
+  if (thumbTimer) clearInterval(thumbTimer);
+  thumbTimer = null;
+}
+
+/** Render the missing covers in the background, a batch at a time. */
+function generateThumbs() {
+  stopThumbs();
+  const s = session;
+  if (!s) return;
+  const todo = s.lib.items.filter((it) => !covers.has(it.uid) && hasCover(it.uid));
+  thumbTimer = setInterval(() => {
+    if (session !== s) return stopThumbs();
+    const batch = todo.splice(0, 36).map((it) => {
+      const url = artFor(s.lib, it);
+      covers.set(it.uid, url);
+      return { uid: it.uid, thumb: url, thumbLarge: url };
+    });
+    if (batch.length) emit(thumbListeners, batch);
+    if (!todo.length) stopThumbs();
+  }, 260);
+}
+
+// ---------------------------------------------------------------- Library Desk
+const LEGACY_ROOT = "D:\\Libraries\\Old Library Desk";
+let legacyImported = false;
+let importCancel = false;
+const isLegacy = (root: string) => DEMO.has("legacy") && !legacyImported && root === LEGACY_ROOT;
+const LEGACY = { name: "Comics (Library Desk)", kind: "Comics", preset: "comics", editions: 612, files: 655, tags: 148 };
 
 function need(): Session {
   if (!session) throw new Error("No library is open");
@@ -117,6 +171,9 @@ const HIGH_CONFIDENCE = 0.8;
 
 function openSession(info: LibraryInfo, lib: MLibrary) {
   const seeded = lib.items.length > 0;
+  stopThumbs();
+  // An existing library has most covers cached already.
+  covers = new Map(lib.items.filter((it, i) => i % 5 !== 0 && hasCover(it.uid)).map((it) => [it.uid, artFor(lib, it)]));
   session = {
     info,
     lib,
@@ -182,7 +239,8 @@ function summary(lib: MLibrary, it: MItem): ItemSummary {
     status: it.status,
     path: ancestors(lib, it.leaf),
     fields: it.fields,
-    thumb: null,
+    thumb: covers.get(it.uid) ?? null,
+    thumbLarge: covers.get(it.uid) ?? null,
     fileCount: it.files.length,
     size: it.files.reduce((a, f) => a + f.size, 0),
     duplicate: it.duplicate,
@@ -301,7 +359,11 @@ async function runScan(confirm: boolean) {
           DEMO.delete("unreadable");
           Object.assign(extra, { unreadable: 3, unreadablePaths: ["Downloads/broken.cbz", "Marvel/X-Men/X-Men 042.cbz", "Image/Saga/Saga v03.cbz"] });
         }
+        if (s.settings.ignore.length > 2) extra.excluded = 12;
+        if (!fresh) extra.skippedEmpty = 3;
         emitScan({ phase: "done", done: total, total, currentPath: null, newItems: added, needsReview, ...extra });
+        // Like the app: covers are rendered after the scan, off the library.
+        setTimeout(generateThumbs, 150);
       }
     }, 90);
 }
@@ -370,6 +432,7 @@ export const mockBackend: Backend = {
   },
   async pickFolder(title) {
     await delay(200);
+    if (DEMO.has("legacy") && !legacyImported) return LEGACY_ROOT;
     return title.toLowerCase().includes("open") ? recent[0].root : "D:\\Libraries\\Graphic Novels";
   },
 
@@ -386,6 +449,7 @@ export const mockBackend: Backend = {
     await delay(250);
     if (DEMO.has("elsewhere") && !force) return { kind: "open-elsewhere", host: "STUDIO-PC", since: new Date(Date.now() - 6e5).toISOString() };
     if (DEMO.has("damaged")) return { kind: "catalog-damaged", wrongLibrary: false, backup: backupsFor()[0] };
+    if (isLegacy(root)) return { kind: "legacy", legacy: LEGACY };
     if (force) DEMO.add("took-over");
     const known = recent.find((r) => r.root === root);
     const kind = known?.kind ?? (/rpg|tabletop/i.test(root) ? "ttrpg" : "comics");
@@ -413,6 +477,7 @@ export const mockBackend: Backend = {
       lastScan = null;
     }
     session = null;
+    stopThumbs();
   },
   async libraryRecentRemove(root) {
     const i = recent.findIndex((r) => r.root === root);
@@ -457,6 +522,46 @@ export const mockBackend: Backend = {
     scanListeners.add(cb);
     return () => scanListeners.delete(cb);
   },
+  async legacyDetect(root) {
+    await delay(120);
+    return isLegacy(root) ? LEGACY : null;
+  },
+  async libraryImport(root): Promise<ImportResult> {
+    if (!isLegacy(root)) throw new Error("This folder wasn't organized with Library Desk.");
+    if (filing) throw new Error("Archivist is organizing your files right now. Please wait until it's finished.");
+    importCancel = false;
+    const steps: [ImportProgress["phase"], number][] = [["scanning", LEGACY.files], ["importing", LEGACY.editions], ["checking", 0]];
+    for (const [phase, total] of steps) {
+      for (let done = 0; done <= Math.max(total, 1); done += Math.ceil(Math.max(total, 1) / 14)) {
+        if (importCancel) {
+          emit(importListeners, { phase: "cancelled", done: 0, total: 0, currentPath: null });
+          throw new Error("Stopped. Nothing was changed.");
+        }
+        emit(importListeners, { phase, done: Math.min(done, total), total, currentPath: phase === "scanning" ? `Marvel/Daredevil/Daredevil v0${(done % 9) + 1}.cbz` : null });
+        await delay(70);
+      }
+    }
+    emit(importListeners, { phase: "done", done: 0, total: 0, currentPath: null });
+    legacyImported = true;
+    const info: LibraryInfo = { root, name: LEGACY.name, kind: "comics", ...PRESET_SCHEMA.comics, warnings: [] };
+    const lib = buildComics(600, false, 5);
+    openSession(info, lib);
+    covers.clear(); // a fresh library: covers come after its first scan
+    setTimeout(() => mockBackend.scanStart().catch(() => undefined), 300);
+    return { outcome: { kind: "opened", info }, items: 598, filed: 431, toOrganize: 152, unsorted: 15, notFound: 14 };
+  },
+  async libraryImportCancel() {
+    importCancel = true;
+  },
+  async onImportProgress(cb): Promise<Unlisten> {
+    importListeners.add(cb);
+    return () => importListeners.delete(cb);
+  },
+  async onThumbsReady(cb): Promise<Unlisten> {
+    thumbListeners.add(cb);
+    return () => thumbListeners.delete(cb);
+  },
+
   async itemsQuery(q) {
     await delay(90);
     const s = need();
@@ -818,6 +923,19 @@ export const mockBackend: Backend = {
     const r = recent.find((x) => x.root === s.info.root);
     if (r) r.name = settings.name;
     return s.info;
+  },
+
+  async updateCheck() {
+    await delay(400);
+    return DEMO.has("update") ? { version: "0.2.0", notes: "Covers for PDFs, and a faster first scan." } : null;
+  },
+  async updateDownload() {
+    await delay(1500);
+  },
+  async updateRestart() {
+    if (filing) throw new Error("Archivist is organizing your files right now. Please wait until it's finished.");
+    await delay(400);
+    location.reload();
   },
 
   async openPath(path) {

@@ -6,6 +6,7 @@ import { levelLabel } from "../../lib/format";
 import { mod, useUI } from "../../state/store";
 import logo from "../../../app-icon.svg";
 import { DropdownMenu, IconButton, Sidebar, SidebarItem, SidebarSection, toast, Truncate } from "../../ui";
+import { UpdateNotice } from "../UpdateNotice";
 
 function pluralLevel(id: string) {
   const l = levelLabel(id);
@@ -112,17 +113,20 @@ export function LibrarySidebar() {
         />
       }
       footer={
-        <div className="sidebar-foot">
-          <button
-            type="button"
-            className={["sidebar-foot__btn", view.kind === "history" && "is-active"].filter(Boolean).join(" ")}
-            onClick={() => go({ kind: "history" })}
-            aria-current={view.kind === "history" ? "page" : undefined}
-          >
-            <History size={15} /> History
-          </button>
-          <IconButton label="Library settings" shortcut={`${mod},`} icon={<Settings size={16} />} size="sm" onClick={() => openSheet("settings")} />
-        </div>
+        <>
+          <UpdateNotice />
+          <div className="sidebar-foot">
+            <button
+              type="button"
+              className={["sidebar-foot__btn", view.kind === "history" && "is-active"].filter(Boolean).join(" ")}
+              onClick={() => go({ kind: "history" })}
+              aria-current={view.kind === "history" ? "page" : undefined}
+            >
+              <History size={15} /> History
+            </button>
+            <IconButton label="Library settings" shortcut={`${mod},`} icon={<Settings size={16} />} size="sm" onClick={() => openSheet("settings")} />
+          </div>
+        </>
       }
     >
       <SidebarSection>

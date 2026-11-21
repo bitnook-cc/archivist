@@ -376,7 +376,7 @@ function CardFlow({
 
       <article className="flow-card card" key={p.id} aria-label={`Review ${p.item.title}`}>
         <div className="flow-card__head">
-          <Cover title={p.item.title} seed={coverSeed(p.item)} thumb={p.item.thumb} />
+          <Cover title={p.item.title} seed={coverSeed(p.item)} cover={p.item} />
           <div className="flow-card__titles">
             <h2 data-selectable>{p.item.title}</h2>
             <Truncate className="flow-card__file mono">{p.fileName}</Truncate>
@@ -447,7 +447,7 @@ function ReviewList({ items, busy, onAccept, onChange }: { items: ItemProposal[]
           const p = items[row.index];
           return (
             <li key={p.id} className="rlist__row" style={{ transform: `translateY(${row.start}px)` }}>
-              <Cover title={p.item.title} seed={coverSeed(p.item)} thumb={p.item.thumb} size="sm" />
+              <Cover title={p.item.title} seed={coverSeed(p.item)} cover={p.item} size="sm" />
               <div className="rlist__main">
                 <div className="rlist__title">
                   <Truncate>{p.item.title}</Truncate>

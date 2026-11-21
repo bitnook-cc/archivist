@@ -7,6 +7,7 @@ import { relativeTime, plural } from "../../lib/format";
 import { presetMeta } from "../../lib/presets";
 import { useUI } from "../../state/store";
 import { Button, Truncate } from "../../ui";
+import { UpdateNotice } from "../UpdateNotice";
 import { CreateLibrarySheet } from "./CreateLibrarySheet";
 import logo from "../../../app-icon.svg";
 import "./welcome.css";
@@ -104,6 +105,9 @@ export function Welcome() {
           )
         )}
 
+        <div className="welcome__update">
+          <UpdateNotice />
+        </div>
         <footer className="welcome__footer">
           {version.data ? `Version ${version.data}` : " "}
           {api.kind === "mock" && " · Demo data"}

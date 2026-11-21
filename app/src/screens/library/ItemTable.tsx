@@ -93,7 +93,7 @@ const Row = memo(function Row({
       onDoubleClick={() => onActivate(item)}
     >
       <span className="table__title">
-        <Cover title={item.title} seed={coverSeed(item)} thumb={item.thumb} size="sm" />
+        <Cover title={item.title} seed={coverSeed(item)} cover={item} size="sm" />
         <Truncate>{item.title}</Truncate>
       </span>
       <Truncate className="table__muted">{location || "—"}</Truncate>

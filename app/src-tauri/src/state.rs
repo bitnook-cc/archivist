@@ -13,15 +13,20 @@
 //!
 //! Review and ontology changes go through [`OpenLibrary::write`] and are refused while
 //! a scan or an Organize run is going on.
+//!
+//! Two helpers never take the library lock: the heartbeat (a `StampHandle`), so the
+//! machine stamp stays fresh during long scans and Organize runs, and the thumbnail
+//! worker (`thumbs::ThumbWorker`), which renders covers after each scan.
 
 use crate::{
     dto::{LibraryInfo, ScanProgress},
     items, organize,
     recent::RecentStore,
+    thumbs::{ThumbJob, ThumbWorker},
 };
 use archivist_core::{
     catalog::CATALOG_FILE, scan::ScanPhase, AnalysisPhase, AnalysisProgress, Catalog, ItemFilter,
-    Library, LibraryConfig, LibraryWarning, Plan, META_DIR,
+    Library, LibraryConfig, LibraryWarning, Plan, StampHandle, META_DIR,
 };
 use std::{
     panic::{catch_unwind, AssertUnwindSafe},
@@ -84,10 +89,8 @@ pub struct OpenLibrary {
     filing: Arc<FilingFlag>,
     /// The plan last shown in the preview; `plan_apply` must name it.
     pub plan: Option<Plan>,
-    /// Applied plans (journals), newest first. Only Organize runs change journals, and
-    /// reading them needs the write side, so they are cached here (refreshed on open
-    /// and after every run) and readable while a scan holds the library.
-    history: Arc<Mutex<Vec<archivist_core::HistoryEntry>>>,
+    /// Renders cover thumbnails in the background after scans.
+    thumbs: Arc<ThumbWorker>,
     /// The scan on open was held back because a journal was interrupted; it starts once
     /// the user resumed or rolled back.
     scan_deferred: bool,
@@ -124,6 +127,8 @@ impl Drop for OpenLibrary {
         if let Some(scan) = &mut self.scan {
             scan.stop();
         }
+        // After the scan: a finishing scan may still hand the worker a job.
+        self.thumbs.stop();
         if let Some(hb) = self.heartbeat.take() {
             hb.stop.store(true, Ordering::Release);
             if let Some(handle) = hb.handle {
@@ -138,10 +143,10 @@ struct Heartbeat {
     handle: Option<JoinHandle<()>>,
 }
 
-/// Refresh the machine stamp about every `HEARTBEAT_EVERY` (D2). The library lock is
-/// only tried, never waited for; while a scan or Organize run holds it, the next try
-/// comes a few seconds later.
-fn start_heartbeat(library: Arc<Mutex<Library>>) -> Option<Heartbeat> {
+/// Refresh the machine stamp about every `HEARTBEAT_EVERY` (D2) through a
+/// `StampHandle`, which needs no library lock: it keeps going while a long scan or
+/// Organize run holds the library. Stops with the library.
+fn start_heartbeat(stamp: StampHandle) -> Option<Heartbeat> {
     let stop = Arc::new(AtomicBool::new(false));
     let flag = stop.clone();
     let handle = std::thread::Builder::new()
@@ -154,14 +159,12 @@ fn start_heartbeat(library: Arc<Mutex<Library>>) -> Option<Heartbeat> {
                 if last.elapsed() < every {
                     continue;
                 }
-                if let Ok(mut lib) = library.try_lock() {
-                    let _ = lib.heartbeat();
-                    last = Instant::now();
-                } else {
-                    // Busy (scan, organize): try again shortly.
-                    let retry = every.saturating_sub(Duration::from_secs(5));
-                    last = Instant::now().checked_sub(retry).unwrap_or(last);
+                if !stamp.is_open() {
+                    break;
                 }
+                // A failed write (disk busy, share offline) is retried next minute.
+                let _ = stamp.heartbeat();
+                last = Instant::now();
             }
         })
         .ok()?;
@@ -205,22 +208,17 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 pub struct FilingRun {
     library: Arc<Mutex<Library>>,
     flag: Arc<FilingFlag>,
-    history: Arc<Mutex<Vec<archivist_core::HistoryEntry>>>,
 }
 
 impl FilingRun {
-    /// Run `f` with the library and the cancel flag, then refresh the history cache.
+    /// Run `f` with the library and the cancel flag.
     pub fn run<T>(
         &self,
         f: impl FnOnce(&mut Library, &AtomicBool) -> Result<T, String>,
     ) -> Result<T, String> {
         let mut library = lock(&self.library);
-        let result = catch_unwind(AssertUnwindSafe(|| f(&mut library, &self.flag.cancel)))
-            .unwrap_or_else(|_| Err(organize::PANIC.into()));
-        if let Ok(history) = library.history_list() {
-            *lock(&self.history) = history;
-        }
-        result
+        catch_unwind(AssertUnwindSafe(|| f(&mut library, &self.flag.cancel)))
+            .unwrap_or_else(|_| Err(organize::PANIC.into()))
     }
 }
 
@@ -236,21 +234,21 @@ impl OpenLibrary {
         // Read-only: no migrations, and it can never take the write lock away from a scan.
         let reader =
             Catalog::open_readonly(&root.join(META_DIR).join(CATALOG_FILE)).map_err(open_error)?;
-        let history = library.history_list().unwrap_or_default();
         let warnings = library.warnings().to_vec();
         let config = library.config().clone();
+        let heartbeat = start_heartbeat(library.stamp_handle());
         let library = Arc::new(Mutex::new(library));
         Ok(OpenLibrary {
             config,
             warnings,
             root,
-            heartbeat: start_heartbeat(library.clone()),
+            heartbeat,
             library,
             reader,
             scan: None,
             filing: Arc::default(),
             plan: None,
-            history: Arc::new(Mutex::new(history)),
+            thumbs: Arc::default(),
             scan_deferred: false,
         })
     }
@@ -292,26 +290,40 @@ impl OpenLibrary {
         self.filing.cancel.store(true, Ordering::Release);
     }
 
+    /// Applied plans (journals), newest first. Read from the journal files, which needs
+    /// no library lock, so it answers while a scan or Organize run holds the library.
     pub fn history(&self) -> Vec<archivist_core::HistoryEntry> {
-        lock(&self.history).clone()
+        archivist_core::history_at(&self.root).unwrap_or_default()
     }
 
     pub fn pending(&self) -> Vec<archivist_core::HistoryEntry> {
-        lock(&self.history)
-            .iter()
-            .filter(|h| organize::is_pending(h))
-            .cloned()
+        self.history()
+            .into_iter()
+            .filter(organize::is_pending)
             .collect()
     }
 
     /// The first scan after opening: held back while a journal is interrupted, so the
-    /// scan does not record half-moved files before the user decided what to do.
+    /// scan does not record half-moved files before the user decided what to do. Covers
+    /// are rendered after the scan, or right away when it is held back.
     pub fn start_first_scan<R: Runtime>(&mut self, app: &AppHandle<R>) -> Result<(), String> {
         if self.pending().is_empty() {
             self.start_scan(app, false)
         } else {
             self.scan_deferred = true;
+            self.start_thumbs(app);
             Ok(())
+        }
+    }
+
+    /// Render missing cover thumbnails in the background (the library is only needed
+    /// briefly, to list the covers). A no-op while busy: the next scan does it.
+    pub fn start_thumbs<R: Runtime>(&self, app: &AppHandle<R>) {
+        if self.organizing() || self.scanning() {
+            return;
+        }
+        if let Ok(job) = ThumbJob::collect(&lock(&self.library)) {
+            self.thumbs.start(app, job);
         }
     }
 
@@ -353,6 +365,7 @@ impl OpenLibrary {
             cancel: cancel.clone(),
             finished: finished.clone(),
             confirm_missing,
+            thumbs: self.thumbs.clone(),
         };
         let throttle = Throttle {
             app: app.clone(),
@@ -419,7 +432,6 @@ impl OpenLibrary {
         Ok(FilingRun {
             library: self.library.clone(),
             flag: self.filing.clone(),
-            history: self.history.clone(),
         })
     }
 }
@@ -431,6 +443,7 @@ struct ScanJob<R: Runtime> {
     cancel: Arc<AtomicBool>,
     finished: Arc<AtomicBool>,
     confirm_missing: bool,
+    thumbs: Arc<ThumbWorker>,
 }
 
 /// Rate-limits `scan://progress` events; phase (and step) changes always go out.
@@ -506,13 +519,15 @@ impl<R: Runtime> Throttle<R> {
 }
 
 impl<R: Runtime> ScanJob<R> {
-    /// Scan, then analyze, holding the library for both. Returns the terminal event.
-    fn work(&self, throttle: &Throttle<R>) -> Result<ScanProgress, String> {
+    /// Scan, then analyze, holding the library for both. Returns the terminal event
+    /// and, after a finished scan, the covers to render.
+    fn work(&self, throttle: &Throttle<R>) -> Result<(ScanProgress, Option<ThumbJob>), String> {
         while HOLD_SCANS.load(Ordering::Acquire) && !self.cancel.load(Ordering::Acquire) {
             std::thread::sleep(Duration::from_millis(5));
         }
+        let cancelled = Ok((ScanProgress::phase("cancelled"), None));
         if self.cancel.load(Ordering::Acquire) {
-            return Ok(ScanProgress::phase("cancelled"));
+            return cancelled;
         }
         let mut library = lock(&self.library);
         let before = library.catalog().stats().map(|s| s.items).unwrap_or(0);
@@ -524,7 +539,7 @@ impl<R: Runtime> ScanJob<R> {
         }
         .map_err(|e| format!("The scan stopped because of an error ({e})."))?;
         if report.cancelled {
-            return Ok(ScanProgress::phase("cancelled"));
+            return cancelled;
         }
         throttle.emit(ScanProgress {
             step: Some("extracting"),
@@ -536,7 +551,7 @@ impl<R: Runtime> ScanJob<R> {
                 format!("Your files were scanned, but Archivist couldn't sort them ({e}).")
             })?;
         if analysis.cancelled {
-            return Ok(ScanProgress::phase("cancelled"));
+            return cancelled;
         }
         let catalog = library.catalog();
         let after = catalog.stats().map_err(items::db_err)?.items;
@@ -556,7 +571,9 @@ impl<R: Runtime> ScanJob<R> {
         if let Some(store) = self.app.try_state::<RecentStore>() {
             store.update(&self.root, None, Some(after));
         }
-        Ok(ScanProgress {
+        // Listing the covers is quick; rendering them happens off the library lock.
+        let thumbs = ThumbJob::collect(&library).ok();
+        let done = ScanProgress {
             done: files,
             total: files,
             new_items: after.saturating_sub(before),
@@ -571,8 +588,11 @@ impl<R: Runtime> ScanJob<R> {
             details_unreadable: analysis.extract.errors.len() as u64,
             vanished: report.vanished as u64,
             suspicious_vanish: report.suspicious_vanish,
+            excluded: report.excluded as u64,
+            skipped_empty: report.skipped_empty as u64,
             ..ScanProgress::phase("done")
-        })
+        };
+        Ok((done, thumbs))
     }
 
     fn run(self, throttle: &Throttle<R>) {
@@ -581,12 +601,19 @@ impl<R: Runtime> ScanJob<R> {
         let result = catch_unwind(AssertUnwindSafe(|| self.work(throttle))).unwrap_or_else(|_| {
             Err("Something went wrong while scanning. Please try again.".into())
         });
-        let event = result.unwrap_or_else(|error| ScanProgress {
-            error: Some(error),
-            ..ScanProgress::phase("error")
+        let (event, thumbs) = result.unwrap_or_else(|error| {
+            let event = ScanProgress {
+                error: Some(error),
+                ..ScanProgress::phase("error")
+            };
+            (event, None)
         });
         self.finished.store(true, Ordering::Release);
         throttle.emit(event);
+        // Not for a library that was closed meanwhile (its worker is being stopped).
+        if let Some(job) = thumbs.filter(|_| !throttle.detached.load(Ordering::Acquire)) {
+            self.thumbs.start(&self.app, job);
+        }
     }
 }
 

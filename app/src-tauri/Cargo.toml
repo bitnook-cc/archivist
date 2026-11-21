@@ -18,14 +18,18 @@ archivist-core.workspace = true
 globset = "0.4"
 serde.workspace = true
 serde_json.workspace = true
-tauri = { version = "2", features = [] }
+tauri = { version = "2", features = ["protocol-asset"] }
 tauri-plugin-dialog = "2"
 tauri-plugin-opener = "2"
+tauri-plugin-updater = "2"
 tauri-plugin-window-state = "2"
 
 [dev-dependencies]
+image = { version = "0.25.10", default-features = false, features = ["png"] }
+rusqlite = { version = "0.40.2", features = ["bundled"] }
 tauri = { version = "2", features = ["test"] }
 tempfile.workspace = true
+zip = { version = "4.2.0", default-features = false, features = ["deflate"] }
 
 [lints]
 workspace = true

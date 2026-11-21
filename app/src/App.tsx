@@ -3,9 +3,11 @@ import { queryClient } from "./api/queries";
 import { LibraryScreen } from "./screens/library/LibraryScreen";
 import { OpenProblemDialog } from "./screens/welcome/OpenProblemDialog";
 import { Welcome } from "./screens/welcome/Welcome";
+import { useThumbEvents } from "./state/covers";
 import { useUI } from "./state/store";
 import { useMenuEvents } from "./state/useMenuEvents";
 import { useScanEvents } from "./state/useScanEvents";
+import { useUpdates } from "./state/updates";
 import { ErrorBoundary, ToastViewport, TooltipProvider } from "./ui";
 
 /** Root: providers + a tiny state-based router (welcome ↔ library). */
@@ -13,6 +15,8 @@ export function App() {
   const library = useUI((s) => s.library);
   useMenuEvents();
   useScanEvents();
+  useThumbEvents();
+  useUpdates();
   return (
     <ErrorBoundary>
       <QueryClientProvider client={queryClient}>

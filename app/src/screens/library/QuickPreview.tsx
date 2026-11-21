@@ -35,7 +35,7 @@ export function QuickPreview() {
       ) : (
         <div className="preview">
           <div className="preview__cover">
-            <Cover title={it.title} seed={coverSeed(it)} thumb={it.thumb} size="lg" />
+            <Cover title={it.title} seed={coverSeed(it)} cover={it} size="lg" />
           </div>
           {main && (
             <p className="preview__meta">

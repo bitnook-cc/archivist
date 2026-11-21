@@ -115,7 +115,7 @@ const GridCard = memo(function GridCard({
       onDoubleClick={() => onActivate(item)}
     >
       <div className="grid-card__cover">
-        <Cover title={item.title} seed={coverSeed(item)} thumb={item.thumb} badge={item.fields.volume ? `#${item.fields.volume}` : undefined} />
+        <Cover title={item.title} seed={coverSeed(item)} cover={item} badge={item.fields.volume ? `#${item.fields.volume}` : undefined} />
         {item.status === "proposed" && <span className="grid-card__flag grid-card__flag--review" title="Needs review" />}
         {item.missing && <span className="grid-card__flag grid-card__flag--missing" title="File missing" />}
       </div>

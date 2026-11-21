@@ -1,6 +1,6 @@
 // Tauri backend: thin wrappers around invoke() and listen().
 // Command names and payloads are documented in COMMANDS.md.
-import { invoke } from "@tauri-apps/api/core";
+import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import type { Backend, MenuId } from "./backend";
 import type {
@@ -8,6 +8,8 @@ import type {
   FilingResult,
   OpenOutcome,
   HistoryEntry,
+  ImportProgress,
+  ImportResult,
   Item,
   ItemPage,
   LibraryInfo,
@@ -21,7 +23,20 @@ import type {
   Proposals,
   RecentLibrary,
   ScanProgress,
+  LegacyLibrary,
+  ThumbReady,
+  UpdateInfo,
 } from "./types";
+import type { Update } from "@tauri-apps/plugin-updater";
+
+/** The core sends cover thumbnails as file paths; the webview loads them through the asset protocol. */
+const url = (path: string | null) => (path ? convertFileSrc(path) : null);
+function withCovers<T extends { thumb: string | null; thumbLarge: string | null }>(it: T): T {
+  return { ...it, thumb: url(it.thumb), thumbLarge: url(it.thumbLarge) };
+}
+
+/** The update found by the last check, until it is installed. */
+let pendingUpdate: Update | null = null;
 
 export const tauriBackend: Backend = {
   kind: "tauri",
@@ -44,8 +59,20 @@ export const tauriBackend: Backend = {
   scanStatus: () => invoke<ScanProgress | null>("scan_status"),
   onScanProgress: (cb) => listen<ScanProgress>("scan://progress", (e) => cb(e.payload)),
 
-  itemsQuery: (query) => invoke<ItemPage>("items_query", { query }),
-  itemGet: (uid) => invoke<Item>("item_get", { uid }),
+  legacyDetect: (root) => invoke<LegacyLibrary | null>("legacy_detect", { root }),
+  libraryImport: (root) => invoke<ImportResult>("library_import", { root }),
+  libraryImportCancel: () => invoke<void>("library_import_cancel"),
+  onImportProgress: (cb) => listen<ImportProgress>("import://progress", (e) => cb(e.payload)),
+
+  itemsQuery: async (query) => {
+    const page = await invoke<ItemPage>("items_query", { query });
+    return { ...page, items: page.items.map(withCovers) };
+  },
+  itemGet: async (uid) => withCovers(await invoke<Item>("item_get", { uid })),
+  onThumbsReady: (cb) =>
+    listen<{ items: ThumbReady[] }>("thumbs://ready", (e) =>
+      cb(e.payload.items.map((t) => ({ uid: t.uid, thumb: convertFileSrc(t.thumb), thumbLarge: url(t.thumbLarge) }))),
+    ),
 
   ontologyTree: () => invoke<OntologyTree>("ontology_tree"),
   nodeCreate: (type, name, parentId) => invoke<OntologyNode>("node_create", { type, name, parentId }),
@@ -55,7 +82,10 @@ export const tauriBackend: Backend = {
   nodeMove: (id, parentId) => invoke<void>("node_move", { id, parentId }),
   nodeReject: (id) => invoke<void>("node_reject", { id }),
 
-  proposalsList: () => invoke<Proposals>("proposals_list"),
+  proposalsList: async () => {
+    const p = await invoke<Proposals>("proposals_list");
+    return { ...p, items: p.items.map((x) => ({ ...x, item: withCovers(x.item) })) };
+  },
   proposalAccept: (ids, nodeId, teach) => invoke<number>("proposal_accept", { ids, nodeId: nodeId ?? null, teach: teach ?? [] }),
   proposalAcceptAll: (minConfidence) => invoke<number>("proposal_accept_all", { minConfidence: minConfidence ?? null }),
   proposalReject: (ids) => invoke<number>("proposal_reject", { ids }),
@@ -75,6 +105,24 @@ export const tauriBackend: Backend = {
   settingsSave: (settings) => invoke<LibraryInfo>("settings_save", { settings }),
   backupsList: () => invoke<BackupRef[]>("backups_list"),
   backupRestore: (id) => invoke<OpenOutcome>("backup_restore", { id }),
+
+  async updateCheck(): Promise<UpdateInfo | null> {
+    // Dev builds (no update key configured) never check.
+    if (!(await invoke<boolean>("updater_enabled"))) return null;
+    const { check } = await import("@tauri-apps/plugin-updater");
+    pendingUpdate = await check();
+    return pendingUpdate ? { version: pendingUpdate.version, notes: pendingUpdate.body ?? null } : null;
+  },
+  async updateDownload() {
+    if (!pendingUpdate) throw new Error("There is no update to download.");
+    await pendingUpdate.download();
+  },
+  async updateRestart() {
+    if (!pendingUpdate) throw new Error("There is no update to install.");
+    // On Windows the installer takes over and restarts Archivist itself.
+    await pendingUpdate.install();
+    await invoke<void>("app_restart");
+  },
 
   openPath: (path) => invoke<void>("open_path", { path }),
   revealPath: (path) => invoke<void>("reveal_path", { path }),

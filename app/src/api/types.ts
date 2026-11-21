@@ -41,7 +41,58 @@ export type OpenOutcome =
   /** Another computer has it open. Retry with `force` ("Open anyway"). */
   | { kind: "open-elsewhere"; host: string; since: string }
   /** The catalog can't be used; `backup` is the newest snapshot, if any. */
-  | { kind: "catalog-damaged"; wrongLibrary: boolean; backup: BackupRef | null };
+  | { kind: "catalog-damaged"; wrongLibrary: boolean; backup: BackupRef | null }
+  /** The folder was organized with Library Desk: offer to bring it in (`libraryImport`). */
+  | { kind: "legacy"; legacy: LegacyLibrary };
+
+/** A Library Desk (the earlier prototype) library found in a folder. */
+export interface LegacyLibrary {
+  name: string;
+  /** Library Desk's own kind: "Comics", "TTRPGs" or a custom name. */
+  kind: string;
+  /** The library type it becomes: "comics" | "ttrpg" | "custom". */
+  preset: string;
+  editions: number;
+  files: number;
+  tags: number;
+}
+
+/** `import://progress` */
+export interface ImportProgress {
+  phase: "scanning" | "importing" | "checking" | "done" | "cancelled" | "error";
+  done: number;
+  /** 0 = unknown. */
+  total: number;
+  currentPath: string | null;
+  error?: string;
+}
+
+/** What `libraryImport` brought over, and the library it opened. */
+export interface ImportResult {
+  outcome: OpenOutcome;
+  items: number;
+  /** Already in their place. */
+  filed: number;
+  /** Placed; their files move on the next Organize. */
+  toOrganize: number;
+  /** Without a place. */
+  unsorted: number;
+  /** Library Desk entries whose files are gone (not brought in). */
+  notFound: number;
+}
+
+/** `thumbs://ready`: items that have a cover now (URLs the webview can load). */
+export interface ThumbReady {
+  uid: string;
+  thumb: string;
+  thumbLarge: string | null;
+}
+
+/** An app update found on GitHub Releases. */
+export interface UpdateInfo {
+  version: string;
+  notes: string | null;
+}
 
 export interface PresetInfo {
   id: string;
@@ -109,8 +160,10 @@ export interface ItemSummary {
   path: NodeRef[];
   /** Free-form fields: volume, year, issue, isbn, category, author… */
   fields: Record<string, string>;
-  /** Thumbnail URL (asset protocol) or null when none is cached. */
+  /** Small (256 px) cover URL (asset protocol), or null: a generated cover is shown. */
   thumb: string | null;
+  /** Large (512 px) cover URL for the inspector and quick preview. */
+  thumbLarge: string | null;
   fileCount: number;
   /** Total bytes of all files. */
   size: number;
@@ -319,6 +372,10 @@ export interface ScanProgress {
   vanished?: number;
   /** On "done": most of the library vanished at once (drive not connected?), so nothing was marked missing. */
   suspiciousVanish?: boolean;
+  /** On "done": known files the skip rules now leave out. */
+  excluded?: number;
+  /** On "done": empty files that were left out. */
+  skippedEmpty?: number;
 }
 
 export interface LibrarySettings {

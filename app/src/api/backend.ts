@@ -3,6 +3,8 @@ import type {
   FilingResult,
   OpenOutcome,
   HistoryEntry,
+  ImportProgress,
+  ImportResult,
   Item,
   ItemPage,
   ItemQuery,
@@ -17,6 +19,9 @@ import type {
   Proposals,
   RecentLibrary,
   ScanProgress,
+  LegacyLibrary,
+  ThumbReady,
+  UpdateInfo,
 } from "./types";
 
 export type Unlisten = () => void;
@@ -41,6 +46,13 @@ export interface Backend {
   libraryRecentRemove(root: string): Promise<void>;
   libraryStats(): Promise<LibraryStats>;
 
+  /** The Library Desk library in a picked folder, or null (asked before creating a library there). */
+  legacyDetect(root: string): Promise<LegacyLibrary | null>;
+  /** Bring a Library Desk library into Archivist, then open it. Resolves when finished. */
+  libraryImport(root: string): Promise<ImportResult>;
+  libraryImportCancel(): Promise<void>;
+  onImportProgress(cb: (p: ImportProgress) => void): Promise<Unlisten>;
+
   scanStart(): Promise<void>;
   scanCancel(): Promise<void>;
   /** Rescan and mark vanished files missing (after the user confirmed a suspicious vanish). */
@@ -51,6 +63,8 @@ export interface Backend {
 
   itemsQuery(query: ItemQuery): Promise<ItemPage>;
   itemGet(uid: string): Promise<Item>;
+  /** Covers rendered in the background (after a scan), in batches. */
+  onThumbsReady(cb: (items: ThumbReady[]) => void): Promise<Unlisten>;
 
   ontologyTree(): Promise<OntologyTree>;
   nodeCreate(type: string, name: string, parentId: number | null): Promise<OntologyNode>;
@@ -92,6 +106,13 @@ export interface Backend {
   backupsList(): Promise<BackupRef[]>;
   /** Put the open library's catalog back to a snapshot (closes and reopens it). */
   backupRestore(id: string): Promise<OpenOutcome>;
+
+  /** A newer version on GitHub Releases, or null (none, or this build can't update itself). */
+  updateCheck(): Promise<UpdateInfo | null>;
+  /** Download the update found by `updateCheck` (quietly, in the background). */
+  updateDownload(): Promise<void>;
+  /** Install the downloaded update and restart. Refused while files are being organized. */
+  updateRestart(): Promise<void>;
 
   openPath(path: string): Promise<void>;
   revealPath(path: string): Promise<void>;

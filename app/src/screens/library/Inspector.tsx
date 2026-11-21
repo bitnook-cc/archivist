@@ -50,7 +50,7 @@ function InspectorBody({ item }: { item: Item }) {
   return (
     <div className="insp" key={item.uid}>
       <div className="insp__hero">
-        <Cover title={item.title} seed={coverSeed(item)} thumb={item.thumb} size="lg" />
+        <Cover title={item.title} seed={coverSeed(item)} cover={item} size="lg" />
       </div>
       <div className="insp__titles">
         <h2 className="insp__title" data-selectable>{item.title}</h2>

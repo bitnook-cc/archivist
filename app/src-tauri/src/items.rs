@@ -81,7 +81,7 @@ fn base_filter(query: &ItemQuery) -> ItemFilter {
 }
 
 /// Every item matching `filter`, in title order.
-fn collect_all(catalog: &Catalog, filter: &ItemFilter) -> Res<Vec<CoreSummary>> {
+pub fn collect_all(catalog: &Catalog, filter: &ItemFilter) -> Res<Vec<CoreSummary>> {
     let mut out = Vec::new();
     let mut after: Option<ItemCursor> = None;
     loop {
@@ -169,6 +169,7 @@ fn string_fields(fields: &serde_json::Value) -> BTreeMap<String, String> {
 
 pub fn to_summary(d: &ItemDetail) -> ItemSummary {
     ItemSummary {
+        id: d.item.id,
         uid: d.item.uid.clone(),
         title: d.item.title.clone(),
         status: d.item.status.clone(),
@@ -176,8 +177,9 @@ pub fn to_summary(d: &ItemDetail) -> ItemSummary {
         // proposed items, the suggested node).
         path: Vec::new(),
         fields: string_fields(&d.fields),
-        // TODO(M6): thumbnails.
+        // Filled in by `thumbs::fill`.
         thumb: None,
+        thumb_large: None,
         file_count: d.blobs.iter().filter(|b| !b.locations.is_empty()).count() as u64,
         size: total_size(d),
         duplicate: is_duplicate(d),

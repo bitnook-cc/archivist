@@ -37,7 +37,12 @@ export function CreateLibrarySheet({ open, onOpenChange }: { open: boolean; onOp
     picking.current = true;
     try {
       const dir = await api.pickFolder("Choose the folder that holds your files");
-      if (dir) {
+      // A folder organized with Library Desk is brought in rather than started over.
+      const legacy = dir ? await api.legacyDetect(dir).catch(() => null) : null;
+      if (dir && legacy) {
+        onOpenChange(false);
+        useUI.getState().setOpenProblem({ root: dir, outcome: { kind: "legacy", legacy } });
+      } else if (dir) {
         setFolder(dir);
         setName(basename(dir));
       } else if (initial) {

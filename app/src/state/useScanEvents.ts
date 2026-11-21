@@ -40,6 +40,8 @@ export function handleScanEvent(p: ScanProgress, lastRefresh: { at: number }) {
     return;
   }
   s.setScanNotice(noticeFor(p));
+  const skipped = { excluded: p.excluded ?? 0, skippedEmpty: p.skippedEmpty ?? 0 };
+  s.setLastSkipped(skipped);
   const { view, go } = useUI.getState();
   const onReview = view.kind === "list" && view.list === "review";
   if (wasFirstRun && p.needsReview) {
@@ -47,12 +49,18 @@ export function handleScanEvent(p: ScanProgress, lastRefresh: { at: number }) {
     if (!onReview) go({ kind: "list", list: "review" });
     return;
   }
-  // Rescans that found nothing new stay quiet.
-  if (!p.newItems) return;
+  // Rescans that found nothing new stay quiet, unless new skip rules just took effect.
+  if (!p.newItems) {
+    if (skipped.excluded) toast({ title: `${plural(skipped.excluded, "file")} ${skipped.excluded === 1 ? "is" : "are"} now skipped by your rules` });
+    return;
+  }
   toast({
     tone: "success",
     title: `Found ${plural(p.newItems, "new item")}`,
-    description: p.needsReview && !onReview ? `${plural(p.needsReview, "item")} ${p.needsReview === 1 ? "is" : "are"} waiting for a quick look.` : undefined,
+    description:
+      [p.needsReview && !onReview ? `${plural(p.needsReview, "item")} ${p.needsReview === 1 ? "is" : "are"} waiting for a quick look.` : null, skipped.excluded ? `${plural(skipped.excluded, "file")} skipped by your rules.` : null]
+        .filter(Boolean)
+        .join(" ") || undefined,
     action: p.needsReview && !onReview ? { label: "Review", onClick: () => go({ kind: "list", list: "review" }) } : undefined,
   });
 }

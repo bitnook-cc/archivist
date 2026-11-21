@@ -7,18 +7,21 @@ mod detail;
 mod dto;
 mod files;
 mod items;
+mod legacy;
 mod menu;
 mod organize;
 mod recent;
 mod review;
 mod settings;
 mod state;
+mod thumbs;
+mod updates;
 
 use archivist_core::{Library, PlanScope, Preset};
 use dto::{
-    BackupRef, FilingResult, HistoryEntry, Item, ItemPage, ItemQuery, LibraryInfo, LibrarySettings,
-    OntologyNode, OntologyTree, OpenOutcome, PlanPreview, PresetInfo, Proposals, ScanProgress,
-    StatsOut,
+    BackupRef, FilingResult, HistoryEntry, ImportResult, Item, ItemPage, ItemQuery, LegacyLibrary,
+    LibraryInfo, LibrarySettings, OntologyNode, OntologyTree, OpenOutcome, PlanPreview, PresetInfo,
+    Proposals, ScanProgress, StatsOut,
 };
 use organize::Progress;
 use recent::{RecentLibrary, RecentStore};
@@ -80,6 +83,14 @@ fn opened<R: Runtime>(app: &AppHandle<R>, info: &LibraryInfo, item_count: Option
     app.state::<RecentStore>()
         .touch(&info.root, &info.name, &info.kind, item_count);
     menu::set_library_open(app, true);
+    // The webview may load this library's cover thumbnails (and nothing else of it).
+    // The static scope in tauri.conf.json already allows `**/.archivist/thumbs/**`;
+    // this also covers roots the glob can't match (e.g. below a hidden folder).
+    let thumbs = thumbs::cache(&info.root);
+    let _ = std::fs::create_dir_all(thumbs.dir());
+    let _ = app
+        .asset_protocol_scope()
+        .allow_directory(thumbs.dir(), true);
 }
 
 #[tauri::command(async)]
@@ -96,6 +107,12 @@ fn library_create<R: Runtime>(
     }
     if !state.picked(&root) {
         return Err(NOT_PICKED.into());
+    }
+    if legacy::detect(&root).is_some() {
+        return Err(
+            "This folder was organized with Library Desk. Open it to bring it into Archivist."
+                .into(),
+        );
     }
     if let Some(outer) = Library::find(&root).filter(|outer| *outer != root) {
         return Err(format!(
@@ -146,6 +163,10 @@ fn open_root<R: Runtime>(
     if !root.is_dir() {
         return Err(state::NOT_FOUND.into());
     }
+    // A Library Desk library: offer to bring it in (the UI asks first).
+    if let Some(legacy) = legacy::detect(&root) {
+        return Ok(OpenOutcome::Legacy { legacy });
+    }
     use archivist_core::Error as E;
     // Open the new library first; the old one stays open if this fails (S1).
     let library = match Library::open_with(&root, archivist_core::OpenOptions { force }) {
@@ -181,7 +202,12 @@ fn allowed_root<R: Runtime>(
     root: PathBuf,
 ) -> CmdResult<PathBuf> {
     let picked = state.picked(&root);
-    let root = Library::find(&root).unwrap_or(root);
+    // A Library Desk folder is the library itself, even inside another one.
+    let root = if legacy::detect(&root).is_some() {
+        root
+    } else {
+        Library::find(&root).unwrap_or(root)
+    };
     if !picked && !app.state::<RecentStore>().contains(&root) {
         return Err(NOT_PICKED.into());
     }
@@ -326,6 +352,7 @@ fn items_query(state: State<'_, AppState>, query: ItemQuery) -> CmdResult<ItemPa
     state.with(|open| {
         let mut page = items::items_query(&open.reader, &query)?;
         detail::fill_paths(&open.reader, &mut page.items)?;
+        thumbs::fill(&open.reader, &thumbs::cache(&open.root), &mut page.items);
         Ok(page)
     })
 }
@@ -335,6 +362,11 @@ fn item_get(state: State<'_, AppState>, uid: String) -> CmdResult<Item> {
     state.with(|open| {
         let mut item = items::item_get(&open.reader, &uid)?;
         detail::enrich(&open.reader, &mut item)?;
+        thumbs::fill(
+            &open.reader,
+            &thumbs::cache(&open.root),
+            std::iter::once(&mut item.summary),
+        );
         Ok(item)
     })
 }
@@ -488,7 +520,15 @@ fn node_reject(state: State<'_, AppState>, id: i64) -> CmdResult<()> {
 
 #[tauri::command(async)]
 fn proposals_list(state: State<'_, AppState>) -> CmdResult<Proposals> {
-    state.with(|open| review::proposals_list(&open.reader))
+    state.with(|open| {
+        let mut proposals = review::proposals_list(&open.reader)?;
+        thumbs::fill(
+            &open.reader,
+            &thumbs::cache(&open.root),
+            proposals.items.iter_mut().map(|p| &mut p.item),
+        );
+        Ok(proposals)
+    })
 }
 
 /// Returns how many items were placed. `teach` (with `node_id`): extracted values the
@@ -694,10 +734,84 @@ fn journal_rollback<R: Runtime>(
     )
 }
 
+// ---- Library Desk import ----------------------------------------------------------
+
+/// The Library Desk library in a picked folder, if it is one (`null` otherwise): the
+/// create flow asks before making a new library there.
+#[tauri::command(async)]
+fn legacy_detect<R: Runtime>(
+    app: AppHandle<R>,
+    state: State<'_, AppState>,
+    root: PathBuf,
+) -> CmdResult<Option<LegacyLibrary>> {
+    let root = allowed_root(&app, &state, root)?;
+    Ok(legacy::detect(&root))
+}
+
+/// Bring the Library Desk library at `root` into Archivist (with `import://progress`
+/// events), then open it. Resolves when finished.
+#[tauri::command(async)]
+fn library_import<R: Runtime>(
+    app: AppHandle<R>,
+    state: State<'_, AppState>,
+    imports: State<'_, legacy::ImportState>,
+    root: PathBuf,
+) -> CmdResult<ImportResult> {
+    let root = allowed_root(&app, &state, root)?;
+    if legacy::detect(&root).is_none() {
+        return Err(legacy::NOT_LEGACY.into());
+    }
+    state.ensure_replaceable()?;
+    let run = imports.begin()?;
+    let progress = legacy::Progress::new(&app);
+    let sink = |p: archivist_core::import::ImportProgress| progress.update(p);
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        archivist_core::import::run(&root, &sink, &imports.cancel)
+    }));
+    drop(run);
+    let report = match outcome {
+        Ok(Ok(report)) if report.cancelled => {
+            progress.finish("cancelled", None);
+            return Err("Stopped. Nothing was changed.".into());
+        }
+        Ok(Ok(report)) => report,
+        Ok(Err(e)) => {
+            let message = legacy::import_error(e);
+            progress.finish("error", Some(message.clone()));
+            return Err(message);
+        }
+        Err(_) => {
+            let message =
+                "Something went wrong while bringing the library in. Please try again.".to_owned();
+            progress.finish("error", Some(message.clone()));
+            return Err(message);
+        }
+    };
+    progress.finish("done", None);
+    let outcome = open_root(&app, &state, root, false)?;
+    Ok(ImportResult {
+        outcome,
+        items: report.items as u64,
+        filed: report.filed as u64,
+        to_organize: report.accepted as u64,
+        unsorted: report.unplaced as u64,
+        not_found: report.editions_without_files as u64,
+    })
+}
+
+/// Stop the running import; nothing is kept.
+#[tauri::command(async)]
+fn library_import_cancel(imports: State<'_, legacy::ImportState>) {
+    imports
+        .cancel
+        .store(true, std::sync::atomic::Ordering::Release);
+}
+
 /// Commands and state, shared by the app and the IPC tests.
 fn with_commands<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
     builder
         .manage(AppState::default())
+        .manage(legacy::ImportState::default())
         .invoke_handler(tauri::generate_handler![
             core_version,
             presets,
@@ -741,6 +855,11 @@ fn with_commands<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
             backup_restore,
             open_path,
             reveal_path,
+            legacy_detect,
+            library_import,
+            library_import_cancel,
+            updates::updater_enabled,
+            updates::app_restart,
         ])
 }
 
@@ -750,6 +869,7 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_window_state::Builder::default().build())
         .setup(|app| {
+            updates::init(app)?;
             let recent_file = app
                 .path()
                 .app_config_dir()
@@ -778,9 +898,11 @@ pub fn run() {
 /// Hooks for the IPC integration tests (`tests/ipc.rs`); not an API.
 #[doc(hidden)]
 pub mod testing {
+    pub use crate::legacy::IMPORT_EVENT;
     pub use crate::organize::PLAN_EVENT;
     pub use crate::recent::RecentStore;
     pub use crate::state::{open_error, SCAN_EVENT};
+    pub use crate::thumbs::{PROGRESS_EVENT as THUMBS_PROGRESS, READY_EVENT as THUMBS_READY};
     use std::{path::PathBuf, sync::Mutex};
 
     pub fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {

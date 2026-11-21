@@ -2,7 +2,8 @@
 //! arguments, JSON shapes and `scan://progress` events, as the webview sees them.
 
 use archivist_app_lib::testing::{
-    allow, hold_scans, open_error, with_commands, OpenLog, RecentStore, PLAN_EVENT, SCAN_EVENT,
+    allow, hold_scans, open_error, with_commands, OpenLog, RecentStore, IMPORT_EVENT, PLAN_EVENT,
+    SCAN_EVENT, THUMBS_PROGRESS, THUMBS_READY,
 };
 use serde_json::{json, Value};
 use std::{
@@ -22,6 +23,9 @@ struct Harness {
     webview: WebviewWindow<MockRuntime>,
     events: mpsc::Receiver<Value>,
     plan_events: mpsc::Receiver<Value>,
+    thumb_events: mpsc::Receiver<Value>,
+    thumb_progress: mpsc::Receiver<Value>,
+    import_events: mpsc::Receiver<Value>,
 }
 
 /// Tests that hold scans (a process-wide switch) run one at a time.
@@ -62,6 +66,9 @@ impl Harness {
         };
         let events = listen(SCAN_EVENT);
         let plan_events = listen(PLAN_EVENT);
+        let thumb_events = listen(THUMBS_READY);
+        let thumb_progress = listen(THUMBS_PROGRESS);
+        let import_events = listen(IMPORT_EVENT);
         let webview = WebviewWindowBuilder::new(&app, "main", Default::default())
             .build()
             .unwrap();
@@ -70,6 +77,9 @@ impl Harness {
             webview,
             events,
             plan_events,
+            thumb_events,
+            thumb_progress,
+            import_events,
         }
     }
 
@@ -1150,4 +1160,255 @@ fn open_elsewhere_and_damaged_catalog_can_be_resolved() {
     assert_eq!(out["kind"], "opened", "{out}");
     assert_eq!(h.ok("library_stats", json!({}))["all"], 24);
     h.wait_scan();
+}
+
+// ---- Thumbnails (M6) ---------------------------------------------------------------
+
+fn png(w: u32, h: u32) -> Vec<u8> {
+    let img = image::RgbImage::from_fn(w, h, |x, y| image::Rgb([(x * 4) as u8, (y * 2) as u8, 90]));
+    let mut out = std::io::Cursor::new(Vec::new());
+    img.write_to(&mut out, image::ImageFormat::Png).unwrap();
+    out.into_inner()
+}
+
+fn cbz(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    use std::io::Write;
+    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    for (name, bytes) in entries {
+        zip.start_file(*name, zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(bytes).unwrap();
+    }
+    zip.finish().unwrap().into_inner()
+}
+
+#[test]
+fn covers_are_generated_in_the_background_and_listed_as_paths() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("Covers");
+    fs::create_dir_all(root.join("Image/Saga")).unwrap();
+    let cover = png(120, 180);
+    fs::write(
+        root.join("Image/Saga/Saga v01.cbz"),
+        cbz(&[("page2.png", &png(10, 10)), ("cover.png", &cover)]),
+    )
+    .unwrap();
+    // Not a readable archive: no cover, the UI draws one.
+    fs::write(root.join("Image/Saga/Saga v02.cbz"), b"not a zip at all").unwrap();
+    let h = Harness::new(&tmp.path().join("config"));
+    h.create(&root, "comics");
+
+    // After the scan, covers are rendered off the library lock and announced in batches.
+    let mut ready = Vec::new();
+    loop {
+        let p = h
+            .thumb_progress
+            .recv_timeout(Duration::from_secs(30))
+            .expect("thumbs progress");
+        while let Ok(batch) = h.thumb_events.try_recv() {
+            ready.extend(batch["items"].as_array().unwrap().clone());
+        }
+        if p["finished"] == true {
+            break;
+        }
+    }
+    while let Ok(batch) = h.thumb_events.try_recv() {
+        ready.extend(batch["items"].as_array().unwrap().clone());
+    }
+    assert_eq!(ready.len(), 1, "{ready:?}");
+    let small = ready[0]["thumb"].as_str().unwrap().to_owned();
+    let large = ready[0]["thumbLarge"].as_str().unwrap().to_owned();
+    assert!(std::path::Path::new(&small).is_absolute(), "{small}");
+    assert!(std::path::Path::new(&small).is_file(), "{small}");
+    assert!(small.ends_with("-256.jpg") && large.ends_with("-512.jpg"));
+    let rel = std::path::Path::new(&small)
+        .strip_prefix(std::path::absolute(&root).unwrap())
+        .unwrap()
+        .to_string_lossy()
+        .replace('\\', "/");
+    assert!(rel.starts_with(".archivist/thumbs/"), "{rel}");
+
+    // Item rows (and the inspector) carry the cached paths.
+    let page = h.ok("items_query", json!({ "query": {} }));
+    let items = page["items"].as_array().unwrap();
+    let v1 = items.iter().find(|i| i["title"] == "Saga v01").unwrap();
+    let v2 = items.iter().find(|i| i["title"] == "Saga v02").unwrap();
+    assert_eq!(v1["uid"], ready[0]["uid"]);
+    assert_eq!(v1["thumb"], json!(small));
+    assert_eq!(v1["thumbLarge"], json!(large));
+    assert_eq!(v2["thumb"], json!(null));
+    assert_eq!(v2["thumbLarge"], json!(null));
+    let item = h.ok("item_get", json!({ "uid": v1["uid"] }));
+    assert_eq!(item["thumbLarge"], json!(large));
+    assert!(item.get("id").is_none(), "the catalog id is not sent");
+
+    // A rescan finds everything cached: nothing new to announce.
+    h.ok("scan_start", json!({}));
+    h.wait_scan();
+    let p = h
+        .thumb_progress
+        .recv_timeout(Duration::from_secs(30))
+        .unwrap();
+    assert_eq!(p["finished"], true);
+    assert_eq!(p["total"], 0);
+    assert!(h.thumb_events.try_recv().is_err());
+}
+
+// ---- Library Desk import (M6) ------------------------------------------------------
+
+const LEGACY_SCHEMA: &str = include_str!("../../../legacy/library_desk/schema.sql");
+
+/// A Library Desk library: two comics with tags and one file each, one entry whose
+/// file is gone.
+fn legacy_fixture(root: &std::path::Path) {
+    use rusqlite::params;
+    for (rel, body) in [
+        ("Marvel/Daredevil/Daredevil v01.cbz", &b"daredevil one"[..]),
+        ("Downloads/saga3.cbz", &b"saga three"[..]),
+    ] {
+        let path = root.join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, body).unwrap();
+    }
+    let db = rusqlite::Connection::open(root.join("library.sqlite3")).unwrap();
+    db.execute_batch(LEGACY_SCHEMA).unwrap();
+    let settings = json!({
+        "hierarchy": [{ "type": "publisher", "required": true }, { "type": "series", "required": false }],
+        "filename": "{title}", "inbox": "Inbox",
+    });
+    db.execute(
+        "INSERT INTO library VALUES ('legacy-1', 'Old Desk', 'Comics', ?1)",
+        params![settings.to_string()],
+    )
+    .unwrap();
+    for (id, label) in [("publisher", "Publisher"), ("series", "Series")] {
+        db.execute("INSERT INTO tag_types VALUES (?1, ?2)", params![id, label])
+            .unwrap();
+    }
+    for (id, ty, name) in [
+        ("t1", "publisher", "Marvel"),
+        ("t2", "series", "Daredevil"),
+        ("t3", "publisher", "Image"),
+        ("t4", "series", "Saga"),
+    ] {
+        db.execute(
+            "INSERT INTO tags VALUES (?1, ?2, ?3)",
+            params![id, ty, name],
+        )
+        .unwrap();
+    }
+    let editions: [(&str, &str, &[&str], &str); 3] = [
+        (
+            "Daredevil",
+            "1",
+            &["t1", "t2"],
+            "Marvel/Daredevil/Daredevil v01.cbz",
+        ),
+        ("Saga", "3", &["t3", "t4"], "Downloads/saga3.cbz"),
+        ("Ghost", "", &["t1"], "Marvel/ghost.cbz"),
+    ];
+    for (title, volume, tags, file) in editions {
+        db.execute(
+            "INSERT INTO editions(title, volume, reading) VALUES (?1, ?2, 'Unread')",
+            params![title, volume],
+        )
+        .unwrap();
+        let id = db.last_insert_rowid();
+        for tag in tags {
+            db.execute(
+                "INSERT INTO edition_tags VALUES (?1, ?2, 0)",
+                params![id, tag],
+            )
+            .unwrap();
+        }
+        db.execute(
+            "INSERT INTO files(edition_id, path, size, mtime, device, inode, preferred)
+             VALUES (?1, ?2, 1, 1, '1', '1', 1)",
+            params![id, file],
+        )
+        .unwrap();
+    }
+}
+
+#[test]
+fn library_desk_folder_is_detected_and_imported() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("Old Desk");
+    fs::create_dir_all(&root).unwrap();
+    legacy_fixture(&root);
+    let before = fs::read(root.join("library.sqlite3")).unwrap();
+    let h = Harness::new(&tmp.path().join("config"));
+    let root_s = root.to_string_lossy().to_string();
+    // Only picked folders.
+    assert_eq!(
+        h.call("legacy_detect", json!({ "root": root_s }))
+            .unwrap_err(),
+        json!("Please choose the folder again.")
+    );
+    let root_s = h.pick(&root);
+
+    // Picked for a new library: the create flow asks first; create itself refuses.
+    let legacy = h.ok("legacy_detect", json!({ "root": root_s }));
+    assert_eq!(legacy["name"], "Old Desk");
+    assert_eq!(legacy["preset"], "comics");
+    assert_eq!(
+        (legacy["editions"].as_u64(), legacy["files"].as_u64()),
+        (Some(3), Some(3))
+    );
+    assert!(h
+        .call(
+            "library_create",
+            json!({ "root": root_s, "name": "X", "kind": "comics" })
+        )
+        .unwrap_err()
+        .as_str()
+        .unwrap()
+        .contains("Library Desk"));
+    // Opened: an outcome the UI turns into "Bring it into Archivist?".
+    let outcome = h.ok("library_open", json!({ "root": root_s }));
+    assert_eq!(outcome["kind"], "legacy", "{outcome}");
+    assert_eq!(outcome["legacy"]["tags"], 4);
+    assert!(!root.join(".archivist").exists(), "nothing changed yet");
+
+    let result = h.ok("library_import", json!({ "root": root_s }));
+    assert_eq!(result["outcome"]["kind"], "opened", "{result}");
+    assert_eq!(result["outcome"]["info"]["kind"], "comics");
+    assert_eq!(result["items"], 2, "{result}");
+    assert_eq!(result["filed"], 1);
+    assert_eq!(result["toOrganize"], 1);
+    assert_eq!(result["unsorted"], 0);
+    assert_eq!(result["notFound"], 1);
+    let mut phases = Vec::new();
+    while let Ok(e) = h.import_events.try_recv() {
+        phases.push(e["phase"].as_str().unwrap().to_owned());
+    }
+    assert!(phases.contains(&"scanning".to_owned()), "{phases:?}");
+    assert_eq!(phases.last().map(String::as_str), Some("done"));
+
+    // The library is open (its first scan runs) and Library Desk's file is untouched.
+    assert_eq!(h.wait_scan().last().unwrap()["phase"], "done");
+    assert_eq!(fs::read(root.join("library.sqlite3")).unwrap(), before);
+    assert_eq!(
+        h.ok("legacy_detect", json!({ "root": root_s })),
+        json!(null)
+    );
+    let titles: Vec<Value> = h.ok("items_query", json!({ "query": {} }))["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["title"].clone())
+        .collect();
+    assert_eq!(titles, [json!("Daredevil"), json!("Saga")]);
+    assert_eq!(
+        h.call("library_import", json!({ "root": root_s }))
+            .unwrap_err(),
+        json!("This folder wasn't organized with Library Desk.")
+    );
+}
+
+#[test]
+fn updater_is_off_without_a_public_key() {
+    let tmp = tempfile::tempdir().unwrap();
+    let h = Harness::new(&tmp.path().join("config"));
+    assert_eq!(h.ok("updater_enabled", json!({})), json!(false));
 }

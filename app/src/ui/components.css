@@ -914,10 +914,22 @@
   box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.06);
   container-type: inline-size;
 }
-.cover img {
+.cover__img {
+  position: absolute;
+  inset: 0;
   width: 100%;
   height: 100%;
   object-fit: cover;
+  opacity: 0;
+  transition: opacity 220ms ease-out;
+}
+.cover__img.is-loaded {
+  opacity: 1;
+}
+@media (prefers-reduced-motion: reduce) {
+  .cover__img {
+    transition: none;
+  }
 }
 .cover__initials {
   color: rgba(255, 255, 255, 0.94);
@@ -986,4 +998,32 @@
   padding: var(--space-3) var(--space-4);
   border-radius: var(--radius-md);
   row-gap: var(--space-1);
+}
+
+/* ============================================================ Update notice */
+/* A downloaded app update, offered calmly: never a dialog. */
+.update-notice {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-1) var(--space-2);
+  margin-bottom: var(--space-1);
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+  color: var(--text-2);
+  font-size: var(--text-sm);
+}
+.update-notice svg {
+  color: var(--primary);
+  flex-shrink: 0;
+}
+.update-notice__text {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.update-notice__btn {
+  white-space: nowrap;
 }

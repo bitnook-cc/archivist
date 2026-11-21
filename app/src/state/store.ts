@@ -45,6 +45,8 @@ interface UIState {
   /** Something about the last scan the user should know (unreadable files, many files gone). */
   scanNotice: ScanNotice | null;
   openProblem: OpenProblem | null;
+  /** What the last finished scan left out (skip rules, empty files), for Settings › Skipped files. */
+  lastSkipped: SkippedCounts | null;
 
   openLibrary: (lib: LibraryInfo, opts?: { firstRun?: boolean }) => void;
   closeLibrary: () => void;
@@ -61,6 +63,23 @@ interface UIState {
   lockSheet: (locked: boolean) => void;
   setScanNotice: (n: ScanNotice | null) => void;
   setOpenProblem: (p: OpenProblem | null) => void;
+  setLastSkipped: (c: SkippedCounts | null) => void;
+}
+
+export interface SkippedCounts {
+  /** Known files the skip rules now leave out. */
+  excluded: number;
+  /** Empty files that were ignored. */
+  skippedEmpty: number;
+}
+
+/** "12 files skipped by your rules, 3 empty files ignored", or null when there is nothing to say. */
+export function skippedText(c: SkippedCounts | null): string | null {
+  if (!c) return null;
+  const parts: string[] = [];
+  if (c.excluded) parts.push(`${c.excluded.toLocaleString()} ${c.excluded === 1 ? "file" : "files"} skipped by your rules`);
+  if (c.skippedEmpty) parts.push(`${c.skippedEmpty.toLocaleString()} empty ${c.skippedEmpty === 1 ? "file" : "files"} ignored`);
+  return parts.length ? parts.join(", ") : null;
 }
 
 export interface ScanNotice {
@@ -97,6 +116,7 @@ export const useUI = create<UIState>((set, get) => ({
   sheetLocked: false,
   scanNotice: null,
   openProblem: null,
+  lastSkipped: null,
 
   openLibrary: (library, opts) =>
     set({
@@ -109,6 +129,7 @@ export const useUI = create<UIState>((set, get) => ({
       sheetLocked: false,
       scan: null,
       scanNotice: null,
+      lastSkipped: null,
       firstRun: !!opts?.firstRun,
     }),
   closeLibrary: () => set({ library: null, sheet: null, sheetLocked: false, scan: null, scanNotice: null, selectedUid: null, firstRun: false }),
@@ -136,6 +157,7 @@ export const useUI = create<UIState>((set, get) => ({
   lockSheet: (sheetLocked) => set({ sheetLocked }),
   setScanNotice: (scanNotice) => set({ scanNotice }),
   setOpenProblem: (openProblem) => set({ openProblem }),
+  setLastSkipped: (lastSkipped) => set({ lastSkipped }),
 }));
 
 /** True while a scan (or the sorting after it) runs; review changes wait until it is done. */

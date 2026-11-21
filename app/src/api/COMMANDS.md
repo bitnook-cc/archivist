@@ -16,7 +16,8 @@ Conventions
   `LibraryInfo.root` / `RecentLibrary.root` are absolute.
 - **Hashes** are `"b3:" + lowercase hex`.
 - All commands except `core_version`, `presets`, `library_create`, `library_open`,
-  `library_close` and `library_recent` act on the currently open library and should fail with
+  `library_close`, `library_recent`, `legacy_detect`, `library_import*`, `updater_enabled` and
+  `app_restart` act on the currently open library and should fail with
   `"No library is open"` otherwise.
 - Types referenced below are defined in `src/api/types.ts` (source of truth for field lists).
 
@@ -54,13 +55,15 @@ put back that run.
 { "kind": "open-elsewhere", "host": "STUDIO-PC", "since": "ISO" }   // another computer has it open → offer "Open anyway" (force: true)
 { "kind": "catalog-damaged", "wrongLibrary": false,
   "backup": { "id": "…", "createdAt": "ISO", "size": 123 } | null } // offer "Restore the latest backup" (library_restore_backup)
+{ "kind": "legacy", "legacy": LegacyLibrary }                    // a Library Desk folder → offer to bring it in (library_import)
 
 // LibraryWarning (LibraryInfo.warnings), found when the library was opened
 { "kind": "sync-folder" } | { "kind": "network-share" } | { "kind": "conflict-copy", "file": "…" }
 | { "kind": "took-over", "host": "…", "since": 1795239572 /* unix s */ } | { "kind": "not-closed-cleanly" }
 ```
 
-While a library is open the shell refreshes its machine stamp about once a minute (`Library::heartbeat`).
+While a library is open the shell refreshes its machine stamp about once a minute through a
+`StampHandle` (no library lock, so it keeps going during long scans and Organize runs).
 
 The recent list keeps 10 entries. A folder that is there but no longer a library is dropped; one that
 can't be reached (unplugged drive) stays with `available: false` until removed.
@@ -76,6 +79,35 @@ Smart-list definitions used by `library_stats` and `items_query.list`:
   copy (a deleted duplicate copy does not make an item missing)
 - `toOrganize`: `status = "filed"` items whose files are not at their rendered template path (0 in
   catalog-only mode); "ready to organize" in the UI is `accepted + toOrganize`
+
+## Library Desk import
+
+| Command | Args | Returns | |
+|---|---|---|---|
+| `legacy_detect` | `{ root: string }` (picked or recent) | `LegacyLibrary \| null` | ✅ |
+| `library_import` | `{ root: string }` (picked or recent) | `ImportResult` (resolves when finished) | ✅ |
+| `library_import_cancel` | – | `null` — nothing is kept | ✅ |
+
+A folder with Library Desk's `library.sqlite3` and no `.archivist/` is a Library Desk library.
+`library_open` answers `{ kind: "legacy" }` for it, and the create flow calls `legacy_detect` right
+after the folder is picked (`library_create` refuses such a folder). The UI asks "Bring it into
+Archivist?" and runs `library_import`, which imports (`archivist_core::import::run`), then opens the
+library like `library_open` (first scan included). Library Desk's file is only read; a failed or
+cancelled import leaves the folder as it was. One import at a time; refused while organizing.
+
+```jsonc
+// LegacyLibrary
+{ "name": "Old Desk", "kind": "Comics" /* Library Desk's own */, "preset": "comics" | "ttrpg" | "custom",
+  "editions": 612, "files": 655, "tags": 148 }
+
+// ImportResult
+{ "outcome": OpenOutcome, "items": 598, "filed": 431, "toOrganize": 152, "unsorted": 15,
+  "notFound": 14 /* entries whose files are gone: not brought in */ }
+```
+
+Event **`import://progress`** (at most ~10/s; phase changes always go out):
+`{ "phase": "scanning" | "importing" | "checking" | "done" | "cancelled" | "error", "done": 1, "total": 9, "currentPath": "…" | null, "error"?: "…" }`.
+Cancelling makes `library_import` fail with "Stopped. Nothing was changed."
 
 ## Scanning
 
@@ -101,6 +133,8 @@ Event **`scan://progress`**, payload `ScanProgress`:
   "detailsUnreadable": 2,               // on "done", when > 0: files whose details couldn't be read
   "vanished": 4100, "suspiciousVanish": true,  // on "done": most files gone at once → nothing marked missing;
                                         // the UI asks, then calls scan_confirm_missing
+  "excluded": 12,                       // on "done", when > 0: known files the skip rules now leave out
+  "skippedEmpty": 3,                    // on "done", when > 0: empty files left out
   "error": "…"                          // only on "error"
 }
 ```
@@ -145,7 +179,8 @@ runs. Reads keep working. The UI disables those buttons with that text as a tool
 { "uid": "itm_…", "title": "Saga v01", "status": "inbox" | "proposed" | "accepted" | "filed",
   "path": [ { "id": 1, "type": "publisher", "name": "Image" }, { "id": 7, "type": "series", "name": "Saga" } ],
   "fields": { "volume": "1", "year": "2012" },     // string values
-  "thumb": "asset://…" | null,
+  "thumb": "/abs/…/.archivist/thumbs/ab/<hash>-256.jpg" | null,   // file path; the webview converts it
+  "thumbLarge": "/abs/…/<hash>-512.jpg" | null,
   "fileCount": 1, "size": 123456789, "duplicate": false, "missing": false }
 
 // Item = ItemSummary + 
@@ -165,8 +200,7 @@ proposed items the reasons behind the suggestion (`source` may also be `"filenam
 name say. Confidence is never shown as a number: the UI maps it to words (`≥ 0.8` Sure, `≥ 0.5`
 Likely, else Unsure; clues: strong/good/weak).
 
-Not yet: `tags` is empty (no free-tag types in the presets, and no core reader for item tags),
-`thumb` is null. `sort: "title"` is case-insensitive, not natural. `sort: "added"` is newest first,
+Not yet: `tags` is empty (no free-tag types in the presets, and no core reader for item tags). `sort: "title"` is case-insensitive, not natural. `sort: "added"` is newest first,
 `"size"` largest first.
 
 ## Ontology
@@ -280,8 +314,8 @@ done") and while a run is interrupted. A plan is used once and goes stale with a
 (review, settings, scan): `plan_apply` then answers "This preview is out of date. Please review it
 again." While a run is going on, review/ontology writes, scans, settings, close/open/create are
 refused with "Archivist is organizing your files right now…". A cancelled or crashed run stays
-`interrupted` until resumed or rolled back. Journals are cached by the shell, so `history_list`
-answers during a scan. `toOrganize` (stats) = filed items whose files are no longer at their
+`interrupted` until resumed or rolled back. Journals are read from disk (`history_at`, no library lock), so
+`history_list` answers during a scan. `toOrganize` (stats) = filed items whose files are no longer at their
 template path (0 in catalog-only mode).
 
 ## Settings
@@ -332,8 +366,36 @@ The native menu emits **`menu://<id>`** (no payload) for: `new-library`, `open-l
 while no library is open. The frontend handles them in `src/state/useMenuEvents.ts` via
 `Backend.onMenu`.
 
+## Covers (thumbnails)
+
+`ItemSummary.thumb` / `thumbLarge` (in `items_query`, `item_get`, `proposals_list`) are absolute
+paths of cached thumbnails (`.archivist/thumbs/<2 hex>/<hash>-256.jpg` / `-512.jpg`), or `null`
+when none is cached yet or the file has no readable cover (the UI draws a generated cover).
+`src/api/tauri.ts` turns them into asset URLs with `convertFileSrc`; the asset protocol is scoped to
+`**/.archivist/thumbs/**` (and the open library's thumbs folder), and the CSP allows `asset:` /
+`http://asset.localhost` images. Commands only look the cache up; they never render.
+
+After every finished scan + analysis (and on open when the first scan is held back), a background
+thread renders the missing covers with `Thumbs::generate_all`, off the library lock, a few files at
+a time. Closing or switching libraries cancels it (no events afterwards).
+
+| Event | Payload |
+|---|---|
+| **`thumbs://ready`** | `{ "items": [ { "uid": "itm_…", "thumb": "/abs/…-256.jpg", "thumbLarge": "/abs/…-512.jpg" \| null } ] }` — batches (~4/s, or every 48 items); the UI swaps covers in without refetching |
+| **`thumbs://progress`** | `{ "done": 40, "total": 1200, "finished": false }` — the last one has `finished: true` (`total` 0 when everything was cached) |
+
+## Updates
+
+| Command | Args | Returns | |
+|---|---|---|---|
+| `updater_enabled` | – | `boolean` — false in builds without an update key (dev builds); the UI then never checks | ✅ |
+| `app_restart` | – | never returns; refused while organizing | ✅ |
+
+The check, download and install use `@tauri-apps/plugin-updater` from `src/api/tauri.ts`
+(`updater:default` permission), against GitHub Releases' `latest.json` (see `docs/RELEASING.md`).
+The UI checks quietly at most once a day, downloads in the background and then offers "Restart to
+update"; Settings has "Check for updates".
+
 ## Not commands
 
 - Folder picking is the `folder_pick` command (the dialog plugin has no webview permission).
-- Thumbnails: `ItemSummary.thumb` should be a URL the webview can load (e.g. `convertFileSrc()` of
-  `.archivist/thumbs/<hash>.webp`, or a custom `thumb://` protocol); `null` shows a generated cover.

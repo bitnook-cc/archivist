@@ -42,6 +42,11 @@ pub enum OpenOutcome {
         /// ISO 8601: that computer's last sign of life.
         since: String,
     },
+    /// The folder is a Library Desk (prototype) library: offer to bring it in
+    /// (`library_import`).
+    Legacy {
+        legacy: LegacyLibrary,
+    },
     /// The catalog can't be used: damaged, or it belongs to another library.
     #[serde(rename_all = "camelCase")]
     CatalogDamaged {
@@ -104,6 +109,13 @@ pub struct ScanProgress {
     /// not connected), so nothing was marked missing. `scan_confirm_missing` marks them.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub suspicious_vanish: bool,
+    /// On `done`: known files the current skip rules now leave out (dropped from the
+    /// catalog, not missing).
+    #[serde(skip_serializing_if = "is_zero")]
+    pub excluded: u64,
+    /// On `done`: empty (zero-length) files that were left out.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub skipped_empty: u64,
 }
 
 fn is_zero(n: &u64) -> bool {
@@ -126,6 +138,8 @@ impl ScanProgress {
             details_unreadable: 0,
             vanished: 0,
             suspicious_vanish: false,
+            excluded: 0,
+            skipped_empty: 0,
         }
     }
 }
@@ -154,12 +168,19 @@ pub struct NodeRef {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ItemSummary {
+    /// Catalog id (not sent; used to look up the cover).
+    #[serde(skip)]
+    pub id: i64,
     pub uid: String,
     pub title: String,
     pub status: String,
     pub path: Vec<NodeRef>,
     pub fields: BTreeMap<String, String>,
+    /// Absolute path of the small (256 px) cover thumbnail, once generated; the
+    /// webview turns it into an asset URL. `None`: a generated cover is shown.
     pub thumb: Option<String>,
+    /// The large (512 px) thumbnail, for the inspector and quick preview.
+    pub thumb_large: Option<String>,
     pub file_count: u64,
     pub size: u64,
     pub duplicate: bool,
@@ -422,4 +443,73 @@ pub struct PlanProgress {
     pub phase: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+}
+
+/// A Library Desk library found in a folder (`legacy_detect`, `OpenOutcome::Legacy`).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LegacyLibrary {
+    pub name: String,
+    /// Library Desk's own kind (`Comics`, `TTRPGs` or a custom name).
+    pub kind: String,
+    /// The preset the import uses (`comics`, `ttrpg`, `custom`).
+    pub preset: String,
+    pub editions: u64,
+    pub files: u64,
+    pub tags: u64,
+}
+
+/// Payload of the `import://progress` event.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportProgress {
+    /// scanning | importing | checking | done | cancelled | error
+    pub phase: &'static str,
+    pub done: u64,
+    pub total: u64,
+    pub current_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// `library_import` result: what came over, and the library opened afterwards.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportResult {
+    pub outcome: OpenOutcome,
+    /// Items made from Library Desk editions.
+    pub items: u64,
+    /// … already in their place.
+    pub filed: u64,
+    /// … placed, waiting to be organized (files move on the next Organize).
+    pub to_organize: u64,
+    /// … without a place (Unsorted).
+    pub unsorted: u64,
+    /// Library Desk entries whose files are gone (not brought in).
+    pub not_found: u64,
+}
+
+/// One item whose cover thumbnail was just generated (`thumbs://ready`).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThumbReady {
+    pub uid: String,
+    pub thumb: String,
+    pub thumb_large: Option<String>,
+}
+
+/// Payload of `thumbs://ready`: a batch of items that have a cover now.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThumbsReady {
+    pub items: Vec<ThumbReady>,
+}
+
+/// Payload of `thumbs://progress` (at most a few per second; `finished` on the last).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThumbsProgress {
+    pub done: u64,
+    pub total: u64,
+    pub finished: bool,
 }
