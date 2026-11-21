@@ -1,0 +1,10 @@
+id = "custom"
+label = "Custom"
+description = "Define your own hierarchy"
+extensions = ["pdf", "epub", "cbz", "zip"]
+
+[schema]
+levels = ["category"]
+item = "item"
+template = "{category}/{file}"
+fallback = "_Unsorted/{original_path}"

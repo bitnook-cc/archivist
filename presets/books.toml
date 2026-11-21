@@ -1,0 +1,10 @@
+id = "books"
+label = "Books"
+description = "Author › Series › Book"
+extensions = ["epub", "pdf", "mobi", "azw3"]
+
+[schema]
+levels = ["author", "series"]
+item = "book"
+template = "{author}/{series?}/{title}.{ext}"
+fallback = "_Unsorted/{original_path}"

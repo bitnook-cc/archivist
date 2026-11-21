@@ -1,0 +1,19 @@
+[package]
+name = "archivist-core"
+description = "Domain logic for Archivist: libraries, catalog, ontology, filing"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[dependencies]
+serde.workspace = true
+thiserror.workspace = true
+toml.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

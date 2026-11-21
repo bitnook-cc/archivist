@@ -1,0 +1,20 @@
+[package]
+name = "archivist-cli"
+description = "Command-line interface to Archivist libraries"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "archivist"
+path = "src/main.rs"
+
+[dependencies]
+archivist-core.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

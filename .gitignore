@@ -4,3 +4,13 @@ __pycache__/
 *.egg-info/
 build/
 dist/
+
+# Rust
+target/
+
+# Frontend
+node_modules/
+app/dist/
+
+# Tauri generated
+app/src-tauri/gen/

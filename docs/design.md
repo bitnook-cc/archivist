@@ -480,7 +480,7 @@ Platform polish: native menus and shortcuts, drag files in from Finder/Explorer,
 - Tauri bundler: `.dmg` (universal binary, signed + notarized) and `.msi`/NSIS (signed).
 - Auto-update via Tauri updater plugin (GitHub Releases).
 - CI: GitHub Actions matrix `macos-latest` + `windows-latest`: `cargo test`,
-  `cargo clippy -D warnings`, `cargo fmt --check`, `pnpm typecheck`, `pnpm test`, bundle.
+  `cargo clippy -D warnings`, `cargo fmt --check`, `npm run typecheck`, `npm test`, bundle.
 
 ## 11. Migration from the prototype
 

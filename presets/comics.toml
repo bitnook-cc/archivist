@@ -1,0 +1,10 @@
+id = "comics"
+label = "Comics"
+description = "Publisher › Series › Volume"
+extensions = ["cbz", "cbr", "cb7", "pdf", "epub"]
+
+[schema]
+levels = ["publisher", "series"]
+item = "volume"
+template = "{publisher}/{series}/{series} v{volume:02}.{ext}"
+fallback = "_Unsorted/{original_path}"
