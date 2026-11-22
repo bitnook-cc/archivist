@@ -296,8 +296,9 @@ impl Thumbs {
         source: &ThumbSource,
         budget: Option<&ByteBudget>,
     ) -> Result<Generated> {
-        // Transient problems (gone, locked, offline) must not be cached as "no cover".
-        fs::File::open(&source.path)?;
+        // Transient problems (gone, locked, offline, evicted to the cloud since the last
+        // scan: review C13) must not be cached as "no cover".
+        crate::cloud::open_local(&source.path)?;
         let marker = self.attempt_marker(&source.hash);
         let attempt = match crate::attempt::begin(&marker, i64::from(THUMB_VERSION)) {
             crate::attempt::Begin::Go(attempt) => attempt,

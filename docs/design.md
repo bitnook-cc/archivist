@@ -182,7 +182,16 @@ Decisions:
   (dismissal remembered per library; the `done` scan event carries the count and the
   first 50 paths). The files show as greyed items with a cloud badge until they are
   downloaded. Archivist never downloads on its own: only when the user asks (below,
-  or "Open (downloads it)" in the details panel, through the OS).
+  or "Open (downloads it)" in the details panel, through the OS). The catalog's
+  `present` is only what the last scan saw, and a cloud client may evict a file at any
+  time, so every background reader opens files through one helper,
+  `cloud::open_local` (or checks with `cloud::ensure_local` right before a reader that
+  opens the path itself): it re-checks the placeholder state (Windows attributes, macOS
+  `SF_DATALESS`, an iCloud stub) immediately before the open, without opening the file,
+  and returns an `io::Error` wrapping `cloud::NotLocal` (`cloud::is_not_local`) for a
+  file that is not here (review C13). Scan hashing (and with it filing's verify),
+  extraction, covers and look-up excerpts use it; a refused file is skipped and
+  retried later, never recorded as unreadable.
 - **Download and free up space** (`archivist_core::cloud`, the shell's `cloud.rs`,
   commands `cloud_plan` / `cloud_start` / `cloud_cancel` / `cloud_status`, event
   `cloud://progress`). The user can bring online-only files to this computer and make
