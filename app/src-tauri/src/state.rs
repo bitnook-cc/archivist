@@ -598,6 +598,14 @@ impl OpenLibrary {
         archivist_core::history_at(&self.root).unwrap_or_default()
     }
 
+    /// Journal copies under another file name (`Library::stray_journals`); empty while
+    /// background work holds the library.
+    pub fn journal_strays(&self) -> Vec<String> {
+        try_lock(&self.library)
+            .and_then(|lib| lib.stray_journals().ok())
+            .unwrap_or_default()
+    }
+
     pub fn pending(&self) -> Vec<archivist_core::HistoryEntry> {
         self.history()
             .into_iter()
@@ -867,6 +875,7 @@ impl<R: Runtime> ScanJob<R> {
         }
         .map_err(|e| match e {
             archivist_core::Error::OrganizePending { .. } => organize::INTERRUPTED.to_owned(),
+            archivist_core::Error::InvalidJournal(detail) => organize::invalid_journal(&detail),
             e => format!("The scan stopped because of an error ({e})."),
         })?;
         if report.cancelled {

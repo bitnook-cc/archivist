@@ -132,6 +132,10 @@ export interface Backend {
   journalPending(): Promise<HistoryEntry[]>;
   journalResume(id: string): Promise<FilingResult>;
   journalRollback(id: string): Promise<FilingResult>;
+  /** Take over an interrupted run another computer started, after the user said yes. */
+  journalAdopt(id: string): Promise<void>;
+  /** Copies of Organize records under another name (a sync service's conflict copies). */
+  journalStrays(): Promise<string[]>;
 
   settingsGet(): Promise<LibrarySettings>;
   settingsSave(settings: LibrarySettings): Promise<LibraryInfo>;

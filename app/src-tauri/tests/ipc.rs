@@ -932,6 +932,14 @@ fn organize_preview_apply_undo_and_history() {
     assert!(report.cancelled);
     let first = plan.moves[0].clone();
     drop(lib);
+    // As if another computer had started it (a synced library).
+    let journal = root
+        .join(".archivist/journal")
+        .join(format!("{}.json", report.journal_id));
+    let mut record: Value = serde_json::from_slice(&fs::read(&journal).unwrap()).unwrap();
+    record["machine_id"] = json!("another-computer");
+    record["host"] = json!("STUDIO-PC");
+    fs::write(&journal, serde_json::to_vec(&record).unwrap()).unwrap();
 
     h.ok("library_open", json!({ "root": root.to_string_lossy() }));
     assert!(h.quiet(), "the scan waits until the user decided");
@@ -955,6 +963,15 @@ fn organize_preview_apply_undo_and_history() {
         .unwrap_err(),
         interrupted
     );
+    // Started elsewhere: the user is asked first, and says yes by adopting it.
+    assert_eq!(
+        h.call("journal_rollback", json!({ "id": pending[0]["id"] }))
+            .unwrap_err(),
+        json!("This organize was started on STUDIO-PC. Finish it here?")
+    );
+    assert_eq!(h.wait_plan().last().unwrap()["phase"], "error");
+    assert_eq!(h.ok("journal_strays", json!({})), json!([]));
+    h.ok("journal_adopt", json!({ "id": pending[0]["id"] }));
     let back = h.ok("journal_rollback", json!({ "id": pending[0]["id"] }));
     assert_eq!(h.wait_plan().last().unwrap()["phase"], "done");
     assert_eq!(back["entry"]["status"], "undone", "{back}");

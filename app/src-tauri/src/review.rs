@@ -38,6 +38,7 @@ pub fn write_err(e: archivist_core::Error) -> String {
     use archivist_core::Error as E;
     match e {
         E::OrganizePending { .. } => crate::organize::INTERRUPTED.into(),
+        E::InvalidJournal(detail) => crate::organize::invalid_journal(&detail),
         E::NodeNotFound(_) => "That tag no longer exists. Try refreshing.".into(),
         E::ItemNotFound(_) => "This item no longer exists. Try refreshing.".into(),
         E::Conflict(msg) | E::InvalidOntology(msg) => sentence_case(&msg),

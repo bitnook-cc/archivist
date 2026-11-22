@@ -1415,6 +1415,15 @@ export const mockBackend: Backend = {
     afterRecovery(s);
     return r;
   },
+  async journalAdopt() {
+    await delay(80);
+    needIdle();
+  },
+  async journalStrays() {
+    await delay(60);
+    need();
+    return DEMO.has("strays") ? ["20261121-153012-ab12 (STUDIO-PC's conflicted copy).json"] : [];
+  },
   async journalRollback(id) {
     const s = need();
     const j = s.journals.find((x) => x.entry.id === id && x.entry.status === "interrupted");

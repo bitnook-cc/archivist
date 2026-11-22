@@ -356,6 +356,8 @@ first, then by item count.
 | `journal_pending` | – | `HistoryEntry[]` — interrupted runs (offer on open) | ✅ |
 | `journal_resume` | `{ id: string }` | `FilingResult` — finish an interrupted run | ✅ |
 | `journal_rollback` | `{ id: string }` | `FilingResult` — put back what an interrupted run did | ✅ |
+| `journal_adopt` | `{ id: string }` | `null` — take over an interrupted run another computer (or an older version) started. `journal_resume` / `journal_rollback` refuse such a run with "This organize was started on <host>. Finish it here?"; the UI asks exactly that and, on yes, adopts and tries again | ✅ |
+| `journal_strays` | – | `string[]` — copies of Organize records under another name (a sync service's conflict copies), ignored; History mentions them quietly. Empty while the library is busy | ✅ |
 
 ```jsonc
 // PlanPreview

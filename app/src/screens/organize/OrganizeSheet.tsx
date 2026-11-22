@@ -7,6 +7,7 @@ import { basename, formatBytes, plural } from "../../lib/format";
 import { useBusy, useUI } from "../../state/store";
 import { Button, Dialog, EmptyState, Loading, ProgressBar, toast, Truncate } from "../../ui";
 import "./organize.css";
+import { adoptingIfNeeded, isNotAdopted } from "../../state/adopt";
 import { outcomeOf } from "./outcome";
 import { pendingText } from "./PendingPrompt";
 
@@ -92,6 +93,11 @@ export function OrganizeSheet() {
       const outcome = outcomeOf(r);
       setPhase(outcome === "stopped" ? "stopped" : outcome === "undone" ? "undone" : "done");
     } catch (e) {
+      // "Not now" to finishing a run another computer started: back to where it stopped.
+      if (isNotAdopted(e) && result) {
+        setPhase("stopped");
+        return;
+      }
       setError(String(e));
       setPhase("error");
     } finally {
@@ -103,8 +109,9 @@ export function OrganizeSheet() {
   const included = useMemo(() => plan?.groups.flatMap((g) => g.moves).filter((m) => !excluded.has(m.itemUid)) ?? [], [plan, excluded]);
   const apply = () => plan && run("applying", included.length, plan.id, () => api.planApply(plan.id, [...excluded]));
   const undo = () => result && run("undoing", result.moved, result.entry.id, () => api.planUndo(result.entry.id));
-  const resume = () => result && run("resuming", 0, result.entry.id, () => api.journalResume(result.entry.id));
-  const rollback = () => result && run("rolling-back", result.moved, result.entry.id, () => api.journalRollback(result.entry.id));
+  const resume = () => result && run("resuming", 0, result.entry.id, () => adoptingIfNeeded(result.entry.id, () => api.journalResume(result.entry.id)));
+  const rollback = () =>
+    result && run("rolling-back", result.moved, result.entry.id, () => adoptingIfNeeded(result.entry.id, () => api.journalRollback(result.entry.id)));
   const close = () => openSheet(null);
   // A stopped run is an organize or an undo; the labels say what each button does to the files.
   const stoppedText = result ? pendingText(result.entry) : null;

@@ -998,6 +998,22 @@ fn journal_resume<R: Runtime>(
     )
 }
 
+/// Take over an interrupted run that another computer (or an older version) started,
+/// after the user confirmed it: `journal_resume` and `journal_rollback` then accept it.
+#[tauri::command(async)]
+fn journal_adopt(state: State<'_, AppState>, session: Option<u64>, id: String) -> CmdResult<()> {
+    state.with_session(session, |open| {
+        open.write(|lib| lib.journal_adopt(&id).map_err(organize::filing_err))
+    })
+}
+
+/// Copies of Organize records under another name (a sync service's conflict copies):
+/// ignored, but worth a quiet word. Empty while the library is busy.
+#[tauri::command(async)]
+fn journal_strays(state: State<'_, AppState>) -> CmdResult<Vec<String>> {
+    state.with(|open| Ok(open.journal_strays()))
+}
+
 /// Put back what an interrupted run did.
 #[tauri::command(async)]
 fn journal_rollback<R: Runtime>(
@@ -1245,6 +1261,8 @@ fn with_commands<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
             journal_pending,
             journal_resume,
             journal_rollback,
+            journal_adopt,
+            journal_strays,
             settings_get,
             settings_save,
             backups_list,

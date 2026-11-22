@@ -129,6 +129,8 @@ export const tauriBackend: Backend = {
   journalPending: () => invoke<HistoryEntry[]>("journal_pending"),
   journalResume: (id) => invoke<FilingResult>("journal_resume", { id }),
   journalRollback: (id) => invoke<FilingResult>("journal_rollback", { id }),
+  journalAdopt: (id) => invoke<void>("journal_adopt", { id }),
+  journalStrays: () => invoke<string[]>("journal_strays"),
 
   settingsGet: () => invoke<LibrarySettings>("settings_get"),
   settingsSave: (settings) => invoke<LibraryInfo>("settings_save", { settings }),
