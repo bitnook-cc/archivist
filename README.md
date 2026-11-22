@@ -31,6 +31,10 @@ preceded the release is in [docs/review.md](docs/review.md).
   LM Studio, OpenAI, …) or your own script about your files. A look-up defined in a
   library runs only after you allowed it on this computer; API keys stay in the system
   keychain.
+- **Search inside books (CLI, first milestone).** `archivist index` reads the text of
+  your PDFs into a search index on this computer; `archivist search` finds pages across
+  the library, filtered by place, tags, type or reading status, and cites the exact
+  file and page.
 - **Desktop app and CLI.** Everything the app does, the `archivist` command does too.
 - **Updates.** The app checks quietly once a day and offers "Restart to update".
 
@@ -61,14 +65,22 @@ archivist history
 archivist providers                            # look-ups, and whether this computer allowed them
 archivist recent                               # recently opened libraries (shared with the app)
 archivist info                                 # configuration and location warnings
+archivist index --on                           # search inside books: index the PDFs' text here
+archivist search "ice dragon" lair             # pages, grouped by book, with citations
+archivist page b3:<hash>#p=12                  # the stored text of a cited page
 ```
 
 `--force-open` opens a library that another computer seems to have open (only if that
 computer is off or crashed, or the sync is behind).
 
 Commands that only read (`info`, `ls`, `stats`, `dups`, `tree`, `suggestions`,
-`history`) also work while the app has the library open; the others need it
-closed first.
+`history`, `search`, `page`) also work while the app has the library open, and so does
+`index`, which writes only the search index; the others need it closed first.
+
+Search inside books needs the PDF helper (`ARCHIVIST_PDFIUM` and
+`ARCHIVIST_RENDER_HELPER`, as for covers); the index lives on this computer only:
+`%LOCALAPPDATA%\Archivist\indexes` on Windows, `~/Library/Caches/Archivist/indexes` on
+macOS, `~/.cache/archivist/indexes` on Linux.
 
 ## Where settings live
 

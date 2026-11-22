@@ -61,6 +61,7 @@ This keeps the core testable without a window and leaves the door open for nativ
 | `home`      | the per-user settings folder (§3, Per-user settings) |
 | `cloud`     | download online-only files and free up space (pin/unpin, iCloud), free disk space (§3) |
 | `recent`    | recently opened libraries, shared by the app and the CLI (§3) |
+| `index`     | search inside books: text store, FTS5 engine, worker, search (§6.6) |
 
 ### Key crates
 
@@ -203,8 +204,8 @@ Decisions:
   library in the app"), a catalog at an older schema (`Error::CatalogNeedsUpgrade`,
   "open this library in the app, or with a writing command, first"; a newer one is
   `Error::UnsupportedCatalog`), and another library's catalog (`Error::WrongCatalog`).
-  The CLI's `info`, `ls`, `stats`, `dups`, `tree`, `suggestions` and `history` use it,
-  and so will `search` and the index worker; when the library is free, a refusal that a
+  The CLI's `info`, `ls`, `stats`, `dups`, `tree`, `suggestions`, `history`, `search`,
+  `page` and `index` (the index worker, §6.6) use it; when the library is free, a refusal that a
   writing open fixes (older schema, interrupted restore, `--new-catalog`) is fixed by
   opening for writing once first, as these commands always did. Every other command
   keeps the lock.
@@ -1148,6 +1149,89 @@ signals (`dir`)
   (29/29, 43/43) with all ambiguous items below 0.8; 20k items analyze in ~3.5 s
   (release, synthetic files).
 
+
+### 6.6 Search inside books (phase 1a)
+
+Module `index` in `archivist-core`; the full plan is `docs/indexing.md` (kept outside
+the repository). Phase 1a builds the core and the CLI; the app's switch, background
+scheduling and "Inside books" search are phase 1b.
+
+- **Content only, keyed by hash.** The index stores what is a property of a file's
+  bytes: the cleaned text of every PDF page (zstd-compressed), page labels, the outline.
+  Place, tags, title, file type and reading status are never copied: a search resolves
+  its filters in the catalog first (`Catalog::content_states(Some(&ContentFilter))`:
+  the browser's `ItemFilter` SQL plus reading status and items) to a set of content
+  hashes, then searches only those. Renames, re-tags and hierarchy edits need no index
+  change.
+- **Where.** Per library on this computer, never roaming and never in the library:
+  `home::index_dir()` (`%LOCALAPPDATA%\Archivist\indexes`, macOS
+  `~/Library/Caches/Archivist/indexes`, `$XDG_CACHE_HOME/archivist/indexes`;
+  `<ARCHIVIST_HOME>/indexes` in tests), folder `<library id>`. `owner.json` records the
+  root: a moved library keeps its index, a copy (both roots hold the id) gets
+  `<id>~<8 hex of its root>`. `indexing.json` next to `indexes/` is the per-computer
+  switch (library id + root; off by default). `write.lock` is the index lock: one
+  writer at a time (`Error::IndexBusy`), any number of readers.
+- **Store** (`text.sqlite3`, `index::store`): `meta` (library id, schema,
+  `INDEX_VERSION`), `docs` (one row per hash: its current generation, kind,
+  `TEXT_VERSION`, units, characters, language, OCR count), `gens` (last generation per
+  hash, never reused), `units` (per page: number, label, outline heading, characters,
+  compressed cleaned text, running heads / quality / `needs_ocr` columns for later
+  phases), `outline`, `outcomes` (declined or crashed per `TEXT_VERSION`), `queue`
+  (priority, reason, `not_before`, a `slow` mark for 4 × the time limit), `orphans`.
+  Writing a generation is **one transaction** with the engine's rows: the old
+  generation's rows go and the new ones arrive together, so search never sees half a
+  book and a crash before the commit leaves the old generation searchable.
+- **Engine** (`index::engine::SearchEngine`, decided in `docs/indexing.md` §10 Q7):
+  add the units of a generation inside the caller's transaction, remove a hash, search
+  a parsed query with an optional hash filter (ranked `(hash, gen, page)` hits, never row
+  ids), size, rebuild from stored text, maintain. `index::fts::Fts5Engine`: two
+  contentless FTS5 tables (`unicode61 remove_diacritics 2`, and with `porter` for
+  English stemming), row id `docs.id << 20 | page`; BM25 of the stemmed table plus 1.5 ×
+  that of the exact one when the page matches exactly too (both matched in full and
+  joined: `tools/index-bench/RESULTS.md`); phrases checked on the exact table; typo
+  fallback through a vocabulary with a trigram index (rebuilt after a pass), used only
+  for a word that matches nothing. A conformance suite (`index::conformance`) runs
+  against the trait. `INDEX_VERSION` changes rebuild the engine from stored text.
+- **Query** (`index::query`): words (all on one page, stemmed), `"phrases"` (exact),
+  `-word` / `-"phrase"`, `a OR b`; parsed into Archivist's own tree, every token
+  quoted when compiled, so no user text reaches FTS5's parser.
+- **Clean-up** (`index::clean`, `TEXT_VERSION` 1): NFKC, soft hyphens and zero-width
+  characters removed, control characters removed, line-end hyphenation joined unless the
+  hyphenated form is more common in the same book; pages under 100 characters are
+  `needs_ocr`. Running heads, quality scores and watermark removal are phase 1b
+  (`clean::phase_1b_rules`, a no-op).
+- **Worker** (`index::Worker`, on `ReadOnlyLibrary` + the index lock; never writes the
+  catalog). Reconcile: a hash is live with a `present` or `pending` location; indexed
+  hashes that are not (missing, excluded, superseded, no item) are orphaned — not
+  searchable, purged after 30 days (`ORPHAN_RETENTION`); PDFs with a present location
+  and no text at this `TEXT_VERSION` (nor an outcome) are queued, small first. Verified
+  read (D6.3): a present location whose size, mtime and file key match the catalog,
+  `cloud::ensure_local` before the helper (an online-only file is skipped, stays queued,
+  never downloaded), `thumbs::render::pdf_text`, then the same stat and a BLAKE3
+  re-hash that must equal the queued hash; a mismatch stores nothing and sets
+  `not_before`. Helper outcomes: declined → `outcomes`; crashed → `outcomes` until
+  `TEXT_VERSION` changes; timed out → stays queued with 4 × the limit; unavailable or no
+  renderer → PDFs stay queued. Cancel is checked between documents and pages. EPUB
+  sections are phase 1b.
+- **Search** (`index::search`): the limit counts books (default 50 books × 3 pages;
+  200 pages fetched, doubling while books are missing), hits grouped by item, the same
+  content at several paths is one hash; each page carries a snippet (~300 characters of
+  stored text around the matches, with highlight ranges), its heading, a present path
+  of that exact file, and a citation (`b3:<full hash>#p=<physical page>`, label
+  alongside). `index::page` returns a cited page's stored text.
+- **CLI.** `archivist index [dir] [--on|--off] [--status] [--json]` (a pass with
+  progress; refuses while indexing is off on this computer), `archivist search [dir]
+  <query> [--place D&D/5e] [--tag group=name] [--type PDF] [--reading read] [--status …]
+  [--item <uid>] [--books N] [--pages N] [--json]`, `archivist page [dir] <hash> <page>`
+  or `<citation>` `[--json]`. All three use the read-only handle, so they work while
+  the app has the library open.
+- **Tests.** The conformance suite and interrupted-write cases with simulated crashes
+  before, inside and after the document transaction (unit tests); the phase 1a
+  acceptance list with the fake helper (`tests/index.rs`: supplement citation, rename
+  and move, catalog edits through a writing `Library`, replacement between scan and
+  indexing and between queueing and running, eviction to the cloud, orphans and purge,
+  latency on 4,000 pages); real PDFs through PDFium in `archivist-render/tests`; the
+  CLI while a writing `Library` holds the library.
 
 ## 7. Tag providers
 
