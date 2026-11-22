@@ -1,7 +1,8 @@
-//! Search inside books (`docs/indexing.md`, phase 1a; design §6.6).
+//! Search inside books (`docs/indexing.md`, phases 1a and 1b; design §6.6).
 //!
 //! The index holds **content only**, keyed by content hash: the cleaned text of each
-//! page of each PDF (zstd-compressed), page labels and the outline, plus the search
+//! page of each PDF and of each section of each EPUB or plain-text / HTML file
+//! (zstd-compressed), page labels, outline headings and the outline, plus the search
 //! engine's tables (SQLite FTS5 behind [`SearchEngine`]). Everything the catalog knows
 //! (place, tags, title, file type, reading status) is looked up in the catalog at query
 //! time, so the index never goes stale when the user edits the catalog.
@@ -10,7 +11,9 @@
 //!   the text store and the document transaction;
 //! - [`engine`] / [`fts`]: the engine trait and its FTS5 implementation;
 //! - [`query`]: the query language and Archivist's query tree;
-//! - [`clean`]: text clean-up at extraction;
+//! - [`clean`]: text clean-up at extraction (hyphens, ligatures, running heads,
+//!   quality, storefront watermarks);
+//! - [`sections`]: EPUB and plain-text / HTML files as sections with spine locators;
 //! - [`worker`]: an indexing pass (reconcile with the catalog, verified reads, writes);
 //! - [`search`]: searching with catalog filters, book-counted limits, snippets and
 //!   citations.
@@ -32,6 +35,7 @@ pub mod engine;
 pub mod fts;
 pub mod query;
 pub mod search;
+pub mod sections;
 pub mod store;
 pub mod worker;
 
@@ -40,25 +44,32 @@ mod conformance;
 #[cfg(test)]
 mod tests;
 
-pub use engine::{Correction, EngineResults, SearchEngine, StoredDoc, UnitHit, UnitText, UnitsKey};
+pub use engine::{
+    Correction, EngineResults, SearchEngine, StoredDoc, UnitData, UnitHit, UnitText, UnitsKey,
+};
 pub use fts::Fts5Engine;
 pub use query::{parse, Query, Term};
 pub use search::{
-    page, search, BookHit, Citation, PageHit, PageText, SearchOptions, SearchResults,
+    page, parse_citation, search, BookHit, Citation, Locator, PageHit, PageText, SearchOptions,
+    SearchResults,
 };
 pub use store::{index_folder, set_switch, switch, IndexFolder, Switch, TextIndex};
-pub use worker::{IndexPhase, IndexProgress, IndexReport, IndexSink, Worker, WorkerOptions};
+pub use worker::{
+    text_kind, IndexPhase, IndexProgress, IndexReport, IndexSink, Worker, WorkerOptions,
+};
 
 use crate::{Error, ReadOnlyLibrary, Result};
 use serde::Serialize;
 use std::{collections::BTreeMap, path::PathBuf, time::Duration};
 
 /// Version of the extractor and the clean-up rules (§3.2): bumping it re-reads files
-/// in the background (a new generation per hash).
-pub const TEXT_VERSION: i64 = 1;
+/// in the background (a new generation per hash). 2: running heads, quality scores,
+/// storefront watermarks; EPUB and text sections.
+pub const TEXT_VERSION: i64 = 2;
 /// Version of the search schema and analyzers (§3.2): bumping it rebuilds the engine
 /// from the stored text when the index is next opened for writing (no file is read).
-pub const INDEX_VERSION: i64 = 1;
+/// 2: headings searched and boosted, running heads left out, poor pages down-weighted.
+pub const INDEX_VERSION: i64 = 2;
 /// How long the text of orphaned content (missing, excluded, superseded) is kept
 /// before it is purged (§4.6, decided: 30 days).
 pub const ORPHAN_RETENTION: Duration = Duration::from_secs(30 * 24 * 60 * 60);
@@ -80,7 +91,7 @@ pub struct IndexStatus {
     /// An index exists on this computer.
     pub exists: bool,
     pub engine: String,
-    /// PDFs with a present location (what phase 1a indexes).
+    /// PDFs, EPUBs and text files with a present location.
     pub eligible: u64,
     /// Of those, with text at the current `TEXT_VERSION`.
     pub indexed: u64,
@@ -91,7 +102,7 @@ pub struct IndexStatus {
     /// the last scan).
     pub queued: u64,
     pub deferred: u64,
-    /// PDFs only online, never indexed: indexed once they are on this computer.
+    /// Files only online, never indexed: indexed once they are on this computer.
     pub online_only_waiting: u64,
     /// Recorded outcomes (`declined`, `crashed`) at this `TEXT_VERSION`.
     pub outcomes: BTreeMap<String, u64>,
@@ -113,8 +124,9 @@ pub fn status(library: &ReadOnlyLibrary) -> Result<IndexStatus> {
     let states = library.content_states(None)?;
     let pdfs: Vec<_> = states
         .iter()
-        .filter(|s| s.media_type == "application/pdf")
+        .filter(|s| text_kind(&s.media_type).is_some())
         .collect();
+
     status.eligible = pdfs.iter().filter(|s| s.present > 0).count() as u64;
     let Some(index) = TextIndex::open_reader_at(folder)? else {
         status.online_only_waiting = pdfs

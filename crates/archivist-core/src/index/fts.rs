@@ -14,6 +14,11 @@
 //! (`docs.id` is `AUTOINCREMENT`). Search hits are mapped back to `(hash, gen, n)` in the
 //! same read transaction, so a hit can never show another generation's text.
 //!
+//! Each table has two columns, the unit's searchable text and its outline heading; a
+//! word may match either, and BM25 weighs the heading [`HEADING_WEIGHT`] times the text.
+//! A unit with a weight other than 1 (a poor text layer, §3.1) has a row in
+//! `fts_weight`, which multiplies its score.
+//!
 //! Ranking: BM25 on the stemmed table, plus 1.5 × BM25 of the exact table when the
 //! page matches the query exactly too. Both tables are matched in full and joined on
 //! the row id: restricting one side to the other's rows makes FTS5 re-run the match
@@ -41,15 +46,18 @@ pub const UNIT_BITS: u32 = 20;
 pub const MAX_UNITS: u32 = 1 << UNIT_BITS;
 /// Weight of the exact table's BM25 added to the stemmed one's.
 pub const EXACT_BOOST: f64 = 1.5;
+/// BM25 column weight of the heading (the text's is 1).
+pub const HEADING_WEIGHT: f64 = 2.0;
 /// Below this many units in the index every vocabulary term is kept; above it only
 /// terms on at least two units (cuts OCR noise, RESULTS.md).
 const SMALL_INDEX_UNITS: i64 = 1000;
 
 const SCHEMA: &str = "
-CREATE VIRTUAL TABLE IF NOT EXISTS fts_exact USING fts5(body,
+CREATE VIRTUAL TABLE IF NOT EXISTS fts_exact USING fts5(body, heading,
   tokenize = 'unicode61 remove_diacritics 2', content = '', contentless_delete = 1);
-CREATE VIRTUAL TABLE IF NOT EXISTS fts_stem USING fts5(body,
+CREATE VIRTUAL TABLE IF NOT EXISTS fts_stem USING fts5(body, heading,
   tokenize = 'porter unicode61 remove_diacritics 2', content = '', contentless_delete = 1);
+CREATE TABLE IF NOT EXISTS fts_weight (id INTEGER PRIMARY KEY, w REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS fts_vocab (
   id INTEGER PRIMARY KEY, term TEXT NOT NULL UNIQUE, doc INTEGER NOT NULL);
 CREATE VIRTUAL TABLE IF NOT EXISTS fts_vocab_tri USING fts5(term, tokenize = 'trigram',
@@ -218,11 +226,11 @@ impl Fts5Engine {
         let mut args: Vec<String> = vec![compiled.stem.clone(), compiled.exact.clone()];
         let mut ctes = vec![
             format!(
-                "s AS MATERIALIZED (SELECT rowid AS id, bm25(fts_stem) AS r FROM fts_stem
+                "s AS MATERIALIZED (SELECT rowid AS id, bm25(fts_stem, 1.0, {HEADING_WEIGHT}) AS r FROM fts_stem
                    WHERE fts_stem MATCH ?1 {f})"
             ),
             format!(
-                "e AS MATERIALIZED (SELECT rowid AS id, bm25(fts_exact) AS r FROM fts_exact
+                "e AS MATERIALIZED (SELECT rowid AS id, bm25(fts_exact, 1.0, {HEADING_WEIGHT}) AS r FROM fts_exact
                    WHERE fts_exact MATCH ?2 {f})"
             ),
         ];
@@ -247,8 +255,9 @@ impl Fts5Engine {
             wheres += " WHERE s.id NOT IN (SELECT id FROM x)";
         }
         let sql = format!(
-            "WITH {} SELECT s.id, s.r + coalesce(e.r, 0.0) * {EXACT_BOOST} AS score
-             FROM s{joins} LEFT JOIN e ON e.id = s.id{wheres}
+            "WITH {} SELECT s.id,
+               (s.r + coalesce(e.r, 0.0) * {EXACT_BOOST}) * coalesce(w.w, 1.0) AS score
+             FROM s{joins} LEFT JOIN e ON e.id = s.id LEFT JOIN fts_weight w ON w.id = s.id{wheres}
              ORDER BY score, s.id LIMIT {}",
             ctes.join(", "),
             limit
@@ -272,13 +281,19 @@ impl SearchEngine for Fts5Engine {
     }
 
     fn add(&self, conn: &Connection, key: &UnitsKey, units: &[UnitText<'_>]) -> Result<()> {
-        let mut exact =
-            conn.prepare_cached("INSERT INTO fts_exact (rowid, body) VALUES (?1, ?2)")?;
-        let mut stem = conn.prepare_cached("INSERT INTO fts_stem (rowid, body) VALUES (?1, ?2)")?;
+        let mut exact = conn
+            .prepare_cached("INSERT INTO fts_exact (rowid, body, heading) VALUES (?1, ?2, ?3)")?;
+        let mut stem =
+            conn.prepare_cached("INSERT INTO fts_stem (rowid, body, heading) VALUES (?1, ?2, ?3)")?;
+        let mut weight =
+            conn.prepare_cached("INSERT OR REPLACE INTO fts_weight (id, w) VALUES (?1, ?2)")?;
         for unit in units.iter().filter(|u| u.n < MAX_UNITS) {
             let id = row_id(key.doc, unit.n);
-            exact.execute(params![id, unit.text])?;
-            stem.execute(params![id, unit.text])?;
+            exact.execute(params![id, unit.text, unit.heading])?;
+            stem.execute(params![id, unit.text, unit.heading])?;
+            if unit.weight.is_finite() && (unit.weight - 1.0).abs() > f64::EPSILON {
+                weight.execute(params![id, unit.weight.clamp(0.01, 100.0)])?;
+            }
         }
         Ok(())
     }
@@ -296,6 +311,8 @@ impl SearchEngine for Fts5Engine {
                 ))?
                 .execute([lo, hi])?;
             }
+            conn.prepare_cached("DELETE FROM fts_weight WHERE id >= ?1 AND id < ?2")?
+                .execute([lo, hi])?;
         }
         Ok(())
     }
@@ -393,14 +410,12 @@ impl SearchEngine for Fts5Engine {
     ) -> Result<()> {
         conn.execute_batch(
             "DROP TABLE IF EXISTS fts_exact; DROP TABLE IF EXISTS fts_stem;
-             DROP TABLE IF EXISTS fts_vocab_tri; DROP TABLE IF EXISTS fts_vocab;",
+             DROP TABLE IF EXISTS fts_vocab_tri; DROP TABLE IF EXISTS fts_vocab;
+             DROP TABLE IF EXISTS fts_weight;",
         )?;
         self.create(conn)?;
         while let Some((key, units)) = next()? {
-            let texts: Vec<UnitText<'_>> = units
-                .iter()
-                .map(|(n, text)| UnitText { n: *n, text })
-                .collect();
+            let texts: Vec<UnitText<'_>> = units.iter().map(|u| u.as_text()).collect();
             self.add(conn, &key, &texts)?;
         }
         self.maintain(conn)

@@ -107,7 +107,13 @@ fn hits(library: &ReadOnlyLibrary, q: &str) -> Vec<(ContentHash, u32, String)> {
         .books
         .iter()
         .flat_map(|b| b.pages.iter())
-        .map(|p| (p.citation.hash, p.citation.page, p.snippet.clone()))
+        .map(|p| {
+            (
+                p.citation.hash,
+                p.citation.at.page.unwrap_or(0),
+                p.snippet.clone(),
+            )
+        })
         .collect()
 }
 

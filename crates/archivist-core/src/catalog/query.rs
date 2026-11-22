@@ -212,6 +212,10 @@ pub struct ContentState {
     pub pending: u32,
     pub missing: u32,
     pub excluded: u32,
+    /// When the reader last saved a position in the blob's item (unix seconds), if it
+    /// was ever opened here (`reading_progress.updated`): the index reads recently
+    /// opened books first (indexing §5.1).
+    pub read_at: Option<i64>,
 }
 
 impl ContentState {
@@ -979,7 +983,8 @@ impl Catalog {
         let mut args: Vec<Value> = Vec::new();
         let select = "SELECT b.hash, i.uid, i.title, b.media_type, b.size,
                     COALESCE(sum(l.state = 'present'), 0), COALESCE(sum(l.state = 'pending'), 0),
-                    COALESCE(sum(l.state = 'missing'), 0), COALESCE(sum(l.state = 'excluded'), 0)
+                    COALESCE(sum(l.state = 'missing'), 0), COALESCE(sum(l.state = 'excluded'), 0),
+                    (SELECT rp.updated FROM reading_progress rp WHERE rp.item_id = i.id)
              FROM blobs b JOIN items i ON i.id = b.item_id
              LEFT JOIN locations l ON l.hash = b.hash";
         let sql = match filter.filter(|f| !f.is_empty()) {
@@ -1017,6 +1022,7 @@ impl Catalog {
                 pending: r.get(6)?,
                 missing: r.get(7)?,
                 excluded: r.get(8)?,
+                read_at: r.get(9)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)

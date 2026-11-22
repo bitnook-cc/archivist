@@ -232,10 +232,7 @@ pub fn search_command(library: &ReadOnlyLibrary, args: SearchArgs) -> Result<()>
             &book.item_uid[..book.item_uid.len().min(8)]
         );
         for page in &book.pages {
-            let label = match &page.citation.label {
-                Some(label) => format!("p. {label} (page {})", page.citation.page + 1),
-                None => format!("page {}", page.citation.page + 1),
-            };
+            let label = place_label(&page.citation);
             let place = page.path.as_deref().unwrap_or(if page.online_only {
                 "online-only"
             } else {
@@ -258,18 +255,37 @@ pub fn search_command(library: &ReadOnlyLibrary, args: SearchArgs) -> Result<()>
     Ok(())
 }
 
-/// `archivist page [dir] <hash> <page>`: the stored text of one page (0-based physical
-/// index, as in citations).
-pub fn page_command(library: &ReadOnlyLibrary, hash: &str, page: &str, json: bool) -> Result<()> {
+/// "p. 195 (page 197)", "page 3", or "spine 4, character 1830" for an EPUB section.
+fn place_label(citation: &index::Citation) -> String {
+    match (citation.at.page, citation.at.spine, &citation.label) {
+        (Some(page), _, Some(label)) => format!("p. {label} (page {})", page + 1),
+        (Some(page), _, None) => format!("page {}", page + 1),
+        (None, Some(spine), _) => format!(
+            "spine {spine}, character {}",
+            citation.at.offset.unwrap_or(0)
+        ),
+        (None, None, _) => "page 1".to_owned(),
+    }
+}
+
+/// `archivist page [dir] <hash> <place>`: the stored text of one page (0-based physical
+/// index, as in citations: `12` or `p=12`) or of the EPUB / text section holding a
+/// place (`spine=4&char=1830`).
+pub fn page_command(library: &ReadOnlyLibrary, hash: &str, place: &str, json: bool) -> Result<()> {
     let hash = library.resolve_hash(hash.split('#').next().unwrap_or(hash))?;
-    let n: u32 = page
-        .trim_start_matches("p=")
-        .parse()
-        .with_context(|| format!("{page} is not a page index (0-based)"))?;
-    let reader = index::open_for_search(library)?;
-    let Some(text) = index::page(library, &reader, &hash, n)? else {
-        bail!("no stored text for page {n} of {hash}");
+    let at = match place.parse::<u32>() {
+        Ok(n) => index::Locator::page(n),
+        Err(_) => index::parse_citation(&format!("#{place}"))
+            .map(|(_, at)| at)
+            .with_context(|| {
+                format!("{place} is not a page index (0-based) or spine=S&char=OFFSET")
+            })?,
     };
+    let reader = index::open_for_search(library)?;
+    let Some(text) = index::page(library, &reader, &hash, at)? else {
+        bail!("no stored text for {place} of {hash}");
+    };
+
     if json {
         println!("{}", serde_json::to_string_pretty(&text)?);
     } else {

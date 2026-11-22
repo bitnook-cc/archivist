@@ -5,7 +5,7 @@
 //! FTS5 engine at the bottom; a Tantivy engine would add one line.
 
 use super::{
-    engine::{SearchEngine, UnitText, UnitsKey},
+    engine::{SearchEngine, UnitData, UnitText, UnitsKey},
     fts::Fts5Engine,
     query::parse,
     store::SCHEMA,
@@ -33,13 +33,23 @@ impl<'e> Fixture<'e> {
     /// Store generation `gen` of `hash` with these pages, replacing earlier ones, in
     /// one transaction (as the text store does).
     fn put(&self, h: ContentHash, gen: u32, pages: &[&str]) {
+        let units: Vec<UnitText<'_>> = pages
+            .iter()
+            .enumerate()
+            .map(|(n, text)| UnitText::plain(n as u32, text))
+            .collect();
+        self.put_units(h, gen, &units);
+    }
+
+    /// [`Fixture::put`] with headings and weights.
+    fn put_units(&self, h: ContentHash, gen: u32, units: &[UnitText<'_>]) {
         let tx = self.conn.unchecked_transaction().unwrap();
         self.engine.remove(&tx, &h).unwrap();
         tx.execute("DELETE FROM docs WHERE hash = ?1", [h]).unwrap();
         tx.execute(
             "INSERT INTO docs (hash, gen, kind, text_version, units, chars, written_at)
              VALUES (?1, ?2, 'pdf', 1, ?3, 0, 0)",
-            params![h, gen, pages.len()],
+            params![h, gen, units.len()],
         )
         .unwrap();
         let key = UnitsKey {
@@ -47,12 +57,7 @@ impl<'e> Fixture<'e> {
             gen,
             doc: tx.last_insert_rowid(),
         };
-        let units: Vec<UnitText<'_>> = pages
-            .iter()
-            .enumerate()
-            .map(|(n, text)| UnitText { n: n as u32, text })
-            .collect();
-        self.engine.add(&tx, &key, &units).unwrap();
+        self.engine.add(&tx, &key, units).unwrap();
         tx.commit().unwrap();
     }
 
@@ -203,15 +208,93 @@ fn conformance(engine: &dyn SearchEngine) {
                 })
                 .unwrap(),
         },
-        vec![(0u32, "Only the rebuilt text: a basilisk.".to_owned())],
+        vec![
+            UnitData {
+                n: 0,
+                text: "Only the rebuilt text: a basilisk.".to_owned(),
+                heading: None,
+                weight: 1.0,
+            },
+            UnitData {
+                n: 1,
+                text: "A page about eyes.".to_owned(),
+                heading: Some("Medusa".to_owned()),
+                weight: 1.0,
+            },
+        ],
     )]
     .into_iter();
     engine.rebuild(&f.conn, &mut || Ok(docs.next())).unwrap();
     assert_eq!(f.sorted("basilisk"), vec![(2, 0)]);
     assert!(f.sorted("kraken").is_empty());
+    // Headings survive a rebuild.
+    assert_eq!(f.sorted("medusa"), vec![(2, 1)]);
+}
+
+/// Headings and weights (indexing §3.1, §6.2), against one engine.
+fn headings_and_weights(engine: &dyn SearchEngine) {
+    let f = Fixture::new(engine);
+    let unit = |n: u32, text: &'static str, heading: Option<&'static str>, weight: f64| UnitText {
+        n,
+        text,
+        heading,
+        weight,
+    };
+    f.put_units(
+        hash(1),
+        1,
+        &[
+            // The heading alone makes the page a match ("Combat › Grappling").
+            unit(
+                0,
+                "Roll a contest of strength.",
+                Some("Combat › Grappling"),
+                1.0,
+            ),
+            unit(1, "Shoving and grappling both use athletics.", None, 1.0),
+            unit(2, "Nothing about it here.", Some("Magic"), 1.0),
+        ],
+    );
+    assert_eq!(f.sorted("grappling"), vec![(1, 0), (1, 1)]);
+    // All words on the page: one in the heading, one in the text.
+    assert_eq!(f.sorted("grappling strength"), vec![(1, 0)]);
+    assert!(f.sorted("magic athletics").is_empty());
+    // The same words rank higher in a heading than in the text.
+    f.put_units(
+        hash(2),
+        1,
+        &[
+            unit(
+                0,
+                "Some words on wyverns and their nests.",
+                Some("Wyverns"),
+                1.0,
+            ),
+            unit(1, "Some words on wyverns and their nests.", None, 1.0),
+        ],
+    );
+    assert_eq!(f.find("wyverns", None)[0], (2, 0));
+    // A poor page (weight below 1) ranks below the same text at full weight.
+    f.put_units(
+        hash(3),
+        1,
+        &[
+            unit(0, "The lich keeps its phylactery hidden.", None, 0.5),
+            unit(1, "The lich keeps its phylactery hidden.", None, 1.0),
+        ],
+    );
+    assert_eq!(f.find("phylactery", None), vec![(3, 1), (3, 0)]);
+    // Removing a hash also removes its weights; a new generation starts afresh.
+    f.put_units(
+        hash(3),
+        2,
+        &[unit(0, "The lich keeps its phylactery hidden.", None, 1.0)],
+    );
+    assert_eq!(f.find("phylactery", None), vec![(3, 0)]);
 }
 
 #[test]
 fn fts5_conforms() {
     conformance(&Fts5Engine);
+    headings_and_weights(&Fts5Engine);
 }

@@ -8,6 +8,9 @@
 //! SQLite for any engine (`index::store`). The FTS5 engine lives in the store's
 //! database and joins the caller's transaction, so a document is one transaction; a
 //! Tantivy engine would follow the write order of §4.3 instead.
+//!
+//! A unit is indexed with its searchable text (running heads left out, §3.1), its
+//! outline heading (searched, and boosted) and a weight (lower for a poor text layer).
 
 use super::query::Query;
 use crate::{ContentHash, Result};
@@ -24,15 +27,56 @@ pub struct UnitsKey {
     pub doc: i64,
 }
 
-/// One generation's units as stored, `(n, cleaned text)`, for a rebuild.
-pub type StoredDoc = (UnitsKey, Vec<(u32, String)>);
+/// One unit as the engine indexes it, owned (a rebuild reads these from the store).
+#[derive(Debug, Clone, PartialEq)]
+pub struct UnitData {
+    pub n: u32,
+    /// The searchable text: the stored text without its running heads.
+    pub text: String,
+    /// Outline path of the unit ("Combat › Grappling"), searched and boosted.
+    pub heading: Option<String>,
+    /// Multiplies the unit's score: 1.0, or [`super::clean::POOR_WEIGHT`] for a poor
+    /// text layer.
+    pub weight: f64,
+}
 
-/// The cleaned, searchable text of one unit (a PDF page, later an EPUB section).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+impl UnitData {
+    pub fn as_text(&self) -> UnitText<'_> {
+        UnitText {
+            n: self.n,
+            text: &self.text,
+            heading: self.heading.as_deref(),
+            weight: self.weight,
+        }
+    }
+}
+
+/// One generation's units as stored, for a rebuild.
+pub type StoredDoc = (UnitsKey, Vec<UnitData>);
+
+/// The searchable parts of one unit (a PDF page, an EPUB or text section).
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct UnitText<'a> {
     /// Physical 0-based page index (PDF) or section number.
     pub n: u32,
+    /// The searchable text (running heads already left out).
     pub text: &'a str,
+    /// Outline path: matches here count, and rank higher than in the text.
+    pub heading: Option<&'a str>,
+    /// Multiplies the unit's score (1.0 normally; less for a poor text layer).
+    pub weight: f64,
+}
+
+impl<'a> UnitText<'a> {
+    /// A unit with only text, weight 1.
+    pub fn plain(n: u32, text: &'a str) -> UnitText<'a> {
+        UnitText {
+            n,
+            text,
+            heading: None,
+            weight: 1.0,
+        }
+    }
 }
 
 /// A unit that matched, best first: `(hash, gen, n)` — never a row id (§4.1).
@@ -71,8 +115,10 @@ pub trait SearchEngine: Send + Sync {
     /// Create the engine's tables if they do not exist.
     fn create(&self, conn: &Connection) -> Result<()>;
 
-    /// Make `units` of `key` searchable. Called inside the transaction that writes them
-    /// to the text store; the hash's earlier generations have been removed first.
+    /// Make `units` of `key` searchable: a unit matches when its text or its heading
+    /// does, heading matches rank higher, and its score is multiplied by its weight.
+    /// Called inside the transaction that writes them to the text store; the hash's
+    /// earlier generations have been removed first.
     fn add(&self, conn: &Connection, key: &UnitsKey, units: &[UnitText<'_>]) -> Result<()>;
 
     /// Remove every unit of `hash` (all generations). Called before the text store's

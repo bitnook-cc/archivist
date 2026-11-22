@@ -342,7 +342,8 @@ enum Command {
         json: bool,
     },
     /// The stored text of one page: `page [dir] <hash> <page>` (the page index of a
-    /// citation, 0-based; `b3:…#p=12` works too).
+    /// citation, 0-based; `b3:…#p=12` works too), or of the EPUB section a citation
+    /// `b3:…#spine=4&char=1830` points into.
     Page {
         /// Optional library folder, then the hash (or a unique prefix) and the page.
         args: Vec<String>,
@@ -976,12 +977,14 @@ fn main() -> Result<()> {
         Command::Page { args, json } => {
             let (dir, rest) = split_dir(args, 1);
             let (hash, page) = match rest.as_slice() {
-                [cite] if cite.contains("#p=") => {
-                    let (hash, page) = cite.split_once("#p=").expect("checked");
-                    (hash.to_owned(), page.to_owned())
+                [cite] if cite.contains('#') => {
+                    let (hash, place) = cite.split_once('#').expect("checked");
+                    (hash.to_owned(), place.to_owned())
                 }
                 [hash, page] => (hash.clone(), page.clone()),
-                _ => anyhow::bail!("give a hash and a page index (or a citation b3:…#p=N)"),
+                _ => anyhow::bail!(
+                    "give a hash and a page index (or a citation b3:…#p=N or b3:…#spine=S&char=N)"
+                ),
             };
             let library = open_read_only(dir)?;
             index::page_command(&library, &hash, &page, json)?;

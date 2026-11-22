@@ -16,7 +16,7 @@
 use super::{
     engine::Correction,
     query::{fold, parse, Query, Term},
-    store::TextIndex,
+    store::{StoredUnit, TextIndex},
 };
 use crate::{catalog::ContentFilter, ContentHash, ContentState, ReadOnlyLibrary, Result};
 use serde::{Deserialize, Serialize};
@@ -50,28 +50,99 @@ impl Default for SearchOptions {
     }
 }
 
-/// A stable, content-based reference to a page (§6.3, §7.1).
+/// Where in a file a citation points (§6.3): a physical page index (PDF), or a spine
+/// index and a character offset into that spine document's text content (EPUB; a
+/// plain-text or HTML file is spine 0). Serialized like the reader's `ContentAt`
+/// (`{"page":n}` or `{"spine":s,"offset":o}`), so a hit opens with it as it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct Locator {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spine: Option<u32>,
+    /// Character offset, in UTF-16 units (as the reader's JavaScript counts them).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset: Option<u32>,
+}
+
+impl Locator {
+    pub fn page(page: u32) -> Locator {
+        Locator {
+            page: Some(page),
+            ..Locator::default()
+        }
+    }
+
+    pub fn text(spine: u32, offset: u32) -> Locator {
+        Locator {
+            page: None,
+            spine: Some(spine),
+            offset: Some(offset),
+        }
+    }
+
+    /// Where a stored unit starts.
+    fn of(unit: &StoredUnit) -> Locator {
+        match unit.spine {
+            Some(spine) => Locator::text(spine, unit.char_from.unwrap_or(0)),
+            None => Locator::page(unit.n),
+        }
+    }
+}
+
+/// A stable, content-based reference to a page or a place in a section (§6.3, §7.1).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Citation {
     /// The full content hash (never a prefix).
     pub hash: ContentHash,
-    /// Physical 0-based page index.
-    pub page: u32,
+    /// Where: `page` for a PDF, `spine` and `offset` for an EPUB or text file.
+    #[serde(flatten)]
+    pub at: Locator,
     /// Printed page label ("195", "iv"), when the PDF defines one.
     pub label: Option<String>,
-    /// Machine form: `b3:<64 hex>#p=<page>`.
+    /// Machine form: `b3:<64 hex>#p=<page>` or `b3:<64 hex>#spine=<s>&char=<offset>`.
     pub cite: String,
 }
 
 impl Citation {
-    pub fn new(hash: ContentHash, page: u32, label: Option<String>) -> Citation {
+    pub fn new(hash: ContentHash, at: Locator, label: Option<String>) -> Citation {
+        let place = match (at.page, at.spine) {
+            (Some(page), _) => format!("p={page}"),
+            (None, Some(spine)) => format!("spine={spine}&char={}", at.offset.unwrap_or(0)),
+            (None, None) => "p=0".to_owned(),
+        };
         Citation {
-            cite: format!("{hash}#p={page}"),
+            cite: format!("{hash}#{place}"),
             hash,
-            page,
+            at,
             label,
         }
     }
+
+    /// A PDF page.
+    pub fn page(hash: ContentHash, page: u32, label: Option<String>) -> Citation {
+        Citation::new(hash, Locator::page(page), label)
+    }
+}
+
+/// Read the place of a citation: `b3:<hash>#p=<page>` or
+/// `b3:<hash>#spine=<s>&char=<offset>` (the hash part as written, for the caller to
+/// resolve). `None` when it is not one.
+pub fn parse_citation(cite: &str) -> Option<(&str, Locator)> {
+    let (hash, place) = cite.split_once('#')?;
+    if let Some(page) = place.strip_prefix("p=") {
+        return Some((hash, Locator::page(page.parse().ok()?)));
+    }
+    let mut spine = None;
+    let mut offset = None;
+    for part in place.split('&') {
+        match part.split_once('=')? {
+            ("spine", v) => spine = Some(v.parse().ok()?),
+            ("char", v) => offset = Some(v.parse().ok()?),
+            _ => return None,
+        }
+    }
+    Some((hash, Locator::text(spine?, offset.unwrap_or(0))))
 }
 
 /// One matching page.
@@ -204,10 +275,12 @@ pub fn search(
             let Some(unit) = index.unit(&hit.hash, Some(hit.gen), hit.n)? else {
                 continue;
             };
-            let (snippet, highlights) = snippet(&unit.text, &query, SNIPPET_CHARS);
+            // From the searched text: a running head is not what matched.
+            let searched = super::clean::strip_running(&unit.text, &unit.running);
+            let (snippet, highlights) = snippet(&searched, &query, SNIPPET_CHARS);
             let state = &states[&hit.hash];
             pages.push(PageHit {
-                citation: Citation::new(hit.hash, hit.n, unit.label),
+                citation: Citation::new(hit.hash, Locator::of(&unit), unit.label.clone()),
                 gen: hit.gen,
                 heading: unit.heading,
                 snippet,
@@ -242,18 +315,25 @@ fn present_path(library: &ReadOnlyLibrary, hash: &ContentHash) -> Result<Option<
         .unwrap_or(None))
 }
 
-/// The stored text of page `n` of `hash` (citation resolution, `archivist page`).
+/// The stored text at `at` in `hash` (citation resolution, `archivist page`): a PDF
+/// page, or the EPUB / text section holding that offset of that spine document.
 pub fn page(
     library: &ReadOnlyLibrary,
     index: &TextIndex,
     hash: &ContentHash,
-    n: u32,
+    at: Locator,
 ) -> Result<Option<PageText>> {
-    let Some(unit) = index.unit(hash, None, n)? else {
+    let unit = match (at.page, at.spine) {
+        (Some(n), _) => index.unit(hash, None, n)?,
+        (None, Some(spine)) => index.unit_at(hash, spine, at.offset.unwrap_or(0))?,
+        (None, None) => None,
+    };
+    let Some(unit) = unit else {
         return Ok(None);
     };
     Ok(Some(PageText {
-        citation: Citation::new(*hash, n, unit.label),
+        citation: Citation::new(*hash, Locator::of(&unit), unit.label.clone()),
+
         gen: unit.gen,
         heading: unit.heading,
         text: unit.text,

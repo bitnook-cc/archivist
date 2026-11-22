@@ -8,29 +8,41 @@
 //!    `pending` (online-only) location; other indexed hashes (all locations missing or
 //!    excluded, superseded, or no item any more) are orphaned — not searchable, kept for
 //!    [`super::ORPHAN_RETENTION`], then purged (§4.6). PDFs with a present location and
-//!    no text at this `TEXT_VERSION` (and no outcome at it) are queued, small files first.
+//!    no text at this `TEXT_VERSION` (and no outcome at it) are queued, as are EPUBs and
+//!    plain-text / HTML files ([`text_kind`]). Order (§5.1): books opened in the reader
+//!    in the last [`RECENT`] first, most recent first, then small files first.
 //! 2. **Read** each queued hash whose `not_before` has passed, one at a time, with the
 //!    verified read of §5.3 (`read_verified`): a present location whose size, mtime and
 //!    file key equal the catalog row and that is on this computer (`cloud::ensure_local`,
 //!    which never downloads); the PDF helper's `--text` mode; then the same stat again
 //!    and a BLAKE3 re-hash that must equal the queued hash. Any mismatch discards the
 //!    text and sets `not_before` (the next scan sees what the file now holds). An
-//!    online-only file is skipped and stays queued. Without a renderer PDFs stay queued.
+//!    online-only file is skipped and stays queued. Without a renderer PDFs stay queued
+//!    (EPUBs and text files are still read).
+//!
+//!    EPUBs and text files are read in this process (`index::sections`): opened with
+//!    `cloud::open_local` (never downloads), inside an "attempting" marker
+//!    (`<index folder>/attempts/<hash>.attempt`, [`crate::attempt`]: a file that stops
+//!    the process while it is read alone is recorded as `crashed`), with their memory
+//!    taken from the process-wide byte budget (`extract::BUDGET`). A file that cannot be
+//!    parsed is recorded as `declined`; an I/O error leaves it queued.
 //! 3. **Write** each document in one transaction ([`TextIndex::write_doc`]).
 //!
-//! Cancel is checked between documents and between pages; a cancelled pass leaves no
-//! partial document (the transaction is never started).
-//!
-//! EPUB sections are phase 1b: only PDFs are indexed in phase 1a.
+//! Cancel is checked between documents and between pages (spine documents of an
+//! EPUB); a cancelled pass leaves no partial document (the transaction is never
+//! started).
 
 use super::{
     clean,
+    sections::{self, Sections},
     store::{now, NewDoc, NewUnit, TextIndex},
     TEXT_VERSION,
 };
 use crate::{
+    attempt,
     catalog::LocationInfo,
     cloud,
+    extract::ReadError,
     thumbs::render::{self, PdfText, TextOutcome, TextPage},
     ContentHash, ContentState, Error, ReadOnlyLibrary, RenderConfig, Result,
 };
@@ -44,10 +56,36 @@ use std::{
     time::Duration,
 };
 
-/// Media type of the files phase 1a indexes.
+/// Media type of PDFs.
 const PDF: &str = "application/pdf";
 /// What a refused read notes on its queue entry.
 const CHANGED_NOTE: &str = "changed since the last scan: scan again";
+/// Books opened in the reader this recently are indexed first (§5.1).
+pub const RECENT: Duration = Duration::from_secs(90 * 24 * 60 * 60);
+/// Folder of the "attempting" markers inside an index folder.
+pub const ATTEMPTS_DIR: &str = "attempts";
+
+/// What kind of text the index reads from a file of `media_type`: `pdf` (pages, by the
+/// helper), `epub`, `text` or `html` (sections, in this process); `None` for files
+/// without text (comics, images, …).
+pub fn text_kind(media_type: &str) -> Option<&'static str> {
+    match media_type {
+        PDF => Some("pdf"),
+        "application/epub+zip" => Some("epub"),
+        "text/plain" | "text/markdown" => Some("text"),
+        "text/html" | "application/xhtml+xml" => Some("html"),
+        _ => None,
+    }
+}
+
+/// Queue order of a hash (lower first): books opened in the reader within [`RECENT`]
+/// before all others, the most recently opened first; then by size, small first.
+pub fn queue_priority(state: &ContentState, now: i64) -> i64 {
+    match state.read_at {
+        Some(at) if at >= now - RECENT.as_secs() as i64 => -at.max(1),
+        _ => i64::try_from(state.size).unwrap_or(i64::MAX),
+    }
+}
 
 /// Where the worker gets a PDF's text: the PDF helper's `--text` mode (a
 /// [`RenderConfig`]); tests substitute a fake.
@@ -169,15 +207,24 @@ pub struct Worker<'a> {
     options: WorkerOptions,
 }
 
+/// The text read from one file.
+enum Content {
+    Pdf(Vec<TextPage>, PdfText),
+    /// EPUB, text or HTML sections, with the kind (`epub` | `text`).
+    Sections(Sections, &'static str),
+}
+
 /// What reading one hash gave.
 enum Read {
-    Text(Vec<TextPage>, PdfText),
+    Text(Content),
     /// No present location any more (the next reconcile decides).
     Gone,
     NotLocal,
     Changed,
     Outcome(&'static str, String),
     TimedOut(String),
+    /// An I/O error reading the file (locked, gone for a moment): stays queued.
+    Transient(String),
     Unavailable(String),
     Cancelled,
 }
@@ -304,7 +351,8 @@ impl<'a> Worker<'a> {
                 report.cancelled = true;
                 break;
             }
-            let path = by_hash.get(&hash).map(|s| s.item_title.clone());
+            let state = by_hash.get(&hash);
+            let path = state.map(|s| s.item_title.clone());
             sink.progress(IndexProgress {
                 phase: IndexPhase::Reading,
                 done: done as u64,
@@ -312,15 +360,23 @@ impl<'a> Worker<'a> {
                 pages: report.pages,
                 current_path: path,
             });
-            if report.renderer_error.is_some() || self.source.is_none() {
+            let Some(kind) = state.and_then(|s| text_kind(&s.media_type)) else {
+                continue;
+            };
+            if kind == "pdf" && (report.renderer_error.is_some() || self.source.is_none()) {
                 report.waiting_for_renderer += 1;
                 continue;
             }
-            let (read, path) = self.read_verified(&hash, slow, cancel)?;
+            let (read, path) = self.read_verified(&hash, kind, slow, cancel)?;
             let shown = path.unwrap_or_else(|| hash.short(16));
             match read {
-                Read::Text(pages, text) => {
-                    let written = self.write(&hash, pages, &text)?;
+                Read::Text(content) => {
+                    let written = match content {
+                        Content::Pdf(pages, text) => self.write(&hash, pages, &text)?,
+                        Content::Sections(sections, kind) => {
+                            self.write_sections(&hash, sections, kind)?
+                        }
+                    };
                     report.indexed += 1;
                     report.pages += written;
                     changed_any = true;
@@ -362,6 +418,11 @@ impl<'a> Worker<'a> {
                     tx.prepare_cached("DELETE FROM queue WHERE hash = ?1")?
                         .execute([hash])?;
                     tx.commit()?;
+                    // Recorded: an EPUB's crash marker can go.
+                    attempt::clear(&self.marker(&hash));
+                }
+                Read::Transient(message) => {
+                    report.errors.push((shown, message));
                 }
                 Read::TimedOut(message) => {
                     report.timed_out += 1;
@@ -413,17 +474,20 @@ impl<'a> Worker<'a> {
         let queued = hashes("SELECT hash, priority FROM queue")?;
         let live: HashSet<ContentHash> =
             states.iter().filter(|s| s.live()).map(|s| s.hash).collect();
+        let now = now();
         let wanted: HashMap<ContentHash, (i64, &'static str)> = states
             .iter()
-            .filter(|s| s.present > 0 && s.media_type == PDF)
+            .filter(|s| s.present > 0 && text_kind(&s.media_type).is_some())
             .filter(|s| outcomes.get(&s.hash).is_none_or(|v| *v < TEXT_VERSION))
-            .filter_map(|s| match docs.get(&s.hash) {
-                None => Some((s.hash, (s.size as i64, "new"))),
-                Some(v) if *v < TEXT_VERSION => Some((s.hash, (s.size as i64, "text_version"))),
-                Some(_) => None,
+            .filter_map(|s| {
+                let priority = queue_priority(s, now);
+                match docs.get(&s.hash) {
+                    None => Some((s.hash, (priority, "new"))),
+                    Some(v) if *v < TEXT_VERSION => Some((s.hash, (priority, "text_version"))),
+                    Some(_) => None,
+                }
             })
             .collect();
-        let now = now();
         let tx = self.index.conn_mut().transaction()?;
         // Orphans: indexed (or recorded) hashes without a live location.
         for hash in docs.keys().chain(outcomes.keys()) {
@@ -469,15 +533,25 @@ impl<'a> Worker<'a> {
         Ok(())
     }
 
-    /// §5.3: read `hash` from a present location that is verified before and after.
-    /// Returns the outcome and the catalog path it was read from.
+    /// The "attempting" marker of reading `hash` in this process (EPUB, text).
+    fn marker(&self, hash: &ContentHash) -> PathBuf {
+        self.index
+            .folder()
+            .path
+            .join(ATTEMPTS_DIR)
+            .join(format!("{}.attempt", hash.to_hex()))
+    }
+
+    /// §5.3: read `hash` (a file of `kind`, [`text_kind`]) from a present location
+    /// that is verified before and after. Returns the outcome and the catalog path it
+    /// was read from.
     fn read_verified(
         &self,
         hash: &ContentHash,
+        kind: &'static str,
         slow: bool,
         cancel: &AtomicBool,
     ) -> Result<(Read, Option<String>)> {
-        let source = self.source.as_deref().expect("checked by the caller");
         let locations = match self.library.locations_by_hash(hash) {
             Ok(locations) => locations,
             Err(Error::HashNotFound(_)) => return Ok((Read::Gone, None)),
@@ -496,36 +570,10 @@ impl<'a> Worker<'a> {
                 result = (Read::Changed, shown);
                 continue;
             }
-            // Right before the helper gets the path (C13).
-            if cloud::ensure_local(&abs).is_err() {
-                result = (Read::NotLocal, shown);
-                continue;
-            }
-            let timeout = source.timeout() * if slow { 4 } else { 1 };
-            let mut pages = Vec::new();
-            let outcome = source.read(&abs, timeout, &mut |page| {
-                if cancel.load(Ordering::Relaxed) {
-                    return ControlFlow::Break(());
-                }
-                pages.push(page);
-                ControlFlow::Continue(())
-            });
-            let read = match outcome {
-                TextOutcome::Done(text) => match verify_after(&abs, loc, hash) {
-                    Read::Outcome(..) => Read::Text(pages, text),
-                    other => other,
-                },
-                // An outcome is recorded only for the content the queue names.
-                TextOutcome::Declined(_) | TextOutcome::Crashed(_)
-                    if !matches!(verify_after(&abs, loc, hash), Read::Outcome(..)) =>
-                {
-                    Read::Changed
-                }
-                TextOutcome::Declined(why) => Read::Outcome("declined", why),
-                TextOutcome::Crashed(why) => Read::Outcome("crashed", why),
-                TextOutcome::TimedOut(why) => Read::TimedOut(why),
-                TextOutcome::Unavailable(why) => Read::Unavailable(why),
-                TextOutcome::Cancelled => Read::Cancelled,
+            let read = if kind == "pdf" {
+                self.read_pdf(&abs, loc, hash, slow, cancel)
+            } else {
+                self.read_sections(&abs, loc, hash, kind, cancel)
             };
             match read {
                 // Another present location of the same hash may still be the content.
@@ -534,6 +582,131 @@ impl<'a> Worker<'a> {
             }
         }
         Ok(result)
+    }
+
+    /// A PDF's pages by the helper (stat already checked).
+    fn read_pdf(
+        &self,
+        abs: &Path,
+        loc: &LocationInfo,
+        hash: &ContentHash,
+        slow: bool,
+        cancel: &AtomicBool,
+    ) -> Read {
+        let source = self.source.as_deref().expect("checked by the caller");
+        // Right before the helper gets the path (C13).
+        if cloud::ensure_local(abs).is_err() {
+            return Read::NotLocal;
+        }
+        let timeout = source.timeout() * if slow { 4 } else { 1 };
+        let mut pages = Vec::new();
+        let outcome = source.read(abs, timeout, &mut |page| {
+            if cancel.load(Ordering::Relaxed) {
+                return ControlFlow::Break(());
+            }
+            pages.push(page);
+            ControlFlow::Continue(())
+        });
+        match outcome {
+            TextOutcome::Done(text) => match verify_after(abs, loc, hash) {
+                Read::Outcome(..) => Read::Text(Content::Pdf(pages, text)),
+                other => other,
+            },
+            // An outcome is recorded only for the content the queue names.
+            TextOutcome::Declined(_) | TextOutcome::Crashed(_)
+                if !matches!(verify_after(abs, loc, hash), Read::Outcome(..)) =>
+            {
+                Read::Changed
+            }
+            TextOutcome::Declined(why) => Read::Outcome("declined", why),
+            TextOutcome::Crashed(why) => Read::Outcome("crashed", why),
+            TextOutcome::TimedOut(why) => Read::TimedOut(why),
+            TextOutcome::Unavailable(why) => Read::Unavailable(why),
+            TextOutcome::Cancelled => Read::Cancelled,
+        }
+    }
+
+    /// An EPUB's or text file's sections, read in this process (stat already checked):
+    /// opened only if it is on this computer, inside an "attempting" marker.
+    fn read_sections(
+        &self,
+        abs: &Path,
+        loc: &LocationInfo,
+        hash: &ContentHash,
+        kind: &'static str,
+        cancel: &AtomicBool,
+    ) -> Read {
+        let guard = match attempt::begin(&self.marker(hash), TEXT_VERSION) {
+            attempt::Begin::Go(guard) => guard,
+            attempt::Begin::Crashed => {
+                return Read::Outcome(
+                    "crashed",
+                    "skipped: reading this file stopped Archivist before".to_owned(),
+                )
+            }
+        };
+        let file = match cloud::open_local(abs) {
+            Ok(file) => file,
+            Err(e) if cloud::is_not_local(&e) => return Read::NotLocal,
+            Err(e) => return Read::Transient(e.to_string()),
+        };
+        let result = match kind {
+            "epub" => sections::epub_sections(file, cancel),
+            "html" => sections::text_sections(file, true).map(Some),
+            _ => sections::text_sections(file, false).map(Some),
+        };
+        drop(guard);
+        let stored = if kind == "epub" { "epub" } else { "text" };
+        match result {
+            Ok(None) => Read::Cancelled,
+            Ok(Some(found)) => match verify_after(abs, loc, hash) {
+                Read::Outcome(..) => Read::Text(Content::Sections(found, stored)),
+                other => other,
+            },
+            Err(ReadError::Bad(why)) => match verify_after(abs, loc, hash) {
+                Read::Outcome(..) => Read::Outcome("declined", why),
+                other => other,
+            },
+            Err(ReadError::Io(e)) if cloud::is_not_local(&e) => Read::NotLocal,
+            Err(ReadError::Io(e)) => Read::Transient(e.to_string()),
+        }
+    }
+
+    /// Write one EPUB or text file's sections; returns their count.
+    fn write_sections(
+        &mut self,
+        hash: &ContentHash,
+        found: Sections,
+        kind: &'static str,
+    ) -> Result<u64> {
+        let units: Vec<NewUnit> = found
+            .sections
+            .into_iter()
+            .enumerate()
+            .map(|(n, s)| NewUnit {
+                n: n as u32,
+                label: None,
+                heading: s.heading,
+                text: s.text,
+                needs_ocr: false,
+                quality_ok: s.quality_ok,
+                running: Vec::new(),
+                spine: Some(s.spine),
+                char_from: Some(s.char_from),
+                char_to: Some(s.char_to),
+            })
+            .collect();
+        let count = units.len() as u64;
+        self.index.write_doc(&NewDoc {
+            hash: *hash,
+            kind,
+            text_version: TEXT_VERSION,
+            lang: found.lang,
+            watermark_lines: 0,
+            units,
+            outline: found.outline,
+        })?;
+        Ok(count)
     }
 
     /// Clean and write one document; returns its page count.
@@ -553,6 +726,7 @@ impl<'a> Worker<'a> {
                 needs_ocr: clean.needs_ocr,
                 quality_ok: clean.quality_ok,
                 running: clean.running,
+                ..NewUnit::default()
             })
             .collect();
         let count = units.len() as u64;
@@ -560,8 +734,9 @@ impl<'a> Worker<'a> {
             hash: *hash,
             kind: "pdf",
             text_version: TEXT_VERSION,
-            // English is the only stemmer (Q7); a per-book `Language` tag is phase 1b.
+            // English is the only stemmer (Q7).
             lang: None,
+
             watermark_lines: cleaned.watermark_lines,
             units,
             outline: text

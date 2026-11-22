@@ -16,7 +16,8 @@
 //! exactly one generation per hash exists at any time and search never sees half a book.
 
 use super::{
-    engine::{SearchEngine, StoredDoc, UnitText, UnitsKey},
+    clean,
+    engine::{SearchEngine, StoredDoc, UnitData, UnitText, UnitsKey},
     fts::Fts5Engine,
     INDEX_VERSION,
 };
@@ -298,16 +299,55 @@ pub fn set_switch(library_id: &str, root: &Path, switch: Switch) -> Result<()> {
 // ---- The store -------------------------------------------------------------------
 
 /// One unit to write ([`TextIndex::write_doc`]).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(crate) struct NewUnit {
     pub n: u32,
     pub label: Option<String>,
     pub heading: Option<String>,
-    /// Cleaned text (§3.1): stored and indexed.
+    /// Cleaned text (§3.1): stored; indexed without its running heads.
     pub text: String,
     pub needs_ocr: bool,
     pub quality_ok: bool,
-    pub running: Option<String>,
+    /// Running heads of a page (lines of `text`), left out of the search.
+    pub running: Vec<String>,
+    /// EPUB / text: spine index and range in that spine document's text content.
+    pub spine: Option<u32>,
+    pub char_from: Option<u32>,
+    pub char_to: Option<u32>,
+}
+
+impl NewUnit {
+    /// What the engine indexes: the text without its running heads, the heading, and
+    /// the weight from the quality.
+    fn searchable(&self) -> UnitData {
+        UnitData {
+            n: self.n,
+            text: clean::strip_running(&self.text, &self.running),
+            heading: self.heading.clone(),
+            weight: weight(self.quality_ok),
+        }
+    }
+}
+
+/// The engine weight of a unit of this quality.
+fn weight(quality_ok: bool) -> f64 {
+    if quality_ok {
+        1.0
+    } else {
+        clean::POOR_WEIGHT
+    }
+}
+
+/// The `running` column: running heads one per line, `NULL` when there are none.
+fn running_column(running: &[String]) -> Option<String> {
+    (!running.is_empty()).then(|| running.join("\n"))
+}
+
+/// The `running` column back as lines.
+fn running_lines(column: Option<String>) -> Vec<String> {
+    column
+        .map(|c| c.split('\n').map(str::to_owned).collect())
+        .unwrap_or_default()
 }
 
 /// One document (a generation of a hash) to write.
@@ -343,8 +383,39 @@ pub struct StoredUnit {
     pub n: u32,
     pub label: Option<String>,
     pub heading: Option<String>,
+    /// The stored text (running heads included, watermarks removed).
     pub text: String,
     pub needs_ocr: bool,
+    /// `false`: the text layer looks like garbage (`quality = 'poor'`).
+    pub quality_ok: bool,
+    /// Running heads of the page (left out of the search).
+    pub running: Vec<String>,
+    /// EPUB / text: spine index and range in that spine document's text content
+    /// (UTF-16 units).
+    pub spine: Option<u32>,
+    pub char_from: Option<u32>,
+    pub char_to: Option<u32>,
+}
+
+const UNIT_COLUMNS: &str = "d.gen, u.n, u.label, u.heading, u.text, u.needs_ocr, u.quality,
+    u.running, u.spine, u.char_from, u.char_to";
+
+fn stored_unit(hash: &ContentHash, r: &rusqlite::Row<'_>) -> Result<StoredUnit> {
+    let bytes: Vec<u8> = r.get(4)?;
+    Ok(StoredUnit {
+        hash: *hash,
+        gen: r.get(0)?,
+        n: r.get(1)?,
+        label: r.get(2)?,
+        heading: r.get(3)?,
+        text: decompress(&bytes)?,
+        needs_ocr: r.get(5)?,
+        quality_ok: r.get::<_, String>(6)? != "poor",
+        running: running_lines(r.get(7)?),
+        spine: r.get(8)?,
+        char_from: r.get(9)?,
+        char_to: r.get(10)?,
+    })
 }
 
 /// A library's search index: the text store and its engine (FTS5). Opened for
@@ -501,11 +572,20 @@ impl TextIndex {
                 return Ok(None);
             };
             let mut units = Vec::new();
-            let mut stmt = tx.prepare_cached("SELECT n, text FROM units WHERE doc = ?1")?;
+            let mut stmt = tx.prepare_cached(
+                "SELECT n, text, running, heading, quality FROM units WHERE doc = ?1",
+            )?;
             let mut rows = stmt.query([doc])?;
             while let Some(r) = rows.next()? {
                 let bytes: Vec<u8> = r.get(1)?;
-                units.push((r.get(0)?, decompress(&bytes)?));
+                let text = decompress(&bytes)?;
+                let running = running_lines(r.get(2)?);
+                units.push(UnitData {
+                    n: r.get(0)?,
+                    text: clean::strip_running(&text, &running),
+                    heading: r.get(3)?,
+                    weight: weight(r.get::<_, String>(4)? != "poor"),
+                });
             }
             Ok(Some((UnitsKey { hash, gen, doc }, units)))
         };
@@ -567,8 +647,8 @@ impl TextIndex {
         {
             let mut ins = tx.prepare_cached(
                 "INSERT INTO units (doc, n, label, heading, chars, text, running, quality,
-                                    needs_ocr)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                                    needs_ocr, spine, char_from, char_to)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
             )?;
             for unit in &doc.units {
                 ins.execute(params![
@@ -578,9 +658,12 @@ impl TextIndex {
                     unit.heading,
                     unit.text.chars().count(),
                     compress(&unit.text)?,
-                    unit.running,
+                    running_column(&unit.running),
                     if unit.quality_ok { "ok" } else { "poor" },
-                    unit.needs_ocr
+                    unit.needs_ocr,
+                    unit.spine,
+                    unit.char_from,
+                    unit.char_to
                 ])?;
             }
             let mut ins = tx.prepare_cached(
@@ -590,14 +673,8 @@ impl TextIndex {
                 ins.execute(params![id, pos, level, title, n])?;
             }
         }
-        let texts: Vec<UnitText<'_>> = doc
-            .units
-            .iter()
-            .map(|u| UnitText {
-                n: u.n,
-                text: &u.text,
-            })
-            .collect();
+        let data: Vec<UnitData> = doc.units.iter().map(NewUnit::searchable).collect();
+        let texts: Vec<UnitText<'_>> = data.iter().map(UnitData::as_text).collect();
         self.engine.add(
             &tx,
             &UnitsKey {
@@ -654,35 +731,38 @@ impl TextIndex {
 
     /// Unit `n` of generation `gen` of `hash` (any generation when `gen` is `None`).
     pub fn unit(&self, hash: &ContentHash, gen: Option<u32>, n: u32) -> Result<Option<StoredUnit>> {
-        let row = self
-            .conn
-            .prepare_cached(
-                "SELECT d.gen, u.label, u.heading, u.text, u.needs_ocr
-                 FROM docs d JOIN units u ON u.doc = d.id
-                 WHERE d.hash = ?1 AND u.n = ?2 AND (?3 IS NULL OR d.gen = ?3)",
-            )?
-            .query_row(params![hash, n, gen], |r| {
-                Ok((
-                    r.get::<_, u32>(0)?,
-                    r.get::<_, Option<String>>(1)?,
-                    r.get::<_, Option<String>>(2)?,
-                    r.get::<_, Vec<u8>>(3)?,
-                    r.get::<_, bool>(4)?,
-                ))
-            })
-            .optional()?;
-        let Some((gen, label, heading, bytes, needs_ocr)) = row else {
-            return Ok(None);
-        };
-        Ok(Some(StoredUnit {
-            hash: *hash,
-            gen,
-            n,
-            label,
-            heading,
-            text: decompress(&bytes)?,
-            needs_ocr,
-        }))
+        let mut stmt = self.conn.prepare_cached(&format!(
+            "SELECT {UNIT_COLUMNS} FROM docs d JOIN units u ON u.doc = d.id
+             WHERE d.hash = ?1 AND u.n = ?2 AND (?3 IS NULL OR d.gen = ?3)"
+        ))?;
+        let mut rows = stmt.query(params![hash, n, gen])?;
+        match rows.next()? {
+            Some(r) => Ok(Some(stored_unit(hash, r)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// The section of `hash` (an EPUB or text file) that holds character `offset` of
+    /// spine document `spine`: the last section of that spine document starting at or
+    /// before it, else its first one.
+    pub fn unit_at(
+        &self,
+        hash: &ContentHash,
+        spine: u32,
+        offset: u32,
+    ) -> Result<Option<StoredUnit>> {
+        let mut stmt = self.conn.prepare_cached(&format!(
+            "SELECT {UNIT_COLUMNS} FROM docs d JOIN units u ON u.doc = d.id
+             WHERE d.hash = ?1 AND u.spine = ?2
+             ORDER BY (u.char_from <= ?3) DESC,
+                      CASE WHEN u.char_from <= ?3 THEN -u.char_from ELSE u.char_from END
+             LIMIT 1"
+        ))?;
+        let mut rows = stmt.query(params![hash, spine, offset])?;
+        match rows.next()? {
+            Some(r) => Ok(Some(stored_unit(hash, r)?)),
+            None => Ok(None),
+        }
     }
 
     /// The outline of the current generation of `hash`: `(level, title, unit)`.
