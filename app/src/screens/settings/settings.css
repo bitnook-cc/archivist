@@ -696,3 +696,10 @@
 .search-pane__index-meta {
   font-size: var(--text-sm);
 }
+
+/* Settings > General: deleting the library, set apart at the bottom. */
+.settings__delete {
+  margin-top: var(--space-6);
+  padding-top: var(--space-4);
+  border-top: 1px solid var(--border);
+}

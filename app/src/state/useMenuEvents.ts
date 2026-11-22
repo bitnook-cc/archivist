@@ -4,6 +4,7 @@ import { api, type MenuId } from "../api";
 import { openLibraryAt } from "./openFlow";
 import { toast } from "../ui";
 import { ORGANIZING_HINT, useUI } from "./store";
+import { askDeleteLibrary } from "../screens/settings/DeleteLibrary";
 
 /** Close the open library; false (with a toast) if that isn't possible right now. */
 async function closeOpen(): Promise<boolean> {
@@ -20,7 +21,7 @@ async function closeOpen(): Promise<boolean> {
 export async function handleMenu(id: MenuId) {
   const s = useUI.getState();
   // While files are being moved, nothing may switch or close the library (F5).
-  if (s.sheetLocked && ["new-library", "open-library", "close-library", "rescan", "settings"].includes(id)) {
+  if (s.sheetLocked && ["new-library", "open-library", "close-library", "delete-library", "rescan", "settings"].includes(id)) {
     toast({ title: ORGANIZING_HINT });
     return;
   }
@@ -39,6 +40,9 @@ export async function handleMenu(id: MenuId) {
     case "close-library":
       if (!s.library) return;
       await closeOpen();
+      break;
+    case "delete-library":
+      if (s.library) askDeleteLibrary();
       break;
     case "rescan":
       if (!s.library) return;

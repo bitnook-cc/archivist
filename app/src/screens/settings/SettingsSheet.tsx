@@ -14,6 +14,7 @@ import logo from "../../../app-icon.svg";
 import { LookupsPane } from "./LookupsPane";
 import { SearchPane } from "./SearchPane";
 import { TagsPane } from "./TagsPane";
+import { askDeleteLibrary } from "./DeleteLibrary";
 import "./settings.css";
 
 // Look-ups (tag providers) take effect right away, outside the draft: each one needs
@@ -185,6 +186,15 @@ function General({ draft, update }: PaneProps) {
             ? "Files are moved on disk to match your folder structure. Everything can be undone."
             : "Files never move. The folders exist only inside Archivist."}
         </p>
+      </div>
+      <div className="field settings__delete">
+        <span className="field__label">Delete library</span>
+        <p className="field__hint">Archivist forgets this library and everything it knows about it. Your files and folders stay where they are.</p>
+        <div>
+          <Button variant="danger" onClick={askDeleteLibrary}>
+            Delete Library…
+          </Button>
+        </div>
       </div>
     </div>
   );

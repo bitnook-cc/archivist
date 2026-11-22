@@ -17,6 +17,7 @@ import type {
   ItemTag,
   LibraryInfo,
   LibrarySettings,
+  LibraryDeleted,
   LibraryStats,
   OntologyNode,
   OntologyTree,
@@ -74,6 +75,11 @@ export interface Backend {
   onTakenOver(cb: (e: TakenOver) => void): Promise<Unlisten>;
   /** Release the open library (stops a running scan). */
   libraryClose(): Promise<void>;
+  /**
+   * Delete the open library: its `.archivist` folder and its search index on this computer (the files stay).
+   * Rejects (library still open) while busy, while an Organize run is interrupted or another computer has it open.
+   */
+  libraryDelete(): Promise<LibraryDeleted>;
   libraryRecent(): Promise<RecentLibrary[]>;
   libraryRecentRemove(root: string): Promise<void>;
   libraryStats(): Promise<LibraryStats>;
@@ -274,6 +280,7 @@ export type MenuId =
   | "new-library"
   | "open-library"
   | "close-library"
+  | "delete-library"
   | "rescan"
   | "settings"
   | "find"

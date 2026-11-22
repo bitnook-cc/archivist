@@ -2,6 +2,7 @@ import { QueryClientProvider } from "@tanstack/react-query";
 import { useEffect, useRef, type ReactNode } from "react";
 import { queryClient } from "./api/queries";
 import { LibraryScreen } from "./screens/library/LibraryScreen";
+import { DeleteLibraryDialog } from "./screens/settings/DeleteLibrary";
 import { OpenProblemDialog } from "./screens/welcome/OpenProblemDialog";
 import { Welcome } from "./screens/welcome/Welcome";
 import { useThumbEvents } from "./state/covers";
@@ -53,6 +54,7 @@ export function App() {
         <TooltipProvider>
           <SwitchGuard>{library ? <LibraryScreen key={library.root} /> : <Welcome />}</SwitchGuard>
           <OpenProblemDialog />
+          <DeleteLibraryDialog />
           <ToastViewport />
         </TooltipProvider>
       </QueryClientProvider>
