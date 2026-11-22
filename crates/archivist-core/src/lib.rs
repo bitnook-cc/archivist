@@ -32,6 +32,7 @@ pub mod filing;
 pub mod format;
 pub mod hash;
 pub mod home;
+pub mod index;
 pub mod interrupt;
 pub mod journal;
 pub mod library;
@@ -55,7 +56,9 @@ pub use analyze::{
 };
 pub use attach::Attachment;
 pub use backup::BackupInfo;
-pub use catalog::{Catalog, ItemCursor, ItemFilter, ItemList, ItemSort, SortKey};
+pub use catalog::{
+    Catalog, ContentFilter, ContentState, ItemCursor, ItemFilter, ItemList, ItemSort, SortKey,
+};
 pub use extract::unpack;
 pub use filing::{FilingProgress, FilingReport, FilingSink};
 pub use hash::ContentHash;
@@ -155,6 +158,13 @@ pub enum Error {
         "a catalog restore was interrupted; finish the restore by opening the library in the app (or with a writing command)"
     )]
     RestorePending,
+    /// Another process holds this library's search index lock (the app's indexing, or
+    /// `archivist index`): only one writes the index at a time (`docs/indexing.md` §5.5).
+    #[error("this library's search index is being updated elsewhere (the app, or another `archivist index`); try again later")]
+    IndexBusy(std::path::PathBuf),
+    /// This library has no search index on this computer yet.
+    #[error("this library has no search index on this computer yet; turn indexing on (`archivist index --on`)")]
+    NoIndex,
     #[error("invalid ignore pattern {0}")]
     InvalidGlob(String),
     #[error("'{0}' is not a valid hash or hash prefix")]

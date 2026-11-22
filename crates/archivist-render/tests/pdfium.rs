@@ -863,3 +863,113 @@ fn text_mode_survives_hostile_pdfs() {
     let out = text_mode(&lib, &path);
     assert!(matches!(out.status.code(), Some(0 | 5)), "{:?}", out.status);
 }
+
+/// A PDF with one line of Helvetica text per page.
+fn pdf_with_pages(pages: &[&str]) -> Vec<u8> {
+    let mut doc = Document::with_version("1.5");
+    let pages_id = doc.new_object_id();
+    let font = doc.add_object(dictionary! {
+        "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica",
+    });
+    let kids: Vec<Object> = pages
+        .iter()
+        .map(|text| {
+            let content = doc.add_object(Stream::new(
+                dictionary! {},
+                format!("BT /F1 12 Tf 50 700 Td ({text}) Tj ET").into_bytes(),
+            ));
+            doc.add_object(dictionary! {
+                "Type" => "Page",
+                "Parent" => pages_id,
+                "Contents" => content,
+                "Resources" => dictionary! { "Font" => dictionary! { "F1" => font } },
+                "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+            })
+            .into()
+        })
+        .collect();
+    doc.objects.insert(
+        pages_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Pages", "Kids" => kids, "Count" => pages.len() as i64,
+        }),
+    );
+    let catalog = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+    doc.trailer.set("Root", catalog);
+    let mut out = Vec::new();
+    doc.save_to(&mut out).unwrap();
+    out
+}
+
+/// Search inside books end to end with real PDFs and PDFium (`docs/indexing.md` §9,
+/// phase 1a): a phrase only in the supplement cites the supplement's hash and page;
+/// replacing the supplement replaces its text.
+#[test]
+fn search_inside_books_with_real_pdfs() {
+    use archivist_core::{
+        index::{self, SearchOptions, TextIndex, Worker},
+        Library, NoProgress, ReadOnlyLibrary,
+    };
+    use std::sync::atomic::AtomicBool;
+    let Some(lib) = pdfium() else {
+        eprintln!("ARCHIVIST_PDFIUM not set: skipped");
+        return;
+    };
+    archivist_core::home::isolate_for_tests();
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir_all(dir.path().join("Rulebook")).unwrap();
+    let rulebook = pdf_with_pages(&["Contents", "You can grapple a creature.", "Ice dragon lair"]);
+    let supplement = pdf_with_pages(&["Maps", "Region", "The frost giant citadel stands here."]);
+    const SUPPLEMENT: &str = "Rulebook/Rulebook - Supplement.pdf";
+    fs::write(dir.path().join("Rulebook/Rulebook.pdf"), &rulebook).unwrap();
+    fs::write(dir.path().join(SUPPLEMENT), &supplement).unwrap();
+    let mut library = Library::create(dir.path(), "T", "ttrpg").unwrap();
+    library.scan(&NoProgress, &AtomicBool::new(false)).unwrap();
+    let hash_of = |library: &Library| {
+        library
+            .catalog()
+            .location_get(SUPPLEMENT)
+            .unwrap()
+            .unwrap()
+            .hash
+            .unwrap()
+    };
+    let config = RenderConfig::new(HELPER, &lib);
+    let pass = || {
+        let reader = ReadOnlyLibrary::open(dir.path()).unwrap();
+        let mut writer = TextIndex::open_writer(&reader).unwrap();
+        let report = Worker::new(&reader, &mut writer, Some(&config))
+            .run(&NoProgress, &AtomicBool::new(false))
+            .unwrap();
+        report
+    };
+    let find = |q: &str| {
+        let reader = ReadOnlyLibrary::open(dir.path()).unwrap();
+        let index = index::open_for_search(&reader).unwrap();
+        index::search(&reader, &index, q, &SearchOptions::default())
+            .unwrap()
+            .books
+            .into_iter()
+            .flat_map(|b| b.pages)
+            .map(|p| (p.citation.hash, p.citation.page))
+            .collect::<Vec<_>>()
+    };
+    let report = pass();
+    assert_eq!((report.indexed, report.pages), (2, 6), "{report:?}");
+    assert_eq!(
+        find("\"frost giant citadel\""),
+        vec![(hash_of(&library), 2)]
+    );
+    assert_eq!(find("grappling").len(), 1);
+
+    fs::write(
+        dir.path().join(SUPPLEMENT),
+        pdf_with_pages(&["Maps", "The obsidian gate opens."]),
+    )
+    .unwrap();
+    library.scan(&NoProgress, &AtomicBool::new(false)).unwrap();
+    let report = pass();
+    assert_eq!(report.indexed, 1, "{report:?}");
+    assert!(find("citadel").is_empty());
+    assert_eq!(find("obsidian gate"), vec![(hash_of(&library), 1)]);
+}

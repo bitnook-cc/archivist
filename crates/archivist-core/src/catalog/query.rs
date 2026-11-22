@@ -187,8 +187,74 @@ pub struct LocationInfo {
     pub size: u64,
     /// Modification time, nanoseconds since the Unix epoch.
     pub mtime: i64,
-    /// `present` | `pending` | `missing`.
+    /// `present` | `pending` | `missing` | `excluded`.
     pub state: String,
+    /// The scan's file key (stat cache, `scan::platform::file_key`), when it has one.
+    /// Internal: compared by readers that bind results to verified content (the
+    /// search index's verified read, `docs/indexing.md` §5.3); not serialized.
+    #[serde(skip)]
+    pub file_key: Option<String>,
+}
+
+/// One content hash as the search index sees it (`docs/indexing.md` §5.1): its item and
+/// how many of its locations are in each state. A hash is searchable while it has a
+/// `present` or `pending` location, and read only from a `present` one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ContentState {
+    pub hash: ContentHash,
+    pub item_uid: String,
+    pub item_title: String,
+    pub media_type: String,
+    pub size: u64,
+    pub present: u32,
+    pub pending: u32,
+    pub missing: u32,
+    pub excluded: u32,
+}
+
+impl ContentState {
+    /// Some location is on this computer or online-only (indexing §5.1: searchable).
+    pub fn live(&self) -> bool {
+        self.present > 0 || self.pending > 0
+    }
+}
+
+/// Which content a search inside books covers: the item filter of the library browser
+/// (place incl. descendants, tags, file type, status), plus a reading status and,
+/// for "more in this book", a list of items.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ContentFilter {
+    pub items: ItemFilter,
+    /// `unmarked`, `reading` or `read` ([`super::reading`]).
+    pub reading: Option<String>,
+    /// Only these items (uids); empty means any.
+    pub item_uids: Vec<String>,
+}
+
+impl ContentFilter {
+    /// Nothing is filtered.
+    pub fn is_empty(&self) -> bool {
+        let ItemFilter {
+            text,
+            status,
+            node,
+            tags,
+            decades,
+            formats,
+            list,
+            sort: _,
+        } = &self.items;
+        text.is_none()
+            && status.is_none()
+            && node.is_none()
+            && tags.is_empty()
+            && decades.is_empty()
+            && formats.is_empty()
+            && *list == ItemList::All
+            && self.reading.is_none()
+            && self.item_uids.is_empty()
+    }
 }
 
 /// One file of [`Catalog::cloud_files`].
@@ -824,8 +890,8 @@ impl Catalog {
         }
         let placeholders = conn
             .prepare_cached(
-                "SELECT path, size, mtime, state, COALESCE(disk_path, path) FROM locations
-                 WHERE item_id = ?1 ORDER BY path",
+                "SELECT path, size, mtime, state, COALESCE(disk_path, path), file_key
+                 FROM locations WHERE item_id = ?1 ORDER BY path",
             )?
             .query_map([item.id], |r| {
                 Ok(LocationInfo {
@@ -836,6 +902,7 @@ impl Catalog {
                     size: r.get(1)?,
                     mtime: r.get(2)?,
                     state: r.get(3)?,
+                    file_key: r.get(5)?,
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -862,8 +929,8 @@ impl Catalog {
         Ok(self
             .conn()
             .prepare_cached(
-                "SELECT path, size, mtime, state, COALESCE(disk_path, path) FROM locations
-                 WHERE hash = ?1 ORDER BY path",
+                "SELECT path, size, mtime, state, COALESCE(disk_path, path), file_key
+                 FROM locations WHERE hash = ?1 ORDER BY path",
             )?
             .query_map([hash], |r| {
                 Ok(LocationInfo {
@@ -874,6 +941,7 @@ impl Catalog {
                     size: r.get(1)?,
                     mtime: r.get(2)?,
                     state: r.get(3)?,
+                    file_key: r.get(5)?,
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?)
@@ -900,6 +968,58 @@ impl Catalog {
         self.blob_locations(hash, uid.as_deref())
     }
 
+    /// Every blob that belongs to an item, with the state of its locations
+    /// ([`ContentState`]); with a `filter`, only blobs of the items it selects (the
+    /// browser's item filter, evaluated by the same SQL as [`Catalog::items_query`]).
+    /// The search index reconciles with this (`docs/indexing.md` §5.1) and resolves a
+    /// search's filters to content hashes with it (§6.1).
+    pub fn content_states(&self, filter: Option<&ContentFilter>) -> Result<Vec<ContentState>> {
+        let mut args: Vec<Value> = Vec::new();
+        let select = "SELECT b.hash, i.uid, i.title, b.media_type, b.size,
+                    COALESCE(sum(l.state = 'present'), 0), COALESCE(sum(l.state = 'pending'), 0),
+                    COALESCE(sum(l.state = 'missing'), 0), COALESCE(sum(l.state = 'excluded'), 0)
+             FROM blobs b JOIN items i ON i.id = b.item_id
+             LEFT JOIN locations l ON l.hash = b.hash";
+        let sql = match filter.filter(|f| !f.is_empty()) {
+            None => format!("{select} GROUP BY b.hash"),
+            Some(filter) => {
+                let mut items = format!(
+                    "SELECT r.id FROM rows r{}",
+                    filter_sql(&filter.items, &mut args)
+                );
+                if let Some(reading) = &filter.reading {
+                    args.push(Value::Text(reading.clone()));
+                    items += &format!(" AND r.reading = ?{}", args.len());
+                }
+                if !filter.item_uids.is_empty() {
+                    args.push(Value::Text(
+                        serde_json::to_string(&filter.item_uids).expect("uids serialize"),
+                    ));
+                    items += &format!(
+                        " AND r.uid IN (SELECT value FROM json_each(?{}))",
+                        args.len()
+                    );
+                }
+                format!("{ROWS_CTE} {select} WHERE b.item_id IN ({items}) GROUP BY b.hash")
+            }
+        };
+        let mut stmt = self.conn().prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(args), |r| {
+            Ok(ContentState {
+                hash: r.get(0)?,
+                item_uid: r.get(1)?,
+                item_title: r.get(2)?,
+                media_type: r.get(3)?,
+                size: r.get(4)?,
+                present: r.get(5)?,
+                pending: r.get(6)?,
+                missing: r.get(7)?,
+                excluded: r.get(8)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// The catalog row of one path (relative, `/`-separated; NFC-normalized here): an
     /// exact lookup by catalog path. Use the returned `disk_path` to touch the file.
     pub fn location_get(&self, path: &str) -> Result<Option<LocationInfo>> {
@@ -909,7 +1029,7 @@ impl Catalog {
             .conn()
             .prepare_cached(
                 "SELECT l.path, l.hash, i.uid, l.size, l.mtime, l.state,
-                        COALESCE(l.disk_path, l.path) FROM locations l
+                        COALESCE(l.disk_path, l.path), l.file_key FROM locations l
                  LEFT JOIN blobs b ON b.hash = l.hash
                  LEFT JOIN items i ON i.id = COALESCE(b.item_id, l.item_id)
                  WHERE l.path = ?1",
@@ -923,6 +1043,7 @@ impl Catalog {
                     size: r.get(3)?,
                     mtime: r.get(4)?,
                     state: r.get(5)?,
+                    file_key: r.get(7)?,
                 })
             })
             .optional()?)

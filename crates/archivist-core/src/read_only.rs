@@ -33,8 +33,8 @@ use crate::Library;
 use crate::{
     backup::RESTORE_MARKER,
     catalog::{
-        Catalog, DuplicateGroup, ItemCursor, ItemDetail, ItemFilter, ItemPage, LocationInfo, Stats,
-        CATALOG_FILE, MIGRATIONS,
+        Catalog, ContentFilter, ContentState, DuplicateGroup, ItemCursor, ItemDetail, ItemFilter,
+        ItemPage, LocationInfo, Stats, CATALOG_FILE, MIGRATIONS,
     },
     journal::{self, HistoryEntry},
     library::{self, LibraryConfig, LocationWarning, META_DIR, META_LIBRARY_ID},
@@ -153,6 +153,21 @@ impl ReadOnlyLibrary {
     /// See [`Catalog::locations_by_hash`].
     pub fn locations_by_hash(&self, hash: &ContentHash) -> Result<Vec<LocationInfo>> {
         self.catalog.locations_by_hash(hash)
+    }
+
+    /// See [`Catalog::content_states`] (the search index's eligibility and filters).
+    pub fn content_states(&self, filter: Option<&ContentFilter>) -> Result<Vec<ContentState>> {
+        self.catalog.content_states(filter)
+    }
+
+    /// See [`Catalog::node_resolve_path`].
+    pub fn node_resolve_path(&self, names: &[&str]) -> Result<Option<i64>> {
+        self.catalog.node_resolve_path(names)
+    }
+
+    /// See [`Catalog::node_find`].
+    pub fn node_find(&self, type_id: &str, parent: Option<i64>, name: &str) -> Result<Option<i64>> {
+        self.catalog.node_find(type_id, parent, name)
     }
 
     /// See [`Catalog::resolve_hash`].

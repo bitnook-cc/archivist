@@ -18,6 +18,7 @@
 //! `--text` (the search index): a header, [`PAGES`] page lines (`text page <n>`,
 //! labels `i`, `ii`, `1`, …) and an outline of two chapters (the second with one
 //! section), as JSON lines. By file name:
+//! - the file has lines `%%page <text>`: one page per such line with that text;
 //! - contains `nolabels`: pages without labels and no outline;
 //! - contains `many`: 500 pages;
 //! - contains `crash` / `hang`: aborts / sleeps for a minute after the first page;
@@ -107,7 +108,7 @@ fn main() {
         return details(&input, &name, text_chars);
     }
     if text {
-        return all_text(&name);
+        return all_text(&input, &name);
     }
     if serve {
         return serve_pages(&name, Duration::from_secs(idle));
@@ -275,7 +276,7 @@ fn details(input: &std::path::Path, name: &str, text_chars: usize) {
 }
 
 /// `--text`: see the module comment.
-fn all_text(name: &str) {
+fn all_text(input: &std::path::Path, name: &str) {
     for (word, code) in [
         ("encrypted", 4),
         ("unreadable", 5),
@@ -287,7 +288,25 @@ fn all_text(name: &str) {
             std::process::exit(code);
         }
     }
-    let pages: usize = if name.contains("many") { 500 } else { PAGES };
+    // Content-dependent text for the search index tests: one page per `%%page ` line.
+    let bytes = std::fs::read(input).unwrap_or_default();
+    let given: Vec<String> = String::from_utf8_lossy(&bytes)
+        .lines()
+        .filter_map(|l| l.strip_prefix("%%page "))
+        .map(|l| {
+            format!(
+                "{l}
+"
+            )
+        })
+        .collect();
+    let pages: usize = if !given.is_empty() {
+        given.len()
+    } else if name.contains("many") {
+        500
+    } else {
+        PAGES
+    };
     let labels = !name.contains("nolabels");
     let stdout = std::io::stdout();
     let mut out = stdout.lock();
@@ -301,10 +320,12 @@ fn all_text(name: &str) {
         return;
     }
     let page = |n: usize| {
-        let text = format!(
-            "text page {n}
+        let text = given.get(n).cloned().unwrap_or_else(|| {
+            format!(
+                "text page {n}
 "
-        );
+            )
+        });
         let mut value = serde_json::json!({
             "page": n, "chars": text.chars().count(), "text": text,
         });
