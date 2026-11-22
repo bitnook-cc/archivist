@@ -869,6 +869,13 @@ signals (`dir`)
   and filename signals (`cleaned`, `series`, `volume`, `issue`, `year`, `edition`,
   `edition_prefix`, `category`, `product_code`, `tag`, `format`, `level_range`) are
   recomputed when the blob's first present path (or `PATH_VERSION`, now 4) changes.
+  **Details belong to the content the scan hashed** (second review, C21): before a
+  file is read and again after, its size and modification time must equal the scan's
+  location row. Otherwise the result is discarded, `content_ver` is not written (the
+  hash stays unextracted, so the next analysis after a scan reads it) and the file is
+  reported as "changed since the last scan: scan again" (`ExtractReport::changed`,
+  also in `errors`). Thumbnails, look-up text and the planned text index need the same
+  contract (owned elsewhere).
 - **Deeply nested PDFs** (`extract::pdfsafe`). lopdf's parsers recurse once per nesting
   level, and a stack overflow aborts the process (no `catch_unwind`). Three layers, for
   metadata, embedded-image covers and provider text excerpts (everything lopdf parses in
@@ -908,7 +915,7 @@ signals (`dir`)
   names, folder names, bracket tags and PDF titles (longest alias wins; one-word aliases
   only at a segment start, on acronym-like words or when ≥ 7 letters). Distinct seeded
   edition aliases (`PF2e`, `SR5`, `Cyberpunk RED`) imply their system. Unmatched values
-  are matched fuzzily (normalized Levenshtein, word order ignored; ≥ 0.88, categories
+  are matched fuzzily (normalized Levenshtein, reordered words at most 0.95; ≥ 0.88, categories
   ≥ 0.86, editions exact only) and otherwise become new proposed nodes, so later items
   cluster onto them. Since M3, names whose number tokens differ, whose word counts
   differ, or with a differing word that is not itself a near match (≥ 0.75) are never
@@ -936,8 +943,11 @@ signals (`dir`)
   other standalone documents), or a single PDF next to `Maps/`, `Handouts/`…, becomes
   one item (PDF `main`, the rest `extra`); in one folder, `X - Maps.zip` /
   `X - Player Handouts.pdf` join `X.pdf`. Other presets: same folder + same cleaned name
-  + different extension → `alt-format`. Only `auto`-grouped undecided items are joined;
-  nothing is split automatically.
+  + different extension → `alt-format`, and the parsed volume, issue and year must agree
+  (or be absent on both: `Batman 001 (2011)` and `Batman 001 (2016)` are two items).
+  Chains of supplements (`X Maps Player.png` → `X Maps.pdf` → `X.pdf`) join their
+  final owner. Only `auto`-grouped undecided items are joined; nothing is split
+  automatically.
 - **Review API** (`Catalog`): `suggestions_list(filter, cursor, limit)` (keyset by
   confidence desc), `suggestion_get`, `suggestion_accept`, `accept_all(min)`,
   `suggestion_reject` (stores a `user` signal `rejected_path`; since M3 that exact path
@@ -1006,6 +1016,39 @@ signals (`dir`)
   0.96). Such an ancestor still fills a level nothing names, but it is ignored when the
   item names that level itself, and an item placed somewhere only because look-ups
   said so gives other items no "known" bonus there.
+- **Second review (analysis).**
+  - *Odd names.* A value whose normalized key is empty (`?`, `!!!`, `…`) is no
+    candidate, and `item_assign_path` refuses it like `node_create`. Should a node insert
+    still conflict, that item gets no suggestion this time instead of the whole run
+    rolling back.
+  - *Fuzzy stays fuzzy.* Analysis stores no alias from what matched (a value with
+    another key only ever matched fuzzily), so a fuzzy match is capped at 0.7 in every
+    round and run; `item_assign_path` reuses only exact matches.
+  - *No inflation within a run.* Nodes analysis only proposed (this run or earlier) are
+    no known names: they are not spotted in text and do not count as an exact folder
+    name. A suggestion with no confirmed or seeded node in its path is capped at 0.79,
+    unless embedded metadata (ComicInfo, OPF) or the user named every level (a book
+    whose OPF gives author and series stays bulk-acceptable, as in §6.1). An analysis
+    that hits the round limit commits but says so (`AnalyzeReport::unsettled`).
+  - *Rejections.* Checked against the node a value leads to, not the text, in every
+    branch: another spelling of a rejected seed name, a deeper name implying it
+    (`PF2e` → a rejected Pathfinder), template instances and spotted children. Tag sync
+    does not recreate a rejected tag value (adding it by hand does, and clears the
+    rejection). A rejection goes with its parent node (trigger
+    `nodes_delete_rejections`, so a reused node id never inherits one).
+  - *Late files* (review C9, module `attach`, table `attachments`). A file analysis
+    joins to a decided, auto-grouped product is recorded as `added`; review lists it
+    under "Added files" with *Looks right* or *Undo* (split off into an item of its
+    own, grouped by hand). Items grouped by hand are still never changed: their late
+    files are `offered` instead (*Add to item* joins, *Keep separate* marks the file's
+    item as grouped by hand). `Catalog::attachments_list` (read only) and
+    `attachment_decide`; app command `attachment_decide`, `Proposals.attachments`.
+  - *Smaller.* New places and the assignment of `item_assign_path` are one transaction;
+    undecided items with no file present or online lose their suggestion on analysis
+    and `accept_all` skips them; unplacing a placeholder item drops its stored choice;
+    Cyrillic `й`/`и` and `ї`/`і` stay distinct (`ё` still folds to `е`), and aliases
+    stored from node names by the older normalization are renewed once
+    (`meta.normalize_version`).
 - **Measured:** the comics fixture (34 items, flat + organized + ComicInfo) and the
   TTRPG fixture (48 items) in `tests/analyze.rs` get every confident expectation right
   (29/29, 43/43) with all ambiguous items below 0.8; 20k items analyze in ~3.5 s

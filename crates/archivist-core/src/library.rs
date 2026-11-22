@@ -1056,13 +1056,16 @@ impl Library {
             return Err(Error::ItemNotFound(uid.to_owned()));
         }
         let seed = self.seed();
-        let (leaf, product) =
-            analyze::resolve_user_path(&mut self.catalog, &self.config.schema, &seed, names)?;
+        // New places and the assignment in one transaction: a refused assignment (a
+        // `teach` value that does not fit) leaves no places behind (review C33).
+        let tx = self.catalog.conn_mut().transaction()?;
+        let (leaf, product) = analyze::resolve_user_path(&tx, &self.config.schema, &seed, names)?;
         if let Some(product) = product {
             fields.insert("product".into(), Value::from(product.clone()));
             fields.insert("title".into(), Value::from(product));
         }
-        self.catalog.item_assign_with(uid, leaf, &fields, options)?;
+        crate::review::assign_with(&tx, uid, leaf, &fields, options)?;
+        tx.commit()?;
         self.refresh_suggestions()?;
         Ok(leaf)
     }

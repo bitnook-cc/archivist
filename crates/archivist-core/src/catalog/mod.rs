@@ -456,6 +456,7 @@ mod tests {
         assert_eq!(
             names("table"),
             [
+                "attachments",
                 "blobs",
                 "extract_state",
                 "item_redirects",
@@ -479,6 +480,7 @@ mod tests {
         assert_eq!(
             names("index"),
             [
+                "attachments_item",
                 "blobs_item",
                 "blobs_one_preferred",
                 "blobs_supersedes",
@@ -595,7 +597,7 @@ mod tests {
             .unwrap();
         }
         let catalog = Catalog::open(&path).unwrap();
-        assert_eq!(catalog.schema_version().unwrap(), 5);
+        assert_eq!(catalog.schema_version().unwrap(), MIGRATIONS.len());
         // Existing reading status stays; no progress until the reader saves some.
         assert_eq!(catalog.reading_status("i1").unwrap(), "read");
         assert_eq!(catalog.reading_progress("i1").unwrap(), None);

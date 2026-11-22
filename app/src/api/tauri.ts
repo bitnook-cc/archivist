@@ -97,6 +97,7 @@ export const tauriBackend: Backend = {
   proposalReject: (ids) => invoke<number>("proposal_reject", { ids }),
   itemAssignPath: (uid, names, teach) => invoke<number | null>("item_assign_path", { uid, names, teach: teach ?? [] }),
   itemUnplace: (uid) => invoke<void>("item_unplace", { uid }),
+  attachmentDecide: (hash, keep) => invoke<string>("attachment_decide", { hash, keep }),
 
   facetsList: () => invoke<Facet[]>("facets_list"),
   facetAdd: (label) => invoke<Facet>("facet_add", { label }),

@@ -287,6 +287,7 @@ schema levels minus a last level that names the item itself (TTRPG `product` is 
 | `proposal_reject` | `{ ids: number[] }` | `number` (items go back to `inbox`; the rejected path is remembered) | ✅ |
 | `item_assign_path` | `{ uid: string, names: string[], teach?: string[] }` | `number \| null` (leaf) — place any item under a path of names, creating missing places (confirmed) | ✅ |
 | `item_unplace` | `{ uid: string }` | `null` — take back a placement that waits for Organize (status `accepted`; the "Undo" after placing): the item is undecided again and gets a suggestion; places created for it stay | ✅ |
+| `attachment_decide` | `{ hash: string, keep: boolean }` (from `Proposals.attachments`) | `string` (uid of the item the file belongs to now) — `keep`: an `added` file stays in its item, an `offered` one is joined to it; otherwise the file becomes (or stays) an item of its own, grouped by hand so analysis leaves it alone | ✅ |
 
 Proposal ids are item ids (one pending suggestion per item). `proposal_accept` with `nodeId: null`
 accepts each item's suggestion (its leaf node and fields, e.g. the cleaned-up title and volume) and
@@ -296,6 +297,12 @@ items only, unless `teach` names extracted values (from `ItemProposal.teach`) th
 "Always file “<value>” under <place>": those become another name of the chosen place. Either way the item's status becomes `"accepted"`; it does
 **not** move files, that is `plan_*`. Ids without a pending suggestion (already reviewed) are
 skipped; suggestions without any path are only accepted with a `nodeId`.
+
+**Late files** (`Proposals.attachments`, `AttachmentProposal` `{ hash, path, state, role, itemUid,
+itemTitle, fileItemUid }`): files that turned up next to an item already decided. `state: "added"`:
+the item was grouped automatically, so analysis joined the file and review offers an undo.
+`state: "offered"`: the item was grouped by hand, so the file stays its own item (`fileItemUid`)
+until the user adds it. Review shows them in an "Added files" tab; `attachment_decide` settles one.
 
 **Siblings follow.** After `proposal_accept`, `proposal_accept_all`, `item_assign_path` and
 `item_unplace` placed anything, the core suggests again for every undecided item from the stored

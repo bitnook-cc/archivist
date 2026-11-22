@@ -466,6 +466,26 @@ pub struct NodeProposal {
 pub struct Proposals {
     pub items: Vec<ItemProposal>,
     pub nodes: Vec<NodeProposal>,
+    /// Late files of decided items (review C9).
+    pub attachments: Vec<AttachmentProposal>,
+}
+
+/// A file analysis added to a decided item (`state` `added`, with an undo) or offers
+/// to an item grouped by hand (`offered`).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AttachmentProposal {
+    /// `b3:` + hex.
+    pub hash: String,
+    pub path: String,
+    /// `added` | `offered`.
+    pub state: String,
+    /// `extra` | `alt-format`.
+    pub role: String,
+    pub item_uid: String,
+    pub item_title: String,
+    /// For an offered file: the item it belongs to meanwhile.
+    pub file_item_uid: Option<String>,
 }
 
 // ---- Organize ---------------------------------------------------------------------

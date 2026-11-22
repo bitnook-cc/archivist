@@ -330,6 +330,9 @@ struct Resolver<'a> {
     seeds: &'a SeedIndex,
     cache: HashMap<(String, String), i64>,
     created: usize,
+    /// The user names the value: a rejection of it is lifted. Otherwise (tags from
+    /// signals) a value the user rejected is not created again (review C31).
+    user: bool,
 }
 
 impl Resolver<'_> {
@@ -344,6 +347,7 @@ impl Resolver<'_> {
         }
         let id = match ontology::find_sibling(conn, facet, None, &value)? {
             Some(id) => id,
+            None if !self.user && self.rejected(conn, facet, &norm)? => return Ok(None),
             None => match self.seeds.get(facet, &norm) {
                 Some((name, aliases)) => {
                     let id = match ontology::find_sibling(conn, facet, None, name)? {
@@ -364,8 +368,32 @@ impl Resolver<'_> {
                 }
             },
         };
+        if self.user {
+            ontology::clear_rejection(conn, facet, None, &value)?;
+        }
         self.cache.insert(key, id);
         Ok(Some(id))
+    }
+
+    /// Whether the user rejected this value (or the seed entry it spells).
+    fn rejected(&self, conn: &Connection, facet: &str, norm: &str) -> Result<bool> {
+        let mut names = vec![norm.to_owned()];
+        if let Some((name, aliases)) = self.seeds.get(facet, norm) {
+            names.extend(
+                std::iter::once(name)
+                    .chain(aliases)
+                    .map(|n| normalize_name(n)),
+            );
+        }
+        let mut stmt = conn.prepare_cached(
+            "SELECT 1 FROM node_rejections WHERE type_id = ?1 AND parent_id = 0 AND alias = ?2",
+        )?;
+        for name in names {
+            if stmt.exists(rusqlite::params![facet, name])? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 }
 
@@ -528,6 +556,7 @@ pub(crate) fn sync(
         seeds: &seeds,
         cache: HashMap::new(),
         created: 0,
+        user: false,
     };
     {
         let sql = scoped(
@@ -884,6 +913,7 @@ impl Catalog {
             seeds: &seeds,
             cache: HashMap::new(),
             created: 0,
+            user: true,
         };
         let node = resolver
             .node(&tx, facet, name)?

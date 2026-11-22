@@ -1111,7 +1111,13 @@ export const mockBackend: Backend = {
       })
       .filter((n) => n.itemCount > 0)
       .sort((a, b) => Number(b.similar.length > 0) - Number(a.similar.length > 0) || b.itemCount - a.itemCount);
-    return { items, nodes };
+    // The mock never adds files late.
+    return { items, nodes, attachments: [] };
+  },
+  async attachmentDecide() {
+    await delay(80);
+    needIdle();
+    throw new Error("This file is no longer waiting for a decision.");
   },
   async proposalAccept(ids, nodeId) {
     await delay(ids.length > 20 ? 400 : 120);

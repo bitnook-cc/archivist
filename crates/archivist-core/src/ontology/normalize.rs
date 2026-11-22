@@ -15,9 +15,16 @@ use unicode_normalization::{char::is_combining_mark, UnicodeNormalization};
 ///
 /// This is the form used for spotting known names inside longer text.
 pub fn normalize_text(text: &str) -> String {
+    let mut base = ' ';
     let stripped: String = text
         .nfkd()
-        .filter(|c| !('\u{300}'..='\u{36f}').contains(c))
+        .filter(|&c| {
+            if !is_combining_mark(c) {
+                base = c;
+                return true;
+            }
+            !(('\u{300}'..='\u{36f}').contains(&c) && strips_accent(base, c))
+        })
         .collect();
     let chars: Vec<char> = stripped.nfc().flat_map(char::to_lowercase).collect();
     let mut out = String::with_capacity(chars.len());
@@ -46,6 +53,35 @@ pub fn normalize_text(text: &str) -> String {
         }
     }
     out
+}
+
+/// Whether the combining accent `mark` is dropped from the letter `base`. Cyrillic
+/// letters keep the breve and the diaeresis that make them letters of their own
+/// (`й` ≠ `и`, `ї` ≠ `і`, review C33), except `ё`, commonly written `е`.
+fn strips_accent(base: char, mark: char) -> bool {
+    let cyrillic = ('\u{400}'..='\u{4ff}').contains(&base);
+    if !cyrillic {
+        return true;
+    }
+    match mark {
+        '\u{306}' => false,
+        '\u{308}' => matches!(base, 'е' | 'Е'),
+        _ => true,
+    }
+}
+
+/// Version of [`normalize_name`]: stored aliases made by an older version are
+/// renewed by [`super::renormalize_aliases`].
+pub(crate) const NORMALIZE_VERSION: i64 = 2;
+
+/// [`normalize_name`] as version 1 made it: every combining accent in U+0300–U+036F
+/// dropped, Cyrillic letters included (`й` → `и`).
+pub(crate) fn normalize_name_v1(text: &str) -> String {
+    let stripped: String = text
+        .nfkd()
+        .filter(|c| !('\u{300}'..='\u{36f}').contains(c))
+        .collect();
+    normalize_name(&stripped)
 }
 
 /// [`normalize_text`] plus a leading article stripped (`The Walking Dead` →
@@ -140,8 +176,14 @@ pub fn similarity(a: &str, b: &str) -> f64 {
             0.0
         }
     };
-    word_score(&words_a, &words_b).max(word_score(&sorted(&words_a), &sorted(&words_b)))
+    // Reordered words are similar, not equal ("Batman Superman" / "Superman Batman"):
+    // they stay a fuzzy match (review C19).
+    let reordered = word_score(&sorted(&words_a), &sorted(&words_b)).min(REORDERED);
+    word_score(&words_a, &words_b).max(reordered)
 }
+
+/// Highest similarity of two names that only differ in word order.
+const REORDERED: f64 = 0.95;
 
 /// Least similarity of two differing words for a fuzzy name match (one typo in a word
 /// of five or more letters).
@@ -165,6 +207,8 @@ mod tests {
         assert_eq!(similarity(&n("Saga Deluxe"), &n("Saga")), 0.0);
         assert!(similarity(&n("Daredevl"), &n("Daredevil")) >= 0.88);
         assert!(similarity(&n("Handbook Players"), &n("Players Handbook")) >= 0.88);
+        // Similar, not the same name (review C19).
+        assert!(similarity(&n("Superman Batman"), &n("Batman Superman")) < 1.0);
         assert!(similarity(&n("Spiderman"), &n("Spider-Man")) >= 0.88);
     }
 
@@ -178,6 +222,10 @@ mod tests {
         assert_eq!(normalize_text("D&D 3.5e"), "d and d 3.5e");
         assert_eq!(normalize_text("Vol. 3"), "vol 3");
         assert_eq!(normalize_text("Glénat"), "glenat");
+        // Letters of their own in Cyrillic (review C33); `ё` is commonly `е`.
+        assert_ne!(normalize_text("Йошкар"), normalize_text("Иошкар"));
+        assert_ne!(normalize_text("Їжак"), normalize_text("Іжак"));
+        assert_eq!(normalize_text("Ёлка"), normalize_text("Елка"));
         assert_eq!(normalize_text("Ｆｕｌｌｗｉｄｔｈ"), "fullwidth");
         assert_eq!(normalize_text("Boom! Studios"), "boom studios");
         assert_eq!(normalize_text("  "), "");
@@ -232,7 +280,11 @@ mod tests {
     #[test]
     fn similarity_tolerates_typos_and_order() {
         assert!(similarity("dungeons and dragons", "dungeon and dragons") > 0.9);
-        assert!(similarity("dragons and dungeons", "dungeons and dragons") > 0.99);
+        // Reordered words: similar, not equal (review C19).
+        assert_eq!(
+            similarity("dragons and dungeons", "dungeons and dragons"),
+            REORDERED
+        );
         assert!(similarity("spider man", "spider woman") < 0.88);
         assert!(similarity("avengers", "new avengers") < 0.88);
         assert_eq!(similarity("saga", "sage"), 0.0);
