@@ -3,7 +3,8 @@
 //! Everything Archivist keeps about this user account rather than about a library lives
 //! in one folder owned by the core, shared by the app and the CLI:
 //!
-//! - `machine-id`: this installation's stable id ([`crate::stamp::machine_id`]),
+//! - `machine-id`: this installation's stable id ([`crate::stamp::machine_id`]), kept in
+//!   the local, non-roaming folder ([`local_dir`]),
 //! - `provider-approvals.json`: which tag providers this computer allowed
 //!   ([`crate::providers::Approvals`]),
 //! - `recent.json`: recently opened libraries ([`crate::recent`]).
@@ -41,6 +42,21 @@ pub fn default_dir() -> Option<PathBuf> {
         "archivist"
     };
     Some(dirs::config_dir()?.join(name))
+}
+
+/// This user's folder for state that belongs to this computer and must not roam with
+/// the profile (the machine id, review C27): `%LOCALAPPDATA%\Archivist` on Windows,
+/// the platform's local data folder elsewhere. [`HOME_ENV`] overrides it like [`dir`].
+pub fn local_dir() -> Option<PathBuf> {
+    if std::env::var_os(HOME_ENV).is_some_and(|v| !v.is_empty()) || cfg!(test) {
+        return dir();
+    }
+    let name = if cfg!(any(windows, target_os = "macos")) {
+        "Archivist"
+    } else {
+        "archivist"
+    };
+    Some(dirs::data_local_dir()?.join(name))
 }
 
 /// Point [`HOME_ENV`] at a fresh folder in the system temp dir, once per process, so

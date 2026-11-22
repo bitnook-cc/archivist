@@ -99,8 +99,20 @@ pub enum Error {
     },
     /// The catalog belongs to another library (its `library_id` differs from
     /// `library.toml`), e.g. it was copied in from elsewhere.
-    #[error("the catalog {} belongs to another library; restore a snapshot of this library or remove the file to start a new catalog", path.display())]
+    #[error("the catalog {} belongs to another library; restore a snapshot of this library (`archivist restore --latest`), or move the file away and start a new catalog (`--new-catalog`)", path.display())]
     WrongCatalog { path: std::path::PathBuf },
+    /// `library.toml` is there but the catalog is not (deleted, or a sync client has
+    /// not delivered it yet). Never silently replaced by an empty one (review C24):
+    /// offer [`backup::restore`] with the latest snapshot, or
+    /// [`Library::open_new_catalog`] to start over on purpose.
+    #[error("the catalog {} is missing (a sync may still be in progress); restore a snapshot (`archivist restore --latest`) or start a new, empty catalog (`--new-catalog`)", path.display())]
+    CatalogMissing { path: std::path::PathBuf },
+    /// Another computer took this library over while it was open here (its stamp
+    /// replaced ours, see [`stamp`]). Nothing more is written; close the library.
+    #[error(
+        "{host} has taken this library over; close it here (changes from now on would conflict)"
+    )]
+    TakenOver { host: String },
     #[error("no catalog snapshot {0}")]
     BackupNotFound(String),
     #[error(

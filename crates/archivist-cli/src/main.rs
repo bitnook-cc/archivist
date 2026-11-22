@@ -22,10 +22,16 @@ struct Cli {
     /// that computer is off or crashed, or the sync is behind).
     #[arg(long, global = true)]
     force_open: bool,
+    /// When the library's catalog is missing, start a new, empty one instead of
+    /// stopping (only if no snapshot will do: see `backups` and `restore`).
+    #[arg(long, global = true)]
+    new_catalog: bool,
 }
 
 /// `--force-open` was given.
 static FORCE_OPEN: AtomicBool = AtomicBool::new(false);
+/// `--new-catalog` was given.
+static NEW_CATALOG: AtomicBool = AtomicBool::new(false);
 
 #[derive(Subcommand)]
 enum Command {
@@ -298,7 +304,12 @@ fn open_library(dir: Option<PathBuf>) -> Result<Library> {
     let options = OpenOptions {
         force: FORCE_OPEN.load(Ordering::Relaxed),
     };
-    let library = Library::open_with(library_root(dir)?, options)?;
+    let root = library_root(dir)?;
+    let library = if NEW_CATALOG.load(Ordering::Relaxed) {
+        Library::open_new_catalog(root, options)?
+    } else {
+        Library::open_with(root, options)?
+    };
     remember(&library);
     Ok(library)
 }
@@ -335,6 +346,7 @@ fn main() -> Result<()> {
     quiet_broken_pipe();
     let cli = Cli::parse();
     FORCE_OPEN.store(cli.force_open, Ordering::Relaxed);
+    NEW_CATALOG.store(cli.new_catalog, Ordering::Relaxed);
     match cli.command {
         Command::Init { dir, name, kind } => {
             let name = match name {
@@ -704,7 +716,10 @@ fn main() -> Result<()> {
                 (false, [id]) => id.clone(),
                 _ => anyhow::bail!("usage: archivist restore [dir] <snapshot> | --latest"),
             };
-            backup::restore(&root, &id)?;
+            let options = OpenOptions {
+                force: FORCE_OPEN.load(Ordering::Relaxed),
+            };
+            backup::restore_with(&root, &id, options)?;
             println!(
                 "Restored snapshot {id}; the replaced catalog was kept in .archivist/{}/. \
                  Run `archivist scan` to reconcile the files.",

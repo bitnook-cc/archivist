@@ -117,24 +117,52 @@ Decisions:
   `[backups] keep` (default 5) are kept. `archivist backups` lists them,
   `archivist restore --latest` restores one (also when the catalog no longer opens:
   `Error::CatalogDamaged`; the replaced catalog is moved aside to
-  `backups/replaced-<date>-<time>[-n].sqlite3`, never overwriting an earlier one, not
-  deleted), and a scan
-  afterwards reconciles the files. If the whole `.archivist/` folder is deleted, a new
+  `backups/replaced-<date>-<time>[-n].sqlite3` with its `-wal` or `-journal`, never
+  overwriting an earlier one, not deleted), and a scan
+  afterwards reconciles the files. A failed snapshot (full disk, a sync client holding a
+  file) is a warning on the open (`LibraryWarning::SnapshotFailed`), never a reason not
+  to open; leftover `.tmp` files of interrupted snapshots are removed.
+  **Opening never creates a catalog** (review C24): only `Library::create` does. When
+  `library.toml` is there but the catalog is not (deleted, or a sync client delivered
+  the config first), opening fails with `Error::CatalogMissing`, and the app and CLI
+  offer the newest snapshot exactly as for a damaged one; starting over with an empty
+  catalog is a deliberate choice (`Library::open_new_catalog`, CLI `--new-catalog`).
+  Each catalog has a **lineage** (`meta.lineage`, a random id given when it is created)
+  carried in its snapshots' names (`catalog-<date>-<time>-<counter>-<lineage>.sqlite3`);
+  retention only deletes snapshots of the current lineage, so a new catalog never
+  rotates the old one's snapshots out (snapshots from before lineages count as the
+  lineage of the catalog that existed then, `meta.lineage_legacy`).
+  **Restore takes the same ownership as open** (review C25): the lock, and another
+  machine's fresh stamp refuses unless forced; both are held for the whole replacement.
+  The staged copy is fsynced, a snapshot of another library is refused
+  (`Error::WrongCatalog`), and `restore-pending.json` marks the swap while it runs (the
+  old catalog's log files are moved before its main file): an interrupted restore is
+  finished or undone on the next open (`LibraryWarning::RestoreRecovered`).
+  If the whole `.archivist/` folder is deleted, a new
   scan and analysis recover what the folder structure shows; other decisions (aliases,
   merges, rejections, accepted-but-unfiled items, fields) are lost.
 - **One machine at a time.** The `lock` file is an OS lock and only works on one
   machine: it does not travel through Dropbox, OneDrive or iCloud. So an open library
   also keeps `open-on.json` (a separate file, because sync clients cannot upload an
   exclusively locked file): a stable per-installation machine id (generated once, kept
-  in the per-user settings folder, below), the host name and a heartbeat refreshed about once a
-  minute (the app calls `Library::heartbeat`, or a `StampHandle` from
-  `Library::stamp_handle()`, on a timer; there is no background thread). The handle is
-  `Send + Sync + Clone` and needs no library lock, so the stamp stays fresh while a long
-  scan or filing run holds the `Library`; after the library is closed it does nothing,
-  so it never brings a removed stamp back. It is written atomically and removed on a clean close. On open, a fresh
-  stamp (heartbeat within 10 minutes) of another machine refuses the open
+  in the local, non-roaming data folder: `%LOCALAPPDATA%\Archivist` on Windows, so two
+  computers sharing a roaming profile do not share it), the host name and a heartbeat.
+  A stamp is this machine's only when both the id and the host name match. Every
+  writable session refreshes the stamp on a core background thread every minute (the
+  CLI included, review C27); an app may also call `Library::heartbeat` or a
+  `StampHandle` (`Library::stamp_handle()`, `Send + Sync + Clone`, no library lock
+  needed). Every heartbeat reads the stamp first: when another machine's stamp is there,
+  or ours vanished after a gap longer than the stale time (this machine slept and
+  someone took over and closed meanwhile), the session has lost the library: it never
+  writes the stamp again, and every write operation of `Library` fails with
+  `Error::TakenOver` (`Library::ensure_owner`). After close the handle does nothing,
+  so it never brings a removed stamp back. It is written atomically and removed on a
+  clean close (unless it is another machine's by then). On open (and restore), a fresh
+  stamp of another machine refuses
   (`Error::OpenElsewhere`, naming the host and time) unless the user opens anyway
-  (`OpenOptions { force }`, CLI `--force-open`); a stale stamp is taken over.
+  (`OpenOptions { force }`, CLI `--force-open`); a stale stamp is taken over. Fresh
+  means a heartbeat within 15 minutes (10, plus 5 of tolerated clock difference between
+  machines); a heartbeat from the future is fresh only within the same bound.
   `Library::warnings()` reports a sync-folder or network-share location, conflict
   copies of the catalog left by a sync client (`catalog (conflicted copy …).sqlite3`,
   `catalog-HOST.sqlite3`, `catalog (1).sqlite3`), a taken-over stamp and an unclean last
@@ -142,7 +170,7 @@ Decisions:
   (`TRUNCATE`) on close, so a closed library is one consistent file for the sync client.
 - **The catalog belongs to its library.** `meta.library_id` must equal the `id` in
   `library.toml`; a catalog copied in from another library is refused
-  (`Error::WrongCatalog`).
+  (`Error::WrongCatalog`), checked before it is snapshotted or migrated (review C26).
 - **Nested libraries:** a scan stops at any subfolder containing `.archivist/`.
 - **Ignored paths:** `.archivist/`, dotfiles, OS junk (`Thumbs.db`, `.DS_Store`), plus
   user globs in `library.toml`.
@@ -256,13 +284,16 @@ folder owned by the core (`archivist_core::home::dir()`), shared by the app and 
 | macOS    | `~/Library/Application Support/Archivist` |
 | Linux    | `$XDG_CONFIG_HOME/archivist` (usually `~/.config/archivist`) |
 
-It holds `machine-id` (§3, one machine at a time), `provider-approvals.json` (which tag
+It holds `provider-approvals.json` (which tag
 providers this computer allowed, §7.3) and `recent.json` (recently opened libraries:
 `archivist_core::recent::{list, touch, update, remove}`, or a `RecentList` for another
 folder; newest first, at most 10, a folder that is no longer a library is dropped, one
 that cannot be reached is kept with `available: false`). The CLI touches the list
 whenever it opens or creates a library and `archivist recent` lists it (`--forget <dir>`
-removes one). The environment variable `ARCHIVIST_HOME` overrides the folder; the tests
+removes one). `machine-id` (§3, one machine at a time) lives in the local data folder
+instead (`%LOCALAPPDATA%\Archivist`, the platform's local data folder elsewhere; an id
+from the settings folder of older builds is carried over). The environment variable
+`ARCHIVIST_HOME` overrides both folders; the tests
 set it (`home::isolate_for_tests`) so they never touch the real one. Window state and
 webview storage stay with Tauri. API keys are not here: they live in the OS keychain
 (§7.3).
@@ -1384,7 +1415,8 @@ journal_resume, journal_rollback, history_list, save_config}`.
   one is refused). `Library::save_config` validates templates and globs, keeps id/format, merges
   the values into the existing TOML with `toml_edit` (unchanged values keep their
   formatting; comments and unknown tables such as `[providers]` survive), writes
-  atomically and re-syncs node types.
+  atomically and re-syncs node types. When the existing file cannot be read or parsed
+  (a half-finished hand edit) it returns an error and writes nothing (review C32).
 - **Browser queries (for the app).** `items_query` returns per-row file count, size,
   `added`, `has_duplicates`, `has_missing`, the breadcrumb (assigned path, else the
   suggested one, `path_suggested`), fields and suggestion confidence, computed set-wise
