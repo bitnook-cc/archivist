@@ -2,10 +2,10 @@
 //! arguments, JSON shapes and `scan://progress` events, as the webview sees them.
 
 use archivist_app_lib::testing::{
-    allow, confirm_lookups, confirm_prompts, heartbeat_now, hold_scans, navigation_allowed,
-    open_error, provider_env, reader_get, thumb_get, with_commands, OpenLog, RecentStore,
-    INDEX_EVENT, PLAN_EVENT, PROVIDERS_EVENT, SCAN_EVENT, TAKEN_OVER_EVENT, THUMBS_PROGRESS,
-    THUMBS_READY,
+    allow, confirm_lookups, confirm_prompts, heartbeat_now, hold_scans, hold_state,
+    navigation_allowed, open_error, provider_env, reader_get, thumb_get, with_commands, OpenLog,
+    RecentStore, INDEX_EVENT, PLAN_EVENT, PROVIDERS_EVENT, SCAN_EVENT, TAKEN_OVER_EVENT,
+    THUMBS_PROGRESS, THUMBS_READY,
 };
 use serde_json::{json, Value};
 use std::{
@@ -459,6 +459,40 @@ fn cancel_scan_emits_cancelled() {
     // Not stuck: a new scan runs to the end.
     h.ok("scan_start", json!({}));
     assert_eq!(h.wait_scan().last().unwrap()["phase"], "done");
+}
+
+/// Cancel answers at once even while another command holds the state mutex (it used
+/// to queue behind it, so Cancel seemed to do nothing for a while).
+#[test]
+fn cancel_does_not_wait_for_the_state_mutex() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("Lib");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(root.join("a.pdf"), b"%PDF-1.4 a").unwrap();
+    let h = Harness::new(&tmp.path().join("config"));
+    let held = hold();
+    let root_s = h.pick(&root);
+    h.ok(
+        "library_create",
+        json!({ "root": root_s, "name": "Lib", "kind": "custom" }),
+    );
+    let handle = h.app.handle().clone();
+    let busy = std::thread::spawn(move || hold_state(&handle, Duration::from_secs(3)));
+    std::thread::sleep(Duration::from_millis(200));
+    let started = std::time::Instant::now();
+    h.ok("scan_cancel", json!({}));
+    let took = started.elapsed();
+    assert!(took < Duration::from_millis(1_000), "{took:?}");
+    // The scan stops on its own; its end is reported once the state is free again.
+    let events = h.wait_scan();
+    assert_eq!(events.last().unwrap()["phase"], "cancelled", "{events:?}");
+    drop(held);
+    busy.join().unwrap();
+    // A stale session is refused, as before.
+    let err = h
+        .call("scan_cancel", json!({ "session": 999_999 }))
+        .unwrap_err();
+    assert!(err.as_str().unwrap().contains("Another library"), "{err}");
 }
 
 /// A small, realistic comics folder: organized publishers, a flat Downloads folder and

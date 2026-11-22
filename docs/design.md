@@ -604,7 +604,17 @@ Implementation notes (M1), deviations from the sketch below:
   a superseding blob takes over the `preferred` flag. Hard links (same file key) are
   not duplicates.
 - A cancelled scan keeps the batches it already committed and skips marking files as
-  missing.
+  missing. Cancel takes effect within about a second in every phase: the walk checks it
+  per entry; recording stat hits and placeholders checks it every 256 files (each file is
+  recorded on its own, so what is done is kept); hashing checks it per file and, inside a
+  file, before each 4 MiB read (a multi-gigabyte file or a slow cloud or network folder
+  stops between chunks; a file stopped mid-way is not recorded, so the next scan hashes
+  it). Each batch of 256 is one transaction: files hashed before the cancel are committed
+  with it, never half a batch. The analysis after the scan stops the same way: path
+  signals every 256 blobs, content extraction per file, a running PDF helper is killed
+  and a call waiting for a helper slot gives up (the file is not an error and nothing is
+  cached, so the next analysis reads it), and grouping, resolving and writing every 256
+  items roll back their one transaction.
 - Since the review fixes: a new path with the size and mtime of a vanished location
   (and the same file key where both have one; without keys only when the match is
   unique) is a rename and is not read again. Known paths that the current `[scan]`
@@ -1324,7 +1334,7 @@ background scheduling (below) and "Inside books" search (below and §9).
   (`archivist_core::priority`: Windows background mode for the thread, and helpers it
   starts get below-normal priority, `nice` 10 on Unix), with its own `ReadOnlyLibrary` and
   the index lock; it never holds the library or the state mutex while it works. Triggers:
-  the end of every scan (which follows each opening), turning the switch on, an opening
+  the end of every scan that was not cancelled (a scan follows each opening), turning the switch on, an opening
   whose first scan is held back, after "Delete unused text now"; a trigger during a pass
   asks for one more pass. There is no resume-from-sleep hook; the next scan catches up.
   Pausing happens in the worker's progress callback, between books: the user's Pause, and
@@ -2016,7 +2026,14 @@ missing list, sidebar counts) are tested through the IPC layer on a library of
 thousands of items against a time budget (`a_large_library_answers_quickly` in
 `app/src-tauri/tests/ipc.rs`: 4,000 items, 1.5 s per call in a debug build; search inside
 books, with part of the files indexed by the fake PDF helper, 2.5 s). Queries
-run outside the app's state lock, so a slow one never blocks cancel or writes. A command
+run outside the app's state lock, so a slow one never blocks cancel or writes.
+`scan_cancel` does not take the state lock at all: the open library's session and its
+current scan's cancel flag sit behind a small lock of their own (`AppState::cancel_scan`),
+so Cancel answers at once even while a command holds the state. The scan banner says
+"Stopping the scan…" and disables its button (Cancelling…) the moment Cancel is pressed;
+the scan's `cancelled` event (with `newItems`: the items its committed batches made) then
+ends it with a "Scan stopped" toast, and the lists show what was found. A cancelled scan
+starts no covers, look-ups or indexing pass; the next scan catches up. A command
 that lists or counts gets a case there.
 
 **File types.** Each item shows what its files are (module `format`): a calm upper-case

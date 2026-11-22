@@ -86,6 +86,10 @@ pub static HOLD_SCANS: AtomicBool = AtomicBool::new(false);
 #[derive(Default)]
 pub struct AppState {
     open: Mutex<Option<OpenLibrary>>,
+    /// The open library's session and its scan's cancel switch, outside the state
+    /// mutex: Cancel must never wait for a command that holds it (or for a query that
+    /// command waits for).
+    scan_switch: Mutex<Option<(u64, ScanSwitch)>>,
     /// Folders the user chose in a native folder dialog this session. `library_create`
     /// only accepts these, `library_open` these and the recent list (S9).
     picked: Mutex<Vec<PathBuf>>,
@@ -132,7 +136,13 @@ pub struct OpenLibrary {
     pub cloud: Arc<CloudTask>,
     /// Search inside books: indexing passes after scans (no library lock).
     indexing: Arc<IndexTask>,
+    /// The running (or last) scan's cancel flag, for [`AppState::cancel_scan`].
+    scan_switch: ScanSwitch,
 }
+
+/// The cancel flag of an opening's current scan (`None` before its first scan). Shared
+/// by [`OpenLibrary`] and [`AppState`] so `scan_cancel` needs no state mutex.
+type ScanSwitch = Arc<Mutex<Option<Arc<AtomicBool>>>>;
 
 struct ScanTask {
     cancel: Arc<AtomicBool>,
@@ -441,6 +451,7 @@ impl OpenLibrary {
             reading_pending: Arc::default(),
             cloud: Arc::default(),
             indexing: Arc::default(),
+            scan_switch: Arc::default(),
         })
     }
 
@@ -787,6 +798,7 @@ impl OpenLibrary {
         self.scan = None;
         self.plan = None;
         let cancel = Arc::new(AtomicBool::new(false));
+        *lock(&self.scan_switch) = Some(cancel.clone());
         let finished = Arc::new(AtomicBool::new(false));
         let detached = Arc::new(AtomicBool::new(false));
         let last = Arc::new(Mutex::new(Some(ScanProgress {
@@ -980,12 +992,24 @@ impl<R: Runtime> ScanJob<R> {
         while HOLD_SCANS.load(Ordering::Acquire) && !self.cancel.load(Ordering::Acquire) {
             std::thread::sleep(Duration::from_millis(5));
         }
-        let cancelled = Ok((ScanProgress::phase("cancelled"), None, false));
         if self.cancel.load(Ordering::Acquire) {
-            return cancelled;
+            return Ok((ScanProgress::phase("cancelled"), None, false));
         }
         let mut library = lock(&self.library);
         let before = library.catalog().stats().map(|s| s.items).unwrap_or(0);
+        // A cancelled scan keeps what it committed: say how many items that made. No
+        // covers, look-ups or indexing follow (the next scan catches up).
+        let cancelled = |library: &Library| {
+            let after = library.catalog().stats().map(|s| s.items).unwrap_or(before);
+            Ok((
+                ScanProgress {
+                    new_items: after.saturating_sub(before),
+                    ..ScanProgress::phase("cancelled")
+                },
+                None,
+                false,
+            ))
+        };
         let sink = |p: archivist_core::ScanProgress| throttle.progress(p);
         let report = if self.confirm_missing {
             library.scan_confirm_missing(&sink, &self.cancel)
@@ -998,7 +1022,7 @@ impl<R: Runtime> ScanJob<R> {
             e => format!("The scan stopped because of an error ({e})."),
         })?;
         if report.cancelled {
-            return cancelled;
+            return cancelled(&library);
         }
         throttle.emit(ScanProgress {
             step: Some("extracting"),
@@ -1010,7 +1034,7 @@ impl<R: Runtime> ScanJob<R> {
                 format!("Your files were scanned, but Archivist couldn't sort them ({e}).")
             })?;
         if analysis.cancelled {
-            return cancelled;
+            return cancelled(&library);
         }
         let catalog = library.catalog();
         let after = catalog.stats().map_err(items::db_err)?.items;
@@ -1093,14 +1117,16 @@ impl<R: Runtime> ScanJob<R> {
             );
         }
         self.finished.store(true, Ordering::Release);
+        let stopped = event.phase == "cancelled";
         throttle.emit(event);
         // Not for a library that was closed meanwhile (its worker is being stopped).
         if let Some(job) = thumbs.filter(|_| !throttle.detached.load(Ordering::Acquire)) {
             self.thumbs.start(&self.app, job);
         }
         // Search inside books catches up with what the scan found (§5.1); it waits
-        // while look-ups started above run. Not for a closed library (detached).
-        if !throttle.detached.load(Ordering::Acquire) {
+        // while look-ups started above run. Not for a closed library (detached), nor
+        // after a cancel (stopping means stopping; the next scan triggers it).
+        if !throttle.detached.load(Ordering::Acquire) && !stopped {
             self.indexing.trigger(&self.app, &self.index_target);
         }
     }
@@ -1153,6 +1179,7 @@ impl AppState {
             if let Some(old) = guard.as_ref() {
                 old.detach_events();
             }
+            *lock(&self.scan_switch) = Some((new.session, new.scan_switch.clone()));
             guard.replace(new)
         };
         drop(old);
@@ -1167,6 +1194,7 @@ impl AppState {
             if let Some(old) = guard.as_ref() {
                 old.detach_events();
             }
+            *lock(&self.scan_switch) = None;
             guard.take()
         };
         Ok(old.map(|o| o.root.clone()))
@@ -1183,6 +1211,7 @@ impl AppState {
             if let Some(old) = guard.as_ref() {
                 old.detach_events();
             }
+            *lock(&self.scan_switch) = None;
             guard.take()
         };
         drop(old);
@@ -1199,6 +1228,21 @@ impl AppState {
                 .filter(|o| o.session == session)
                 .and_then(OpenLibrary::index_hold),
         )
+    }
+
+    /// Cancel the open library's scan (if it is the opening `session` names). Never
+    /// takes the state mutex, so it answers at once even while a command holds it; the
+    /// scan stops within about a second and then sends its `cancelled` event.
+    pub fn cancel_scan(&self, session: Option<u64>) -> Result<(), String> {
+        let switch = match &*lock(&self.scan_switch) {
+            None => return Err(NO_LIBRARY.into()),
+            Some((open, _)) if session.is_some_and(|s| s != *open) => return Err(SWITCHED.into()),
+            Some((_, switch)) => switch.clone(),
+        };
+        if let Some(cancel) = &*lock(&switch) {
+            cancel.store(true, Ordering::Release);
+        }
+        Ok(())
     }
 
     /// Run `f` on the open library if it is the opening `session` names (S13).
@@ -1221,6 +1265,7 @@ impl AppState {
         let deadline = Instant::now() + timeout;
         let taken = loop {
             if let Some(mut guard) = try_lock(&self.open) {
+                *lock(&self.scan_switch) = None;
                 break guard.take();
             }
             if Instant::now() >= deadline {

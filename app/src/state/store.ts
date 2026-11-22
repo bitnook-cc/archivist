@@ -74,6 +74,8 @@ interface UIState {
   sheet: Sheet;
   expanded: Record<number, boolean>;
   scan: ScanProgress | null;
+  /** Cancel was pressed on the running scan: it is winding down (its terminal event clears this). */
+  scanCancelling: boolean;
   /** The library was just created: when its first scan finishes, go straight to review. */
   firstRun: boolean;
   /** The open sheet can't be replaced or closed (e.g. while files are being moved). */
@@ -122,6 +124,7 @@ interface UIState {
   openSettings: (section: string, lookup?: string) => void;
   toggleExpanded: (id: number, value?: boolean) => void;
   setScan: (p: ScanProgress | null) => void;
+  setScanCancelling: (cancelling: boolean) => void;
   setFirstRun: (v: boolean) => void;
   lockSheet: (locked: boolean) => void;
   setScanNotice: (n: ScanNotice | null) => void;
@@ -268,6 +271,7 @@ export const useUI = create<UIState>((set, get) => ({
   sheet: null,
   expanded: {},
   scan: null,
+  scanCancelling: false,
   firstRun: false,
   sheetLocked: false,
   scanNotice: null,
@@ -296,6 +300,7 @@ export const useUI = create<UIState>((set, get) => ({
       sheet: null,
       sheetLocked: false,
       scan: null,
+      scanCancelling: false,
       scanNotice: null,
       lastSkipped: null,
       lookup: null,
@@ -306,7 +311,7 @@ export const useUI = create<UIState>((set, get) => ({
   },
   closeLibrary: () => {
     setSession(null);
-    set({ library: null, sheet: null, sheetLocked: false, scan: null, scanNotice: null, selectedUid: null, selection: [], anchorUid: null, firstRun: false, lookup: null, lookupDone: null, filters: [] });
+    set({ library: null, sheet: null, sheetLocked: false, scan: null, scanCancelling: false, scanNotice: null, selectedUid: null, selection: [], anchorUid: null, firstRun: false, lookup: null, lookupDone: null, filters: [] });
   },
   setLibrary: (library) => {
     setSession(library.session);
@@ -365,7 +370,9 @@ export const useUI = create<UIState>((set, get) => ({
     set({ sheet: "settings", settingsSection, settingsLookup: settingsLookup ?? null });
   },
   toggleExpanded: (id, value) => set({ expanded: { ...get().expanded, [id]: value ?? !get().expanded[id] } }),
-  setScan: (scan) => set({ scan }),
+  // A scan that ended (scan = null) is no longer being cancelled.
+  setScan: (scan) => set(scan ? { scan } : { scan: null, scanCancelling: false }),
+  setScanCancelling: (scanCancelling) => set({ scanCancelling }),
   setFirstRun: (firstRun) => set({ firstRun }),
   lockSheet: (sheetLocked) => set({ sheetLocked }),
   setScanNotice: (scanNotice) => set({ scanNotice }),

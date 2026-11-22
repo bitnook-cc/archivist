@@ -319,7 +319,10 @@ fn analyze_round(
     let dirs = group::DirIndex::new(files.iter().map(|f| f.path.as_str()));
     let classifier = |name: &str| is_classifier(&vocab, name);
     let groups = group::plan(&files, &dirs, products, &classifier);
-    for g in &groups {
+    for (i, g) in groups.iter().enumerate() {
+        if i % 256 == 0 && cancel.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
         round.joined += apply_group(tx, &files, g)?;
     }
     crate::attach::prune(tx)?;
@@ -400,7 +403,11 @@ fn analyze_round(
         current_path: None,
     });
     let now = unix_now();
-    for outcome in &outcomes {
+    for (i, outcome) in outcomes.iter().enumerate() {
+        // The round's transaction is rolled back on a cancel, so stopping here is safe.
+        if i % 256 == 0 && cancel.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
         if outcome.rejected {
             // Never suggest a rejected path again; the item stays in the inbox.
             tx.prepare_cached("DELETE FROM suggestions WHERE item_id = ?1")?

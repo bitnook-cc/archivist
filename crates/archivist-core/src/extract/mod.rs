@@ -438,7 +438,12 @@ pub(crate) fn run(
     // Path and filename signals: cheap, done inline.
     {
         let tx = catalog.conn_mut().transaction()?;
-        for blob in &pending {
+        for (i, blob) in pending.iter().enumerate() {
+            // Each blob's path signals stand alone (`path_key` says which are done), so
+            // a cancel keeps those written so far.
+            if i % 256 == 0 && cancel.load(Ordering::Relaxed) {
+                break;
+            }
             let key = path_key(&blob.path);
             if blob.path_key.as_deref() == Some(key.as_str()) {
                 continue;
@@ -510,7 +515,7 @@ pub(crate) fn run(
                 } else if crashed {
                     Err("skipped: reading this file stopped Archivist last time".to_owned())
                 } else if let (true, Some(config)) = (is_pdf, renderer) {
-                    pdf::extract(config, &abs).map_err(|e| {
+                    pdf::extract(config, &abs, cancel).map_err(|e| {
                         retry = e.retry;
                         e.message
                     })
@@ -518,6 +523,11 @@ pub(crate) fn run(
                     content_signals(&abs, &blob.media_type)
                 };
                 drop(attempt);
+                // Stopped by a cancel (the PDF helper is killed): not read, not an
+                // error; the next analysis reads it.
+                if retry && result.is_err() && cancel.load(Ordering::Relaxed) {
+                    return None;
+                }
                 // A file that cannot even be opened failed for a transient reason
                 // (gone, locked, offline, evicted to the cloud), as did a PDF helper that
                 // ran out of time or could not run: retry next time instead of caching
