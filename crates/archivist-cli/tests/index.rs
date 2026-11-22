@@ -97,6 +97,18 @@ fn index_search_and_page_work_while_the_library_is_open_elsewhere() {
     let cite = hit["citation"]["cite"].as_str().unwrap().to_owned();
     assert!(cite.starts_with("b3:") && cite.ends_with("#p=1"), "{cite}");
     assert_eq!(cite.len(), 3 + 64 + 4);
+    // What the app's "Inside books" shows: the label, matched words, snippet ranges, file
+    // type, duplicates, the place, and whether files are still being read.
+    assert_eq!(hit["citation"]["hash"].as_str().unwrap().len(), 67);
+    assert!(hit["citation"].get("label").is_some(), "{hit}");
+    assert_eq!(hit["matches"], 3, "{hit}");
+    assert_eq!(hit["media_type"], "application/pdf");
+    assert_eq!(hit["copies"], 1);
+    assert_eq!(hit["online_only"], false);
+    assert_eq!(hit["highlights"].as_array().unwrap().len(), 3, "{hit}");
+    assert!(books[0]["place"].is_array(), "{found}");
+    assert_eq!(found["indexing"], serde_json::Value::Null, "{found}");
+    assert_eq!(found["corrections"], serde_json::json!([]));
 
     // Text output, filters, a misspelling.
     let text = ok(&run(&["search", root.to_str().unwrap(), "grappling"]));
@@ -111,6 +123,9 @@ fn index_search_and_page_work_while_the_library_is_open_elsewhere() {
     let page: serde_json::Value =
         serde_json::from_str(&ok(&run(&["page", &cite, "--json"]))).unwrap();
     assert!(page["text"].as_str().unwrap().contains("citadel"), "{page}");
+    assert_eq!(page["citation"]["cite"], cite.as_str());
+    assert_eq!(page["path"], "Core/Core - Maps.pdf");
+    assert_eq!(page["item_uid"], books[0]["item_uid"]);
     let hash = cite.split('#').next().unwrap();
     let text = ok(&run(&["page", &hash[..12], "1"]));
     assert!(text.contains("citadel"), "{text}");
