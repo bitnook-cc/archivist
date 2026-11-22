@@ -136,6 +136,8 @@ pub struct OpenLibrary {
     pub cloud: Arc<CloudTask>,
     /// Search inside books: indexing passes after scans (no library lock).
     indexing: Arc<IndexTask>,
+    /// Background work was stopped already ([`OpenLibrary::into_library`]).
+    stopped: bool,
     /// The running (or last) scan's cancel flag, for [`AppState::cancel_scan`].
     scan_switch: ScanSwitch,
 }
@@ -184,6 +186,19 @@ impl ScanTask {
 
 impl Drop for OpenLibrary {
     fn drop(&mut self) {
+        self.stop_all();
+    }
+}
+
+impl OpenLibrary {
+    /// Stop everything that works on this opening (scan, Organize, look-ups, cloud,
+    /// thumbnails, indexing, heartbeat) and wait until no worker holds the library any
+    /// more. Closing the library does this when it is dropped; deleting it does it
+    /// first ([`OpenLibrary::into_library`]). Runs once.
+    fn stop_all(&mut self) {
+        if std::mem::replace(&mut self.stopped, true) {
+            return;
+        }
         self.filing.cancel.store(true, Ordering::Release);
         self.lookups.cancel();
         self.cloud.detach();
@@ -217,6 +232,18 @@ impl Drop for OpenLibrary {
         if let Some(library) = try_lock(&self.library) {
             apply_pending(&self.reading_pending, library.catalog());
         }
+    }
+
+    /// Stop this opening like closing it does, and hand over the `Library` itself (to
+    /// delete it). `None` when a worker still holds it after the wait (the library is
+    /// closed then).
+    pub fn into_library(mut self) -> Option<Library> {
+        self.stop_all();
+        let library = self.library.clone();
+        drop(self);
+        Arc::try_unwrap(library)
+            .ok()
+            .map(|m| m.into_inner().unwrap_or_else(|e| e.into_inner()))
     }
 }
 
@@ -374,6 +401,25 @@ pub fn open_error(e: archivist_core::Error) -> String {
     }
 }
 
+/// Turn core errors from deleting a library into plain sentences.
+pub fn delete_error(e: archivist_core::Error) -> String {
+    use archivist_core::Error as E;
+    match e {
+        E::DeleteOrganizePending { .. } | E::OrganizePending { .. } | E::InvalidJournal(_) => {
+            "An Organize run was interrupted. Finish or undo it first, so no half-moved files are lost.".into()
+        }
+        E::DeleteOpenElsewhere { host, .. } => {
+            format!("This library is open on {host}. Close it there first.")
+        }
+        E::TakenOver { host } => {
+            format!("This library was opened on {host}. It can't be deleted from here.")
+        }
+        E::IndexBusy(_) => "The search index of this library is being updated by another program. Try again when it's done.".into(),
+        E::DeleteFailed { .. } => "A program is using the library's .archivist folder (a sync app or an open window). Close it and try again.".into(),
+        other => format!("The library couldn't be deleted ({other})."),
+    }
+}
+
 pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -451,6 +497,7 @@ impl OpenLibrary {
             reading_pending: Arc::default(),
             cloud: Arc::default(),
             indexing: Arc::default(),
+            stopped: false,
             scan_switch: Arc::default(),
         })
     }
@@ -1198,6 +1245,20 @@ impl AppState {
             guard.take()
         };
         Ok(old.map(|o| o.root.clone()))
+    }
+
+    /// Take the open library out of the state to delete it: only the opening `session`
+    /// names, only while nothing works on it (scan, Organize, look-ups refuse like other
+    /// changes) and only when the core would allow it (`Library::check_delete`), so a
+    /// refusal leaves the library open. Its events stop now; the caller stops it with
+    /// [`OpenLibrary::into_library`] outside the state mutex.
+    pub fn take_for_delete(&self, session: Option<u64>) -> Result<OpenLibrary, String> {
+        let mut guard = self.guard();
+        let open = guard.as_mut().ok_or_else(|| NO_LIBRARY.to_owned())?;
+        open.check_session(session)?;
+        open.with_library(|library| library.check_delete().map_err(delete_error))?;
+        open.detach_events();
+        guard.take().ok_or_else(|| NO_LIBRARY.to_owned())
     }
 
     /// Close the open library if it is opening `session` (even while organizing: another

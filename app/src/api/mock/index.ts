@@ -1030,6 +1030,17 @@ export const mockBackend: Backend = {
     stopThumbs();
     indexMock.close();
   },
+  async libraryDelete() {
+    const s = needIdle();
+    if (s.journals.some((j) => j.entry.status === "interrupted"))
+      throw new Error("An Organize run was interrupted. Finish or undo it first, so no half-moved files are lost.");
+    const { root, name } = s.info;
+    await delay(500);
+    await mockBackend.libraryClose();
+    const i = recent.findIndex((r) => r.root === root);
+    if (i >= 0) recent.splice(i, 1);
+    return { name, root, indexBytes: 0, metaBytes: s.lib.items.length * 2_400, leftover: null, error: null };
+  },
   async libraryRecentRemove(root) {
     const i = recent.findIndex((r) => r.root === root);
     if (i >= 0) recent.splice(i, 1);

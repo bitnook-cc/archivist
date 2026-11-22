@@ -66,6 +66,7 @@ archivist undo --last                          # put the last run back
 archivist history
 archivist providers                            # look-ups, and whether this computer allowed them
 archivist recent                               # recently opened libraries (shared with the app)
+archivist delete-library                       # forget the library (.archivist and its index); files stay
 archivist info                                 # configuration and location warnings
 archivist index --on                           # search inside books: index the PDFs' text here
 archivist search "ice dragon" lair             # pages, grouped by book, with citations

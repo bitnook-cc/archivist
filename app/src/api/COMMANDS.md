@@ -21,7 +21,7 @@ Conventions
   `"No library is open"` otherwise.
 - **Sessions (S13).** Every opening of a library has a number, `LibraryInfo.session`. `tauri.ts`
   adds `session` to every call; the commands that change something (review, ontology, tags,
-  settings, scans, Organize, backups, cloud, look-ups, `item_set_reading`, `item_set_cover`) refuse a session that is
+  settings, scans, Organize, backups, cloud, look-ups, `item_set_reading`, `item_set_cover`, `library_delete`) refuse a session that is
   not the open one with "Another library was opened in the meantime, so nothing was changed. Please
   try again." Calls without `session` are not checked. `scan://progress`, `plan://progress` and
   `cloud://progress` carry `session`, and the UI ignores events of another opening. When a library
@@ -43,6 +43,7 @@ Status today: ✅ = implemented in `src-tauri/src/lib.rs`.
 | `library_restore_backup` | `{ root: string, id: string, force?: boolean }` (library not open) | `OpenOutcome` — restores that snapshot, then opens. `open-elsewhere` when another computer seems to have it open: the UI offers "Restore anyway" (`force: true`) | ✅ |
 | `library_new_catalog` | `{ root: string, force?: boolean }` | `OpenOutcome` — opens a library whose records are missing (`catalog-damaged` with `missing`) with new, empty ones ("Start new, empty records") | ✅ |
 | `library_close` | – | `null` (stops a running scan, releases the library lock); refused while organizing | ✅ |
+| `library_delete` | – (session) | `LibraryDeleted` `{ name, root, indexBytes, metaBytes, leftover: string \| null, error: string \| null }` — deletes the open library's `.archivist` folder and its search index on this computer; the user's files are never touched. Refused (rejects, the library stays open) while a scan, Organize or look-ups run, while an Organize run is interrupted, or while another computer has the library open. Otherwise the library is closed like `library_close` first; `error` set means it was closed but not deleted; `leftover` names what a program still held (no longer a library). Removes it from the recent list | ✅ |
 | `library_recent` | – | `RecentLibrary[]` `{ root, name, kind, openedAt: ISO string, itemCount?: number, available: boolean }`, most recent first | ✅ |
 | `library_recent_remove` | `{ root: string }` | `null` | ✅ |
 | `library_stats` | – | `LibraryStats` `{ all, review, unsorted, duplicates, missing, toOrganize, accepted }` (all numbers) | ✅ |
@@ -816,7 +817,7 @@ same facts (snake_case, plus the score and the stored text's generation).
 ## Menu events
 
 The native menu emits **`menu://<id>`** (no payload) for: `new-library`, `open-library`,
-`close-library`, `rescan`, `settings`, `find`, `toggle-inspector`. Library-only items are disabled
+`close-library`, `delete-library` ("Delete Library…": the UI asks first, then calls `library_delete`), `rescan`, `settings`, `find`, `toggle-inspector`. Library-only items are disabled
 while no library is open. The frontend handles them in `src/state/useMenuEvents.ts` via
 `Backend.onMenu`.
 

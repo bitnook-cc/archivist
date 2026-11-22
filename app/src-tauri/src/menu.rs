@@ -44,6 +44,7 @@ pub fn build<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
     // On macOS Cmd+W closes the window (Window menu).
     let close_accel = (!cfg!(target_os = "macos")).then_some("CmdOrCtrl+W");
     let close = item(app, "close-library", "Close Library", close_accel, false)?;
+    let delete = item(app, "delete-library", "Delete Library…", None, false)?;
     let rescan = item(app, "rescan", "Rescan Library", None, false)?;
     let settings = item(app, "settings", "Settings…", Some("CmdOrCtrl+,"), false)?;
     let find = item(app, "find", "Find…", Some("CmdOrCtrl+F"), false)?;
@@ -86,6 +87,7 @@ pub fn build<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
             .item(&rescan)
             .separator()
             .item(&close)
+            .item(&delete)
             .build()?;
         let view = SubmenuBuilder::new(app, "View")
             .item(&find)
@@ -109,6 +111,7 @@ pub fn build<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
             .item(&settings)
             .separator()
             .item(&close)
+            .item(&delete)
             .separator()
             .quit()
             .build()?;
@@ -120,7 +123,9 @@ pub fn build<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
         Menu::with_items(app, &[&file, &edit, &view, &help])?
     };
 
-    app.manage(LibraryItems(vec![close, rescan, settings, find, inspector]));
+    app.manage(LibraryItems(vec![
+        close, delete, rescan, settings, find, inspector,
+    ]));
     Ok(menu)
 }
 

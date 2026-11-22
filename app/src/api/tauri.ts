@@ -23,6 +23,7 @@ import type {
   Item,
   ItemPage,
   ItemTag,
+  LibraryDeleted,
   LibraryInfo,
   LibrarySettings,
   LibraryStats,
@@ -85,6 +86,7 @@ export const tauriBackend: Backend = {
   libraryNewCatalog: (root, force) => invoke<OpenOutcome>("library_new_catalog", { root, force: force ?? null }),
   onTakenOver: (cb) => listen<TakenOver>("library://taken-over", (e) => cb(e.payload)),
   libraryClose: () => invoke<void>("library_close"),
+  libraryDelete: () => invoke<LibraryDeleted>("library_delete"),
   libraryRecent: () => invoke<RecentLibrary[]>("library_recent"),
   libraryRecentRemove: (root) => invoke<void>("library_recent_remove", { root }),
   libraryStats: () => invoke<LibraryStats>("library_stats"),
@@ -230,7 +232,7 @@ export const tauriBackend: Backend = {
   indexDeleteForRoot: (root) => invoke<number>("index_delete_for_root", { root }),
 
   async onMenu(cb) {
-    const ids: MenuId[] = ["new-library", "open-library", "close-library", "rescan", "settings", "find", "toggle-inspector"];
+    const ids: MenuId[] = ["new-library", "open-library", "close-library", "delete-library", "rescan", "settings", "find", "toggle-inspector"];
     const offs = await Promise.all(ids.map((id) => listen(`menu://${id}`, () => cb(id))));
     return () => offs.forEach((off) => off());
   },

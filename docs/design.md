@@ -209,6 +209,39 @@ Decisions:
   writing open fixes (older schema, interrupted restore, `--new-catalog`) is fixed by
   opening for writing once first, as these commands always did. Every other command
   keeps the lock.
+- **Deleting a library** (`Library::delete`, module `delete`; CLI `archivist
+  delete-library [dir] [--yes]`; app: File › Delete Library… and Settings › General).
+  Archivist forgets the library; the user's files and folders are never touched, and
+  afterwards the folder is a plain folder again. It consumes the open library, so it
+  holds the lock (the CLI fails while the app has the library open, like every writing
+  command). Refused, before anything is deleted: while another computer has the library
+  open (a foreign stamp with a fresh heartbeat, `Error::DeleteOpenElsewhere`, or
+  `Error::TakenOver` once this session lost it), and while an Organize run is
+  interrupted or a journal cannot be read (`Error::DeleteOrganizePending`: "finish or
+  undo the interrupted Organize first", since deleting the journal would lose the record
+  of half-moved files); `Library::check_delete` asks the same without deleting. Then, in
+  this order: (1) the search index on this computer (`index::manage::delete_for`, which
+  takes the index lock: `Error::IndexBusy` refuses with nothing deleted), its
+  `indexing.json` entry (`index::store::remove_switch`) and this computer's look-up
+  approvals for the library (`Approvals::forget_library`); (2) the library is closed:
+  catalog connection, stamp and lock go; (3) `.archivist/` is renamed to a unique
+  `.archivist-deleting-<random>` beside it, so the folder stops being a library in one
+  step (retried for two seconds; if it still fails, `Error::DeleteFailed` and the
+  library stays, minus its disposable index); (4) it leaves the recent list; (5) the
+  renamed folder is removed best effort, never following a symbolic link or junction (a
+  link is removed itself, never what it points to) and never touching anything outside
+  it. What a sync client or another program still holds stays and is reported
+  (`DeleteReport::leftover`, the path), but the library counts as deleted: the name
+  starts with a dot, so a later scan ignores it. The report also gives the bytes freed
+  (index, `.archivist`). In the app the confirmation says: "Archivist forgets this
+  library: its catalog, tags and places, reading progress, Organize history, backups,
+  covers and search index. Your files and folders stay exactly where they are."
+  (title "Delete the library “<name>”?", destructive button "Delete Library", focus on
+  Cancel). It is refused like other changes while a scan, Organize or look-ups run.
+  The shell (`library_delete`) checks first, with the library still open, then stops
+  the session exactly as closing does (scan, Organize, look-ups, cloud, thumbnails,
+  indexing, reader, heartbeat) and deletes; the Welcome screen follows with "Deleted
+  the library “<name>”. Your files are untouched."
 - **Nested libraries:** a scan stops at any subfolder containing `.archivist/`.
 - **Ignored paths:** `.archivist/`, dotfiles, OS junk (`Thumbs.db`, `.DS_Store`), plus
   user globs in `library.toml`.
@@ -2036,7 +2069,8 @@ Screens:
 3. **Analyze:** progress, then ontology review and item review (§6.4).
 4. **Plan:** before/after tree diff, errors, apply, with progress and cancel.
 5. **History:** applied plans with undo.
-6. **Settings:** schema editor with live template preview, ignore rules, backups, and
+6. **Settings:** General (name, kind, folder, filing mode, and at the bottom "Delete
+   library", §3), schema editor with live template preview, ignore rules, backups, and
    Look-ups (tag providers: allow on this computer, keys, add an AI model or Open
    Library, ask automatically after scans). The provider editor is no longer hidden
    (review S8 was settled by hiding it until M7; it is real now). When a library defines

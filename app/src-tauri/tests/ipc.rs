@@ -3428,3 +3428,76 @@ fn search_inside_books_is_scheduled_paused_and_stopped_with_the_library() {
         .call("index_delete_for_root", json!({ "root": elsewhere.path() }))
         .is_err());
 }
+
+/// Deleting the open library: refused while a scan runs (the library stays open), then
+/// the session is closed, `.archivist` is gone and every file of the user is still there.
+#[test]
+fn deleting_the_library_closes_it_and_keeps_the_files() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("Lib");
+    fs::create_dir_all(&root).unwrap();
+    fixture(&root);
+    let read_all = |root: &std::path::Path| -> Vec<(std::path::PathBuf, Vec<u8>)> {
+        walk(root)
+            .into_iter()
+            .map(|p| {
+                let bytes = fs::read(&p).unwrap();
+                (p, bytes)
+            })
+            .collect()
+    };
+    let files_before = read_all(&root);
+    let h = Harness::new(&tmp.path().join("config"));
+    let info = h.create(&root, "comics");
+    let session = info["session"].clone();
+    assert!(h.app.state::<RecentStore>().contains(&root));
+
+    // A scan holds the library: refused, nothing changes.
+    let held = hold();
+    h.ok("scan_start", json!({ "session": session }));
+    let _ = h.events.recv_timeout(Duration::from_secs(5));
+    let busy = h
+        .call("library_delete", json!({ "session": session }))
+        .unwrap_err();
+    assert!(busy.as_str().unwrap().contains("sorting"), "{busy}");
+    drop(held);
+    h.wait_scan();
+    assert!(root.join(archivist_core::META_DIR).is_dir());
+
+    // Another opening's session is refused.
+    assert!(h
+        .call("library_delete", json!({ "session": 999_999 }))
+        .is_err());
+
+    let deleted = h.ok("library_delete", json!({ "session": session }));
+    assert_eq!(deleted["name"], "Lib");
+    assert_eq!(deleted["error"], Value::Null, "{deleted}");
+    assert_eq!(deleted["leftover"], Value::Null, "{deleted}");
+    assert!(deleted["metaBytes"].as_u64().unwrap() > 0);
+    assert!(!root.join(archivist_core::META_DIR).exists());
+    assert_eq!(
+        h.call("library_stats", json!({})).unwrap_err(),
+        json!("No library is open")
+    );
+    assert!(!h.app.state::<RecentStore>().contains(&root));
+    assert_eq!(read_all(&root), files_before);
+    assert!(h.quiet(), "no events after the delete");
+}
+
+/// Every file under `root`, sorted.
+fn walk(root: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    let mut stack = vec![root.to_owned()];
+    while let Some(dir) = stack.pop() {
+        for entry in fs::read_dir(&dir).unwrap().flatten() {
+            let path = entry.path();
+            if entry.file_type().unwrap().is_dir() {
+                stack.push(path);
+            } else {
+                out.push(path);
+            }
+        }
+    }
+    out.sort();
+    out
+}

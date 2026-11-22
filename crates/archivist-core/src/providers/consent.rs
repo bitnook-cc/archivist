@@ -182,6 +182,24 @@ impl Approvals {
         Ok(true)
     }
 
+    /// Forget everything this machine allowed for `library` at `root` (a [`root_key`]):
+    /// its approvals and "run after a scan" (the library was deleted). Returns whether
+    /// anything was there.
+    pub fn forget_library(&self, library: &str, root: &str) -> Result<bool> {
+        let _guard = self.write.lock().unwrap_or_else(|e| e.into_inner());
+        let mut file = self.load()?;
+        let before = (file.approvals.len(), file.auto.len());
+        file.approvals
+            .retain(|a| !(a.library == library && a.root == root));
+        file.auto
+            .retain(|a| !(a.library == library && a.root == root));
+        if (file.approvals.len(), file.auto.len()) == before {
+            return Ok(false);
+        }
+        self.save(&file)?;
+        Ok(true)
+    }
+
     /// Whether this machine runs the approved providers of `library` at `root` after a
     /// scan.
     pub fn auto(&self, library: &str, root: &str) -> Result<bool> {

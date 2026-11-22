@@ -62,6 +62,19 @@ export type OpenOutcome =
   /** `backup_restore` only: the library was closed and couldn't be opened again. */
   | { kind: "closed"; message: string };
 
+/** `library_delete`: what was deleted. With `error`, the library was closed but not deleted. */
+export interface LibraryDeleted {
+  name: string;
+  root: string;
+  /** Bytes of the search index deleted on this computer. */
+  indexBytes: number;
+  /** Bytes of `.archivist` freed. */
+  metaBytes: number;
+  /** What a program still held and could not be removed (no longer a library), if anything. */
+  leftover: string | null;
+  error: string | null;
+}
+
 /** `backup_restore`: where the library is now (opened again, or closed), and why the restore failed if it did (S16). */
 export interface BackupRestored {
   outcome: OpenOutcome;

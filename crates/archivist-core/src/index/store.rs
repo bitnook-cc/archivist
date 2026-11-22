@@ -290,6 +290,18 @@ pub fn switch(library_id: &str, root: &Path) -> Switch {
 
 /// Set the switch of the library `library_id` at `root` on this computer.
 pub fn set_switch(library_id: &str, root: &Path, switch: Switch) -> Result<()> {
+    write_switch(library_id, root, Some(switch)).map(|_| ())
+}
+
+/// Forget the switch of the library `library_id` at `root` on this computer (the
+/// library was deleted): its entry leaves `indexing.json`. Returns whether there was one.
+pub fn remove_switch(library_id: &str, root: &Path) -> Result<bool> {
+    write_switch(library_id, root, None)
+}
+
+/// Replace (`Some`) or remove (`None`) one entry of `indexing.json`; whether an entry
+/// was there before.
+fn write_switch(library_id: &str, root: &Path, switch: Option<Switch>) -> Result<bool> {
     let file = switch_file()
         .ok_or_else(|| Error::Io(std::io::Error::other("no folder for search indexes")))?;
     let root = normalize_root(root);
@@ -298,12 +310,18 @@ pub fn set_switch(library_id: &str, root: &Path, switch: Switch) -> Result<()> {
     static WRITING: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _one = WRITING.lock().unwrap_or_else(|e| e.into_inner());
     let mut entries = read_switches();
+    let before = entries.len();
     entries.retain(|e| !(e.library_id == library_id && e.root == root));
-    entries.push(SwitchEntry {
-        library_id: library_id.to_owned(),
-        root,
-        switch,
-    });
+    let found = entries.len() != before;
+    match switch {
+        Some(switch) => entries.push(SwitchEntry {
+            library_id: library_id.to_owned(),
+            root,
+            switch,
+        }),
+        None if !found => return Ok(false),
+        None => {}
+    }
     if let Some(dir) = file.parent() {
         std::fs::create_dir_all(dir)?;
     }
@@ -313,7 +331,7 @@ pub fn set_switch(library_id: &str, root: &Path, switch: Switch) -> Result<()> {
         serde_json::to_vec_pretty(&entries).expect("serializes"),
     )?;
     std::fs::rename(&tmp, &file)?;
-    Ok(())
+    Ok(found)
 }
 
 // ---- The store -------------------------------------------------------------------
