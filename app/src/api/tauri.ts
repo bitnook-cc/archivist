@@ -201,6 +201,7 @@ export const tauriBackend: Backend = {
   readerPageUrl: (book, page, width) => convertFileSrc(`${book.token}/${page}`, PAGE_SCHEME) + (width ? `?w=${Math.round(width)}` : ""),
   readerBookUrl: (book) => convertFileSrc(`${book.token}/book`, PAGE_SCHEME),
   itemSetReading: (uid, reading) => invoke<{ reading: ReadingStatus }>("item_set_reading", { uid, reading }),
+  itemSetCover: (uid, choice) => invoke<void>("item_set_cover", { uid, choice }),
 
   async onMenu(cb) {
     const ids: MenuId[] = ["new-library", "open-library", "close-library", "rescan", "settings", "find", "toggle-inspector"];

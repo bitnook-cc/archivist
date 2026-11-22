@@ -10,6 +10,7 @@ import { Button, IconButton, ProgressBar, Spinner } from "../../ui";
 export function lookupLabel(p: LookupProgress) {
   if (p.phase === "analyzing") return "Sorting in the new suggestions…";
   const of = p.total ? ` ${p.done.toLocaleString()} of ${p.total.toLocaleString()}` : "";
+  if (p.phase === "covers") return `Getting covers from ${p.lookup ?? "the look-up"}…${of}`;
   return `Asking ${p.lookup ? inSentence(p.lookup) : "the look-up"}…${of}`;
 }
 

@@ -12,7 +12,8 @@ use crate::dto::{ItemSummary, ThumbReady, ThumbsProgress, ThumbsReady};
 use crate::items::db_err;
 use archivist_core::{
     thumbs::{Cached, ThumbProgress},
-    Catalog, ContentHash, ItemFilter, Library, RenderConfig, ThumbSize, ThumbSource, Thumbs,
+    Catalog, ContentHash, CoverChoice, CoverKind, CoverStatus, ItemFilter, Library, RenderConfig,
+    ThumbSize, ThumbSource, Thumbs,
 };
 use std::{
     collections::HashMap,
@@ -100,7 +101,8 @@ fn text(path: PathBuf) -> String {
     path.to_string_lossy().into_owned()
 }
 
-/// Fill `thumb` / `thumbLarge` of item rows from the cache (lookups only).
+/// Fill `thumb` / `thumbLarge` of item rows from the cache (lookups only): the cover
+/// each item shows, its file's own or an online one (`CoverChoice`).
 pub fn fill<'a>(
     reader: &Catalog,
     thumbs: &Thumbs,
@@ -109,20 +111,32 @@ pub fn fill<'a>(
     let mut rows: Vec<&mut ItemSummary> = rows.into_iter().collect();
     let ids: Vec<i64> = rows.iter().map(|r| r.id).collect();
     // Covers are a nicety: a catalog hiccup leaves the generated ones.
-    let Ok(hashes) = reader.cover_hashes(&ids) else {
+    let Ok(picks) = reader.cover_picks(&ids) else {
         return;
     };
-    let by_id: HashMap<i64, ContentHash> = hashes.into_iter().collect();
+    let by_id: HashMap<i64, (ContentHash, CoverChoice)> = picks
+        .into_iter()
+        .map(|(id, hash, choice)| (id, (hash, choice)))
+        .collect();
     for row in rows.iter_mut() {
-        if let Some(hash) = by_id.get(&row.id) {
-            row.thumb = hit(thumbs, hash, ThumbSize::Small).map(text);
-            row.thumb_large = row
-                .thumb
-                .as_ref()
-                .and(hit(thumbs, hash, ThumbSize::Large))
-                .map(text);
+        if let Some((hash, choice)) = by_id.get(&row.id) {
+            let small = thumbs.cover(hash, ThumbSize::Small, *choice);
+            // The large one from the same source.
+            let large = small.as_ref().and_then(|(_, kind)| match kind {
+                CoverKind::File => hit(thumbs, hash, ThumbSize::Large),
+                CoverKind::Online => thumbs.lookup_online(hash, ThumbSize::Large),
+            });
+            row.thumb = small.map(|(path, _)| text(path));
+            row.thumb_large = large.map(text);
         }
     }
+}
+
+/// An item's cover status for Details (`None`: no file here, or a catalog hiccup).
+pub fn status(reader: &Catalog, thumbs: &Thumbs, uid: &str) -> Option<CoverStatus> {
+    let choice = reader.item_cover_choice(uid).ok()?;
+    let hash = reader.item_cover_hash(uid).ok()??;
+    Some(thumbs.status(&hash, choice))
 }
 
 /// What the worker renders: where to read each cover, and which items it stands for.

@@ -27,6 +27,7 @@ import type {
   ReaderBook,
   ReaderPosition,
   ReadingStatus,
+  CoverChoice,
   RecentLibrary,
   ScanProgress,
   Lookups,
@@ -213,6 +214,8 @@ export interface Backend {
   readerBookUrl(book: ReaderBook): string;
   /** Set an item's reading status (Details). */
   itemSetReading(uid: string, reading: ReadingStatus): Promise<{ reading: ReadingStatus }>;
+  /** Choose which cover an item shows (Details): its file's own or the online one. */
+  itemSetCover(uid: string, choice: CoverChoice): Promise<void>;
 
   /** Native menu items (`menu://<id>` events), e.g. "new-library", "settings". */
   onMenu(cb: (id: MenuId) => void): Promise<Unlisten>;

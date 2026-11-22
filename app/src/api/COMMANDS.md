@@ -21,7 +21,7 @@ Conventions
   `"No library is open"` otherwise.
 - **Sessions (S13).** Every opening of a library has a number, `LibraryInfo.session`. `tauri.ts`
   adds `session` to every call; the commands that change something (review, ontology, tags,
-  settings, scans, Organize, backups, cloud, look-ups, `item_set_reading`) refuse a session that is
+  settings, scans, Organize, backups, cloud, look-ups, `item_set_reading`, `item_set_cover`) refuse a session that is
   not the open one with "Another library was opened in the meantime, so nothing was changed. Please
   try again." Calls without `session` are not checked. `scan://progress`, `plan://progress` and
   `cloud://progress` carry `session`, and the UI ignores events of another opening. When a library
@@ -519,12 +519,13 @@ user saw (a library may point a comic look-up at another address; the dialog the
 Event **`providers://progress`**, payload `LookupProgress` (at most ~10/s, one terminal event per run):
 
 ```jsonc
-{ "phase": "asking" | "analyzing" | "done" | "cancelled" | "error",
-  "lookup": "Open Library" | null,      // while asking
+{ "phase": "asking" | "covers" | "analyzing" | "done" | "cancelled" | "error",
+  "lookup": "Open Library" | null,      // while asking or getting covers
   "done": 12, "total": 34, "currentPath": "…" | null,
   "automatic": false,                   // started by itself after a scan ([providers] auto)
   "result": { "items": 34, "answered": 21 /* items a look-up had an answer for, cached ones included */,
               "touched": 21 /* items with new suggestions */, "failed": 3, "reused": 0, "asked": 34,
+              "covers": 2 /* online covers downloaded for books without one of their own */,
               "askedLookups": ["Open Library"], "notAllowed": ["Your script “tagger”"],
               "missingCredential": [ { "id": "metron", "lookup": "Metron", "credential": "login" | "api-key" } ],  // allowed, but skipped: no login / key
               "failures": [ { "lookup": "…", "path": "…", "message": "…" } ] },   // on done / cancelled (first 20 failures)
@@ -621,6 +622,7 @@ Foundation and File Provider files (Dropbox, OneDrive) are downloaded by reading
 | `reader_progress` | `{ token: string, position: ReaderPosition }` | `{ "reading": … }` | ✅ |
 | `reader_set_rtl` | `{ token: string, rtl: boolean }` | `null` — kept for the book's series | ✅ |
 | `item_set_reading` | `{ uid: string, reading: "unmarked" \| "reading" \| "read" }` | `{ "reading": … }` | ✅ |
+| `item_set_cover` | `{ uid: string, choice: "auto" \| "file" \| "online" }` | `null` (refused while busy) | ✅ |
 
 ```jsonc
 // ReaderBook
@@ -679,6 +681,14 @@ when none is cached yet or the file has no readable cover (the UI draws a genera
 After every finished scan + analysis (and on open when the first scan is held back), a background
 thread renders the missing covers with `Thumbs::generate_all`, off the library lock, a few files at
 a time. Closing or switching libraries cancels it (no events afterwards).
+
+**Online covers.** A look-up run with Open Library downloads a cover (by the edition's cover id) for
+books whose file has no readable cover of its own (`phase: "covers"` in `providers://progress`,
+`result.covers`); it is cached as `<hash>-online-256.jpg` / `-512.jpg`. `thumb` / `thumbLarge` are
+the cover the item shows: by default the file's own, else the online one. `item_get` adds
+`cover: { file, online, choice: "auto" | "file" | "online", shown: "file" | "online" | null } | null`
+(`null`: no file on this computer); Details offers "Use online cover" / "Use the file's cover"
+whenever an online cover exists, through `item_set_cover` (kept in the catalog, `items.cover`).
 
 | Event | Payload |
 |---|---|

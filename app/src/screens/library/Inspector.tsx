@@ -1,8 +1,8 @@
 import { BookOpen, ChevronRight, Cloud, CloudDownload, ExternalLink, FileText, FolderSearch, HelpCircle, PanelRightClose, Pencil, TriangleAlert } from "lucide-react";
 import { useState } from "react";
-import { api, type FileEntry, type Item, type ReadingStatus } from "../../api";
+import { api, type CoverChoice, type FileEntry, type Item, type ReadingStatus } from "../../api";
 import { applyReading, useReader } from "../../state/reader";
-import { useAssignPath, useItem } from "../../api/queries";
+import { invalidateLibrary, useAssignPath, useItem } from "../../api/queries";
 import { basename, clueStrength, clueText, coverSeed, dirname, fieldLabel, formatBytes, formatNote, itemSubtitle, sourceLabel, statusOf } from "../../lib/format";
 import { BUSY_HINT, fileManager, useBusy, useUI } from "../../state/store";
 import { Badge, Button, Cover, EmptyState, IconButton, Loading, Segmented, toast, Truncate } from "../../ui";
@@ -56,6 +56,7 @@ function InspectorBody({ item }: { item: Item }) {
       <div className="insp__hero">
         <Cover title={item.title} seed={coverSeed(item)} cover={item} size="lg" />
       </div>
+      <CoverSource item={item} />
       <div className="insp__titles">
         <h2 className="insp__title" data-selectable>{item.title}</h2>
         {itemSubtitle(item) && <p className="insp__sub">{itemSubtitle(item)}</p>}
@@ -144,6 +145,36 @@ function InspectorBody({ item }: { item: Item }) {
 
       {item.signals.length > 0 && <WhyHere item={item} />}
     </div>
+  );
+}
+
+/**
+ * The file's own cover or the online one: offered whenever an online cover exists (a look-up
+ * downloads one only for books whose file has no cover of its own).
+ */
+function CoverSource({ item }: { item: Item }) {
+  const busy = useBusy();
+  const [saving, setSaving] = useState(false);
+  const c = item.cover;
+  if (!c?.online) return null;
+  const usingOnline = c.shown === "online";
+  const next: CoverChoice = usingOnline ? "file" : "online";
+  const change = () => {
+    setSaving(true);
+    api
+      .itemSetCover(item.uid, next)
+      .then(() => invalidateLibrary())
+      .catch((e) => toast({ tone: "error", title: "Couldn't change the cover", description: String(e) }))
+      .finally(() => setSaving(false));
+  };
+  const note = usingOnline ? "Cover from Open Library" : c.file ? "The file's own cover" : "The file has no cover";
+  return (
+    <p className="insp__cover-source">
+      <span>{note}</span>
+      <button type="button" className="link" disabled={busy || saving} title={busy ? BUSY_HINT : undefined} onClick={change}>
+        {usingOnline ? "Use the file's cover" : "Use online cover"}
+      </button>
+    </p>
   );
 }
 

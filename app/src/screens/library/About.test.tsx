@@ -37,6 +37,7 @@ const item = {
   ],
   details: { year: "2012", series_year: "2012", publisher: "Image", pages: "160" },
   cloud: { download: null, freeUp: null, useFinder: false },
+  cover: null,
 } as Item;
 
 function fakeBackend(overrides: Partial<Backend> = {}) {

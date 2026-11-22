@@ -323,6 +323,10 @@ pub struct Item {
     pub details: BTreeMap<String, String>,
     /// Download / free up space for its files (filled in by `item_get`).
     pub cloud: ItemCloud,
+    /// Its own cover and an online one (downloaded by a look-up for books without
+    /// one), and which is shown; `None`: no file on this computer (filled in by
+    /// `item_get`).
+    pub cover: Option<archivist_core::CoverStatus>,
 }
 
 /// A tag on an item.
@@ -785,6 +789,8 @@ pub struct LookupResult {
     pub reused: u64,
     /// Requests made.
     pub asked: u64,
+    /// Online covers downloaded (books without a cover of their own).
+    pub covers: u64,
     /// Names of the look-ups that ran.
     pub asked_lookups: Vec<String>,
     /// Enabled look-ups that are not allowed on this computer (did not run).
@@ -799,7 +805,7 @@ pub struct LookupResult {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LookupProgress {
-    /// asking | analyzing | done | cancelled | error
+    /// asking | covers | analyzing | done | cancelled | error
     pub phase: &'static str,
     /// The look-up being asked (its name), while asking.
     pub lookup: Option<String>,
