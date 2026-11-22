@@ -129,7 +129,7 @@ struct Page {
 }
 
 #[derive(Serialize)]
-struct Entry {
+pub(crate) struct Entry {
     title: String,
     depth: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -184,6 +184,18 @@ fn target(bookmark: &PdfBookmark, pages: i32) -> Option<i32> {
 
 /// The outline in document order, within the caps (`true`: a cap was hit).
 fn outline(document: &PdfDocument, pages: i32) -> (Vec<Entry>, bool) {
+    outline_within(document, pages, MAX_OUTLINE, MAX_OUTLINE_CHARS)
+}
+
+/// The outline in document order, at most `max_entries` entries looked at and
+/// `max_chars` title characters in all (`true`: a cap was hit). `--serve` answers
+/// `outline` with smaller caps than `--text`.
+pub(crate) fn outline_within(
+    document: &PdfDocument,
+    pages: i32,
+    max_entries: usize,
+    max_chars: usize,
+) -> (Vec<Entry>, bool) {
     let mut entries = Vec::new();
     let mut truncated = false;
     let mut chars = 0usize;
@@ -196,7 +208,7 @@ fn outline(document: &PdfDocument, pages: i32) -> (Vec<Entry>, bool) {
         .into_iter()
         .collect();
     while let Some((bookmark, depth)) = stack.pop() {
-        if visited >= MAX_OUTLINE {
+        if visited >= max_entries {
             truncated = true;
             break;
         }
@@ -215,7 +227,7 @@ fn outline(document: &PdfDocument, pages: i32) -> (Vec<Entry>, bool) {
             continue;
         };
         chars += title.chars().count();
-        if chars > MAX_OUTLINE_CHARS {
+        if chars > max_chars {
             truncated = true;
             break;
         }

@@ -22,7 +22,7 @@ use crate::{
 };
 use archivist_core::{
     catalog::{reading, BlobInfo, ItemDetail, ReadingUpdate},
-    reader::{BookKind, ComicBook, PageFind, PdfBook, ReaderError},
+    reader::{BookKind, ComicBook, OutlineItem, PageFind, PdfBook, ReaderError},
     Catalog, ContentHash,
 };
 use std::{
@@ -453,6 +453,24 @@ pub fn find(
         Ok(found) => Ok(found),
         Err(ReaderError::OutOfRange(_)) => Err("No such page.".into()),
         Err(e) => Err(reader_err(e)),
+    }
+}
+
+/// The bookmarks of open book `token`: a PDF's from its helper (read once, kept);
+/// nothing for other books. A helper that cannot answer (an older one, or one that
+/// stopped) gives no outline rather than an error: the contents button just stays off.
+pub fn outline(state: &AppState, token: &str) -> Result<Vec<OutlineItem>, String> {
+    let session = state.with(|open| open.books.get(token).ok_or_else(|| CLOSED.to_owned()))?;
+    let Book::Pdf(book) = &session.book else {
+        return Ok(Vec::new());
+    };
+    // Asked outside the state lock, like a page is drawn.
+    match book.outline() {
+        Ok(outline) => Ok(outline),
+        Err(e) => {
+            eprintln!("archivist: no PDF outline: {e}");
+            Ok(Vec::new())
+        }
     }
 }
 

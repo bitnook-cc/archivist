@@ -631,6 +631,16 @@ fn reader_find(
     reader::find(&state, &token, page, &terms)
 }
 
+/// The bookmarks (table of contents) of an open PDF, read by the PDF helper; empty for
+/// other books (an EPUB's contents come from the book itself in the webview).
+#[tauri::command(async)]
+fn reader_outline(
+    state: State<'_, AppState>,
+    token: String,
+) -> CmdResult<Vec<archivist_core::reader::OutlineItem>> {
+    reader::outline(&state, &token)
+}
+
 /// Close a book: its token stops working (a PDF's helper stops).
 #[tauri::command(async)]
 fn reader_close(state: State<'_, AppState>, token: String) -> CmdResult<()> {
@@ -1422,6 +1432,7 @@ fn with_commands<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
             reader_open,
             reader_open_content,
             reader_find,
+            reader_outline,
             reader_close,
             reader_progress,
             reader_set_rtl,

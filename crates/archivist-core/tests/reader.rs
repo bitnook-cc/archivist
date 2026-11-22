@@ -100,6 +100,36 @@ fn page_searches_keep_only_well_formed_matches() {
 }
 
 #[test]
+fn the_outline_comes_from_the_helper_once_and_keeps_what_is_well_formed() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = pdf(dir.path(), "book.pdf");
+    let book = PdfBook::open(&fake(dir.path()), &path, Duration::from_secs(60)).unwrap();
+    let outline = book.outline().unwrap();
+    let items: Vec<(&str, u32, Option<usize>)> = outline
+        .iter()
+        .map(|i| (i.title.as_str(), i.depth, i.page))
+        .collect();
+    assert_eq!(
+        items,
+        [
+            ("Chapter 1", 0, Some(0)),
+            ("Section 1.1", 1, Some(1)),
+            ("Elsewhere", 1, None),
+            ("Chapter 2", 0, Some(2)),
+            ("Too far", 0, None),
+        ]
+    );
+    // Kept: asked again, the same, and pages still draw.
+    assert_eq!(book.outline().unwrap(), outline);
+    assert!(book.page(1, 800).is_ok());
+    // A helper that does not know the request: an error, and the book carries on.
+    let old = pdf(dir.path(), "nooutline.pdf");
+    let book = PdfBook::open(&fake(dir.path()), &old, Duration::from_secs(60)).unwrap();
+    assert!(book.outline().is_err());
+    assert!(book.page(0, 800).is_ok());
+}
+
+#[test]
 fn pages_out_of_range_are_refused() {
     let dir = tempfile::tempdir().unwrap();
     let path = pdf(dir.path(), "book.pdf");

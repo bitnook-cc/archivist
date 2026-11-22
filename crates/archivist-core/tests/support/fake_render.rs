@@ -182,6 +182,32 @@ fn serve_pages(name: &str, idle: Duration) {
                 .parse()
                 .ok()
         };
+        // `outline`: two chapters, a section, a bookmark pointing nowhere, one past the
+        // last page, one without a title and one that is not an object.
+        if line.contains("\"op\":\"outline\"") {
+            if name.contains("nooutline") {
+                writeln!(
+                    out,
+                    "{{\"ok\":false,\"error\":\"bad-request\",\"message\":\"unknown op outline\"}}"
+                )
+                .unwrap();
+            } else {
+                writeln!(
+                    out,
+                    "{{\"ok\":true,\"truncated\":false,\"outline\":[\
+                     {{\"title\":\"Chapter 1\",\"depth\":0,\"page\":0}},\
+                     {{\"title\":\"Section 1.1\",\"depth\":1,\"page\":1}},\
+                     {{\"title\":\"Elsewhere\",\"depth\":1}},\
+                     {{\"title\":\"Chapter 2\",\"depth\":0,\"page\":2}},\
+                     {{\"title\":\"Too far\",\"depth\":0,\"page\":99}},\
+                     {{\"title\":\" \",\"depth\":0,\"page\":1}},\
+                     7]}}"
+                )
+                .unwrap();
+            }
+            out.flush().unwrap();
+            continue;
+        }
         // `find`: one good match of term 0, one of a term that wasn't sent, one with a
         // rectangle that isn't four numbers, one out of the page (clamped).
         if line.contains("\"op\":\"find\"") {

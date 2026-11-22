@@ -3,7 +3,7 @@
 //! The protocol is line-delimited JSON on stdin and stdout:
 //!
 //! 1. Once the document is open the helper writes a hello line,
-//!    `{"ok":true,"protocol":5,"pages":N,"sizes":[[w,h],…]}` (page sizes in points, for
+//!    `{"ok":true,"protocol":6,"pages":N,"sizes":[[w,h],…]}` (page sizes in points, for
 //!    the first [`MAX_SIZES`] pages). A document that cannot be opened ends the process
 //!    with the one-shot exit codes instead (3 no pages, 4 password, 5 unreadable, 6 too
 //!    large, 8 no PDFium).
@@ -24,6 +24,11 @@
 //!      it, from its top-left corner (so rotation and the crop box are already
 //!      applied). At most [`MAX_FIND_MATCHES`] matches and [`FIND_BUDGET`] of searching
 //!      per page; reaching either answers what was found with `"truncated":true`.
+//!    - `{"op":"outline"}` (protocol 6): the bookmarks, for the reader's contents panel:
+//!      `{"ok":true,"outline":[{"title":"…","depth":d,"page":p},…],"truncated":false}`,
+//!      as `--text` gives them (`text::outline`), at most [`MAX_OUTLINE_ENTRIES`] entries
+//!      and [`MAX_OUTLINE_CHARS`] title characters so the line stays well under the
+//!      caller's 1 MB line limit.
 //!    - `{"op":"count"}`: `{"ok":true,"pages":N}`.
 //!    - `{"op":"quit"}`, or the end of stdin: the helper exits with 0.
 //! 3. A request that fails gets `{"ok":false,"error":<code>,"message":…}` with `code`
@@ -67,6 +72,11 @@ pub const MAX_MATCH_RECTS: usize = 16;
 /// `find`: time spent searching one page before answering with what was found
 /// (`truncated`). The watchdog's `--timeout` still bounds a single PDFium call.
 pub const FIND_BUDGET: Duration = Duration::from_secs(3);
+/// `outline`: entries answered at most.
+pub const MAX_OUTLINE_ENTRIES: usize = 5_000;
+/// `outline`: title characters answered at most (with the JSON around them the line
+/// stays under 1 MB even for titles of multi-byte characters).
+pub const MAX_OUTLINE_CHARS: usize = 150_000;
 
 #[derive(Deserialize)]
 struct Op {
@@ -343,6 +353,24 @@ pub fn run(document: &PdfDocument, watch: &Watch) -> Result<(), Fail> {
             "count" => {
                 line(&mut out, &serde_json::json!({ "ok": true, "pages": count })).map_err(io)?
             }
+            "outline" => {
+                watch.set(true);
+                let (entries, truncated) = crate::text::outline_within(
+                    document,
+                    count,
+                    MAX_OUTLINE_ENTRIES,
+                    MAX_OUTLINE_CHARS,
+                );
+                watch.set(false);
+                line(
+                    &mut out,
+                    &serde_json::json!({
+                        "ok": true, "outline": entries, "truncated": truncated,
+                    }),
+                )
+                .map_err(io)?
+            }
+
             "render" => {
                 let (Some(page), Some(width)) = (op.page, op.width) else {
                     line(
