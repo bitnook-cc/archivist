@@ -431,7 +431,8 @@ not synced: the folder is disposable (`Thumbs::clear`, CLI `archivist thumbs --c
   `Library::thumbs()`, a `Thumbs` handle (`Send + Sync + Clone`) with `lookup`,
   `generate`, `get_or_generate`, `generate_all` and `clear`.
   `Catalog::cover_hashes(item_ids)` / `cover_hashes_all()` name the blob standing for
-  each item (its preferred file, else a main one, else any present one). CLI:
+  each item (its preferred file, else a main one, else any present one; for a folder of
+  images, its main image, §6.5). CLI:
   `archivist thumbs [dir] [--clear] [--pdfium <lib> --render-helper <exe>]` (or
   `ARCHIVIST_PDFIUM` / `ARCHIVIST_RENDER_HELPER`, which every other command uses too).
   The app finds the helper next to its executable (the sidecar) and PDFium among its
@@ -482,6 +483,15 @@ filed, and the plan preview names it ("Duplicates left in place", with the path 
 copy that is filed). This is accepted for v1 (review D4). Zero-length files are the
 degenerate case (they would all be one blob) and are skipped by the scan
 (`ScanReport::skipped_empty`).
+
+**Roles.** Each blob has a role in its item: `main` (the file that stands for the item;
+one of them is `preferred`), `alt-format` (the same work in another file type),
+`supplement` and `extra` (maps, handouts and other files of a product), and `page`: an
+image of an item that is a folder of images (§6.5, "Folders of images"), other than its
+main image. An item with `page` files is a *folder item*: Details says "N images" and
+keeps the images folded away, the reader reads its images as one book (§9.1), Organize
+moves them as one folder (§8.1) and `ItemSummary::images` / `archivist ls` give its
+image count (`ItemDetail::is_image_folder`).
 
 ### 4.1 Content addressing
 
@@ -671,7 +681,7 @@ CREATE TABLE blobs (
   size       INTEGER NOT NULL,
   media_type TEXT NOT NULL,                -- sniffed from content, not the extension
   item_id    INTEGER REFERENCES items ON DELETE SET NULL,
-  role       TEXT NOT NULL DEFAULT 'main', -- 'main' | 'alt-format' | 'supplement' | 'extra'
+  role       TEXT NOT NULL DEFAULT 'main', -- 'main' | 'alt-format' | 'supplement' | 'extra' | 'page'
   preferred  INTEGER NOT NULL DEFAULT 0,
   supersedes BLOB REFERENCES blobs,        -- previous content of the same file (§4.1)
   first_seen INTEGER NOT NULL
@@ -1076,6 +1086,33 @@ signals (`dir`)
   Chains of supplements (`X Maps Player.png` → `X Maps.pdf` → `X.pdf`) join their
   final owner. Only `auto`-grouped undecided items are joined; nothing is split
   automatically.
+- **Folders of images** (every preset, after the rules above). The images (JPEG, PNG,
+  GIF, WebP: `.jpg`, `.jpeg`, `.png`, `.gif`, `.webp`, the names the cover and page
+  readers decode) that no product, shared stem or alternative format took are gathered
+  per direct folder: two or more in one folder are one item; a single image stays an
+  item of its own. Images next to other files (a CBZ, a PDF) still form their own item,
+  each subfolder is a separate item, and images right in the library folder are left
+  alone (that folder is the library, not an item). The image whose name says cover
+  (a word `cover`, `folder` or `front`, digits allowed after it: `cover.jpg`,
+  `00 - Front.png`, `cover2.jpg`) is the `main` file, else the first in natural order
+  (`page2` before `page10`); the others are `page`s. The main image is the preferred
+  file, so it is the cover. Joining follows the rules above: only undecided `auto`
+  items are joined; an image whose item is decided or grouped by hand stays as it is
+  unless that item already holds other images of the folder, in which case it is the
+  folder's item and takes the others as late files (added for an accepted or filed
+  `auto` item, offered for one grouped by hand, keeping its main image; a late image
+  that would have been the main file joins as a page). A folder that is one item
+  already keeps that item, whichever image is its main file now. "Split off" in review
+  makes both items grouped by hand, so they are not joined again. An undecided folder
+  item is titled after its folder (`_` and `.` as spaces), unless its title is no longer
+  one a file name gave it. Its evidence reads the folder as the item's own name, like a
+  product folder or a comic archive's file name: the folder's name gives the file name
+  signals (`Saga v01` → series Saga, volume 1) and its parent folders are the path, so
+  the folder is never taken for a series or publisher level; the main image's own name
+  (`cover.jpg`) is not used. Existing libraries are joined by the next analysis where
+  these rules allow. Presets decide which files are scanned at all: the TTRPG preset
+  scans images, the comics and books presets do not unless `[scan] extensions` lists
+  them.
 - **Review API** (`Catalog`): `suggestions_list(filter, cursor, limit)` (keyset by
   confidence desc), `suggestion_get`, `suggestion_accept`, `accept_all(min)`,
   `suggestion_reject` (stores a `user` signal `rejected_path`; since M3 that exact path
@@ -1788,6 +1825,18 @@ journal_resume, journal_rollback, history_list, save_config}`.
   (`PlanItem.fallback`). `{file}` is the path relative to the item's common folder
   (so TTRPG `Maps/` subfolders survive) or the file name for single-file items;
   `{original_path}` drops the fallback's own literal prefix so `_Unsorted/…` stays put.
+- **Folders of images** (§6.5). A folder item moves as one folder named after the item,
+  keeping its file names; its images are never given one target each (they would
+  clash, or scatter into a level folder). The folder comes from where the template puts
+  the main image: a template that names the file after the item
+  (`{series}/{series} v{volume:02}.{ext}`) gives that name without the extension
+  (`Image/Saga/Saga v01/`); one that keeps file names (`…/{file}`) gives the folder above
+  the file when that folder is the item's own (`{product}`, `{title}`: TTRPG
+  `…/{category}/{product}/`), else a folder titled after the item inside it
+  (`{category}/Moebius Sketchbook/`, also for the place template `{level}/…/{file}`); the
+  fallback's `{original_path}` keeps the folder where it is. Images in subfolders of the
+  item keep their relative paths. Verification, the journal, collisions and undo are
+  those of every other move.
   The books preset template is now `{author}/{series?}/{series_index?} - {title}.{ext}`.
 - **Tag levels** (§4.2). `[schema] tag_levels = ["universe"]` marks levels that are tag
   groups: `levels = ["universe", "publisher", "series"]` files `{universe?}/{publisher}/
@@ -2057,7 +2106,8 @@ Platform polish: one instance per user (`tauri-plugin-single-instance`: launchin
 ### 9.1 Reader
 
 Comics (CBZ / CBR / CB7 and other ZIP / RAR / 7z archives of images), single pictures,
-PDFs and EPUBs open in the app. Everything else still opens in its own app.
+folders of images (§6.5), PDFs and EPUBs open in the app. Everything else still opens in
+its own app.
 
 **UI.** **Read** (or **Continue reading** with "42% read") in the Details panel, and
 double-click or Enter on a cover, open a full-window reader *over* the library: the grid
@@ -2128,6 +2178,17 @@ per book. A **solid** RAR or 7z can only reach a page by decompressing what come
 it, so a miss there decodes a *run* — that page and up to 15 more, at most 48 MB — in one
 pass (`extract::archive::read_run`, still capped at 256 MB skipped) and keeps them:
 paging forward re-reads the archive once per run, not once per page.
+
+**Folders of images** (`ComicBook::files`): an item that is a folder of images (§4,
+"Roles") opens as a comic (`kind` `comic`: two-page view, right to left, the same keys)
+whose pages are its images in natural order of their file names, up to 20 000. Only
+images whose file is here are pages (one present location each); online-only and
+missing ones are left out, and an item with none here says "Make it available offline
+to read it". A page is read when asked for with the comic limits (64 MB per image, the
+byte budget, the 96 MB page cache), through `cloud::open_local`, so a file the cloud
+client made online-only since the last scan fails with that sentence instead of being
+downloaded (`cloud::is_not_local`). After Organize moved the files, each page is found
+again by its hash. Reading progress is the item's, as for every book.
 
 **PDF pages** (`reader::PdfBook`): one long-lived `archivist-render --serve` helper per
 open PDF (protocol 6, `crates/archivist-render/src/serve.rs`): it loads PDFium and the
