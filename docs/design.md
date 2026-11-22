@@ -68,9 +68,9 @@ This keeps the core testable without a window and leaves the door open for nativ
 `zip` (CBZ/EPUB), `unrar` (CBR: bindings to the official unRAR C++ source, built by `cc`
 with the platform's default compiler; its licence allows extraction only, see
 `crates/archivist-core/THIRD-PARTY.md`), `sevenz-rust2` (CB7, pure Rust, no AES),
-`quick-xml` (OPF, ComicInfo), `lopdf` (PDF info, first-page images),
+`quick-xml` (OPF, ComicInfo), `lopdf` (test fixtures only: the app parses no PDF itself),
 `pdfium-render` (in the separate `archivist-render` helper only: PDF page covers and
-reader pages with PDFium, §3, §9.1), `foliate-js` (the app's EPUB reader, §9.1), `image` (decode, resize, JPEG encode), `flate2` (PDF image streams), `thiserror`, `tracing`, `uuid`, `rayon` (parallel hashing),
+reader pages, PDF details and text with PDFium, §3, §6.5, §9.1), `foliate-js` (the app's EPUB reader, §9.1), `image` (decode, resize, JPEG encode), `flate2` (ZIP inflate), `thiserror`, `tracing`, `uuid`, `rayon` (parallel hashing),
 `notify` (inbox watcher), `ureq` (providers: blocking, rustls, no async runtime), `keyring` (provider secrets).
 
 ### Tauri boundary
@@ -329,18 +329,15 @@ not synced: the folder is disposable (`Thumbs::clear`, CLI `archivist thumbs --c
   OPF item with `properties="cover-image"`, else the one `<meta name="cover">` names (an
   image, or a cover page to look into), else an image item whose id or file name says
   cover, else the first `<img>`/SVG `<image>` of the first spine document. PDF: page 1
-  as drawn by PDFium (below, "Rendering") when a renderer is set; else, or when it
-  declines or fails, the embedded images: lopdf
-  loads the file with every stream's data dropped (dictionaries only); the image
-  XObjects of page 1 (and of Form XObjects on it, two levels deep) are tried largest
-  first, their data read from the file at the xref offset: `DCTDecode` is decoded as
-  JPEG, raw or `FlateDecode` 8-bit Gray/RGB/CMYK/ICC (with PNG predictors) as pixels.
-  Without the renderer a page of text and vector art and JPX/CCITT/JBIG2 images have no
-  cover; encrypted files never do (the UI draws a generated one). Plain JPEG/PNG/GIF/WebP files are
-  their own cover. CBR / CB7 (and plain RAR / 7z): the same page choice as CBZ, by the
-  container sniffed from the file (a `.cbr` that is a ZIP is read as a ZIP), the chosen
-  entry extracted into memory (§6.5). `THUMB_VERSION` is 3 (2: CBR / CB7; 3: page
-  rendering), so earlier "no cover" files are retried; existing thumbnails are kept.
+  as drawn by PDFium (below, "Rendering") when a renderer is set, and nothing else: no
+  PDF is parsed in the app's process (§6.5), so without the renderer, or when it
+  declines or crashes, a PDF has no cover (the UI draws a generated one). Plain
+  JPEG/PNG/GIF/WebP files are their own cover. CBR / CB7 (and plain RAR / 7z): the same
+  page choice as CBZ, by the container sniffed from the file (a `.cbr` that is a ZIP is
+  read as a ZIP), the chosen entry extracted into memory by the archive helper (§6.5).
+  Decoded images are turned by their EXIF orientation. `THUMB_VERSION` is 3 (2: CBR /
+  CB7; 3: page rendering), so earlier "no cover" files are retried; existing thumbnails
+  are kept.
 - **Rendering** (`thumbs::render`, crate `archivist-render`). PDFs are untrusted and
   PDFium (Chrome's PDF engine, C++) is not memory-safe, so it never runs in the app's
   process: a `RenderConfig` (helper executable + PDFium library path, set with
@@ -354,38 +351,38 @@ not synced: the folder is disposable (`Thumbs::clear`, CLI `archivist thumbs --c
   at most 2048 px a side) and writes a PNG; exit 0 = written, 3 no pages, 4 needs a
   password, 5 PDFium cannot read it, 6 over `--max-bytes`, 7 its own watchdog fired
   (it exits after `--timeout` even if nobody waits), 8 PDFium not loadable, 2 bad
-  arguments (`--version` says `protocol 2`: version 2 added the reader's long-lived
-  `--serve` mode, §9.1). Core checks the render cap before starting it
-  (`thumbs::render::MAX_RENDER_PDF_BYTES`, 4 GiB, `RenderConfig::max_bytes`; the in-process
-  200 MB cap exists because lopdf loads the whole file, which PDFium does not, and PDFium
-  runs out of process with a time limit, so 4 GiB is only a sanity bound beyond real books
-  and scans). There is no nesting pre-scan for the helper (§6.5: it guards lopdf in this
-  process; a helper that overflows its stack only ends itself, which counts as a crash
-  below). It runs at most 2 helpers at once (in an empty temp folder, no console window, in
-  the providers' process tree: a Job Object / process group), kills the tree 2 s after
-  the timeout, accepts at most 32 MB of PNG and decodes it within the usual limits; the
-  512 px page is written as `-512.jpg` and downscaled for `-256.jpg`. Declined (3–6)
-  or an unusable image: fall back to the embedded images. A crash (any other exit, a
-  signal) or a timeout writes `<hash>.norender` (holding `THUMB_VERSION`): that file is
-  not rendered again until the version changes, and falls back to embedded images.
-  A helper that cannot start or a library that does not load (2, 8) turn rendering off
-  for that file without marking it. A PDF without a cover that was looked at *without*
-  a renderer gets `<hash>.none` holding `3 unrendered`: a `Thumbs` with a renderer
-  treats it as not generated, so turning rendering on later retries it, while
-  thumbnails that exist are never redone. The whole run sits inside the `<hash>.attempt`
-  guard like any other reader.
-- **Bounds.** lopdf (the embedded-image fallback) does not open PDFs over the extraction
-  cap (200 MB) and batches keep those loads within the 256 MB extraction budget; the
-  helper takes PDFs up to 4 GiB (larger ones get no cover) and needs no budget (nothing is
-  loaded in this process); archive entries and PDF image streams over
-  64 MB are not read; archives whose central directory lists more than 100 000 entries
-  or exceeds 32 MB are refused before the zip crate reads it, and archive entries are
-  read within the same 256 MB byte budget; RAR / 7z: the same entry and count limits,
-  encrypted entries refused, at most 256 MB of earlier entries decompressed in a solid
-  archive; decoding is limited to 20 000 px a side and 256 MB of pixels;
-  inflated output is capped at the expected pixel size. Batches render on at most 4
-  threads. Reader panics become "no cover". PDFs are guarded against deep nesting
-  (§6.5).
+  arguments (`--version` says `protocol 3`: version 2 added the reader's long-lived
+  `--serve` mode, §9.1, version 3 `--info`, §6.5). Core checks the render cap before
+  starting it (`thumbs::render::MAX_RENDER_PDF_BYTES`, 4 GiB, `RenderConfig::max_bytes`;
+  PDFium reads lazily and runs out of process with a time limit, so 4 GiB is only a
+  sanity bound beyond real books and scans). There is no pre-scan of the file: a helper
+  that overflows its stack only ends itself, which counts as a crash below. It runs at
+  most 2 helpers at once (in an empty temp folder, no console window, in the providers'
+  process tree: a Job Object / process group), kills the tree 2 s after the timeout,
+  accepts at most 32 MB of PNG and decodes it within the usual limits; the 512 px page
+  is written as `-512.jpg` and downscaled for `-256.jpg`. Declined (3–6) or an unusable
+  image: no cover. A crash (any exit not listed, a signal) writes `<hash>.norender`
+  (holding `THUMB_VERSION`): that file is not rendered again until the version changes.
+  A timeout (exit 7, or ours) is not a crash: a slow disk or a busy machine is as likely
+  as the file. Nothing is cached (the generate call fails with a timed-out I/O error, so
+  the file is retried like an unreadable one), `<hash>.slow` is written, and the next
+  try gets 4 × the limit; it is never made permanent. A helper that cannot start or a
+  library that does not load (2, 8) turn rendering off for that file without marking
+  it. A PDF without a cover that was looked at *without* a renderer gets `<hash>.none`
+  holding `3 unrendered`: a `Thumbs` with a renderer treats it as not generated, so
+  turning rendering on later retries it, while thumbnails that exist are never redone.
+  The whole run sits inside the `<hash>.attempt` guard like any other reader.
+- **Bounds.** The PDF helper takes PDFs up to 4 GiB (larger ones get no cover) and needs
+  no budget (nothing is loaded in this process); archive entries over 64 MB are not
+  read; archives whose central directory lists more than 100 000 entries or exceeds
+  32 MB (by any end-of-directory record in the file's tail: the zip crate may fall back
+  to an earlier one) are refused before the zip crate reads it; archive entries and
+  images being decoded are taken from the one process-wide 256 MB byte budget
+  (`extract::BUDGET`, shared with extraction and the reader); RAR / 7z: the same entry
+  and count limits, encrypted entries refused, at most 256 MB of earlier entries
+  decompressed in a solid archive, all inside the archive helper (§6.5); decoding is
+  limited to 20 000 px a side and 256 MB of pixels. Batches render on at most 4
+  threads. Reader panics become "no cover".
 - **API.** `Library::thumbnail(hash, size) -> Result<Option<PathBuf>>` (lazy: cached
   path, or render now; `None` = no cover, or no present copy right now;
   `Error::HashNotFound` for an unknown blob), `Library::thumbnails_generate(hashes,
@@ -396,9 +393,10 @@ not synced: the folder is disposable (`Thumbs::clear`, CLI `archivist thumbs --c
   `Catalog::cover_hashes(item_ids)` / `cover_hashes_all()` name the blob standing for
   each item (its preferred file, else a main one, else any present one). CLI:
   `archivist thumbs [dir] [--clear] [--pdfium <lib> --render-helper <exe>]` (or
-  `ARCHIVIST_PDFIUM` / `ARCHIVIST_RENDER_HELPER`). The app finds the helper next to its
-  executable (the sidecar) and PDFium among its bundle files (§10); either missing
-  means embedded images only, never an error.
+  `ARCHIVIST_PDFIUM` / `ARCHIVIST_RENDER_HELPER`, which every other command uses too).
+  The app finds the helper next to its executable (the sidecar) and PDFium among its
+  bundle files (§10) and sets it on every library it opens; either missing means PDFs
+  get no cover, details or text excerpt, never an error.
 
 ## 4. Data model
 
@@ -849,22 +847,31 @@ What `archivist analyze` / `Library::analyze` actually does (modules `extract`,
   status `accepted` (placed in the hierarchy, not yet filed; M3 sets `filed`).
 - **Extraction.** Content signals (`comicinfo`, `opf`, `pdfinfo`) are extracted once per
   hash and `CONTENT_VERSION`, in parallel, best-effort (errors and panics → no signals +
-  a `tracing::debug!` line, listed in the report). PDFs go through `lopdf` with page
-  content streams dropped while loading; files > 200 MB are skipped; encrypted files
-  without an empty password yield nothing. Comic archives are read by the container they
+  a `tracing::debug!` line, listed in the report). PDFs are read by the PDF helper
+  (`archivist-render --info`, below) when the library has a renderer
+  (`Library::set_renderer`; the app sets it on every open, the CLI from
+  `ARCHIVIST_PDFIUM` / `ARCHIVIST_RENDER_HELPER`): title, author, subject, keywords,
+  creator, producer and the page count, for PDFs up to the render cap (4 GiB); encrypted
+  files yield nothing. Without a renderer PDFs are left pending (nothing recorded, no
+  error) until there is one; a helper that ran out of time or could not start is retried
+  next time, one that crashed records the file as having no details. Comic archives are
+  read by the container they
 really are, sniffed from the magic bytes whatever the extension (`PK\x03\x04` ZIP,
 `Rar!\x1a\x07\x00` RAR 4, `Rar!\x1a\x07\x01\x00` RAR 5, `7z\xbc\xaf\x27\x1c` 7z;
 unknown bytes are tried as a ZIP), and the scan records that container: a `.cbr` that is
 a ZIP becomes `application/vnd.comicbook+zip`, a RAR `application/vnd.comicbook-rar`, a
 7z `application/x-cb7` (module `extract::archive`). ZIPs keep the directory limits
-below; RAR goes through `unrar` (list, then extract the one entry into memory), 7z
-through `sevenz-rust2` (the 32-byte start header is checked first: the header it names
-must lie inside the file and be ≤ 32 MB). Both: at most 100 000 entries, `ComicInfo.xml`
+below and are read in-process (entries stored with `\` are found by the `/` name they
+are listed under); RAR goes through `unrar` (list, then extract the one entry into
+memory), 7z through `sevenz-rust2` (the 32-byte start header is checked first: the
+header it names must lie inside the file and be ≤ 32 MB), both only in the archive
+helper process (below). Both: at most 100 000 entries, `ComicInfo.xml`
 ≤ 4 MB, encrypted entries and archives with encrypted headers refused, entries split
 across volumes refused, and in solid archives at most 256 MB of earlier entries are
 decompressed (and dropped) to reach one, else the entry is refused. `CONTENT_VERSION` is
-3 (2 re-extracted files read before CBR/CB7 support; 3 reads the tag fields of §6.1, so
-an existing library re-reads its files' metadata once on the next analysis). Path
+4 (2 re-extracted files read before CBR/CB7 support; 3 reads the tag fields of §6.1; 4
+reads PDFs through PDFium, PDFs over 200 MB included, so an existing library re-reads
+its files' metadata once on the next analysis). Path
 signals (`dir`)
   and filename signals (`cleaned`, `series`, `volume`, `issue`, `year`, `edition`,
   `edition_prefix`, `category`, `product_code`, `tag`, `format`, `level_range`) are
@@ -874,30 +881,56 @@ signals (`dir`)
   location row. Otherwise the result is discarded, `content_ver` is not written (the
   hash stays unextracted, so the next analysis after a scan reads it) and the file is
   reported as "changed since the last scan: scan again" (`ExtractReport::changed`,
-  also in `errors`). Thumbnails, look-up text and the planned text index need the same
-  contract (owned elsewhere).
-- **Deeply nested PDFs** (`extract::pdfsafe`). lopdf's parsers recurse once per nesting
-  level, and a stack overflow aborts the process (no `catch_unwind`). Three layers, for
-  metadata, embedded-image covers and provider text excerpts (everything lopdf parses in
-  this process; PDFium in the crash-isolated helper — rendered covers, the reader — is not
-  pre-scanned: a helper that dies is a crash there, marked like any other): (1) a bounded, streaming pre-scan of the
-  raw bytes tracks the depth of `[` and `<<` (skipping literal strings with escapes and
-  nested parentheses, hex strings, comments, names and `stream`…`endstream` bodies) and
-  refuses files nested deeper than 256 before lopdf sees them; compressed object
-  streams are checked the same way inside the load filter (and dropped when too deep),
-  page content streams before `extract_text`; (2) lopdf runs on a thread with a 64 MB
-  stack; (3) "attempting" markers: `.archivist/attempts/<hash>.extract` (holding
-  `CONTENT_VERSION`) is written before a file's content is parsed and removed after;
-  a marker left by a process that died is first only a suspect (review C28: when the
-  process dies for any reason, every worker's current file has a marker): the next
-  attempt runs that file alone, with no other guarded attempt in flight (waiting at
-  most a minute, else it runs alongside again and stays a suspect), and marks it
-  `<version> solo`. Only a file whose solo attempt died too is recorded as having no
-  metadata (reported: "reading this file stopped Archivist last time"), retried only
-  when `CONTENT_VERSION` changes. Thumbnails use `<hash>.attempt` the same way (§3).
-  The CLI wires Ctrl-C to the cancel flag of long operations
-  (`interrupt::cancel_on_ctrl_c`; a second Ctrl-C quits at once), so an interrupted
-  command ends cleanly and leaves no markers.
+  also in `errors`). The check wraps the PDF helper's `--info` read the same way, and
+  a file evicted to the cloud since the scan is skipped and retried before any helper
+  opens it (`cloud::ensure_local`, C13). Thumbnails, look-up text and the planned
+  text index need the same contract (owned elsewhere).
+- **Hostile files are parsed out of process.** A failed allocation or a stack overflow
+  aborts a Rust process, and `catch_unwind` does not help, so the parsers that allocate
+  or recurse on what a file says run in helper processes, never in the app:
+  - *PDF*: PDFium in `archivist-render` (covers, §3; the reader, §9.1; and `--info`:
+    `--pdfium <lib> --info --input <pdf> [--text-chars N] [--text-pages N]
+    [--max-bytes N] [--timeout S]` prints one JSON line `{"ok":true,"pages":N,"title":…,
+    "author":…,"subject":…,"keywords":…,"creator":…,"producer":…,"text":…}`, values
+    without control characters and at most 4096 characters, text only when asked for (at
+    most 100 000 characters), with the one-shot exit codes; `thumbs::render::info`). There
+    is no PDF parser in the app any more (lopdf, whose `/W` widths, object-stream
+    inflation and recursion were unbounded, is only a test dependency).
+  - *RAR and 7z*: the archive helper (`extract::unpack`). The app and the CLI host it
+    themselves: their `main` calls `archivist_core::unpack::init()` first, which serves
+    one request and exits when the process was started with `--archivist-unpack <path>`,
+    and otherwise registers the running executable as the helper (tests use the
+    `archivist-unpack` test binary through `unpack::set_helper`; unit tests of the core
+    parse in-process). One process per request (`list`, `solid`, `read`, `run`: one JSON
+    line on stdin, a JSON line and the entries' bytes on stdout), at most 4 at once, killed
+    with its process tree after 60 s, limited to 1 GiB of committed memory (Windows Job
+    Object; Linux: 2 GiB of address space, set by the helper itself; macOS: no limit,
+    only the isolation), the caller's byte budget taken after the size line and before
+    the bytes are read, answers checked against what was asked. A helper that dies or
+    answers nonsense makes the archive unreadable ("reading this archive stopped the
+    archive helper"), cached like any damaged file; a timeout or a helper that cannot
+    start is an I/O error, retried later. RAR dictionaries above the memory limit cannot
+    be read.
+  - *In-process* stays only what is bounded before it allocates: ZIP (directory size
+    and entry count checked from every end record first, entries capped and taken from
+    the byte budget), XML, and image decoding (dimensions and pixel bytes checked before
+    the buffer is made).
+  - "Attempting" markers remain for what still runs in-process:
+    `.archivist/attempts/<hash>.extract` (holding `CONTENT_VERSION`) is written before a
+    file's content is parsed and removed after; a marker left by a process that died is
+    first only a suspect (review C28: when the process dies for any reason, every
+    worker's current file has a marker): the next attempt runs that file alone, with no
+    other guarded attempt in flight (waiting at most a minute, else it runs alongside
+    again and stays a suspect), and marks it `<version> solo`. Only a file whose solo
+    attempt died too is recorded as having no metadata (reported: "reading this file
+    stopped Archivist last time"), retried only when `CONTENT_VERSION` changes.
+    Thumbnails use `<hash>.attempt` the same way (§3). The CLI wires Ctrl-C to the
+    cancel flag of long operations (`interrupt::cancel_on_ctrl_c`; a second Ctrl-C quits
+    at once), so an interrupted command ends cleanly and leaves no markers.
+- **One byte budget.** Extraction, thumbnails and the reader take what they hold in
+  memory at once (archive entries, images being decoded) from one process-wide 256 MB
+  budget (`extract::BUDGET`); a request larger than the budget waits until it can run
+  alone.
 - **Levels.** Node levels are the schema levels minus a last level equal to
   `schema.item` (TTRPG `product` is the item title, stored as field `product`). A level
   written `{level?}` in the template is optional; the TTRPG template is now
@@ -982,9 +1015,9 @@ signals (`dir`)
   their assignment; hand-grouped items are never changed. Normalization removes only
   Latin accents (U+0300–U+036F) and keeps other marks (`ガンダム` ≠ `カンタム`). The search
   index covers the names and aliases of the item's hierarchy path and is refreshed on
-  assign, accept and node rename, alias, merge, move and reject. PDF extraction holds
-  at most 256 MB of PDFs in memory at once (larger files run alone; the cap is 200 MB
-  per file) and checks cancel per file.
+  assign, accept and node rename, alias, merge, move and reject. Extraction holds no
+  PDF in memory (PDFs are read by the PDF helper, §6.5; archive entries come from the
+  shared byte budget) and checks cancel per file.
 - **Siblings follow a placement.** `Library::refresh_suggestions` (`analyze::refresh`)
   runs the group → resolve → write rounds again from the stored signals, without
   reading any file, so a place the user just created or confirmed is vocabulary for
@@ -1190,7 +1223,8 @@ machine (tests, mirrors) are not throttled. ComicVine's `status_code` 100 (bad k
 (`[redacted]`, also URL-encoded) from every error text.
 
 Text excerpts (`send.text_chars`, default 0, max 20000): the first 3 pages of a PDF
-via lopdf `extract_text` (PDFs ≤ 200 MB), the start of a plain-text file; other formats
+read by PDFium in the PDF helper (`--info --text-chars`, §6.5; none without a renderer),
+the start of a plain-text file; other formats
 send file name and metadata only. `send.page_image` is accepted but not supported yet.
 
 HTTP uses `ureq` (blocking, rustls; no async runtime in core) with a global timeout,
@@ -1763,19 +1797,20 @@ book is found again by its hash and read from there.
 order without `__MACOSX/` and hidden entries (the cover rules, minus the `cover*`
 preference), up to 20 000 pages; each page read when asked, through the same limits as
 covers (64 MB per entry, directory limits, encrypted entries refused) and within a
-256 MB reader byte budget for what is being read at once. Pages are kept in a 96 MB LRU
+process-wide 256 MB byte budget (shared with extraction and thumbnails, §6.5) for what is
+being read at once; RAR and 7z pages come from the archive helper (§6.5). Pages are kept in a 96 MB LRU
 per book. A **solid** RAR or 7z can only reach a page by decompressing what comes before
 it, so a miss there decodes a *run* — that page and up to 15 more, at most 48 MB — in one
 pass (`extract::archive::read_run`, still capped at 256 MB skipped) and keeps them:
 paging forward re-reads the archive once per run, not once per page.
 
 **PDF pages** (`reader::PdfBook`): one long-lived `archivist-render --serve` helper per
-open PDF (protocol 2, `crates/archivist-render/src/serve.rs`): it loads PDFium and the
+open PDF (protocol 3, `crates/archivist-render/src/serve.rs`): it loads PDFium and the
 document once and answers line-delimited JSON on stdin — `{"op":"render","page":i,
 "width":w}` → a header line `{"ok":true,"width":W,"height":H,"len":L}` and `L` bytes of
 JPEG (quality 88) on stdout; `{"op":"count"}`; `{"op":"quit"}` / end of stdin.
 Out-of-range pages and bad requests get `{"ok":false,"error":…}` and the helper carries
-on. Before it starts: the render cap (4 GiB, §3 "Rendering"; no nesting pre-scan, §6.5);
+on. Before it starts: the render cap (4 GiB, §3 "Rendering"; no PDF is parsed in the app, §6.5);
 over it, `ReaderError::TooLarge` and "This PDF is too large to show here. Open it in your
 PDF app." with **Open in your PDF app** (the reader's open errors that name the PDF app —
 this one and "no renderer" — offer that button, opening the item's preferred PDF). At start
@@ -1788,12 +1823,18 @@ cross-reference table (PDFium rebuilds it by reading the file) 0.3 s; one A4 pag
 1200 dpi (45 MB JPEG) 0.6 s at 1280 px and 0.9 s at 4096 px
 (`timing_a_1_gb_scanned_pdf` in `crates/archivist-render/tests/pdfium.rs`, `--ignored`). A
 cold read adds the disk's time for the bytes a page needs (a page's own image, not the
-file), so the limit stays 15 s, also for the first page. The helper's own watchdog ends it after `--timeout` (15 s) on one
-page and after `--idle` (300 s) without a request; this side waits timeout + 2 s, caps
-answers at 64 MB and lines at 1 MB, and kills the helper's process tree (Job Object /
-process group, so the helper also dies with the app). A crash, a stall or an answer that
-breaks the protocol fails *that* page (`Crashed`, never tried again) and the next page
-starts a fresh helper, at most 3 times per document; an idle exit restarts quietly.
+file), so the limit stays 15 s, also for the first page. The helper is started with
+`--timeout` 60 s (4 × 15 s) for its own watchdog, which also covers opening the document
+(before the hello line), and leaves after `--idle` (300 s) without a request; this side
+waits 15 s + 2 s for a page (60 s + 2 s for a page that timed out before), caps answers
+at 64 MB and lines at 1 MB, reads at most one answer ahead, checks that an answer is for
+the page asked, and kills the helper's process tree (Job Object / process group, so the
+helper also dies with the app). A crash or an answer that breaks the protocol (or names
+another page) fails *that* page (`Crashed`, never tried again) and the next page starts
+a fresh helper, at most 3 times per document. A page that runs out of time is not a
+crash: it fails with a timed-out I/O error ("try again"), the helper is restarted, and
+the page is drawn on the next request with the longer limit; timeouts never disable
+the document. An idle exit restarts quietly.
 Drawn pages are kept in a 64 MB LRU per (page, width).
 
 **EPUB sandboxing.** The EPUB file is fetched whole through its token and unpacked by
@@ -1824,11 +1865,9 @@ start-up, opens every readable item and lets the webview itself load pages throu
 scheme as `<img>` and `fetch`; results are printed as `[reader smoke] …`
 (`app/src-tauri/src/smoke.rs`).
 
-**Not yet.** PDFs over 200 MB open and get covers but have no details (title, author, page
-count) and no look-up text excerpt: those are read in-process by lopdf, which loads the whole
-file. A small `--info` / `--text` mode of the helper could read them through PDFium; it needs
-the render config in the analysis pipeline and a `CONTENT_VERSION` bump, so it is left for
-later. No search inside books, no bookmarks or highlights, no fixed-layout tuning
+**Not yet.** In a solid RAR / 7z, pages after the first 256 MB of the archive cannot be
+shown, and each run of pages decodes the archive from its start again (one helper
+process per run). No search inside books, no bookmarks or highlights, no fixed-layout tuning
 for comics made as EPUB, no reading of PDFs without the renderer (they open in the
 PDF app), no per-book zoom memory, and no touch gestures beyond the mouse equivalents.
 

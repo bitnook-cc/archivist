@@ -169,7 +169,7 @@ pub(crate) mod tree {
         System::JobObjects::{
             AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
             SetInformationJobObject, TerminateJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_PROCESS_MEMORY,
         },
     };
 
@@ -266,6 +266,12 @@ pub(crate) mod tree {
 
     impl Tree {
         pub(crate) fn attach(child: &std::process::Child) -> Tree {
+            Tree::attach_limited(child, None)
+        }
+
+        /// [`Tree::attach`], and each process of the job may commit at most `memory`
+        /// bytes (an allocation beyond that fails inside the child).
+        pub(crate) fn attach_limited(child: &std::process::Child, memory: Option<u64>) -> Tree {
             // SAFETY: plain Win32 calls on a handle we own and the child's live handle;
             // the info struct outlives the call that reads it.
             unsafe {
@@ -274,6 +280,10 @@ pub(crate) mod tree {
                 if !job.is_null() {
                     let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
                     info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                    if let Some(memory) = memory {
+                        info.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_PROCESS_MEMORY;
+                        info.ProcessMemoryLimit = usize::try_from(memory).unwrap_or(usize::MAX);
+                    }
                     SetInformationJobObject(
                         job,
                         JobObjectExtendedLimitInformation,
@@ -342,6 +352,12 @@ pub(crate) mod tree {
             }
         }
 
+        /// No memory limit from outside on Unix: the archive helper limits itself
+        /// (`extract::unpack`).
+        pub(crate) fn attach_limited(child: &std::process::Child, _memory: Option<u64>) -> Tree {
+            Tree::attach(child)
+        }
+
         pub(crate) fn kill(&mut self) {
             if self.group > 0 {
                 // SAFETY: a plain syscall; at worst the group is already gone (ESRCH).
@@ -371,6 +387,9 @@ pub(crate) mod tree {
     }
     impl Tree {
         pub(crate) fn attach(_child: &std::process::Child) -> Tree {
+            Tree
+        }
+        pub(crate) fn attach_limited(_child: &std::process::Child, _memory: Option<u64>) -> Tree {
             Tree
         }
         pub(crate) fn kill(&mut self) {}

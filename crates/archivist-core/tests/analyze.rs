@@ -1364,70 +1364,74 @@ fn unreadable_files_are_extracted_again_later() {
     );
 }
 
-/// The reviewer's probe: a PDF with an object nested `depth` levels deep (`[[[…]]]`).
-/// lopdf's parser recursed once per level and overflowed the stack.
-fn nested_pdf(depth: usize) -> Vec<u8> {
-    let mut out = b"%PDF-1.4\n".to_vec();
-    let mut offsets = vec![];
-    let objects = [
-        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
-        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
-        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 10 10] >>".to_string(),
-        format!("{}{}", "[".repeat(depth), "]".repeat(depth)),
-    ];
-    for (i, o) in objects.iter().enumerate() {
-        offsets.push(out.len());
-        out.extend(format!("{} 0 obj\n{}\nendobj\n", i + 1, o).as_bytes());
-    }
-    let xref = out.len();
-    out.extend(format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes());
-    for o in offsets {
-        out.extend(format!("{o:010} 00000 n \n").as_bytes());
-    }
-    out.extend(
-        format!(
-            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
-            objects.len() + 1
-        )
-        .as_bytes(),
-    );
-    out
+/// The fake PDF helper (`tests/support/fake_render.rs`) as the library's renderer.
+fn fake_renderer() -> archivist_core::RenderConfig {
+    archivist_core::RenderConfig::new(env!("CARGO_BIN_EXE_archivist-fake-render"), "pdfium")
 }
 
+/// Review X2, X3: PDF details are read by the PDF helper process, so a PDF that kills
+/// its reader costs that PDF its details, never the analysis (or the app).
 #[test]
-fn deeply_nested_pdf_does_not_crash_analysis() {
+fn pdf_details_come_from_the_helper_and_its_crashes_stay_there() {
     archivist_core::home::isolate_for_tests();
     let dir = tempfile::tempdir().unwrap();
-    write(dir.path(), "evil.pdf", &nested_pdf(100_000));
+    write(dir.path(), "crash.pdf", &pdf("Evil", "x"));
     write(dir.path(), "good.pdf", &pdf("Fine Book", "x"));
     let mut library = Library::create(dir.path(), "T", "ttrpg").unwrap();
+
+    // Without the helper: no PDF is read, nothing is recorded, nothing fails.
+    let report = analyze(&mut library);
+    assert!(
+        report.extract.errors.is_empty(),
+        "{:?}",
+        report.extract.errors
+    );
+    let good = uid_of(&library, "good.pdf");
+    let detail = library.catalog().item_get(&good).unwrap().unwrap();
+    assert!(!detail.signals.iter().any(|s| s.source == "pdfinfo"));
+
+    // With it: details for the good one, the crash is that file's error.
+    library.set_renderer(Some(fake_renderer()));
     let report = analyze(&mut library);
     assert!(
         report
             .extract
             .errors
             .iter()
-            .any(|(p, m)| p == "evil.pdf" && m.contains("nested")),
+            .any(|(p, m)| p == "crash.pdf" && m.contains("helper")),
         "{:?}",
         report.extract.errors
     );
-    let detail = library
-        .catalog()
-        .item_get(&uid_of(&library, "good.pdf"))
-        .unwrap()
-        .unwrap();
-    assert!(detail.signals.iter().any(|s| s.source == "pdfinfo"));
+    let detail = library.catalog().item_get(&good).unwrap().unwrap();
+    let title = detail
+        .signals
+        .iter()
+        .find(|s| s.source == "pdfinfo" && s.key == "title")
+        .map(|s| s.value.clone());
+    assert_eq!(title.as_deref(), Some("Fine Book"));
+    assert!(detail
+        .signals
+        .iter()
+        .any(|s| s.source == "pdfinfo" && s.key == "page_count" && s.value == "1"));
+    // Both are recorded: the crash is not retried until CONTENT_VERSION changes.
+    let again = analyze(&mut library);
+    assert_eq!(again.extract.content, 0);
 }
 
 #[test]
 fn a_file_that_crashed_extraction_is_skipped_next_time() {
     archivist_core::home::isolate_for_tests();
     let dir = tempfile::tempdir().unwrap();
-    let bytes = pdf("Crashy Title", "x");
-    write(dir.path(), "a.pdf", &bytes);
-    let innocent = pdf("Innocent Title", "z");
-    write(dir.path(), "c.pdf", &innocent);
-    let mut library = Library::create(dir.path(), "T", "ttrpg").unwrap();
+    // CBZ, not PDF: PDFs are read by the helper process and need no marker here.
+    let xml = "<ComicInfo><Series>Crashy</Series></ComicInfo>";
+    let bytes = cbz(Some(xml), "a");
+    write(dir.path(), "a.cbz", &bytes);
+    let innocent = cbz(
+        Some("<ComicInfo><Series>Innocent</Series></ComicInfo>"),
+        "c",
+    );
+    write(dir.path(), "c.cbz", &innocent);
+    let mut library = Library::create(dir.path(), "T", "comics").unwrap();
     let marker_of = |bytes: &[u8]| {
         let hash = archivist_core::ContentHash::from(blake3::hash(bytes));
         dir.path()
@@ -1453,36 +1457,36 @@ fn a_file_that_crashed_extraction_is_skipped_next_time() {
     let report = analyze(&mut library);
     assert!(!suspect.exists());
     assert!(
-        !report.extract.errors.iter().any(|(p, _)| p == "c.pdf"),
+        !report.extract.errors.iter().any(|(p, _)| p == "c.cbz"),
         "{:?}",
         report.extract.errors
     );
     let detail = library
         .catalog()
-        .item_get(&uid_of(&library, "c.pdf"))
+        .item_get(&uid_of(&library, "c.cbz"))
         .unwrap()
         .unwrap();
-    assert!(detail.signals.iter().any(|s| s.source == "pdfinfo"));
+    assert!(detail.signals.iter().any(|s| s.source == "comicinfo"));
     assert!(
         report
             .extract
             .errors
             .iter()
-            .any(|(p, m)| p == "a.pdf" && m.contains("last time")),
+            .any(|(p, m)| p == "a.cbz" && m.contains("last time")),
         "{:?}",
         report.extract.errors
     );
     assert!(!marker.exists(), "the skip is recorded, the marker removed");
-    let uid = uid_of(&library, "a.pdf");
+    let uid = uid_of(&library, "a.cbz");
     let detail = library.catalog().item_get(&uid).unwrap().unwrap();
-    assert!(!detail.signals.iter().any(|s| s.source == "pdfinfo"));
+    assert!(!detail.signals.iter().any(|s| s.source == "comicinfo"));
     // Not retried on the next analysis (only a new CONTENT_VERSION retries).
     let again = library
         .analyze(&NoProgress, &AtomicBool::new(false))
         .unwrap();
     assert_eq!(again.extract.content, 0);
     // A normal extraction leaves no marker behind.
-    write(dir.path(), "b.pdf", &pdf("Other", "y"));
+    write(dir.path(), "b.cbz", &cbz(Some(xml), "b"));
     analyze(&mut library);
     let attempts = dir.path().join(".archivist").join("attempts");
     assert_eq!(fs::read_dir(&attempts).map(|d| d.count()).unwrap_or(0), 0);

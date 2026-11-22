@@ -66,7 +66,7 @@ enum Command {
         #[arg(long)]
         json: bool,
         /// PDFium library for drawing PDF pages (with --render-helper; default:
-        /// $ARCHIVIST_PDFIUM). Without both, PDF covers come from embedded images only.
+        /// $ARCHIVIST_PDFIUM). Without both, PDFs get no cover.
         #[arg(long, value_name = "FILE")]
         pdfium: Option<PathBuf>,
         /// The archivist-render helper that draws PDF pages (default:
@@ -310,11 +310,14 @@ fn open_library(dir: Option<PathBuf>) -> Result<Library> {
         force: FORCE_OPEN.load(Ordering::Relaxed),
     };
     let root = library_root(dir)?;
-    let library = if NEW_CATALOG.load(Ordering::Relaxed) {
+    let mut library = if NEW_CATALOG.load(Ordering::Relaxed) {
         Library::open_new_catalog(root, options)?
     } else {
         Library::open_with(root, options)?
     };
+    // PDF covers, details and text excerpts need the PDF helper: from the environment
+    // here (`thumbs` also takes it as options).
+    library.set_renderer(RenderConfig::from_env().filter(RenderConfig::is_available));
     remember(&library);
     Ok(library)
 }
@@ -348,6 +351,8 @@ fn quiet_broken_pipe() {
 }
 
 fn main() -> Result<()> {
+    // Started as the archive helper (RAR / 7z are parsed out of process): serve and exit.
+    archivist_core::unpack::init();
     quiet_broken_pipe();
     let cli = Cli::parse();
     FORCE_OPEN.store(cli.force_open, Ordering::Relaxed);

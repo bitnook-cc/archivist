@@ -23,6 +23,7 @@ use crate::{
     hash::ContentHash,
     library::Library,
     preset::SeedNode,
+    thumbs::RenderConfig,
     Result,
 };
 use rusqlite::{params, Connection, OptionalExtension};
@@ -246,7 +247,14 @@ pub(crate) fn run(
     }
 
     // Signals must be current (cheap when they are).
-    let extract = crate::extract::run(library.catalog_mut(), &root, &Quiet, cancel)?;
+    let renderer = library.renderer().cloned();
+    let extract = crate::extract::run(
+        library.catalog_mut(),
+        &root,
+        renderer.as_ref(),
+        &Quiet,
+        cancel,
+    )?;
     if extract.cancelled {
         report.cancelled = true;
         return Ok(report);
@@ -269,6 +277,7 @@ pub(crate) fn run(
         }
         let stats = run_one(
             library.catalog_mut().conn_mut(),
+            renderer.as_ref(),
             provider.as_ref(),
             config_hash,
             *limit,
@@ -361,6 +370,7 @@ fn request_key(provider: &dyn TagProvider, request: &TagRequest, rel_path: &str)
 #[allow(clippy::too_many_arguments)]
 fn run_one(
     conn: &mut Connection,
+    renderer: Option<&RenderConfig>,
     provider: &dyn TagProvider,
     config_hash: &str,
     limit: usize,
@@ -441,7 +451,8 @@ fn run_one(
                 };
                 let mut request = request.clone();
                 // The one place a look-up reads the file's bytes.
-                request.text = text::excerpt(&target.abs, &target.media_type, wants.text_chars);
+                request.text =
+                    text::excerpt(&target.abs, &target.media_type, wants.text_chars, renderer);
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     provider.tag_until(&request, halt)
                 }))

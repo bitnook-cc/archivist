@@ -698,6 +698,11 @@ fn c10_cancel_takes_effect_within_an_extraction_batch() {
     }
     let mut lib = Library::create(dir.path(), "Books", "ttrpg").unwrap();
     scan(&mut lib);
+    // PDF details are read by the PDF helper (here the fake one).
+    lib.set_renderer(Some(archivist_core::RenderConfig::new(
+        env!("CARGO_BIN_EXE_archivist-fake-render"),
+        "pdfium",
+    )));
     let cancel = AtomicBool::new(false);
     let sink = |p: archivist_core::AnalysisProgress| {
         if p.phase == archivist_core::AnalysisPhase::Extracting {

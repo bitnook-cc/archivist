@@ -449,7 +449,7 @@ fn pdfs_over_200_mb_open_in_the_reader_and_get_a_cover() {
     }
     drop(book);
 
-    // Covers: lopdf does not open it (over its 200 MB), PDFium draws page 1.
+    // Covers: PDFium draws page 1 (the old in-process cap of 200 MB is gone).
     let source = ThumbSource {
         hash: ContentHash([6; 32]),
         media_type: "application/pdf".into(),
@@ -569,4 +569,124 @@ fn timing_a_1_gb_scanned_pdf() {
         slowest < archivist_core::thumbs::render::DEFAULT_TIMEOUT,
         "slowest page {slowest:?}"
     );
+}
+
+/// [`text_pdf`] with a document information dictionary.
+fn text_pdf_with_info(title: &str, author: &str) -> Vec<u8> {
+    let mut doc = Document::load_mem(&text_pdf()).unwrap();
+    let info = doc.add_object(dictionary! {
+        "Title" => Object::string_literal(title),
+        "Author" => Object::string_literal(author),
+    });
+    doc.trailer.set("Info", info);
+    let mut out = Vec::new();
+    doc.save_to(&mut out).unwrap();
+    out
+}
+
+fn info(lib: &std::path::Path, input: &std::path::Path, text: usize) -> std::process::Output {
+    Command::new(HELPER)
+        .arg("--pdfium")
+        .arg(lib)
+        .arg("--info")
+        .arg("--input")
+        .arg(input)
+        .args(["--text-chars", &text.to_string(), "--timeout", "15"])
+        .output()
+        .unwrap()
+}
+
+/// Reviews X2, X3: PDF details and text excerpts come from PDFium in the helper; the
+/// hostile PDFs that aborted the app through its in-process parser only get an answer
+/// (or end the helper).
+#[test]
+fn info_mode_reads_details_and_text_and_survives_hostile_pdfs() {
+    let Some(lib) = pdfium() else {
+        eprintln!("ARCHIVIST_PDFIUM not set: skipped");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("book.pdf");
+    fs::write(&input, text_pdf_with_info("Player's Handbook", "Someone")).unwrap();
+    let out = info(&lib, &input, 100);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let answer: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(answer["pages"], 1);
+    assert_eq!(answer["title"], "Player's Handbook");
+    assert_eq!(answer["author"], "Someone");
+    let text = answer["text"].as_str().unwrap();
+    assert!(text.contains("Archivist"), "{text:?}");
+    // No text asked for: none given.
+    let out = info(&lib, &input, 0);
+    let answer: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(answer.get("text").is_none(), "{answer}");
+
+    // `/W [1099511627776 0 0]` in a 150-byte xref stream; 100 000 nested arrays.
+    let mut wide = b"%PDF-1.5\n".to_vec();
+    let at = wide.len();
+    wide.extend_from_slice(
+        b"1 0 obj\n<< /Type /XRef /Size 2 /W [1099511627776 0 0] /Root 1 0 R /Length 0 >>\n\
+          stream\n\nendstream\nendobj\n",
+    );
+    wide.extend_from_slice(format!("startxref\n{at}\n%%EOF\n").as_bytes());
+    let mut nested = b"%PDF-1.4\n1 0 obj\n".to_vec();
+    nested.extend(std::iter::repeat_n(b'[', 100_000));
+    nested.extend(std::iter::repeat_n(b']', 100_000));
+    nested.extend(b"\nendobj\ntrailer\n<< /Root 1 0 R >>\n%%EOF\n");
+    for (name, bytes) in [("wide.pdf", wide), ("nested.pdf", nested)] {
+        let path = dir.path().join(name);
+        fs::write(&path, bytes).unwrap();
+        let out = info(&lib, &path, 100);
+        // Declined (5) or answered: either way this test process is still here.
+        assert!(
+            matches!(out.status.code(), Some(0 | 5)),
+            "{name}: {:?}",
+            out.status
+        );
+    }
+}
+
+#[test]
+fn analysis_reads_pdf_details_through_the_helper() {
+    let Some(lib) = pdfium() else {
+        eprintln!("ARCHIVIST_PDFIUM not set: skipped");
+        return;
+    };
+    archivist_core::home::isolate_for_tests();
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("handbook.pdf"),
+        text_pdf_with_info("Player's Handbook", "Someone"),
+    )
+    .unwrap();
+    let mut library = archivist_core::Library::create(dir.path(), "T", "ttrpg").unwrap();
+    library.set_renderer(Some(RenderConfig::new(HELPER, lib)));
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    library.scan(&archivist_core::NoProgress, &cancel).unwrap();
+    let report = library
+        .analyze(&archivist_core::NoProgress, &cancel)
+        .unwrap();
+    assert!(
+        report.extract.errors.is_empty(),
+        "{:?}",
+        report.extract.errors
+    );
+    let items = library
+        .catalog()
+        .items_query(&archivist_core::ItemFilter::default(), None, 10)
+        .unwrap();
+    let detail = library
+        .catalog()
+        .item_get(&items.items[0].uid)
+        .unwrap()
+        .unwrap();
+    let get = |key: &str| {
+        detail
+            .signals
+            .iter()
+            .find(|s| s.source == "pdfinfo" && s.key == key)
+            .map(|s| s.value.clone())
+    };
+    assert_eq!(get("title").as_deref(), Some("Player's Handbook"));
+    assert_eq!(get("page_count").as_deref(), Some("1"));
 }

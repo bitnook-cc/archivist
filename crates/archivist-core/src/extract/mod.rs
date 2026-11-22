@@ -1,5 +1,6 @@
 //! Signal extraction (design §6.1): evidence about each blob from its folder path, its
-//! file name and embedded metadata (ComicInfo.xml, EPUB OPF, PDF info).
+//! file name and embedded metadata (ComicInfo.xml, EPUB OPF, PDF info: read by the PDF
+//! helper process, see [`pdf`]).
 //!
 //! Signals live in the `signals` table. Content-derived signals are extracted once per
 //! hash (and extractor version, see [`CONTENT_VERSION`]); path and filename signals are
@@ -11,17 +12,17 @@ mod comicinfo;
 mod epub;
 pub mod filename;
 mod pdf;
-pub(crate) mod pdfsafe;
+pub mod unpack;
 pub(crate) mod xml;
 
 pub(crate) use comicinfo::split_list;
 pub use filename::{parse_filename, ParsedName};
-pub(crate) use pdf::MAX_PDF_BYTES;
 
 use crate::{
     analyze::{AnalysisPhase, AnalysisProgress, AnalysisSink},
     catalog::Catalog,
     hash::ContentHash,
+    thumbs::RenderConfig,
     Result,
 };
 use rayon::prelude::*;
@@ -36,7 +37,9 @@ use std::{
 };
 
 /// Bump when content extractors change so cached content signals are re-extracted.
-pub const CONTENT_VERSION: i64 = 3;
+/// 4: PDF details come from PDFium in the helper process (PDFs over 200 MB, skipped
+/// before, get details too).
+pub const CONTENT_VERSION: i64 = 4;
 /// Bump when path/filename parsing changes so those signals are recomputed.
 pub const PATH_VERSION: i64 = 4;
 
@@ -51,10 +54,14 @@ pub const SOURCE_USER: &str = "user";
 const CONTENT_SOURCES: &str = "'comicinfo', 'opf', 'pdfinfo'";
 /// Blobs whose content is extracted per committed batch.
 const BATCH: usize = 64;
-/// Bytes of PDFs loaded at the same time across all threads (lopdf reads whole files):
-/// peak memory stays near this instead of cores × file size. A larger file waits until
-/// it can load alone.
-pub(crate) const PDF_BUDGET_BYTES: u64 = 256 * 1024 * 1024;
+/// Size of [`BUDGET`].
+pub(crate) const BUDGET_BYTES: u64 = 256 * 1024 * 1024;
+/// Bytes of file content held in this process at once, across extraction, thumbnails
+/// and the reader together (archive entries and images being decoded): one pool, so
+/// peak memory stays near this however many of them run. A larger request waits until
+/// it can run alone. (PDFs, RAR and 7z are parsed in helper processes, which have their
+/// own limits.)
+pub(crate) static BUDGET: ByteBudget = ByteBudget::new(BUDGET_BYTES);
 /// Largest metadata file read out of an archive.
 const MAX_ENTRY_BYTES: u64 = 4 * 1024 * 1024;
 
@@ -137,6 +144,8 @@ pub(crate) const COMIC_7Z: &str = "application/x-cb7";
 /// Generic RAR and 7z containers.
 pub(crate) const RAR: &str = "application/vnd.rar";
 pub(crate) const SEVEN_Z: &str = "application/x-7z-compressed";
+/// PDF.
+pub(crate) const PDF: &str = "application/pdf";
 
 type Extractor = fn(&Path) -> Result<Vec<Signal>, String>;
 
@@ -154,7 +163,6 @@ fn extractor_for(path: &Path, media_type: &str) -> Option<Extractor> {
         | (RAR, "cbr" | "cbz" | "cb7")
         | (SEVEN_Z, "cb7" | "cbz" | "cbr") => Some(comicinfo::extract),
         ("application/epub+zip", _) | ("application/zip", "epub") => Some(epub::extract),
-        ("application/pdf", _) => Some(pdf::extract),
         _ => None,
     }
 }
@@ -253,7 +261,9 @@ pub(crate) fn open_zip(path: &Path) -> Result<zip::ZipArchive<File>, ReadError> 
 
 /// `(entries, bytes)` of the central directory, from the end-of-central-directory
 /// record (and its ZIP64 version). `(0, 0)` when there is none: the zip crate then
-/// reports the archive as invalid.
+/// reports the archive as invalid. The zip crate falls back to an earlier end record
+/// when the last one does not work out, so every end record in the tail counts and
+/// the largest claim wins (review X7).
 fn zip_directory_size(file: &mut File) -> std::io::Result<(u64, u64)> {
     use std::io::{Seek, SeekFrom};
     const EOCD: &[u8] = b"PK\x05\x06";
@@ -262,13 +272,35 @@ fn zip_directory_size(file: &mut File) -> std::io::Result<(u64, u64)> {
     file.seek(SeekFrom::Start(len - tail_len))?;
     let mut tail = Vec::with_capacity(tail_len as usize);
     file.by_ref().take(tail_len).read_to_end(&mut tail)?;
-    let Some(at) = tail
+    let mut found = (0, 0);
+    let candidates: Vec<usize> = tail
         .windows(4)
-        .rposition(|w| w == EOCD)
-        .filter(|&at| at + 22 <= tail.len())
-    else {
-        return Ok((0, 0));
-    };
+        .enumerate()
+        .filter(|(at, w)| *w == EOCD && at + 22 <= tail.len())
+        .map(|(at, _)| at)
+        .collect();
+    for (n, &at) in candidates.iter().rev().enumerate() {
+        let claim = match end_record_size(file, &tail, at, len - tail_len) {
+            Ok(claim) => claim,
+            // The last record decides whether the archive is damaged; an earlier one
+            // that does not parse is one the zip crate cannot use either.
+            Err(e) if n == 0 => return Err(e),
+            Err(_) => continue,
+        };
+        found = (found.0.max(claim.0), found.1.max(claim.1));
+    }
+    Ok(found)
+}
+
+/// `(entries, bytes)` claimed by the end record at `at` in `tail` (which starts at
+/// file offset `base`).
+fn end_record_size(
+    file: &mut File,
+    tail: &[u8],
+    at: usize,
+    base: u64,
+) -> std::io::Result<(u64, u64)> {
+    use std::io::{Seek, SeekFrom};
     let u16_at = |i: usize| u64::from(u16::from_le_bytes([tail[at + i], tail[at + i + 1]]));
     let u32_at = |i: usize| {
         u64::from(u32::from_le_bytes([
@@ -283,7 +315,7 @@ fn zip_directory_size(file: &mut File) -> std::io::Result<(u64, u64)> {
         return Ok((entries, size));
     }
     // ZIP64: the locator sits right before the record and points at the ZIP64 record.
-    let locator = (len - tail_len) + at as u64;
+    let locator = base + at as u64;
     if locator < 20 {
         return Ok((entries, size));
     }
@@ -338,7 +370,6 @@ pub struct ExtractReport {
 
 struct Pending {
     hash: ContentHash,
-    size: u64,
     media_type: String,
     path: String,
     content_ver: Option<i64>,
@@ -365,10 +396,12 @@ fn path_key(path: &str) -> String {
     format!("{PATH_VERSION}:{path}")
 }
 
-/// Bring the signals of every present blob up to date.
+/// Bring the signals of every present blob up to date. PDF details need the PDF helper
+/// (`renderer`); without it PDFs are left for a later run.
 pub(crate) fn run(
     catalog: &mut Catalog,
     root: &Path,
+    renderer: Option<&RenderConfig>,
     progress: &dyn AnalysisSink,
     cancel: &AtomicBool,
 ) -> Result<ExtractReport> {
@@ -376,7 +409,7 @@ pub(crate) fn run(
     let pending: Vec<Pending> = {
         let mut stmt = catalog.conn().prepare(
             "SELECT b.hash, b.media_type, min(l.path), e.content_ver, e.path_key,
-                    l.disk_path, b.size, l.size, l.mtime
+                    l.disk_path, l.size, l.mtime
              FROM blobs b
              JOIN locations l ON l.hash = b.hash AND l.state = 'present'
              LEFT JOIN extract_state e ON e.hash = b.hash
@@ -385,14 +418,13 @@ pub(crate) fn run(
         let rows = stmt.query_map([], |r| {
             Ok(Pending {
                 hash: r.get(0)?,
-                size: r.get(6)?,
                 media_type: r.get(1)?,
                 path: r.get(2)?,
                 content_ver: r.get(3)?,
                 path_key: r.get(4)?,
                 disk_path: r.get(5)?,
-                seen_size: r.get(7)?,
-                seen_mtime: r.get(8)?,
+                seen_size: r.get(6)?,
+                seen_mtime: r.get(7)?,
             })
         })?;
         rows.collect::<rusqlite::Result<_>>()?
@@ -428,7 +460,6 @@ pub(crate) fn run(
         .collect();
     let total = todo.len() as u64;
     let done = AtomicU64::new(0);
-    let budget = ByteBudget::new(PDF_BUDGET_BYTES);
     for batch in todo.chunks(BATCH) {
         if cancel.load(Ordering::Relaxed) {
             report.cancelled = true;
@@ -445,9 +476,10 @@ pub(crate) fn run(
                     root,
                     blob.disk_path.as_deref().unwrap_or(&blob.path),
                 );
-                let pdf = blob.media_type == "application/pdf" && blob.size <= pdf::MAX_PDF_BYTES;
-                let _permit = pdf.then(|| budget.acquire(blob.size));
-                if cancel.load(Ordering::Relaxed) {
+                // PDFs: read by the PDFium helper process ([`pdf`]). Without one they
+                // stay pending (nothing cached) until a renderer is set.
+                let is_pdf = blob.media_type == PDF;
+                if is_pdf && renderer.is_none() {
                     return None;
                 }
                 // Details belong to the content the scan hashed (review C21): a file
@@ -465,18 +497,29 @@ pub(crate) fn run(
                 let guarded = local.is_ok() && has_content_extractor(&abs, &blob.media_type);
                 let attempt = guarded.then(|| crate::attempt::begin(&marker, CONTENT_VERSION));
                 let crashed = matches!(attempt, Some(crate::attempt::Begin::Crashed));
+                let mut retry = false;
+                // The local check also guards the PDF helper: opening an evicted file
+                // there would download it.
                 let result = if let Err(e) = &local {
                     Err(e.to_string())
                 } else if crashed {
                     Err("skipped: reading this file stopped Archivist last time".to_owned())
+                } else if let (true, Some(config)) = (is_pdf, renderer) {
+                    pdf::extract(config, &abs).map_err(|e| {
+                        retry = e.retry;
+                        e.message
+                    })
                 } else {
                     content_signals(&abs, &blob.media_type)
                 };
                 drop(attempt);
                 // A file that cannot even be opened failed for a transient reason
-                // (gone, locked, offline): retry next time instead of caching nothing.
-                let transient =
-                    !crashed && result.is_err() && crate::cloud::open_local(&abs).is_err();
+                // (gone, locked, offline, evicted to the cloud), as did a PDF helper that
+                // ran out of time or could not run: retry next time instead of caching
+                // nothing.
+                let transient = !crashed
+                    && result.is_err()
+                    && (retry || crate::cloud::open_local(&abs).is_err());
                 progress.progress(AnalysisProgress {
                     phase: AnalysisPhase::Extracting,
                     done: done.fetch_add(1, Ordering::Relaxed) + 1,
@@ -551,7 +594,8 @@ pub(crate) fn run(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Fate {
     Read,
-    /// It could not be opened (gone, locked, offline): retried next time.
+    /// It could not be opened (gone, locked, offline, evicted), or the PDF helper
+    /// timed out or could not run: retried next time.
     Transient,
     /// Skipped because it stopped Archivist last time.
     Crashed,
@@ -559,7 +603,7 @@ enum Fate {
     Changed,
 }
 
-/// Limits the bytes of files being loaded at once (see [`PDF_BUDGET_BYTES`]).
+/// Limits the bytes of files being loaded at once (see [`BUDGET`]).
 #[derive(Debug)]
 pub(crate) struct ByteBudget {
     limit: u64,
@@ -658,6 +702,19 @@ mod budget_tests {
 pub(crate) mod test_files {
     //! Builders for tiny CBZ / EPUB / PDF files used by tests.
     use std::io::Write;
+
+    /// A PDF of under 200 bytes whose cross-reference stream says each entry's first
+    /// field is a terabyte wide (review X2): a parser that trusts `/W` allocates that.
+    pub fn huge_xref_width_pdf() -> Vec<u8> {
+        let mut out = b"%PDF-1.5\n".to_vec();
+        let at = out.len();
+        out.extend_from_slice(
+            b"1 0 obj\n<< /Type /XRef /Size 2 /W [1099511627776 0 0] /Root 1 0 R /Length 0 >>\n\
+              stream\n\nendstream\nendobj\n",
+        );
+        out.extend_from_slice(format!("startxref\n{at}\n%%EOF\n").as_bytes());
+        out
+    }
 
     pub fn zip_with(entries: &[(&str, &str)]) -> Vec<u8> {
         let mut out = std::io::Cursor::new(Vec::new());
@@ -789,6 +846,15 @@ mod tests {
         let err = open_zip(&path).unwrap_err().to_string();
         assert!(err.contains("200000 entries"), "{err}");
         assert!(content_signals(&path, "application/vnd.comicbook+zip").is_err());
+
+        // Review X7: an earlier end record claiming a 40 MiB directory, behind a
+        // harmless-looking last one, counts too: the zip crate may fall back to it.
+        let mut hidden = big.clone();
+        hidden.extend(b"PK\x05\x06");
+        hidden.extend([0u8; 18]);
+        std::fs::write(&path, &hidden).unwrap();
+        let err = open_zip(&path).unwrap_err().to_string();
+        assert!(err.contains("directory"), "{err}");
     }
 
     #[test]
