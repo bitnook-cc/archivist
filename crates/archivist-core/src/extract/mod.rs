@@ -12,6 +12,7 @@ mod epub;
 pub mod filename;
 mod pdf;
 pub(crate) mod pdfsafe;
+pub mod unpack;
 pub(crate) mod xml;
 
 pub(crate) use comicinfo::split_list;

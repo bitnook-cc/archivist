@@ -332,6 +332,8 @@ fn quiet_broken_pipe() {
 }
 
 fn main() -> Result<()> {
+    // Started as the archive helper (RAR / 7z are parsed out of process): serve and exit.
+    archivist_core::unpack::init();
     quiet_broken_pipe();
     let cli = Cli::parse();
     FORCE_OPEN.store(cli.force_open, Ordering::Relaxed);

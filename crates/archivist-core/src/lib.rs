@@ -34,6 +34,7 @@ pub use analyze::{
 };
 pub use backup::BackupInfo;
 pub use catalog::{Catalog, ItemCursor, ItemFilter, ItemList, ItemSort, SortKey};
+pub use extract::unpack;
 pub use filing::{FilingProgress, FilingReport, FilingSink};
 pub use hash::ContentHash;
 pub use journal::{history_at, iso_utc, HistoryEntry, Journal, JournalState};

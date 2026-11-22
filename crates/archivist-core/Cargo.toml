@@ -21,6 +21,14 @@ path = "tests/support/fake_render.rs"
 test = false
 doc = false
 
+# The archive helper for the integration tests (the app and the CLI host the same code
+# themselves, `archivist_core::unpack::init`; not shipped).
+[[bin]]
+name = "archivist-unpack"
+path = "tests/support/unpack_helper.rs"
+test = false
+doc = false
+
 [dependencies]
 blake3 = { version = "1.8.7", features = ["rayon"] }
 flate2 = "1.1.11"

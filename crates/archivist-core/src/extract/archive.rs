@@ -4,7 +4,9 @@
 //! extension: a `.cbr` that is really a ZIP is read as a ZIP. ZIPs go through
 //! [`super::open_zip`] (with its directory limits); RAR is read through the `unrar`
 //! crate (bindings to the official unRAR source, extraction only), 7z through the
-//! pure-Rust `sevenz-rust2`. Entries are read into memory, one at a time:
+//! pure-Rust `sevenz-rust2`, both only inside the archive helper process
+//! ([`super::unpack`]): a hostile header can end that process, never the app. Entries
+//! are read into memory, one at a time:
 //!
 //! - at most [`super::MAX_ZIP_ENTRIES`] entries are listed;
 //! - an entry larger than the caller's `max` is not read, and its bytes are taken from
@@ -79,7 +81,8 @@ pub(crate) struct Entry {
     pub size: u64,
 }
 
-/// The files (not folders) of the archive at `path`.
+/// The files (not folders) of the archive at `path`. RAR and 7z are listed by the
+/// archive helper process ([`super::unpack`]).
 pub(crate) fn list(path: &Path, container: Container) -> Result<Vec<Entry>, ReadError> {
     match container {
         Container::Zip => {
@@ -96,13 +99,25 @@ pub(crate) fn list(path: &Path, container: Container) -> Result<Vec<Entry>, Read
             }
             Ok(out)
         }
-        Container::Rar => rar::list(path),
-        Container::SevenZ => sevenz::list(path),
+        container => super::unpack::list(path, container),
     }
 }
 
+/// The index of the ZIP entry listed as `name`: [`list`] shows names with `/`, while
+/// the archive may store them with `\` (written on Windows).
+fn zip_index(archive: &zip::ZipArchive<File>, name: &str) -> Option<usize> {
+    if let Some(index) = archive.index_for_name(name) {
+        return Some(index);
+    }
+    archive
+        .file_names()
+        .find(|raw| raw.contains('\\') && raw.replace('\\', "/") == name)
+        .and_then(|raw| archive.index_for_name(raw))
+}
+
 /// The bytes of entry `name` (at most `max`), with the share of `budget` they take
-/// (held by the caller until the bytes are used).
+/// (held by the caller until the bytes are used). RAR and 7z are read by the archive
+/// helper process ([`super::unpack`]).
 pub(crate) fn read<'b>(
     path: &Path,
     container: Container,
@@ -113,7 +128,9 @@ pub(crate) fn read<'b>(
     match container {
         Container::Zip => {
             let mut archive = super::open_zip(path)?;
-            let entry = archive.by_name(name)?;
+            let index = zip_index(&archive, name)
+                .ok_or_else(|| ReadError::Bad(format!("{name} is not in the archive")))?;
+            let entry = archive.by_index(index)?;
             if entry.size() > max {
                 return Err(too_large(name, max));
             }
@@ -122,8 +139,7 @@ pub(crate) fn read<'b>(
             entry.take(max).read_to_end(&mut bytes)?;
             Ok((bytes, permit))
         }
-        Container::Rar => rar::read(path, name, max, budget, MAX_SOLID_BYTES),
-        Container::SevenZ => sevenz::read(path, name, max, budget, MAX_SOLID_BYTES),
+        container => super::unpack::read(path, container, name, max, budget),
     }
 }
 
@@ -133,8 +149,7 @@ pub(crate) fn read<'b>(
 pub(crate) fn is_solid(path: &Path, container: Container) -> Result<bool, ReadError> {
     match container {
         Container::Zip => Ok(false),
-        Container::Rar => rar::is_solid(path),
-        Container::SevenZ => sevenz::is_solid(path),
+        container => super::unpack::is_solid(path, container),
     }
 }
 
@@ -172,8 +187,64 @@ pub(crate) fn read_run(
             }
             Ok(out)
         }
-        Container::Rar => rar::read_run(path, wanted, max, keep, MAX_SOLID_BYTES),
-        Container::SevenZ => sevenz::read_run(path, wanted, max, keep, MAX_SOLID_BYTES),
+        container => super::unpack::read_run(path, container, wanted, max, keep),
+    }
+}
+
+/// RAR and 7z parsed in *this* process: what the archive helper runs
+/// ([`super::unpack`]), never the app itself (unRAR and the 7z reader allocate what a
+/// hostile header asks for, and a failed allocation aborts the process).
+pub(crate) mod local {
+    use super::{rar, sevenz, Container, Entry, MAX_SOLID_BYTES};
+    use crate::extract::ReadError;
+    use std::path::Path;
+
+    fn zip_here() -> ReadError {
+        ReadError::Bad("ZIP archives are read in the app, not by the archive helper".into())
+    }
+
+    pub(crate) fn list(path: &Path, container: Container) -> Result<Vec<Entry>, ReadError> {
+        match container {
+            Container::Rar => rar::list(path),
+            Container::SevenZ => sevenz::list(path),
+            Container::Zip => Err(zip_here()),
+        }
+    }
+
+    pub(crate) fn read(
+        path: &Path,
+        container: Container,
+        name: &str,
+        max: u64,
+    ) -> Result<Vec<u8>, ReadError> {
+        let read = match container {
+            Container::Rar => rar::read(path, name, max, None, MAX_SOLID_BYTES),
+            Container::SevenZ => sevenz::read(path, name, max, None, MAX_SOLID_BYTES),
+            Container::Zip => Err(zip_here()),
+        };
+        read.map(|(bytes, _)| bytes)
+    }
+
+    pub(crate) fn is_solid(path: &Path, container: Container) -> Result<bool, ReadError> {
+        match container {
+            Container::Rar => rar::is_solid(path),
+            Container::SevenZ => sevenz::is_solid(path),
+            Container::Zip => Ok(false),
+        }
+    }
+
+    pub(crate) fn read_run(
+        path: &Path,
+        container: Container,
+        wanted: &[&str],
+        max: u64,
+        keep: u64,
+    ) -> Result<Vec<(String, Vec<u8>)>, ReadError> {
+        match container {
+            Container::Rar => rar::read_run(path, wanted, max, keep, MAX_SOLID_BYTES),
+            Container::SevenZ => sevenz::read_run(path, wanted, max, keep, MAX_SOLID_BYTES),
+            Container::Zip => Err(zip_here()),
+        }
     }
 }
 
@@ -720,6 +791,30 @@ mod tests {
         );
         assert_eq!(container_of(b"%PDF-"), None);
         assert_eq!(container_of(b""), None);
+    }
+
+    #[test]
+    fn zip_pages_stored_with_backslashes_can_be_read() {
+        // Review X5: listed as `Saga/p01.jpg`, looked up verbatim, never found.
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = crate::extract::test_files::zip_with(&[
+            ("Saga\\p01.jpg", "one"),
+            ("Saga\\p02.jpg", "two"),
+        ]);
+        let path = write(dir.path(), "win.cbz", &bytes);
+        let raw = zip::ZipArchive::new(File::open(&path).unwrap()).unwrap();
+        assert!(
+            raw.file_names().all(|n| n.contains('\\')),
+            "stored as written"
+        );
+        let entries = list(&path, Container::Zip).unwrap();
+        assert_eq!(names(&entries), ["Saga/p01.jpg", "Saga/p02.jpg"]);
+        for (entry, want) in entries.iter().zip([&b"one"[..], b"two"]) {
+            let (got, _) = read(&path, Container::Zip, &entry.name, 64, None).unwrap();
+            assert_eq!(got, want);
+        }
+        let run = read_run(&path, Container::Zip, &["Saga/p02.jpg"], 64, 64, None).unwrap();
+        assert_eq!(run, [("Saga/p02.jpg".to_owned(), b"two".to_vec())]);
     }
 
     #[test]
