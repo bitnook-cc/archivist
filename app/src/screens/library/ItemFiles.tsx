@@ -2,7 +2,6 @@ import { ChevronRight, Cloud, ExternalLink, FolderSearch, Images, TriangleAlert 
 import { useState } from "react";
 import { api, type FileEntry, type Item } from "../../api";
 import { basename, dirname, formatBytes, formatNote, plural } from "../../lib/format";
-import { fileManager } from "../../state/store";
 import { IconButton, toast, Truncate } from "../../ui";
 
 const ROLE_LABEL: Record<string, string> = { "alt-format": "Other format", supplement: "Extra", extra: "Extra", page: "Image" };
@@ -90,7 +89,7 @@ function FileRow({ file }: { file: FileEntry }) {
       </div>
       <div className="file__actions">
         <IconButton label={cloud ? "Open (downloads it)" : "Open"} icon={<ExternalLink size={15} />} size="sm" disabled={missing} onClick={() => run(api.openPath)} />
-        <IconButton label={`Show in ${fileManager}`} icon={<FolderSearch size={15} />} size="sm" disabled={missing} onClick={() => run(api.revealPath)} />
+        <IconButton label="Show in folder" icon={<FolderSearch size={15} />} size="sm" disabled={missing} onClick={() => run(api.revealPath)} />
       </div>
     </li>
   );

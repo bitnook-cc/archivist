@@ -2,14 +2,16 @@
 // A hit opens the file that matched at that page, with the words marked; the arrow keys move
 // through the hits and Enter opens one.
 import { useQuery } from "@tanstack/react-query";
-import { CloudOff, FileSearch, Info, SearchX, TextSearch, TriangleAlert } from "lucide-react";
+import { BookOpen, CloudOff, FileSearch, FolderSearch, Info, SearchX, TextSearch, TriangleAlert } from "lucide-react";
 import { useRef, useState, type KeyboardEvent } from "react";
 import { api, type InsideBook, type InsidePage, type InsideQuery, type ReadingStatus } from "../../api";
 import { libKey } from "../../api/queries";
 import { plural } from "../../lib/format";
 import { useReader } from "../../state/reader";
 import { useUI } from "../../state/store";
-import { Badge, Button, EmptyState, Loading, Select, Spinner } from "../../ui";
+import { Badge, Button, ContextMenu, EmptyState, Loading, Select, Spinner, toast } from "../../ui";
+
+const reveal = (path: string) => api.revealPath(path).catch((e) => toast({ tone: "error", title: "Couldn’t show the file", description: String(e) }));
 import { fileName, hitKey, hitTarget, insideQueryFor, matchesLabel, pageLabel, placeText, severalFiles, snippetParts } from "./inside";
 
 const READING: { value: ReadingStatus | ""; label: string }[] = [
@@ -196,6 +198,14 @@ function Hit({ book, page, query, named }: { book: InsideBook; page: InsidePage;
   const file = page.path ? fileName(page.path) : null;
   const where = [pageLabel(page.citation), matchesLabel(page.matches)];
   return (
+    <ContextMenu
+      entriesFor={() => [
+        { label: "Open at this page", icon: <BookOpen size={15} />, onSelect: open },
+        ...(page.path
+          ? [{ label: "Show in folder", icon: <FolderSearch size={15} />, onSelect: () => void reveal(page.path!) }]
+          : []),
+      ]}
+    >
     <button type="button" className="inside-hit" data-hit onClick={open} aria-label={`${book.title}, ${where.join(", ")}`}>
       <span className="inside-hit__meta">
         <span className="inside-hit__page">{where[0]}</span>
@@ -209,5 +219,6 @@ function Hit({ book, page, query, named }: { book: InsideBook; page: InsidePage;
         {snippetParts(page.snippet, page.highlights).map((part, i) => (part.match ? <b key={i}>{part.text}</b> : <span key={i}>{part.text}</span>))}
       </span>
     </button>
+    </ContextMenu>
   );
 }
