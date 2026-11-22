@@ -1151,11 +1151,12 @@ signals (`dir`)
   (release, synthetic files).
 
 
-### 6.6 Search inside books (phase 1a)
+### 6.6 Search inside books (phase 1a, 1b)
 
 Module `index` in `archivist-core`; the full plan is `docs/indexing.md` (kept outside
-the repository). Phase 1a builds the core and the CLI; the app's switch, background
-scheduling and "Inside books" search are phase 1b.
+the repository). Phase 1a built the core and the CLI; phase 1b adds the per-computer
+switch with its estimate and one-time prompt, cleaning up indexes, and the app's
+background scheduling (below), and "Inside books" search.
 
 - **Content only, keyed by hash.** The index stores what is a property of a file's
   bytes: the cleaned text of every PDF page (zstd-compressed), page labels, the outline.
@@ -1220,8 +1221,58 @@ scheduling and "Inside books" search are phase 1b.
   stored text around the matches, with highlight ranges), its heading, a present path
   of that exact file, and a citation (`b3:<full hash>#p=<physical page>`, label
   alongside). `index::page` returns a cited page's stored text.
-- **CLI.** `archivist index [dir] [--on|--off] [--status] [--json]` (a pass with
-  progress; refuses while indexing is off on this computer), `archivist search [dir]
+- **Managing indexes** (`index::manage`). *Estimate*: PDFs and EPUBs with a present
+  location; pages from the PDF info page count (`Catalog::page_counts`, the `pdfinfo`
+  `page_count` signal), else the file size (100 KB a page for a PDF, 3 KB for an EPUB);
+  times 4,400 bytes a page (the FTS5 measurement, 4.26 KB, plus row overhead) and 6,000
+  pages a minute (the smoke test read about 14,500 a minute in the foreground; the app
+  reads at low priority on slower computers too). Once this computer's index of the library
+  holds 200 pages, its own bytes per page replace the default; `manage::record_speed`
+  (after each pass, app and CLI) does the same for pages a minute (`meta`
+  `measured_pages` / `measured_millis`). *One-time prompt*: TTRPG and Books libraries with
+  any PDF or EPUB here, other libraries with at least 20 such files or 2,000 estimated
+  pages, never Comics; shown while indexing is off and the prompt was never answered
+  (`Switch::prompt_dismissed` in `indexing.json`; turning on also sets it). *Every index on
+  this computer* (`manage::Indexes`): folder, library id and root from `owner.json`, the
+  library's name (its `library.toml`, else the recent list), size, last opened
+  (`opened.json` in the folder, written by `manage::touch` when the app opens the library or
+  the CLI uses the index; else the newest file's time). Deleting one or all takes the index
+  lock first (in use: `Error::IndexBusy`), deletes the database before the rest (so a
+  reader holding it on Windows leaves a whole index), and turns indexing off for that
+  library; `manage::turn_off(…, delete)` is "Turn off" with Keep or Delete. *90-day rule*:
+  `Indexes::delete_unused` deletes indexes whose library was not opened for 90 days (the
+  switch stays, so an index comes back when the library is opened again); the app runs it
+  at start-up. *Delete unused text now*: `manage::purge_unused` purges every stored hash
+  without a live location at once (inside an index the worker already records orphans,
+  takes them back when a location returns, and purges them after 30 days). Readers treat
+  a database whose tables do not exist yet as no index (a writer is creating it).
+- **In the app** (`app/src-tauri/src/indexing.rs`). The shell only schedules the worker:
+  one `IndexTask` per library opening, a pass on its own thread at background priority
+  (`archivist_core::priority`: Windows background mode for the thread, and helpers it
+  starts get below-normal priority, `nice` 10 on Unix), with its own `ReadOnlyLibrary` and
+  the index lock; it never holds the library or the state mutex while it works. Triggers:
+  the end of every scan (which follows each opening), turning the switch on, an opening
+  whose first scan is held back, after "Delete unused text now"; a trigger during a pass
+  asks for one more pass. There is no resume-from-sleep hook; the next scan catches up.
+  Pausing happens in the worker's progress callback, between books: the user's Pause, and
+  while a scan, Organize or look-up runs (checked with a `try_lock` of the state, never
+  blocking). Another process holding the index lock: the pass waits and tries again every
+  30 s (`phase: "waiting"`). Dropping the `OpenLibrary` (switching, closing, a takeover,
+  `app_prepare_update`) detaches its events and stops and joins the pass. Events
+  `index://progress` carry the session; pages are counted from the queue the reconcile left
+  (`manage::coverage`). Without a renderer PDFs stay queued and the pane says so.
+  Settings › Search inside files shows the estimate, Turn on / Turn off (Keep or Delete,
+  with the size), pages read, files waiting online, books that look scanned, the space all
+  indexes take with Delete (one or all) and "Delete unused text now"; the library shows
+  "Reading the text of your books… 1,240 of 14,800 pages" with Pause (hidden while a scan,
+  Organize or look-up shows its own progress) and, after a scan, the one-time prompt.
+  Forgetting a library from Recent offers to delete its index (`index_for_root`, only for
+  roots on the recent list). The Windows uninstaller deletes the indexes
+  (`docs/RELEASING.md`).
+- **CLI.** `archivist index [dir] [--on|--off [--delete]] [--status] [--estimate]
+  [--purge-unused] [--json]` (a pass with progress; refuses while indexing is off on this
+  computer), `archivist index --list | --delete-all | --delete-old` (every index on this
+  computer, no library needed), `archivist search [dir]
   <query> [--place D&D/5e] [--tag group=name] [--type PDF] [--reading read] [--status …]
   [--item <uid>] [--books N] [--pages N] [--json]`, `archivist page [dir] <hash> <page>`
   or `<citation>` `[--json]`. All three use the read-only handle, so they work while
@@ -2136,7 +2187,7 @@ PDF app), no per-book zoom memory, and no touch gestures beyond the mouse equiva
 - **Library sessions**: every opening of a library has a session number
   (`LibraryInfo.session`). The webview names it in every call and the changing commands
   refuse another one, so an action meant for a library that was replaced meanwhile never
-  lands on the new one; scan, plan and cloud events carry it. A replaced or closed
+  lands on the new one; scan, plan, cloud and index events carry it. A replaced or closed
   library's events stop at once, and the old screen takes no input while another library
   opens. Queries use their own connection behind their own lock, so lists and counts never
   hold the app state while a cancel or a write waits.
