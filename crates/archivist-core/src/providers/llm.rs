@@ -22,7 +22,8 @@ pub(crate) struct LlmProvider {
     /// Ask for `response_format: json_object`; switched off when the server refuses it.
     json_mode: AtomicBool,
     agent: ureq::Agent,
-    /// The key saved for this endpoint's origin, if any.
+    /// The key saved for this endpoint, if any (never one over plain HTTP to another
+    /// computer).
     key: Option<String>,
     media_types: Vec<String>,
     wants: Wants,
@@ -63,11 +64,7 @@ impl LlmProvider {
             agent: http::agent(&origin, Duration::from_secs(parsed.timeout_secs())),
             key,
             media_types: parsed.def.media_types.clone(),
-            wants: Wants {
-                absolute_path: false,
-                text_chars: parsed.text_chars(),
-                known: parsed.def.send.known,
-            },
+            wants: super::wants_of(parsed),
         })
     }
 

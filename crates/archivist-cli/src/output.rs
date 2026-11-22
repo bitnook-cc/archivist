@@ -524,7 +524,9 @@ pub fn print_providers(list: &[archivist_core::ProviderInfo], auto: bool) {
         println!("Approve one with `archivist providers approve <id>`.");
     }
     if auto {
-        println!("Approved providers run after each scan ([providers] auto = true).");
+        println!(
+            "Approved providers run after each scan on this computer (`archivist providers auto off` stops it)."
+        );
     }
 }
 

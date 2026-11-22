@@ -64,6 +64,10 @@ impl Default for SendOptions {
     }
 }
 
+/// Longest timeout honoured, seconds (review P9: one file can no longer hold a run for
+/// an hour).
+pub const MAX_TIMEOUT_SECS: u64 = 600;
+
 /// Largest `send.text_chars` honoured.
 pub const MAX_TEXT_CHARS: usize = 20_000;
 
@@ -187,7 +191,10 @@ impl Parsed {
             Kind::OpenLibrary => 20,
             Kind::Metron | Kind::ComicVine => 30,
         };
-        self.def.timeout.unwrap_or(default).clamp(1, 3600)
+        self.def
+            .timeout
+            .unwrap_or(default)
+            .clamp(1, MAX_TIMEOUT_SECS)
     }
 
     pub fn concurrency(&self) -> usize {
@@ -291,14 +298,14 @@ pub(crate) fn parse(id: &str, table: Option<&toml::Table>) -> Result<Parsed, Str
                 .endpoint
                 .as_deref()
                 .ok_or("llm providers need an endpoint")?;
-            secrets::origin(endpoint).map_err(|e| e.to_string())?;
+            secrets::key_scope(endpoint).map_err(|e| e.to_string())?;
             if def.model.as_deref().is_none_or(|m| m.trim().is_empty()) {
                 return Err("llm providers need a model".into());
             }
         }
         Kind::OpenLibrary | Kind::Metron | Kind::ComicVine => {
             if let Some(endpoint) = &def.endpoint {
-                secrets::origin(endpoint).map_err(|e| e.to_string())?;
+                secrets::key_scope(endpoint).map_err(|e| e.to_string())?;
             }
         }
     }
@@ -384,10 +391,21 @@ fn hash_code(root: &Path, def: &Def, hasher: &mut blake3::Hasher) -> Result<(), 
             Unit::File(path.clone())
         });
     }
-    for arg in &def.command {
-        let Some(path) = library_path(root, arg) else {
-            continue;
-        };
+    // The program: the exact file that runs (review P2), which must exist when it is
+    // in the library.
+    let mut paths: Vec<(String, PathBuf)> = Vec::new();
+    if let Some(argv0) = def.command.first() {
+        if let ProgramSpec::Library(rel) = program_spec(root, argv0)? {
+            let (_, canonical) = library_program(root, &rel)?;
+            paths.push((argv0.clone(), canonical));
+        }
+    }
+    for arg in def.command.iter().skip(1) {
+        if let Some(path) = library_path(root, arg) {
+            paths.push((arg.clone(), path));
+        }
+    }
+    for (arg, path) in paths {
         if path.is_dir() {
             units.insert(Unit::Tree(path));
             continue;
@@ -453,12 +471,19 @@ fn hash_code(root: &Path, def: &Def, hasher: &mut blake3::Hasher) -> Result<(), 
             }
             Unit::Tree(tree) if !covered(tree) => {
                 hasher.update(format!("\0tree:{}", rel(tree)).as_bytes());
-                // Links are followed: what an interpreter would load is what is hashed.
+                // Links are refused rather than followed: one could lead anywhere,
+                // another computer included (review P1).
                 for entry in walkdir::WalkDir::new(tree)
-                    .follow_links(true)
+                    .follow_links(false)
                     .sort_by_file_name()
                 {
                     let entry = entry.map_err(|e| e.to_string())?;
+                    if entry.path_is_symlink() {
+                        return Err(format!(
+                            "'{}' is a link; provider folders cannot contain links",
+                            rel(entry.path())
+                        ));
+                    }
                     if entry.file_type().is_file() {
                         let name = entry
                             .path()
@@ -498,9 +523,7 @@ pub(crate) fn check_module_flags(root: &Path, def: &Def) -> Result<(), String> {
         return Ok(());
     }
     let declared = declared(root, def)?;
-    let is_declared = |path: &Path| {
-        fs::canonicalize(path).is_ok_and(|p| declared.iter().any(|d| p == *d || p.starts_with(d)))
-    };
+    let is_declared = |path: &Path| declared.iter().any(|d| path == d || path.starts_with(d));
     let args = &def.command[1..];
     let mut i = 0;
     while i < args.len() {
@@ -525,10 +548,22 @@ pub(crate) fn check_module_flags(root: &Path, def: &Def) -> Result<(), String> {
             }
             if let Some((module, _)) = value("-m") {
                 let first = module.split('.').next().unwrap_or_default();
-                let folder = root.join(first);
-                let file = root.join(format!("{first}.py"));
-                let local = folder.is_dir() || file.is_file();
-                if local && !(is_declared(&folder) || is_declared(&file)) {
+                // A module name, never a path (nothing outside the library is looked at).
+                let name_ok =
+                    !first.is_empty() && first.chars().all(|c| c.is_alphanumeric() || c == '_');
+                let folder = name_ok
+                    .then(|| library_path(root, first))
+                    .flatten()
+                    .filter(|p| p.is_dir());
+                let file = name_ok
+                    .then(|| library_path(root, &format!("{first}.py")))
+                    .flatten()
+                    .filter(|p| p.is_file());
+                let local = folder.is_some() || file.is_some();
+                if local
+                    && !(folder.as_deref().is_some_and(is_declared)
+                        || file.as_deref().is_some_and(is_declared))
+                {
                     return Err(format!(
                         "'-m {module}' loads code from the library by name; declare it with \
                          files = [\"{first}\"] so it is part of the approval"
@@ -564,24 +599,212 @@ pub(crate) fn check_module_flags(root: &Path, def: &Def) -> Result<(), String> {
     Ok(())
 }
 
-/// `arg` as a file or folder inside the library, if it names one (relative to the root,
-/// or absolute under it); canonical.
-pub(crate) fn library_path(root: &Path, arg: &str) -> Option<PathBuf> {
+/// The components of `path` in a comparable form, `.` and `..` resolved by text alone
+/// (`None` when `..` climbs above the start). On Windows, case-folded and with the
+/// drive or share prefix in one spelling (`C:` and `\\?\C:` compare equal).
+fn lexical(path: &Path) -> Option<Vec<String>> {
+    use std::path::{Component, Prefix};
+    let mut out: Vec<String> = Vec::new();
+    let fold = |s: &str| {
+        if cfg!(windows) {
+            s.to_lowercase()
+        } else {
+            s.to_owned()
+        }
+    };
+    for component in path.components() {
+        match component {
+            Component::Prefix(prefix) => out.push(match prefix.kind() {
+                Prefix::Disk(d) | Prefix::VerbatimDisk(d) => {
+                    format!("{}:", (d as char).to_ascii_lowercase())
+                }
+                Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) => format!(
+                    "\\\\{}\\{}",
+                    fold(&server.to_string_lossy()),
+                    fold(&share.to_string_lossy())
+                ),
+                other => fold(&format!("{other:?}")),
+            }),
+            Component::RootDir => out.push("/".into()),
+            Component::CurDir => {}
+            Component::ParentDir => match out.last().map(String::as_str) {
+                Some(last) if last != "/" && !last.ends_with(':') && !last.starts_with("\\\\") => {
+                    out.pop();
+                }
+                _ => return None,
+            },
+            Component::Normal(name) => out.push(fold(&name.to_string_lossy())),
+        }
+    }
+    Some(out)
+}
+
+/// `arg` as a path inside the library, decided by its **text alone** (review P1): the
+/// file system is never touched, so an argument naming another computer
+/// (`\\host\share\x.exe`) or any place outside the library is never looked at, before
+/// or after consent.
+///
+/// - Flags (`-x`) and empty arguments are not paths.
+/// - A relative path is library-relative once `.`/`..` are resolved; one that climbs
+///   out of the library is not inside it.
+/// - An absolute path is inside only when it starts with the library's own path
+///   (as given, or canonical).
+/// - On Windows, drive-relative paths (`C:x`) and alternate data streams (`a:b`) are
+///   never inside.
+///
+/// Returns the path relative to the root (empty: the root itself), with the original
+/// spelling of the remaining components.
+pub(crate) fn library_rel(root: &Path, arg: &str) -> Option<PathBuf> {
     if arg.is_empty() || arg.starts_with('-') {
         return None;
     }
     let candidate = Path::new(arg);
-    let path = if candidate.is_absolute() {
-        candidate.to_owned()
+    let has_prefix = candidate
+        .components()
+        .any(|c| matches!(c, std::path::Component::Prefix(_)));
+    let anchored = candidate.has_root() || has_prefix;
+    let rel: PathBuf = if anchored {
+        if !candidate.is_absolute() {
+            return None; // `C:x`, `\x` on Windows: relative to something else
+        }
+        let arg_parts = lexical(candidate)?;
+        let roots = [std::path::absolute(root).ok(), fs::canonicalize(root).ok()];
+        let rest = roots.iter().flatten().find_map(|r| {
+            let root_parts = lexical(r)?;
+            arg_parts
+                .starts_with(&root_parts)
+                .then(|| arg_parts.len() - root_parts.len())
+        })?;
+        // The tail, in its original spelling (only `Normal` parts remain after `lexical`).
+        let mut tail: Vec<&std::ffi::OsStr> = Vec::new();
+        for component in candidate.components() {
+            match component {
+                std::path::Component::Normal(name) => tail.push(name),
+                std::path::Component::ParentDir => {
+                    tail.pop();
+                }
+                _ => {}
+            }
+        }
+        tail[tail.len().checked_sub(rest)?..].iter().collect()
     } else {
-        root.join(candidate)
+        let mut parts: Vec<&std::ffi::OsStr> = Vec::new();
+        for component in candidate.components() {
+            match component {
+                std::path::Component::Normal(name) => parts.push(name),
+                std::path::Component::ParentDir => {
+                    parts.pop()?;
+                }
+                _ => {}
+            }
+        }
+        parts.into_iter().collect()
     };
-    if !path.exists() {
+    if cfg!(windows)
+        && rel
+            .components()
+            .any(|c| c.as_os_str().to_string_lossy().contains(':'))
+    {
         return None;
     }
-    let root = fs::canonicalize(root).ok()?;
-    let path = fs::canonicalize(&path).ok()?;
-    path.starts_with(&root).then_some(path)
+    Some(rel)
+}
+
+/// `arg` as an existing file or folder inside the library (see [`library_rel`]): the
+/// canonical library root joined with the relative path. Only paths inside the library
+/// are looked at, and links are not followed (a link or junction anywhere on the way
+/// is not a library path), so nothing outside the library is ever touched.
+pub(crate) fn library_path(root: &Path, arg: &str) -> Option<PathBuf> {
+    let rel = library_rel(root, arg)?;
+    let mut path = fs::canonicalize(root).ok()?;
+    for component in rel.components() {
+        path.push(component);
+        let meta = fs::symlink_metadata(&path).ok()?;
+        if meta.file_type().is_symlink() {
+            return None;
+        }
+    }
+    Some(path)
+}
+
+/// Whether `arg` names a program by path (`tools/tag`, `C:\x\y.exe`) rather than by a
+/// bare name looked up on `PATH` (`python`).
+fn names_a_path(arg: &str) -> bool {
+    let separator = arg.contains('/') || (cfg!(windows) && arg.contains('\\'));
+    separator || Path::new(arg).is_absolute()
+}
+
+/// The program of a command, classified by its text (review P2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ProgramSpec {
+    /// A bare name: the system's `PATH` search (never the library, never the folder
+    /// the command runs in).
+    Search(String),
+    /// A path inside the library, relative to its root.
+    Library(PathBuf),
+    /// An absolute path outside the library (looked at only when it runs).
+    External(PathBuf),
+}
+
+pub(crate) fn program_spec(root: &Path, argv0: &str) -> Result<ProgramSpec, String> {
+    if !names_a_path(argv0) {
+        return Ok(ProgramSpec::Search(argv0.to_owned()));
+    }
+    if let Some(rel) = library_rel(root, argv0) {
+        if rel.as_os_str().is_empty() {
+            return Err(format!("'{argv0}' is the library folder, not a program"));
+        }
+        return Ok(ProgramSpec::Library(rel));
+    }
+    let path = Path::new(argv0);
+    if path.is_absolute() {
+        Ok(ProgramSpec::External(path.to_owned()))
+    } else {
+        Err(format!(
+            "'{argv0}' is outside the library; name a program inside it, an absolute path, \
+             or a program on PATH"
+        ))
+    }
+}
+
+/// The exact file the system runs for the program path `path` (one that names a path,
+/// not a bare name), checked with `is_file`.
+///
+/// Windows (as Rust's `Command` does it): a name ending in `.exe` runs as is;
+/// otherwise `<name>.exe` is tried first and wins when it exists (`tools/tag` runs
+/// `tools\tag.exe`, `run.bat` runs `run.bat.exe` if there is one). Elsewhere the path
+/// itself. The result must exist; `Err` otherwise.
+pub(crate) fn executable(path: &Path, is_file: impl Fn(&Path) -> bool) -> Result<PathBuf, String> {
+    if cfg!(windows) {
+        let name = path.to_string_lossy();
+        let has_exe = name.len() >= 4 && name[name.len() - 4..].eq_ignore_ascii_case(".exe");
+        if !has_exe {
+            let mut exe = path.as_os_str().to_owned();
+            exe.push(".exe");
+            let exe = PathBuf::from(exe);
+            if is_file(&exe) {
+                return Ok(exe);
+            }
+        }
+    }
+    if is_file(path) {
+        Ok(path.to_owned())
+    } else {
+        Err(format!("the program '{}' does not exist", path.display()))
+    }
+}
+
+/// The program of a library-relative [`ProgramSpec::Library`], resolved inside the
+/// library: `(relative path that runs, canonical path)`.
+pub(crate) fn library_program(root: &Path, rel: &Path) -> Result<(PathBuf, PathBuf), String> {
+    let is_file = |candidate: &Path| {
+        library_path(root, &candidate.to_string_lossy()).is_some_and(|p| p.is_file())
+    };
+    let runs = executable(rel, is_file)
+        .map_err(|_| format!("the program '{}' is not in the library", rel.display()))?;
+    let canonical = library_path(root, &runs.to_string_lossy())
+        .ok_or_else(|| format!("the program '{}' is not in the library", runs.display()))?;
+    Ok((runs, canonical))
 }
 
 /// Deterministic text of a TOML value: tables with sorted keys, strings quoted.
@@ -629,14 +852,33 @@ fn canonical(value: &toml::Value, out: &mut String) {
     }
 }
 
-/// `program arg "arg with space"`, for display.
+/// `text` safe to show in a consent prompt (review P3): control characters (line breaks,
+/// escape sequences, carriage returns that would rewrite a terminal line) and Unicode
+/// direction overrides become `�`, so `library.toml` cannot change how the line being
+/// approved looks.
+pub fn printable(text: &str) -> String {
+    text.chars()
+        .map(|c| {
+            let bidi = matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}' | '\u{061C}');
+            if c.is_control() || bidi {
+                '\u{FFFD}'
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
+/// `program arg "arg with space"`, for display (control characters replaced, see
+/// [`printable`]).
 pub(crate) fn command_line(argv: &[String]) -> String {
     argv.iter()
+        .map(|arg| printable(arg))
         .map(|arg| {
             if arg.is_empty() || arg.contains(char::is_whitespace) || arg.contains('"') {
                 format!("\"{}\"", arg.replace('"', "\\\""))
             } else {
-                arg.clone()
+                arg
             }
         })
         .collect::<Vec<_>>()
@@ -824,6 +1066,117 @@ endpoint = \"http://localhost:9\"",
         }
         let big = "kind = \"command\"\ncommand = [\"python\", \"tools/f0.py\"]";
         assert!(command_hash(root, big).unwrap_err().contains("more than"));
+    }
+
+    /// Review P1: arguments are classified by their text; nothing outside the library
+    /// is a library path, whatever its spelling.
+    #[test]
+    fn library_paths_are_decided_by_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let rel =
+            |arg: &str| library_rel(root, arg).map(|p| p.to_string_lossy().replace('\\', "/"));
+        assert_eq!(rel("tools/tag.py").as_deref(), Some("tools/tag.py"));
+        assert_eq!(
+            rel("./tools/../tools/tag.py").as_deref(),
+            Some("tools/tag.py")
+        );
+        assert_eq!(rel(".").as_deref(), Some(""));
+        assert_eq!(rel("../x"), None);
+        assert_eq!(rel("tools/../../x"), None);
+        assert_eq!(rel("-m"), None);
+        assert_eq!(rel(""), None);
+        let inside = root.join("tools").join("tag.py");
+        assert_eq!(
+            rel(&inside.to_string_lossy()).as_deref(),
+            Some("tools/tag.py")
+        );
+        let other = tempfile::tempdir().unwrap();
+        assert_eq!(rel(&other.path().join("x").to_string_lossy()), None);
+        if cfg!(windows) {
+            assert_eq!(rel(r"\\host\share\x.exe"), None);
+            assert_eq!(rel(r"\\?\UNC\host\share\x.exe"), None);
+            assert_eq!(rel(r"C:x.exe"), None);
+            assert_eq!(rel(r"\x.exe"), None);
+            assert_eq!(rel("tools/a:stream"), None);
+            assert_eq!(
+                rel(&inside.to_string_lossy().to_uppercase()).as_deref(),
+                Some("TOOLS/TAG.PY")
+            );
+        }
+        // Programs: a bare name is the PATH search, a path elsewhere is external.
+        assert_eq!(
+            program_spec(root, "python").unwrap(),
+            ProgramSpec::Search("python".into())
+        );
+        assert!(matches!(
+            program_spec(root, "tools/tag").unwrap(),
+            ProgramSpec::Library(_)
+        ));
+        assert!(program_spec(root, "../tag").is_err());
+        assert!(matches!(
+            program_spec(root, &other.path().join("t.exe").to_string_lossy()).unwrap(),
+            ProgramSpec::External(_)
+        ));
+    }
+
+    /// Review P1: a link inside the library is not followed (it could lead anywhere).
+    #[test]
+    fn links_are_not_library_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        put(outside.path(), "secret/tag.py", "x");
+        let link = dir.path().join("tools");
+        #[cfg(windows)]
+        let made = std::os::windows::fs::symlink_dir(outside.path().join("secret"), &link);
+        #[cfg(unix)]
+        let made = std::os::unix::fs::symlink(outside.path().join("secret"), &link);
+        if made.is_err() {
+            return; // creating links needs a privilege on this machine
+        }
+        assert!(library_path(dir.path(), "tools/tag.py").is_none());
+        assert!(library_path(dir.path(), "tools").is_none());
+    }
+
+    /// Review P2: Windows' `.exe` rule, applied here rather than by the system.
+    #[test]
+    fn the_executable_is_the_file_that_runs() {
+        let exists = |names: &'static [&'static str]| {
+            move |p: &Path| names.iter().any(|n| p == Path::new(n))
+        };
+        if cfg!(windows) {
+            assert_eq!(
+                executable(Path::new("t/tag"), exists(&["t/tag.exe"])).unwrap(),
+                Path::new("t/tag.exe")
+            );
+            assert_eq!(
+                executable(Path::new("run.bat"), exists(&["run.bat", "run.bat.exe"])).unwrap(),
+                Path::new("run.bat.exe")
+            );
+            assert_eq!(
+                executable(Path::new("run.bat"), exists(&["run.bat"])).unwrap(),
+                Path::new("run.bat")
+            );
+            assert_eq!(
+                executable(Path::new("t.EXE"), exists(&["t.EXE", "t.EXE.exe"])).unwrap(),
+                Path::new("t.EXE")
+            );
+        } else {
+            assert_eq!(
+                executable(Path::new("t/tag"), exists(&["t/tag", "t/tag.exe"])).unwrap(),
+                Path::new("t/tag")
+            );
+        }
+        assert!(executable(Path::new("t/none"), exists(&[])).is_err());
+    }
+
+    /// Review P3: control characters cannot rewrite the line being approved.
+    #[test]
+    fn displayed_commands_are_printable() {
+        let line = command_line(&["tool".into(), "a\rb".into(), "\u{1b}[2K".into()]);
+        assert!(!line.contains(['\r', '\u{1b}']), "{line:?}");
+        assert_eq!(printable("x\u{202E}y"), "x\u{FFFD}y");
+        assert_eq!(printable("ok é"), "ok é");
     }
 
     #[test]

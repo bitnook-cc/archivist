@@ -449,15 +449,15 @@ with the count from `tag_source_counts`.
 | Command | Args | Returns | |
 |---|---|---|---|
 | `providers_list` | – | `Lookups` | ✅ |
-| `provider_allow` | `{ id: string, configHash: string }` (the hash the user was shown) | `Lookups` — also adds it to `enabled`; refused when the definition changed meanwhile | ✅ |
+| `provider_allow` | `{ id: string, configHash: string }` (the hash the user was shown) | `Lookups` — first asks the user in a **native dialog** whose text the app builds from the definition (review P4: the page alone cannot allow anything); on "Allow" it is allowed and added to `enabled`, on "Cancel" the list comes back unchanged; refused when the definition changed meanwhile | ✅ |
 | `provider_revoke` | `{ id: string }` | `Lookups` — "Stop allowing" | ✅ |
-| `provider_set_key` | `{ id: string, origin: string, key: string }` | `Lookups` — an API key (AI models, ComicVine) or a Metron API token, trimmed, saved in the system keychain for that origin; refused when `origin` is no longer the look-up's origin, for look-ups without a credential, and for a Metron token containing `:` | ✅ |
-| `provider_set_login` | `{ id: string, origin: string, user: string, password: string }` | `Lookups` — Metron's user name and password (one keychain secret for that origin, sent only there as HTTP Basic auth); `user` is trimmed and may not be empty or contain `:`, an empty password is refused (a trailing line break from pasting is dropped, spaces are kept) | ✅ |
-| `provider_clear_key` | `{ id: string, origin: string }` | `Lookups` — removes the saved key, token or login | ✅ |
+| `provider_set_key` | `{ id: string, keyFor: string, key: string }` | `Lookups` — an API key (AI models, ComicVine) or a Metron API token, trimmed, saved in the system keychain for that whole address (`Lookup.keyFor`: origin and path, review P5); refused when `keyFor` is no longer the look-up's, for plain `http://` to another computer, for look-ups without a credential, and for a Metron token containing `:` | ✅ |
+| `provider_set_login` | `{ id: string, keyFor: string, user: string, password: string }` | `Lookups` — Metron's user name and password (one keychain secret for that address, sent only there as HTTP Basic auth); `user` is trimmed and may not be empty or contain `:`, an empty password is refused (a trailing line break from pasting is dropped, spaces are kept) | ✅ |
+| `provider_clear_key` | `{ id: string, keyFor: string }` | `Lookups` — removes the saved key, token or login | ✅ |
 | `open_service_page` | `{ page: "metron-signup" \| "comicvine-api" }` | `null` — opens https://metron.cloud/accounts/signup/ or https://comicvine.gamespot.com/api/ in the system browser (by name; the webview never passes a URL) | ✅ |
 | `provider_add` | `{ draft: LookupDraft }` | `{ id: string, list: Lookups }` — written to `library.toml` (enabled, **not** allowed) | ✅ |
 | `provider_remove` | `{ id: string }` | `Lookups` — removed from `library.toml`, permission withdrawn | ✅ |
-| `providers_set_auto` | `{ auto: boolean }` | `Lookups` — `[providers] auto` ("Ask automatically after each scan") | ✅ |
+| `providers_set_auto` | `{ auto: boolean }` | `Lookups` — "Ask automatically after each scan": sets `[providers] auto` and this computer's consent together (review P8: a synced `library.toml` alone never turns it on; `Lookups.auto` is true only with both) | ✅ |
 | `providers_run` | `{ scope: { kind: "inbox" } \| { kind: "items", uids: string[] } \| { kind: "all" } }` | `null` (returns immediately; runs in the background) | ✅ |
 | `providers_cancel` | – | `null` — stops after the current file | ✅ |
 | `providers_status` | – | `LookupProgress \| null` — the running look-up's latest progress | ✅ |

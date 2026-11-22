@@ -1102,8 +1102,9 @@ pub trait TagProvider: Send + Sync {
 }
 ```
 
-Answers are validated (`TagResponse::from_json`): at most 100 tags, confidences in
-0..=1 (missing = 0.5), values trimmed and clipped to 300 characters, empty tags dropped.
+Answers are validated (`TagResponse::from_json`): at most 100 tags and 50 fields, tag
+types and field names at most 64 characters, confidences in 0..=1 (missing = 0.5),
+values trimmed and clipped to 300 characters, empty tags dropped.
 
 Each tag becomes a signal with `source = provider:<id>` and `key = type` (confidence
 clamped to ≤ 0.95); a tag's `parent` also becomes a signal for the level above unless
@@ -1112,36 +1113,42 @@ whose type is a schema level feed the hierarchy; fields like `year`, `isbn`,
 `series_index` fill the suggestion's fields; a provider's `title` is used for books
 without an OPF title. Other types become tags when they name an active tag group
 (§4.2): applied right away, labelled with their source (`provider:<id>`), removable one
-by one or all at once per source. Level values are matched against existing nodes and
-aliases; unknown ones become *proposed* nodes in review.
+by one or all at once per source. A tag value only a look-up names is created as a
+**proposed** node (review P6), not a confirmed one; another source naming it (the file
+itself, the user) confirms it, and seed spellings are confirmed anyway. (Showing these
+proposed tag values for review in the Review screen is still to do.) Level values are
+matched against existing nodes and aliases; unknown ones become *proposed* nodes in
+review.
 
 **Capped confidence.** In resolution (`analyze/resolve.rs`) providers rank like folder
-evidence (between embedded metadata and file names), but a provider's confidence counts
-fully only when the value names a **confirmed or seeded** node. Otherwise it is capped
-at `PROVIDER_CAP = 0.7` for that level (the whole level: several look-ups agreeing,
-or a look-up plus what it implies through nodes analysis only proposed, stay at 0.7
-unless a folder, file name or embedded metadata names the value too), and other items
-agreeing *only through providers* earn no "known" bonus. One capped level keeps the overall confidence
-(`0.7·min + 0.3·mean`) below `HIGH_CONFIDENCE` (0.8), so provider output alone never
-makes an item bulk-acceptable; corroborating built-in evidence (a file name, a folder)
-still adds up.
+evidence (between embedded metadata and file names). A level that only look-ups name
+(the whole level: several look-ups agreeing, or a look-up plus what it implies through
+nodes analysis only proposed, unless a folder, file name or embedded metadata names the
+value too) is capped: at `PROVIDER_CAP = 0.7`, or at `PROVIDER_KNOWN_CAP = 0.72` when the
+value names a **confirmed or seeded** node (review P6: an LLM is given the library's
+known names, so echoing one must not reach "Sure"). Other items agreeing *only through
+providers* earn no "known" bonus. A level capped at 0.72 keeps the overall confidence
+(`0.7·min + 0.3·mean`) below `HIGH_CONFIDENCE` (0.8) for any realistic number of
+levels, so provider output alone never makes an item bulk-acceptable; corroborating
+built-in evidence (a file name, a folder) still adds up.
 
 ### 7.2 Provider kinds
 
 | Kind | How it runs | Status |
 |------|-------------|--------|
-| **command** | `command = [argv…]`, no shell, in a fresh empty folder outside the library (a relative program path with a separator is taken from the library; relative arguments naming library files or folders are passed absolute; `ARCHIVIST_LIBRARY` names the library; `PYTHONSAFEPATH=1`, `PYTHONDONTWRITEBYTECODE=1`, `NODE_PATH` unset). Optional `files = [...]`: more library files or folders it loads (part of the approval, see §7.3). `TagRequest` JSON on stdin, `TagResponse` JSON on stdout. Timeout (default 60 s, then the command and everything it started are killed: a Windows Job Object with kill-on-close, a Unix process group; leftovers are also killed when the command exits), stdout ≤ 4 MiB, a non-zero exit is an error with an excerpt of stderr. No console window on Windows. | done |
+| **command** | `command = [argv…]`, no shell, in a fresh empty folder outside the library (relative arguments naming library files or folders are passed absolute; `ARCHIVIST_LIBRARY` names the library; `PYTHONDONTWRITEBYTECODE=1`, `NODE_PATH` unset; `PYTHONSAFEPATH=1` only for a script at the top of the library, so a script in a folder of its own, all of which is approved, can import its siblings). **The program** (review P2): a bare name (`python`) is the system's `PATH` search; a path inside the library is resolved by Archivist to the exact file that runs, Windows' rule included (`tools/tag` → `tools\tag.exe` when that exists; `run.bat` → `run.bat.exe` if there is one), must exist, is part of the approval hash, and is passed as a full path so the system adds nothing; an absolute path elsewhere must exist when it runs; a relative path climbing out of the library is invalid. Optional `files = [...]`: more library files or folders it loads (part of the approval, see §7.3). `TagRequest` JSON on stdin, `TagResponse` JSON on stdout. Timeout (default 60 s, at most 600 s, then the command and everything it started are killed: a Windows Job Object with kill-on-close that the process joins before it runs (created suspended, assigned, resumed), a Unix process group; leftovers are also killed when the command exits, and cancelling a run stops a running command at once), stdout ≤ 4 MiB, a non-zero exit is an error with an excerpt of stderr. No console window on Windows. | done |
 | **llm** | OpenAI-compatible `POST {endpoint}/chat/completions` (`endpoint` usually ends in `/v1`), `model`, temperature 0, `response_format: json_object` (dropped automatically when the server answers 400; `json_mode = false` turns it off). System prompt: a built-in one per library type (comics, ttrpg, books, generic) or `prompt = "…"` (`{type}`, `{levels}` expand); the user message is the `TagRequest` JSON. The answer's JSON object is taken out of code fences/chatter and validated; an invalid one is retried once with the validation error, then reported. Default timeout 120 s, concurrency 1. | done |
 | **openlibrary** (built-in, books) | ISBN (10/13) from the signals → `GET {endpoint}/api/books?bibkeys=ISBN:…&format=json&jscmd=details` (default endpoint `https://openlibrary.org`, injectable for tests) → author, series (+ index), title, year, publisher. No key; files without an ISBN make no request. Can be enabled by id alone (`enabled = ["openlibrary"]`). | done |
 | **metron** (built-in, comics) | Login (§7.3). `GET {endpoint}/api/series/?name=<series>` (≤ 3 pages, `next` followed only on the same origin) → `GET /api/issue/?series_id=<id>&number=<n>` → `GET /api/issue/<id>/` (title, credits, arcs, characters, teams, universes, imprint, series genres). Default endpoint `https://metron.cloud`. | done (mock-tested; not run against the live service) |
 | **comicvine** (built-in, comics) | API key (§7.3), sent as `api_key=` with `format=json` and a `field_list`: `GET {endpoint}/api/volumes/?filter=name:<series>` → `GET /api/issues/?filter=volume:<id>,issue_number:<n>` → `GET /api/issue/4000-<id>/` (tags; `details = false` leaves it out); publisher and series start year from the volume. Default endpoint `https://comicvine.gamespot.com`. | done (mock-tested; not run against the live service) |
 | Google Books | needs a key | TODO |
 
-**Comic look-ups (metron, comicvine; `providers/comics.rs`).** Both take only the series
+**Comic look-ups (metron, comicvine; `providers/comics.rs`).** Both take the series
 name, issue number (else a file name's volume number, for collected editions; never
 ComicInfo's `<Volume>`, which is the series volume), year and publisher from the
-signals (user, then ComicInfo, then file name) and send nothing else; an item without a
-series makes no request. Only series whose normalized name equals the query's are
+signals (user, then ComicInfo, then file name). Only the series name and the number are
+sent (the consent text says exactly that); the year and publisher choose among the
+answers on this computer. An item without a series makes no request. Only series whose normalized name equals the query's are
 candidates (no fuzzy guesses); several are narrowed by series type (Metron: collected
 editions for volume numbers), publisher, then year (the series ran in it; then the
 latest started by then). Answer: `publisher` and `series` tags (series `parent` =
@@ -1164,8 +1171,9 @@ a year); chosen among several: 0.8 (0.7 without a year); series without the issu
 a contradicting cover year: 0.5 and no issue fields; several and nothing to tell them
 apart: 0.5, the name and a shared publisher only. Resolution caps these at 0.7 unless
 they name known nodes (§7.1). Series look-ups are memoized per run (fifty issues of one
-series cost one series request); answers are cached per content hash like every
-provider's (a renamed file keeps its cached answer). Concurrency is always 1. User-Agent
+series cost one series request); answers are cached per content hash and query (series,
+number, year, publisher; §7.3), so a corrected file name or ComicInfo asks again while a
+move does not. Concurrency is always 1. User-Agent
 `Archivist/<version> (+https://github.com/bitnook-cc/archivist)` (all HTTP providers).
 
 **Rate limits** (`providers/limit.rs`, per run, not persisted, shared by the worker
@@ -1174,7 +1182,7 @@ threads): a sliding-window log per limit plus a minimum gap. Metron: 20 / minute
 the lower published defaults are used), 250 ms apart, and its `X-RateLimit-*-Remaining:
 0` / `-Reset` headers are followed. ComicVine: 200 / hour per resource (`volumes`,
 `issues`) and at least 1 s between requests. A `429` (or ComicVine's `420`) holds every
-limiter for `Retry-After` (default 60 s) and retries up to 3 times; a wait over 2 minutes
+limiter for `Retry-After` (default 60 s, at most a day) and retries up to 3 times; a wait over 2 minutes
 (a used-up hourly or daily allowance) fails that file at once with "…'s request limit is
 used up for now; try again in 37 min" instead of blocking the run. Endpoints on this
 machine (tests, mirrors) are not throttled. ComicVine's `status_code` 100 (bad key) and
@@ -1199,7 +1207,11 @@ text_chars, known }` (`known` = include the library's names, default true).
   still describes itself, but a provider runs only after *this machine* approved it.
   Approvals are stored outside every library, as `provider-approvals.json` in the
   per-user settings folder (§3, next to the machine id; `Approvals` in
-  `providers/consent.rs`), keyed by **library id, provider id and config hash**.
+  `providers/consent.rs`), keyed by **library id, provider id, the library's folder on
+  this machine (canonical; case-folded on Windows) and config hash**. The folder is part
+  of the key so a copy of a library elsewhere (same id, same config) does not inherit
+  the approval (review P9); a moved library asks again. Approvals written before the
+  folder was recorded match no folder and show as changed.
   The config hash is blake3 over the provider id and its `[providers.<id>]` table in a
   canonical form (key order and formatting do not matter) plus, for command providers,
   the code they can load from the library: the whole folder tree (recursive, sorted,
@@ -1210,7 +1222,15 @@ text_chars, known }` (`known` = include the library's names, default true).
   library must be listed in `files` itself, and a folder argument may not be the
   library. Interpreter flags that load library code by name (`python -m tools.tag`,
   `node --require/-r/--import/--loader`) are refused unless that code's folder is
-  declared in `files`. So a script changed by a sync needs approval again. The hash is
+  declared in `files`. **Nothing outside the library is touched** (review P1): every
+  argument and `files` entry is classified by its text alone (`config::library_rel`:
+  `.`/`..` resolved lexically; an absolute path counts only when it starts with the
+  library's own path; on Windows UNC paths, drive-relative paths and `a:b` streams never
+  do), and only paths inside the library are looked at, without following links (a link
+  or junction on the way, or inside a hashed folder, makes the path not a library path
+  or the provider invalid). So listing look-ups, which hashes, never makes Windows
+  contact a `\\host\share` a received `library.toml` names. A script changed by a sync
+  needs approval again. The hash is
   recomputed right before every command start and must still equal the approved one
   (a script changed during a run is refused, not run), and the command runs outside the
   library (§7.2), so a stray `json.py` next to the library's files cannot shadow a
@@ -1222,12 +1242,39 @@ text_chars, known }` (`known` = include the library's names, default true).
   permission; `[providers]` is read straight from the file each time, so what is
   checked is what runs. Opening a library someone else made never runs its commands or
   sends its data anywhere by itself.
+- **What the consent says** (review P3, P7). `sends` is generated from the same list of
+  request fields the request builder fills (`request_fields`, `field_text`; a test
+  serializes a full request and checks that every field is named): for command and LLM
+  look-ups the path, file name, file type, everything Archivist knows about the file
+  (folder and file name, details read from it, the user's own corrections), a
+  fingerprint of the content, the kind of library and its levels, known names (unless
+  `send.known = false`) and text (when asked for). Commands are described as running
+  in a temporary folder. Control characters and Unicode direction overrides in anything
+  shown (`runs`, `summary`, errors) become `�`, so `library.toml` cannot rewrite the line
+  being approved in a terminal. "On this computer" means the host *is* `localhost` or
+  parses as a loopback IP address (`secrets::is_loopback`, shared by core and app;
+  `127.0.0.1.example.com` is not).
+- **Native confirmation in the app** (review P4). The page cannot approve by itself:
+  `provider_allow` shows a native OS dialog (tauri-plugin-dialog, from Rust) whose text
+  the shell builds from the core's description of the definition as it is now (what
+  runs or where data goes, what is sent); the page only names which look-up and the hash
+  it showed. Only "Allow" in that dialog approves, and only the definition the dialog
+  described (`approve_at` re-checks the hash). A script in the webview can raise the
+  dialog but cannot answer it, read it or change its text; the webview has no
+  permission to call the dialog plugin itself. The CLI asks on the terminal (`--yes`
+  skips it).
 - **Secrets.** API keys and logins live in the OS keychain (`keyring`: macOS Keychain,
-  Windows Credential Manager), service `archivist`, account = the endpoint's **origin**
-  (`https://api.openai.com`; scheme + host + non-default port; URLs with user info are
-  refused). A provider looks up only the key of its own endpoint's origin and sends
-  requests only there, so a `library.toml` that points it elsewhere finds no key.
-  Never in `library.toml`. Behind a `SecretStore` trait (`KeychainSecrets`,
+  Windows Credential Manager), service `archivist`, account = the endpoint's **origin
+  and path** (`secrets::key_scope`, review P5: `https://gateway.example/v1/me`; scheme +
+  host + non-default port + path without trailing `/`; user info, queries, fragments
+  and `.`/`..` segments are refused). A provider looks up only the key of its own
+  endpoint and sends requests only there, so a `library.toml` that points it elsewhere,
+  another host or another path on the same host, finds no key; the consent text names
+  the whole endpoint. Keys are never sent over plain `http://` to another computer, and
+  saving one for such an endpoint is refused (`may_send_key`); such a look-up is
+  marked "not encrypted". Built-in services have no path, so their keys keep the origin
+  as the account; an LLM key saved for an origin before must be saved again for its
+  endpoint. Never in `library.toml`. Behind a `SecretStore` trait (`KeychainSecrets`,
   `MemorySecrets` for tests). What a look-up needs is `ProviderInfo.credential`:
   `none` (command, Open Library), `api-key` (`set_key`: ComicVine, required; LLM,
   optional) or `login` (`set_login(endpoint, user, password)`: Metron, required; stored
@@ -1240,8 +1287,12 @@ text_chars, known }` (`known` = include the library's names, default true).
   providers get the library-relative path.
 - **When.** Never implicitly: analysis does not call providers. The app asks
   explicitly (`Library::providers_run(scope)`, scope `Inbox | Items(uids) | All`, e.g.
-  "Ask llm-local about 34 unsorted items"), or after a scan when the library opts in
-  with `[providers] auto = true` (`providers::auto`; the CLI `scan` honours it).
+  "Ask llm-local about 34 unsorted items"), or after a scan when the library asks for
+  it with `[providers] auto = true` **and this machine turned it on** (review P8:
+  part of the per-machine consent, kept in the approval store per library and folder;
+  `providers::auto`, `set_auto_here`; the app's switch and `archivist providers auto
+  on|off` set both; the CLI `scan` honours it). A synced `library.toml` that flips
+  `auto` starts nothing by itself.
 - **Running.** Approved, enabled, valid providers run in `enabled` order on each item's
   main file (preferred, else role `main`; duplicate content once), after bringing
   extracted signals up to date. Workers per provider = `concurrency`; each request has
@@ -1251,17 +1302,30 @@ text_chars, known }` (`known` = include the library's names, default true).
   direct assignment). When nothing changed but some answer came from the cache, the
   suggestions are refreshed from the stored signals anyway (`refresh_suggestions`, no
   file read, no request), so a library whose suggestions were written by an older
-  resolution gets corrected ones by asking again. Cancel stops before the next file.
-- **Caching.** By `(hash, provider id, provider version, config hash)`, so a changed model, prompt or endpoint never reuses old answers. Content addressing
-  means a moved, renamed or duplicate file never triggers a second call, and a rebuilt
-  catalog keeps its cache if `provider_cache` is preserved.
+  resolution gets corrected ones by asking again. Cancel stops the running commands at
+  once (HTTP requests run to their timeout) and asks nothing more; after 3 timeouts in a
+  row a provider is not asked about the rest of the run (`ProviderRunStats.stopped`, and
+  a failure line saying so).
+- **Caching.** By `(hash, provider id, provider version, config hash + request
+  inputs)` (review P9), so a changed model, prompt or endpoint never reuses old answers,
+  and neither does a changed request: the request inputs are a hash of the request
+  without its text (it follows from the content), without `library.known` and with the
+  library-relative path; providers that use only part of the request key by that part
+  (`TagProvider::cache_input`: Open Library the ISBN, the comic databases their query).
+  So a corrected file name asks again; a duplicate file never triggers a second call,
+  and a rebuilt catalog keeps its cache if `provider_cache` is preserved. Both parts
+  live in the `config` column (`<config hash>|r:<hex>`), so no migration was needed;
+  answers cached before this change are asked once more. "Don't know" answers are kept
+  for 30 days, then asked again; `ProviderOptions { refresh: true }`
+  (`Library::providers_run_options`, `archivist providers run --refresh`) ignores the
+  cache.
 
 ```sql
 CREATE TABLE provider_cache (
   hash     BLOB NOT NULL,
   provider TEXT NOT NULL,
   version  TEXT NOT NULL,
-  config   TEXT NOT NULL,                    -- config hash (§7.3)
+  config   TEXT NOT NULL,                    -- config hash | request inputs (§7.3)
   response TEXT NOT NULL,                    -- TagResponse JSON
   created  INTEGER NOT NULL,
   PRIMARY KEY(hash, provider, version, config)
@@ -1272,16 +1336,19 @@ CREATE TABLE provider_cache (
 
 ```rust
 providers::configured(&Library) -> Result<Vec<ProviderInfo>>      // id, kind, enabled, approved,
-    // changed, config_hash, runs, endpoint, origin, sends, summary, has_key, credential
-    // (None | ApiKey | Login), credential_required, account (Login: the user name), error
+    // changed, config_hash, runs, endpoint, origin, key_for (what a key is bound to),
+    // local, sends, summary, has_key, credential (None | ApiKey | Login),
+    // credential_required, account (Login: the user name), error
 providers::approve(&Library, id, config_hash) -> Result<()>
 providers::revoke(&Library, id) -> Result<bool>
-providers::auto(&Library) -> bool
+providers::auto(&Library) -> bool                // library asks for it and this machine said yes
 // *_in variants take a ProviderEnv { approvals, secrets } (tests, app settings); the
 // *_at variants need no open Library, only what they use, so the app can list and
 // approve while a scan or provider run holds the library:
 providers::configured_at(root, library_id, &ProviderEnv) / approve_at(root, library_id, &env, id, hash)
-providers::revoke_at(library_id, &env, id) / auto_at(root)
+providers::revoke_at(library_id, &env, id) / auto_at(root, library_id, &env)
+providers::set_auto_here(root, library_id, &env, bool)   // library.toml + this machine
+providers::{is_loopback, key_scope, may_send_key, printable, root_key}
 // [providers] writer (toml_edit: comments, formatting and unknown keys kept; atomic):
 providers::add(root, &ProviderDraft::{OpenLibrary | Metron | ComicVine
     | Llm { endpoint, model, text_chars }}) -> id   // built-ins: id = kind, added once
@@ -1294,7 +1361,8 @@ Library::providers_run(&mut self, &ProviderScope, &dyn ProviderSink, &AtomicBool
     -> Result<ProviderReport>    // items, answered, providers[{id, asked, cached, failed, skipped, tags}],
                                  // not_approved, invalid, missing_credential, touched,
                                  // failures, analysis, cancelled
-// providers_run_with takes a ProviderEnv
+// providers_run_with takes a ProviderEnv; providers_run_options also ProviderOptions
+// { refresh }. ProviderRunStats.stopped: why a provider was not asked about the rest.
 ```
 
 `answered` counts the items some provider had an answer for (tags or fields), asked now
@@ -1309,8 +1377,8 @@ current_path }`.
 CLI: `archivist providers [dir]` (list: status, what runs / where data goes, key),
 `providers [dir] approve <id> [--yes]` (shows the summary, asks), `revoke <id>`,
 `set-key <id>` (reads the key without echo, or from piped stdin), `set-login <id>
-<user>` (reads the password the same way), `clear-key <id>`,
-`run [uid…] [--all]`.
+<user>` (reads the password the same way), `clear-key <id>`, `auto on|off` (run after
+each scan on this computer), `run [uid…] [--all] [--refresh]`.
 
 Tests (`crates/archivist-core/tests/providers.rs`, with a fake command provider binary
 `archivist-fake-provider` and a std `TcpListener` mock server): an unapproved or

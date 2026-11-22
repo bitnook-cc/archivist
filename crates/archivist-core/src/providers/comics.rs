@@ -37,6 +37,11 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+/// What the consent text says these services receive (review P7): exactly what
+/// [`Query`] puts into a request URL. The year and publisher only choose among the
+/// answers on this computer and are never sent.
+pub(crate) const SENDS: &str = "the series name and the issue (or volume) number";
+
 /// What is looked up for one item.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Query {
@@ -105,6 +110,22 @@ pub(crate) fn query(req: &TagRequest) -> Option<Query> {
         year: best(req, "year").and_then(year_of),
         publisher: best(req, "publisher").map(str::to_owned),
     })
+}
+
+/// What an answer of a comic database depends on (review P9): the query, so a corrected
+/// file name or ComicInfo asks again, while unrelated changes do not.
+pub(crate) fn cache_input(req: &TagRequest) -> String {
+    match query(req) {
+        Some(q) => format!(
+            "{}\0{}\0{}\0{}\0{}",
+            q.series,
+            q.number.unwrap_or_default(),
+            q.number_key,
+            q.year.map(|y| y.to_string()).unwrap_or_default(),
+            q.publisher.unwrap_or_default()
+        ),
+        None => String::new(),
+    }
 }
 
 /// A series (Metron) or volume (ComicVine) the database offers.

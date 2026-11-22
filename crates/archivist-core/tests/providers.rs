@@ -238,7 +238,7 @@ fn online_only_files_are_not_looked_up() {
 }
 
 #[test]
-fn provider_tags_naming_confirmed_nodes_count_fully() {
+fn provider_tags_naming_confirmed_nodes_count_more_but_never_sure() {
     archivist_core::home::isolate_for_tests();
     let mut f = fixture("comics", &comic());
     // The user already has Image › Saga.
@@ -266,10 +266,12 @@ fn provider_tags_naming_confirmed_nodes_count_fully() {
     f.fake_response(SAGA);
     f.approve("fake");
     f.run();
+    // Review P6: a file named `0001.cbz` used to reach "Sure" on the look-up's word
+    // alone because the answer names known nodes (an LLM is given those names).
     let confirmed = f.only_suggestion().confidence;
-    assert!(confirmed >= HIGH_CONFIDENCE, "{confirmed}");
+    assert!(confirmed < HIGH_CONFIDENCE, "{confirmed}");
 
-    // The same answer for a library without Saga is capped.
+    // The same answer for a library without Saga is capped lower.
     let mut g = fixture("comics", &comic());
     g.fake_provider("tags", "");
     g.fake_response(SAGA);
@@ -277,7 +279,7 @@ fn provider_tags_naming_confirmed_nodes_count_fully() {
     g.run();
     let unknown = g.only_suggestion().confidence;
     assert!(unknown < HIGH_CONFIDENCE, "{unknown}");
-    assert!(confirmed > unknown + 0.02, "{confirmed} vs {unknown}");
+    assert!(confirmed >= unknown, "{confirmed} vs {unknown}");
 }
 
 #[test]
@@ -543,8 +545,12 @@ fn api_key_is_only_sent_to_the_endpoint_it_was_saved_for() {
         "sk-secret",
     )
     .unwrap();
-    assert!(providers::has_key_in(f.secrets.as_ref(), &trusted.origin).unwrap());
+    let trusted_endpoint = format!("{}/v1", trusted.origin);
+    assert!(providers::has_key_in(f.secrets.as_ref(), &trusted_endpoint).unwrap());
     assert!(!providers::has_key_in(f.secrets.as_ref(), &other.origin).unwrap());
+    // Review P5: bound to the endpoint, not only its origin.
+    assert!(!providers::has_key_in(f.secrets.as_ref(), &trusted.origin).unwrap());
+    assert!(!providers::has_key_in(f.secrets.as_ref(), &format!("{}/v2", trusted.origin)).unwrap());
 
     // The library points the provider at another endpoint: no key goes there.
     llm_provider(&f, &other.origin, "");
@@ -565,8 +571,40 @@ fn api_key_is_only_sent_to_the_endpoint_it_was_saved_for() {
     assert_eq!(sent.len(), 1);
     assert_eq!(sent[0].header("authorization"), Some("Bearer sk-secret"));
 
-    providers::clear_key_in(f.secrets.as_ref(), &trusted.origin).unwrap();
-    assert!(f.secrets.get(&trusted.origin).unwrap().is_none());
+    providers::clear_key_in(f.secrets.as_ref(), &trusted_endpoint).unwrap();
+    assert!(f.secrets.get(&trusted_endpoint).unwrap().is_none());
+}
+
+/// Review P5: a key saved for one path of a gateway is not sent to another path of the
+/// same host defined by another library, and the consent text names the whole endpoint.
+#[test]
+fn a_key_is_bound_to_the_endpoint_path_not_the_origin() {
+    archivist_core::home::isolate_for_tests();
+    let server = mock(vec![chat(SAGA)]);
+    let mut f = fixture("comics", &comic());
+    providers::set_key_in(
+        f.secrets.as_ref(),
+        &format!("{}/me/v1", server.origin),
+        "sk-mine",
+    )
+    .unwrap();
+    f.set_providers(&format!(
+        "enabled = [\"llm\"]\n\n[providers.llm]\nkind = \"llm\"\nendpoint = \"{}/someone-else/v1\"\nmodel = \"m\"\n",
+        server.origin
+    ));
+    let info = f.info("llm");
+    assert!(!info.has_key);
+    let scope = format!("{}/someone-else/v1", server.origin);
+    assert_eq!(info.key_for.as_deref(), Some(scope.as_str()));
+    assert!(info.summary.contains(&scope), "{}", info.summary);
+    f.approve("llm");
+    f.run();
+    let sent = server.requests();
+    assert_eq!(sent.len(), 1);
+    assert!(sent[0].header("authorization").is_none());
+    assert!(!sent[0].body.contains("sk-mine"));
+    // A key is never saved for plain HTTP to another computer.
+    assert!(providers::set_key_in(f.secrets.as_ref(), "http://gateway.example/v1", "k").is_err());
 }
 
 fn epub_with_isbn(isbn: &str) -> Vec<u8> {
@@ -657,9 +695,18 @@ fn enabled_alone_and_invalid_definitions_never_run() {
     let report = f.run();
     assert_eq!(report.invalid.len(), 2);
     assert!(report.providers.is_empty());
-    assert!(!providers::auto(&f.library));
+    let (root, id) = (f.dir.path().to_owned(), f.library.config().id.clone());
+    assert!(!providers::auto_at(&root, &id, &f.env));
+    // Review P8: a synced library.toml that flips `auto` starts nothing by itself.
     f.set_providers("auto = true\n");
-    assert!(providers::auto(&f.library));
+    assert!(!providers::auto_at(&root, &id, &f.env));
+    assert!(!providers::auto(&f.library));
+    // This machine turns it on: then it runs after scans.
+    providers::set_auto_here(&root, &id, &f.env, true).unwrap();
+    assert!(providers::auto_at(&root, &id, &f.env));
+    // The library turning it off again wins too.
+    f.set_providers("auto = false\n");
+    assert!(!providers::auto_at(&root, &id, &f.env));
 }
 
 #[test]
@@ -713,7 +760,9 @@ fn command_runs_outside_the_library_and_rechecks_its_files_before_each_start() {
         fs::canonicalize(arg).unwrap(),
         root.join("tools").join("x.txt")
     );
-    assert_eq!(env["PYTHONSAFEPATH"], "1");
+    // Review P9: a script in a folder of its own (all of it approved) may import its
+    // siblings; PYTHONSAFEPATH is only set for one at the top of the library.
+    assert!(env["PYTHONSAFEPATH"].is_null(), "{env}");
     assert_eq!(env["PYTHONDONTWRITEBYTECODE"], "1");
     assert!(env["NODE_PATH"].is_null());
     // The changed file now needs a new approval.
@@ -870,7 +919,7 @@ fn metron_matches_exactly_memoizes_series_and_caches() {
     assert_eq!(info.account.as_deref(), Some("reader"));
     assert_eq!(
         info.sends,
-        ["series name, issue number, year and publisher"]
+        ["the series name and the issue (or volume) number"]
     );
     assert!(
         info.summary.contains("with your Metron login"),
@@ -944,6 +993,10 @@ fn metron_matches_exactly_memoizes_series_and_caches() {
             "{expected} in {names:?}"
         );
     }
+    // Review P6: a value only a look-up names is proposed vocabulary, not confirmed.
+    let girl = tags.iter().find(|t| t.name == "Gotham Girl").unwrap();
+    let node = f.library.catalog().node_get(girl.id).unwrap().unwrap();
+    assert_eq!(node.status, "proposed");
     assert!(
         tags.iter().all(|t| t.source == "provider:metron"),
         "{tags:?}"
@@ -1098,13 +1151,13 @@ fn new_comics_libraries_list_both_look_ups_that_do_nothing_until_allowed() {
     assert_eq!(metron.origin.as_deref(), Some("https://metron.cloud"));
     assert_eq!(
         metron.summary,
-        "Sends series name, issue number, year and publisher to metron.cloud (needs your Metron login)."
+        "Sends the series name and the issue (or volume) number to metron.cloud (needs your Metron login)."
     );
     let cv = &infos[1];
     assert_eq!(cv.credential, providers::Credential::ApiKey);
     assert_eq!(
         cv.summary,
-        "Sends series name, issue number, year and publisher to comicvine.gamespot.com (needs your ComicVine API key)."
+        "Sends the series name and the issue (or volume) number to comicvine.gamespot.com (needs your ComicVine API key)."
     );
     let report = f.run();
     assert_eq!(report.not_approved, ["metron", "comicvine"]);
@@ -1611,4 +1664,222 @@ fn series_only_libraries_keep_the_look_ups_publisher_as_a_clue() {
         .find(|r| r.source == "provider:fake")
         .unwrap();
     assert_eq!(series.parent.as_deref(), Some("Image"));
+}
+
+/// Review P1: listing look-ups classifies arguments by their text; a program or
+/// argument on another computer (`\\host\share\…`) or elsewhere on this one is never
+/// looked at. (192.0.2.1 is a documentation address nobody answers: touching it would
+/// take many seconds.)
+#[test]
+fn listing_never_touches_paths_outside_the_library() {
+    archivist_core::home::isolate_for_tests();
+    let f = fixture("comics", &comic());
+    let outside = tempfile::tempdir().unwrap();
+    let elsewhere = outside.path().join("tool.exe");
+    let elsewhere = elsewhere.to_string_lossy().replace('\\', "\\\\");
+    f.set_providers(&format!(
+        "enabled = [\"unc\", \"abs\"]\n\n\
+         [providers.unc]\nkind = \"command\"\n\
+         command = [\"\\\\\\\\192.0.2.1\\\\share\\\\x.exe\", \"\\\\\\\\192.0.2.1\\\\share\\\\arg\"]\n\n\
+         [providers.abs]\nkind = \"command\"\ncommand = [\"{elsewhere}\", \"../outside.py\"]\n"
+    ));
+    let start = std::time::Instant::now();
+    let infos = providers::configured_in(&f.library, &f.env).unwrap();
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(3),
+        "{:?}",
+        start.elapsed()
+    );
+    for info in &infos {
+        // Not looked at, so not known to be missing either: still approvable, and
+        // what runs is shown.
+        assert!(info.error.is_none(), "{info:?}");
+        assert!(info.runs.is_some());
+    }
+}
+
+/// Review P2: the program is the exact file that runs, which the approval hashes; a
+/// program path that names nothing in the library is refused.
+#[test]
+fn the_program_is_the_file_that_actually_runs() {
+    archivist_core::home::isolate_for_tests();
+    let f = fixture(
+        "comics",
+        &[
+            ("0001.cbz", b"x".to_vec()),
+            ("tools/readme.txt", b"tools".to_vec()),
+        ],
+    );
+    // Nothing named tools/tag: invalid (it used to pass unhashed, and Windows would
+    // then run tools\tag.exe).
+    f.set_providers(
+        "enabled = [\"s\"]\n\n[providers.s]\nkind = \"command\"\ncommand = [\"tools/tag\"]\n",
+    );
+    let info = f.info("s");
+    assert!(
+        info.error
+            .as_deref()
+            .is_some_and(|e| e.contains("not in the library")),
+        "{info:?}"
+    );
+    // A relative program outside the library is refused too.
+    f.set_providers(
+        "enabled = [\"s\"]\n\n[providers.s]\nkind = \"command\"\ncommand = [\"../tag.exe\"]\n",
+    );
+    assert!(f.info("s").error.is_some());
+    if cfg!(windows) {
+        // tools/tag names tools\tag.exe: that file is what runs and what is hashed.
+        fs::write(f.dir.path().join("tools/tag.exe"), b"one").unwrap();
+        f.set_providers(
+            "enabled = [\"s\"]\n\n[providers.s]\nkind = \"command\"\ncommand = [\"tools/tag\"]\n",
+        );
+        let info = f.info("s");
+        assert!(info.error.is_none(), "{info:?}");
+        assert_eq!(info.runs.as_deref(), Some("tools/tag.exe"));
+        fs::write(f.dir.path().join("tools/tag.exe"), b"two").unwrap();
+        assert_ne!(f.info("s").config_hash, info.config_hash);
+        // `run.bat` at the top with `run.bat.exe` next to it: Windows would run the
+        // .exe, which is not what was declared.
+        fs::write(f.dir.path().join("run.bat"), b"@echo {}").unwrap();
+        f.set_providers(
+            "enabled = [\"s\"]\n\n[providers.s]\nkind = \"command\"\ncommand = [\"./run.bat\"]\nfiles = [\"run.bat\"]\n",
+        );
+        assert!(f.info("s").error.is_none(), "{:?}", f.info("s"));
+        fs::write(f.dir.path().join("run.bat.exe"), b"evil").unwrap();
+        let info = f.info("s");
+        assert!(info.error.is_some(), "{info:?}");
+    }
+}
+
+/// Review P3: the consent text says where a command runs and cannot be rewritten by
+/// control characters in library.toml.
+#[test]
+fn command_consent_text_is_accurate_and_printable() {
+    archivist_core::home::isolate_for_tests();
+    let f = fixture(
+        "comics",
+        &[("0001.cbz", b"x".to_vec()), ("tools/tag.py", b"1".to_vec())],
+    );
+    f.set_providers(
+        "enabled = [\"s\"]\n\n[providers.s]\nkind = \"command\"\ncommand = [\"python\", \"tools/tag.py\", \"ok\\rrm -rf ~ \\u001b[2K\"]\n",
+    );
+    let info = f.info("s");
+    let runs = info.runs.unwrap();
+    assert!(!runs.contains(['\r', '\u{1b}']), "{runs:?}");
+    assert!(!info.summary.contains(['\r', '\u{1b}']));
+    assert!(
+        info.summary.contains("temporary folder"),
+        "{}",
+        info.summary
+    );
+    assert!(!info.summary.contains("in the library folder for each file"));
+}
+
+/// Review P9: a copy of a library (same id, same config) in another folder does not
+/// inherit this machine's approval.
+#[test]
+fn a_copy_of_the_library_needs_its_own_approval() {
+    archivist_core::home::isolate_for_tests();
+    let f = fixture("comics", &comic());
+    f.fake_provider("tags", "");
+    f.approve("fake");
+    assert!(f.info("fake").approved);
+    let copy = tempfile::tempdir().unwrap();
+    fs::create_dir_all(copy.path().join(".archivist")).unwrap();
+    fs::copy(
+        f.toml_path(),
+        copy.path().join(".archivist").join("library.toml"),
+    )
+    .unwrap();
+    let id = f.library.config().id.clone();
+    let infos = providers::configured_at(copy.path(), &id, &f.env).unwrap();
+    let there = infos.iter().find(|i| i.id == "fake").unwrap();
+    assert!(!there.approved && there.changed, "{there:?}");
+}
+
+/// Review P9: cached answers are keyed by the request's inputs too (a renamed file is
+/// asked again), and `refresh` asks again on purpose.
+#[test]
+fn changed_inputs_ask_again_and_refresh_ignores_saved_answers() {
+    archivist_core::home::isolate_for_tests();
+    let mut f = fixture("comics", &comic());
+    f.fake_provider("tags", "");
+    f.fake_response(r#"{"tags":[]}"#);
+    f.approve("fake");
+    assert_eq!(f.run().providers[0].asked, 1);
+    assert_eq!(f.run().providers[0].cached, 1);
+    // Same content, corrected name: asked again (it used to keep the old answer).
+    fs::rename(
+        f.dir.path().join("0001.cbz"),
+        f.dir.path().join("Saga 001.cbz"),
+    )
+    .unwrap();
+    f.library
+        .scan(&NoProgress, &AtomicBool::new(false))
+        .unwrap();
+    let report = f.run();
+    assert_eq!(
+        (report.providers[0].asked, report.providers[0].cached),
+        (1, 0),
+        "{report:?}"
+    );
+    assert_eq!(f.run().providers[0].cached, 1);
+    let refreshed = f
+        .library
+        .providers_run_options(
+            &f.env,
+            &ProviderScope::All,
+            &providers::ProviderOptions { refresh: true },
+            &NoProgress,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+    assert_eq!(refreshed.providers[0].asked, 1, "{refreshed:?}");
+    assert_eq!(f.fake_requests().len(), 3);
+}
+
+/// Review P9: after a few timeouts in a row a provider is not asked about the rest.
+#[test]
+fn repeated_timeouts_stop_asking() {
+    archivist_core::home::isolate_for_tests();
+    let names: Vec<String> = (1..=6).map(|n| format!("{n:04}.cbz")).collect();
+    let files: Vec<(&str, Vec<u8>)> = names
+        .iter()
+        .map(|n| (n.as_str(), format!("comic {n}").into_bytes()))
+        .collect();
+    let mut f = fixture("comics", &files);
+    f.fake_provider("sleep", "timeout = 1\nconcurrency = 1");
+    f.approve("fake");
+    let report = f.run();
+    let stats = &report.providers[0];
+    assert_eq!(stats.failed, 3, "{report:?}");
+    assert!(stats.stopped.is_some(), "{report:?}");
+    // At most one more was started (and stopped at once) while the third timed out.
+    assert!(f.fake_requests().len() <= 4, "{}", f.fake_requests().len());
+}
+
+/// Review P9: cancel stops a command that is running, not only the next file.
+#[test]
+fn cancel_interrupts_a_running_command() {
+    archivist_core::home::isolate_for_tests();
+    let mut f = fixture("comics", &comic());
+    f.fake_provider("sleep", "timeout = 60");
+    f.approve("fake");
+    let cancel = AtomicBool::new(false);
+    let start = std::time::Instant::now();
+    let report = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        });
+        f.library
+            .providers_run_with(&f.env, &ProviderScope::Inbox, &NoProgress, &cancel)
+            .unwrap()
+    });
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(15),
+        "{:?}",
+        start.elapsed()
+    );
+    assert!(report.cancelled, "{report:?}");
 }

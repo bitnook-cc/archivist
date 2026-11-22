@@ -655,13 +655,16 @@ pub struct Lookup {
     pub summary: String,
     /// What each request contains, one line each.
     pub sends: Vec<String>,
-    /// Command look-ups: the command line that runs in the library folder.
+    /// Command look-ups: the command line that runs (in a temporary folder of its own).
     pub runs: Option<String>,
     /// Web look-ups: the address requests go to.
     pub address: Option<String>,
-    /// Web look-ups: scheme, host and port (what a key is saved for).
+    /// Web look-ups: scheme, host and port.
     pub origin: Option<String>,
-    /// The address is on this computer (localhost).
+    /// Web look-ups with a key or login: the whole address (origin and path) it is saved
+    /// for and only ever sent to. Pass it back when saving or removing a key.
+    pub key_for: Option<String>,
+    /// The address is on this computer (localhost, or a loopback IP address).
     pub local: bool,
     /// AI models: the model name.
     pub model: Option<String>,
@@ -689,7 +692,8 @@ pub struct Lookup {
 #[serde(rename_all = "camelCase")]
 pub struct Lookups {
     pub lookups: Vec<Lookup>,
-    /// `[providers] auto`: ask the allowed look-ups after each scan.
+    /// Ask the allowed look-ups after each scan: the library asks for it (`[providers]
+    /// auto`) and this computer turned it on.
     pub auto: bool,
     /// A look-up run is going on: changes are refused until it is done.
     pub busy: bool,

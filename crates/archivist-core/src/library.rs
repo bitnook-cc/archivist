@@ -1024,8 +1024,21 @@ impl Library {
         progress: &dyn ProviderSink,
         cancel: &AtomicBool,
     ) -> Result<ProviderReport> {
+        self.providers_run_options(env, scope, &Default::default(), progress, cancel)
+    }
+
+    /// [`Library::providers_run_with`] with options (`refresh`: ask again instead of
+    /// using saved answers).
+    pub fn providers_run_options(
+        &mut self,
+        env: &ProviderEnv,
+        scope: &ProviderScope,
+        options: &crate::providers::ProviderOptions,
+        progress: &dyn ProviderSink,
+        cancel: &AtomicBool,
+    ) -> Result<ProviderReport> {
         self.ensure_owner()?;
-        crate::providers::run_providers(self, env, scope, progress, cancel)
+        crate::providers::run_providers(self, env, scope, options, progress, cancel)
     }
 
     /// Assign an item by a path of names, outermost first

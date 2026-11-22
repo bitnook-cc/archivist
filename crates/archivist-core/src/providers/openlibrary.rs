@@ -8,6 +8,9 @@ use crate::{Error, Result};
 use serde_json::Value;
 use std::time::Duration;
 
+/// What the consent text says Open Library receives (review P7).
+pub(crate) const SENDS: &str = "the ISBN of books that have one";
+
 pub(crate) struct OpenLibrary {
     id: String,
     version: String,
@@ -165,6 +168,10 @@ impl TagProvider for OpenLibrary {
 
     fn wants(&self) -> Wants {
         Wants::default()
+    }
+
+    fn cache_input(&self, req: &TagRequest) -> Option<String> {
+        Some(isbn(req).unwrap_or_default())
     }
 
     fn tag(&self, req: &TagRequest) -> Result<TagResponse> {

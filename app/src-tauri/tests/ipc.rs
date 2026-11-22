@@ -2,8 +2,9 @@
 //! arguments, JSON shapes and `scan://progress` events, as the webview sees them.
 
 use archivist_app_lib::testing::{
-    allow, hold_scans, open_error, provider_env, reader_get, with_commands, OpenLog, RecentStore,
-    PLAN_EVENT, PROVIDERS_EVENT, SCAN_EVENT, THUMBS_PROGRESS, THUMBS_READY,
+    allow, confirm_lookups, confirm_prompts, hold_scans, open_error, provider_env, reader_get,
+    with_commands, OpenLog, RecentStore, PLAN_EVENT, PROVIDERS_EVENT, SCAN_EVENT, THUMBS_PROGRESS,
+    THUMBS_READY,
 };
 use serde_json::{json, Value};
 use std::{
@@ -1414,6 +1415,28 @@ fn lookups_need_consent_and_run_in_the_background() {
     let list = h.ok("providers_list", json!({}));
     assert_eq!(lookup(&list, "fake")["status"], "not-allowed");
     let hash = lookup(&list, "fake")["configHash"].clone();
+    // Review P4: the page alone cannot allow it. The call raises a native dialog
+    // (built in Rust); while nobody says yes there, nothing is allowed.
+    assert!(confirm_prompts(&h.app).is_empty());
+    let list = h.ok(
+        "provider_allow",
+        json!({ "id": "fake", "configHash": hash }),
+    );
+    assert_eq!(lookup(&list, "fake")["status"], "not-allowed", "{list}");
+    let prompts = confirm_prompts(&h.app);
+    assert_eq!(prompts.len(), 1);
+    assert!(
+        prompts[0].starts_with("Allow Your script “fake” on this computer?"),
+        "{}",
+        prompts[0]
+    );
+    assert!(prompts[0].contains("runs a program"), "{}", prompts[0]);
+    assert!(prompts[0].contains("cmd") || prompts[0].contains("cat"));
+    assert!(h
+        .call("providers_run", json!({ "scope": { "kind": "inbox" } }))
+        .is_err());
+    // The person says yes in the dialog.
+    confirm_lookups(&h.app, true);
     let list = h.ok(
         "provider_allow",
         json!({ "id": "fake", "configHash": hash }),
@@ -1470,6 +1493,14 @@ fn lookups_need_consent_and_run_in_the_background() {
     assert_eq!(done["result"]["answered"], answered, "{done}");
     assert_eq!(done["result"]["touched"], 0, "{done}");
     h.ok("providers_set_auto", json!({ "auto": false }));
+    // Review P8: a synced library.toml that flips `auto` back on is not this
+    // computer's consent: it stays off here.
+    let toml = root.join(".archivist/library.toml");
+    let text = fs::read_to_string(&toml).unwrap();
+    let flipped = text.replace("auto = false", "auto = true");
+    assert_ne!(text, flipped, "{text}");
+    fs::write(&toml, flipped).unwrap();
+    assert_eq!(h.ok("providers_list", json!({}))["auto"], false);
 
     // While a scan holds the library, look-ups are still listed live and can be
     // allowed or stopped (that needs no library lock).
@@ -1518,7 +1549,7 @@ fn lookups_need_consent_and_run_in_the_background() {
     assert_eq!(ai["local"], true);
     assert_eq!(
         ai["summary"],
-        "Sends file names and the first 4,000 characters of text to http://localhost:11434 (on this computer)."
+        "Sends file names, folders, details read from the files and the first 4,000 characters of text to http://localhost:11434/v1 (on this computer)."
     );
     assert_eq!(ai["hasCredential"], false);
     let text = fs::read_to_string(root.join(".archivist/library.toml")).unwrap();
@@ -1530,18 +1561,18 @@ fn lookups_need_consent_and_run_in_the_background() {
     // Keys: only for the address the user was shown; never sent back.
     let wrong = h.call(
         "provider_set_key",
-        json!({ "id": id, "origin": "https://elsewhere.example", "key": "sk-secret" }),
+        json!({ "id": id, "keyFor": "https://elsewhere.example", "key": "sk-secret" }),
     );
     assert!(wrong.is_err());
     let list = h.ok(
         "provider_set_key",
-        json!({ "id": id, "origin": "http://localhost:11434", "key": "sk-secret" }),
+        json!({ "id": id, "keyFor": "http://localhost:11434/v1", "key": "sk-secret" }),
     );
     assert_eq!(lookup(&list, &id)["hasCredential"], true);
     assert!(!list.to_string().contains("sk-secret"));
     let list = h.ok(
         "provider_clear_key",
-        json!({ "id": id, "origin": "http://localhost:11434" }),
+        json!({ "id": id, "keyFor": "http://localhost:11434/v1" }),
     );
     assert_eq!(lookup(&list, &id)["hasCredential"], false);
 
@@ -1570,6 +1601,7 @@ fn comic_lookups_need_a_login_or_key_and_are_skipped_without() {
         ),
     );
     h.create(&root, "comics");
+    confirm_lookups(&h.app, true);
 
     // Both are listed with what they need from the keychain.
     let list = h.ok("providers_list", json!({}));
@@ -1584,7 +1616,7 @@ fn comic_lookups_need_a_login_or_key_and_are_skipped_without() {
     assert_eq!(metron["origin"], "https://metron.cloud");
     assert_eq!(metron["ready"], false);
     let summary = metron["summary"].as_str().unwrap();
-    assert!(summary.starts_with("Sends series name"), "{summary}");
+    assert!(summary.starts_with("Sends the series name"), "{summary}");
     assert!(
         metron["sends"]
             .as_array()
@@ -1604,7 +1636,7 @@ fn comic_lookups_need_a_login_or_key_and_are_skipped_without() {
     let login = |user: &str, password: &str, origin: &str| {
         h.call(
             "provider_set_login",
-            json!({ "id": "metron", "origin": origin, "user": user, "password": password }),
+            json!({ "id": "metron", "keyFor": origin, "user": user, "password": password }),
         )
     };
     let m = "https://metron.cloud";
@@ -1634,7 +1666,7 @@ fn comic_lookups_need_a_login_or_key_and_are_skipped_without() {
     assert!(h
         .call(
             "provider_set_login",
-            json!({ "id": "comicvine", "origin": "https://comicvine.gamespot.com", "user": "a", "password": "b" }),
+            json!({ "id": "comicvine", "keyFor": "https://comicvine.gamespot.com", "user": "a", "password": "b" }),
         )
         .is_err());
 
@@ -1642,16 +1674,16 @@ fn comic_lookups_need_a_login_or_key_and_are_skipped_without() {
     assert!(h
         .call(
             "provider_set_key",
-            json!({ "id": "metron", "origin": m, "key": "user:pw" }),
+            json!({ "id": "metron", "keyFor": m, "key": "user:pw" }),
         )
         .is_err());
     let list = h.ok(
         "provider_set_key",
-        json!({ "id": "metron", "origin": m, "key": " tok-123 " }),
+        json!({ "id": "metron", "keyFor": m, "key": " tok-123 " }),
     );
     assert_eq!(lookup(&list, "metron")["hasCredential"], true);
     assert_eq!(lookup(&list, "metron")["account"], json!(null));
-    let list = h.ok("provider_clear_key", json!({ "id": "metron", "origin": m }));
+    let list = h.ok("provider_clear_key", json!({ "id": "metron", "keyFor": m }));
     assert_eq!(lookup(&list, "metron")["hasCredential"], false);
 
     // The sign-up pages open in the system browser, by name only.

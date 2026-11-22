@@ -24,7 +24,7 @@
 
 use crate::{
     catalog::{refresh_fts, Catalog},
-    ontology::{self, normalize::normalize_name, CONFIRMED},
+    ontology::{self, normalize::normalize_name, CONFIRMED, PROPOSED},
     preset::{FacetDef, SeedNode},
     Error, Result,
 };
@@ -333,10 +333,41 @@ struct Resolver<'a> {
     /// The user names the value: a rejection of it is lifted. Otherwise (tags from
     /// signals) a value the user rejected is not created again (review C31).
     user: bool,
+    /// Nodes already confirmed in this pass.
+    confirmed: HashSet<i64>,
 }
 
 impl Resolver<'_> {
-    fn node(&mut self, conn: &Connection, facet: &str, value: &str) -> Result<Option<i64>> {
+    /// The node of tag value `value` in `facet`, created when new. A value only a
+    /// look-up names is created as **proposed** (review P6: a look-up's answer is not
+    /// confirmed vocabulary); another source naming it later confirms it. Seed
+    /// spellings are confirmed whoever names them.
+    fn node(
+        &mut self,
+        conn: &Connection,
+        facet: &str,
+        value: &str,
+        provider: bool,
+    ) -> Result<Option<i64>> {
+        let Some(id) = self.node_of(conn, facet, value, provider)? else {
+            return Ok(None);
+        };
+        if !provider && self.confirmed.insert(id) {
+            conn.prepare_cached(
+                "UPDATE nodes SET status = 'confirmed' WHERE id = ?1 AND status = 'proposed'",
+            )?
+            .execute([id])?;
+        }
+        Ok(Some(id))
+    }
+
+    fn node_of(
+        &mut self,
+        conn: &Connection,
+        facet: &str,
+        value: &str,
+        provider: bool,
+    ) -> Result<Option<i64>> {
         let Some(value) = clean_value(facet, value) else {
             return Ok(None);
         };
@@ -364,7 +395,8 @@ impl Resolver<'_> {
                 }
                 None => {
                     self.created += 1;
-                    ontology::insert_node(conn, facet, None, &value, CONFIRMED)?
+                    let status = if provider { PROPOSED } else { CONFIRMED };
+                    ontology::insert_node(conn, facet, None, &value, status)?
                 }
             },
         };
@@ -557,6 +589,7 @@ pub(crate) fn sync(
         cache: HashMap::new(),
         created: 0,
         user: false,
+        confirmed: HashSet::new(),
     };
     {
         let sql = scoped(
@@ -587,7 +620,7 @@ pub(crate) fn sync(
                 continue;
             }
             for (facet, value) in candidates(&source, &key, &value, &facets, &genres) {
-                let Some(node) = resolver.node(conn, &facet, &value)? else {
+                let Some(node) = resolver.node(conn, &facet, &value, provider)? else {
                     continue;
                 };
                 let rank = source_rank(&source);
@@ -914,9 +947,10 @@ impl Catalog {
             cache: HashMap::new(),
             created: 0,
             user: true,
+            confirmed: HashSet::new(),
         };
         let node = resolver
-            .node(&tx, facet, name)?
+            .node(&tx, facet, name, false)?
             .ok_or_else(|| Error::InvalidOntology("tag names cannot be empty".into()))?;
         tx.execute(
             "INSERT INTO item_tags(item_id, node_id, source, state, added)
