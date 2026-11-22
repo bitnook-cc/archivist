@@ -112,7 +112,8 @@ export interface NodeRef {
   name: string;
 }
 
-export type FileRole = "main" | "alt-format" | "supplement" | "extra";
+/** `page`: an image of an item that is a folder of images, other than its main one. */
+export type FileRole = "main" | "alt-format" | "supplement" | "extra" | "page";
 
 export interface FileEntry {
   /** "b3:" + hex; "" for an online-only file that was never read (no content known yet). */

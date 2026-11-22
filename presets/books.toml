@@ -1,7 +1,7 @@
 id = "books"
 label = "Books"
 description = "Author › Series › Book"
-extensions = ["epub", "pdf", "mobi", "azw3"]
+extensions = ["epub", "pdf", "mobi", "azw3", "jpg", "jpeg", "png", "gif", "webp"]
 
 [schema]
 levels = ["author", "series"]

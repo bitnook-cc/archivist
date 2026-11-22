@@ -1,18 +1,17 @@
-import { BookOpen, ChevronRight, Cloud, CloudDownload, ExternalLink, FileText, FolderSearch, HelpCircle, PanelRightClose, Pencil, TriangleAlert } from "lucide-react";
+import { BookOpen, ChevronRight, Cloud, CloudDownload, FileText, HelpCircle, PanelRightClose, Pencil, TriangleAlert } from "lucide-react";
 import { useState } from "react";
-import { api, type CoverChoice, type FileEntry, type Item, type ReadingStatus } from "../../api";
+import { api, type CoverChoice, type Item, type ReadingStatus } from "../../api";
 import { applyReading, useReader } from "../../state/reader";
 import { invalidateLibrary, useAssignPath, useItem } from "../../api/queries";
-import { basename, clueStrength, clueText, coverSeed, dirname, fieldLabel, formatBytes, formatNote, itemSubtitle, sourceLabel, statusOf } from "../../lib/format";
-import { BUSY_HINT, fileManager, useBusy, useUI } from "../../state/store";
-import { Badge, Button, Cover, EmptyState, IconButton, Loading, Segmented, toast, Truncate } from "../../ui";
+import { clueStrength, clueText, coverSeed, fieldLabel, itemSubtitle, sourceLabel, statusOf } from "../../lib/format";
+import { BUSY_HINT, useBusy, useUI } from "../../state/store";
+import { Badge, Button, Cover, EmptyState, IconButton, Loading, Segmented, toast } from "../../ui";
 import { HierarchyPicker } from "../review/HierarchyPicker";
 import { askCloud, useDownloadFraction } from "../../state/cloud";
 import { downloadItemLabel, freeUpItemLabel, USE_FINDER } from "../../lib/cloud";
 import { AskLookupsButton } from "./AskLookups";
 import { About } from "./About";
-
-const ROLE_LABEL: Record<string, string> = { "alt-format": "Other format", supplement: "Extra", extra: "Extra" };
+import { ItemFiles } from "./ItemFiles";
 
 export function Inspector() {
   const uid = useUI((s) => s.selectedUid);
@@ -134,12 +133,7 @@ function InspectorBody({ item }: { item: Item }) {
       <About item={item} />
 
       <section className="insp__section">
-        <h3>{item.files.length === 1 ? "File" : `Files (${item.files.length})`}</h3>
-        <ul className="files" role="list">
-          {item.files.map((f) => (
-            <FileRow key={f.hash + f.path} file={f} />
-          ))}
-        </ul>
+        <ItemFiles item={item} />
         <FreeUp item={item} />
       </section>
 
@@ -272,56 +266,6 @@ function ReadingSection({ item }: { item: Item }) {
       <h3>Reading</h3>
       <Segmented label="Reading status" size="sm" value={item.reading} onChange={change} options={READING_OPTIONS} />
     </section>
-  );
-}
-
-function FileRow({ file }: { file: FileEntry }) {
-  const missing = file.state === "missing";
-  // Online-only: opening it makes the cloud app download it; showing it in the folder doesn't.
-  const cloud = file.state === "pending";
-  const run = (fn: (p: string) => Promise<void>) => fn(file.path).catch((e) => toast({ tone: "error", title: "Couldn't do that", description: String(e) }));
-  const note = file.format ? formatNote({ format: file.format, namedAs: file.namedAs }) : null;
-  return (
-    <li className={["file", missing && "is-missing"].filter(Boolean).join(" ")}>
-      <div className="file__main">
-        <div className="file__name">
-          <Truncate>{basename(file.path)}</Truncate>
-          {file.role !== "main" && <span className="file__role">{ROLE_LABEL[file.role]}</span>}
-        </div>
-        <div className="file__meta">
-          {missing ? (
-            <span className="file__warn"><TriangleAlert size={12} /> Can’t find this file</span>
-          ) : (
-            <>
-              {cloud && (
-                <>
-                  <span className="file__cloud">
-                    <Cloud size={12} aria-hidden /> Online only
-                  </span>
-                  <span aria-hidden>·</span>
-                </>
-              )}
-              {file.format && (
-                <>
-                  <span className="file__format" title={note ?? undefined}>
-                    {file.format}
-                    {file.namedAs && <span className="file__named"> (named .{file.namedAs})</span>}
-                  </span>
-                  <span aria-hidden>·</span>
-                </>
-              )}
-              <span>{formatBytes(file.size)}</span>
-              <span aria-hidden>·</span>
-              <Truncate>{dirname(file.path) || "Library folder"}</Truncate>
-            </>
-          )}
-        </div>
-      </div>
-      <div className="file__actions">
-        <IconButton label={cloud ? "Open (downloads it)" : "Open"} icon={<ExternalLink size={15} />} size="sm" disabled={missing} onClick={() => run(api.openPath)} />
-        <IconButton label={`Show in ${fileManager}`} icon={<FolderSearch size={15} />} size="sm" disabled={missing} onClick={() => run(api.revealPath)} />
-      </div>
-    </li>
   );
 }
 

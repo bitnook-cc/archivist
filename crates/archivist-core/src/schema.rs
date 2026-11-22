@@ -182,6 +182,28 @@ impl Template {
         })
     }
 
+    /// The fields of the last segment (the file name), in order.
+    pub fn file_fields(&self) -> impl Iterator<Item = &str> {
+        self.segments
+            .last()
+            .into_iter()
+            .flatten()
+            .filter_map(|p| match p {
+                Piece::Field(f) => Some(f.name.as_str()),
+                Piece::Text(_) => None,
+            })
+    }
+
+    /// The field the folder right above the file name consists of, when it is that
+    /// one field alone (`product` in `{category}/{product}/{file}`).
+    pub fn parent_field(&self) -> Option<&str> {
+        let n = self.segments.len();
+        match self.segments.get(n.checked_sub(2)?)?.as_slice() {
+            [Piece::Field(f)] => Some(f.name.as_str()),
+            _ => None,
+        }
+    }
+
     /// The leading folders that are plain text (`_Unsorted` in
     /// `_Unsorted/{original_path}`), joined with `/`.
     pub fn literal_prefix(&self) -> String {

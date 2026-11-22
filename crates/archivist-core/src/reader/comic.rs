@@ -1,5 +1,6 @@
-//! Pages of a comic archive (CBZ, CBR, CB7, by the container sniffed from the file)
-//! or of a single image file.
+//! Pages of a comic archive (CBZ, CBR, CB7, by the container sniffed from the file),
+//! of a single image file, or of a folder of image files (an item that is a folder of
+//! images: its files in natural order of their names).
 //!
 //! The pages are the archive's images in natural order (`page2` before `page10`),
 //! without `__MACOSX/` and hidden entries: the cover rules (design §3) minus the
@@ -38,17 +39,25 @@ pub const MAX_PAGES: usize = 20_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Source {
-    Archive { container: Container, solid: bool },
+    Archive {
+        container: Container,
+        solid: bool,
+    },
     Image,
+    /// One image file per page ([`ComicBook::files`]).
+    Files,
 }
 
-/// An open comic (or image) for the reader.
+/// An open comic (or image, or folder of images) for the reader.
 #[derive(Debug)]
 pub struct ComicBook {
+    /// The archive or image; for a folder of images, its first page.
     path: Mutex<PathBuf>,
     source: Source,
-    /// Entry names, in reading order.
+    /// Entry names, in reading order (file names for a folder of images).
     pages: Vec<String>,
+    /// For a folder of images: the file of each page.
+    files: Mutex<Vec<PathBuf>>,
     cache: Mutex<PageCache<usize>>,
     /// Bytes being read at once ([`BUDGET`], shared by the open books).
     budget: &'static ByteBudget,
@@ -85,6 +94,7 @@ impl ComicBook {
             path: Mutex::new(path.to_owned()),
             source: Source::Archive { container, solid },
             pages,
+            files: Mutex::new(Vec::new()),
             cache: Mutex::new(PageCache::new(CACHE_BYTES)),
             budget: &BUDGET,
         })
@@ -101,9 +111,63 @@ impl ComicBook {
             path: Mutex::new(path.to_owned()),
             source: Source::Image,
             pages: vec![name],
+            files: Mutex::new(Vec::new()),
             cache: Mutex::new(PageCache::new(CACHE_BYTES)),
             budget: &BUDGET,
         })
+    }
+
+    /// Image files as one book (an item that is a folder of images): a page per file,
+    /// in natural order of their names (`page2` before `page10`), at most
+    /// [`MAX_PAGES`]. Files that are not images are left out; none is an error. Pages
+    /// are read like a comic's: same limits, budget and cache, and an online-only file
+    /// is never downloaded ([`crate::cloud::open_local`]).
+    pub fn files(files: Vec<PathBuf>) -> Result<ComicBook, ReaderError> {
+        let name = |p: &PathBuf| {
+            p.file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        };
+        let mut files: Vec<(String, PathBuf)> = files
+            .into_iter()
+            .map(|p| (name(&p), p))
+            .filter(|(n, _)| !is_junk_entry(n) && is_image_name(n))
+            .collect();
+        files.sort_by_cached_key(|(n, p)| {
+            (crate::catalog::natural_sort_key(n), n.clone(), p.clone())
+        });
+        files.truncate(MAX_PAGES);
+        let Some((_, first)) = files.first() else {
+            return Err(ReaderError::Unreadable(
+                "there are no pictures in this folder".into(),
+            ));
+        };
+        Ok(ComicBook {
+            path: Mutex::new(first.clone()),
+            source: Source::Files,
+            pages: files.iter().map(|(n, _)| n.clone()).collect(),
+            files: Mutex::new(files.into_iter().map(|(_, p)| p).collect()),
+            cache: Mutex::new(PageCache::new(CACHE_BYTES)),
+            budget: &BUDGET,
+        })
+    }
+
+    /// For a folder of images: the file of each page, in reading order.
+    pub fn page_files(&self) -> Vec<PathBuf> {
+        self.files.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// The files of a folder of images moved (Organize ran while it was open): read
+    /// them from `files` now, in the order of [`ComicBook::page_files`]. Ignored when
+    /// the count differs.
+    pub fn relocate_files(&self, files: Vec<PathBuf>) {
+        let mut current = self.files.lock().unwrap_or_else(|e| e.into_inner());
+        if files.len() == current.len() {
+            if let Some(first) = files.first() {
+                *self.path.lock().unwrap_or_else(|e| e.into_inner()) = first.clone();
+            }
+            *current = files;
+        }
     }
 
     pub fn page_count(&self) -> usize {
@@ -150,6 +214,16 @@ impl ComicBook {
                 }
                 let _permit = self.budget.acquire(size);
                 std::fs::read(&path)?
+            }
+            Source::Files => {
+                let path = self
+                    .files
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(n)
+                    .cloned()
+                    .ok_or(ReaderError::OutOfRange(n))?;
+                read_image(&path, self.budget)?
             }
             Source::Archive {
                 container,
@@ -218,6 +292,25 @@ impl ComicBook {
             }
         }
     }
+}
+
+/// The bytes of the image file at `path`, at most [`MAX_ENTRY_BYTES`], read within
+/// `budget`; an online-only file fails without being downloaded
+/// ([`crate::cloud::is_not_local`]).
+fn read_image(path: &Path, budget: &ByteBudget) -> Result<Vec<u8>, ReaderError> {
+    use std::io::Read;
+    let file = crate::cloud::open_local(path)?;
+    let size = file.metadata()?.len();
+    if size > MAX_ENTRY_BYTES {
+        return Err(ReaderError::Unreadable(format!(
+            "the picture is larger than {} MB",
+            MAX_ENTRY_BYTES / (1024 * 1024)
+        )));
+    }
+    let _permit = budget.acquire(size);
+    let mut bytes = Vec::with_capacity(usize::try_from(size).unwrap_or(0));
+    file.take(MAX_ENTRY_BYTES).read_to_end(&mut bytes)?;
+    Ok(bytes)
 }
 
 #[cfg(test)]
@@ -386,6 +479,68 @@ mod tests {
         let (bytes, mime) = book.page(0).unwrap();
         assert_eq!((bytes.len(), mime), (12, "image/png"));
         assert!(book.page(1).is_err());
+    }
+
+    #[test]
+    fn a_folder_of_pictures_is_a_book_of_its_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut paths = Vec::new();
+        for (name, data) in [
+            ("page10.jpg", &b"ten"[..]),
+            ("page2.png", b"\x89PNG\r\n\x1a\ntwo"),
+            ("page1.jpg", b"one"),
+            ("notes.txt", b"not a page"),
+        ] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, data).unwrap();
+            paths.push(path);
+        }
+        let book = ComicBook::files(paths).unwrap();
+        assert_eq!(book.page_names(), ["page1.jpg", "page2.png", "page10.jpg"]);
+        assert_eq!(book.page(0).unwrap().0.as_slice(), b"one");
+        assert_eq!(book.page(1).unwrap().1, "image/png");
+        assert_eq!(book.page(2).unwrap().0.as_slice(), b"ten");
+        assert!(book.is_cached(2));
+        assert!(matches!(book.page(3), Err(ReaderError::OutOfRange(3))));
+        assert_eq!(book.path(), dir.path().join("page1.jpg"));
+
+        // The files moved: read from where they are now.
+        let moved = dir.path().join("moved");
+        std::fs::create_dir(&moved).unwrap();
+        let mut now = Vec::new();
+        for file in book.page_files() {
+            let to = moved.join(file.file_name().unwrap());
+            std::fs::rename(&file, &to).unwrap();
+            now.push(to);
+        }
+        let book = ComicBook {
+            cache: Mutex::new(PageCache::new(CACHE_BYTES)),
+            ..book
+        };
+        assert!(matches!(book.page(0), Err(ReaderError::Io(_))));
+        book.relocate_files(now);
+        assert_eq!(book.page(0).unwrap().0.as_slice(), b"one");
+        assert_eq!(book.path(), moved.join("page1.jpg"));
+
+        // Over the entry limit: refused, the budget given back.
+        let big = dir.path().join("big.jpg");
+        std::fs::write(&big, vec![0u8; (MAX_ENTRY_BYTES + 1) as usize]).unwrap();
+        let small = dir.path().join("small.jpg");
+        std::fs::write(&small, b"s").unwrap();
+        let budget: &'static ByteBudget = Box::leak(Box::new(ByteBudget::new(1024)));
+        let book = ComicBook {
+            budget,
+            ..ComicBook::files(vec![big, small]).unwrap()
+        };
+        assert!(matches!(book.page(0), Err(ReaderError::Unreadable(_))));
+        assert_eq!(book.page(1).unwrap().0.as_slice(), b"s");
+        assert_eq!(budget.in_use(), 0);
+
+        // No pictures at all.
+        assert!(matches!(
+            ComicBook::files(vec![dir.path().join("notes.txt")]),
+            Err(ReaderError::Unreadable(_))
+        ));
     }
 
     #[test]

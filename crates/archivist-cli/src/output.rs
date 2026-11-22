@@ -218,7 +218,12 @@ pub fn print_scan_report(report: &ScanReport, elapsed: Duration) {
 pub fn print_items(items: &[ItemSummary]) {
     for item in items {
         let uid = item.uid.get(..8).unwrap_or(&item.uid);
-        println!("{uid}  {:<8}  {}", item.status, item.title);
+        // A folder of images says how many it holds.
+        let images = match item.images {
+            0 => String::new(),
+            n => format!("  ({n} images)"),
+        };
+        println!("{uid}  {:<8}  {}{images}", item.status, item.title);
     }
 }
 

@@ -2,7 +2,8 @@
 //! `archivist-page` URI scheme, reading progress and status.
 //!
 //! `reader_open` picks the item's readable file and opens it (a comic or image is
-//! listed, a PDF gets its own `archivist-render --serve` helper, an EPUB only its path)
+//! listed, a folder of images is listed as one comic of its image files, a PDF gets
+//! its own `archivist-render --serve` helper, an EPUB only its path)
 //! under a fresh token: 128 random bits, known only to the webview that asked. Pages
 //! are then served as `archivist-page://localhost/<token>/<n>` (Windows:
 //! `http://archivist-page.localhost/<token>/<n>`; PDFs take `?w=<pixels>`; an EPUB is
@@ -96,6 +97,9 @@ pub struct Session {
     /// design §6.4, decided by the owner: looking something up is not reading).
     pub lookup: bool,
     pub book: Book,
+    /// A folder of images: the content of each page, in the book's order (to find the
+    /// files again after Organize moved them).
+    pages: Vec<ContentHash>,
     /// Where the file was when last opened or found again.
     path: Mutex<PathBuf>,
     used: Mutex<Instant>,
@@ -165,6 +169,9 @@ struct Chosen {
     hash: ContentHash,
     rel: String,
     abs: PathBuf,
+    /// A folder of images: every image of it that is here, read as one book (`hash`,
+    /// `rel` and `abs` are the main image's, or the first one's that is here).
+    pages: Vec<(ContentHash, PathBuf)>,
 }
 
 fn is_present(state: &str) -> bool {
@@ -204,6 +211,7 @@ fn pick<'a>(root: &Path, blobs: impl IntoIterator<Item = &'a BlobInfo>) -> Resul
                     hash: blob.hash,
                     rel: loc.path.clone(),
                     abs,
+                    pages: Vec::new(),
                 });
             }
         }
@@ -218,11 +226,17 @@ fn pick<'a>(root: &Path, blobs: impl IntoIterator<Item = &'a BlobInfo>) -> Resul
 }
 
 /// The item's file the reader opens: the preferred one if it can be read, else a main
-/// one, else any readable one. `Err` says why there is none.
+/// one, else any readable one; for a folder of images, all its images that are here.
+/// `Err` says why there is none.
 fn choose(root: &Path, detail: &ItemDetail) -> Result<Chosen, String> {
     let mut blobs: Vec<_> = detail.blobs.iter().collect();
     blobs.sort_by_key(|b| (!b.preferred, b.role != "main"));
-    let why = match pick(root, blobs) {
+    let picked = if detail.is_image_folder() {
+        pick_images(root, blobs)
+    } else {
+        pick(root, blobs)
+    };
+    let why = match picked {
         Ok(chosen) => return Ok(chosen),
         Err(why) => why,
     };
@@ -239,8 +253,55 @@ fn choose(root: &Path, detail: &ItemDetail) -> Result<Chosen, String> {
     Err(NOT_READABLE.into())
 }
 
+/// Every image of a folder of images whose file is here (one present location each),
+/// as one book; the first of `blobs` (the main image) names it. Online-only and
+/// missing images are left out.
+fn pick_images<'a>(
+    root: &Path,
+    blobs: impl IntoIterator<Item = &'a BlobInfo>,
+) -> Result<Chosen, NoFile> {
+    let mut pages = Vec::new();
+    let mut first: Option<Chosen> = None;
+    let mut why = NoFile::Absent;
+    for blob in blobs {
+        match pick(root, [blob]) {
+            Ok(chosen) if chosen.kind == BookKind::Image => {
+                pages.push((chosen.hash, chosen.abs.clone()));
+                first.get_or_insert(chosen);
+            }
+            Ok(_) => why = why.max_with(NoFile::NotReadable),
+            Err(other) => why = why.max_with(other),
+        }
+    }
+    match first {
+        Some(chosen) => Ok(Chosen {
+            kind: BookKind::Comic,
+            pages,
+            ..chosen
+        }),
+        None => Err(why),
+    }
+}
+
+impl NoFile {
+    /// The more telling of two reasons: online-only, then not readable, then absent.
+    fn max_with(self, other: NoFile) -> NoFile {
+        let rank = |n: NoFile| match n {
+            NoFile::Offline => 2,
+            NoFile::NotReadable => 1,
+            NoFile::Absent => 0,
+        };
+        if rank(other) > rank(self) {
+            other
+        } else {
+            self
+        }
+    }
+}
+
 /// The kind of reader an item opens in (`comic`, `image`, `pdf`, `epub`), if any of
-/// its files (present or online-only) can be read in the app.
+/// its files (present or online-only) can be read in the app. A folder of images
+/// reads like a comic.
 pub fn read_kind(detail: &ItemDetail) -> Option<String> {
     let mut blobs: Vec<_> = detail.blobs.iter().collect();
     blobs.sort_by_key(|b| (!b.preferred, b.role != "main"));
@@ -274,6 +335,7 @@ pub fn read_kind(detail: &ItemDetail) -> Option<String> {
     from_blobs.or_else(from_placeholders).map(|k| {
         match k {
             BookKind::Comic => "comic",
+            BookKind::Image if detail.is_image_folder() => "comic",
             BookKind::Image => "image",
             BookKind::Pdf => "pdf",
             BookKind::Epub => "epub",
@@ -306,6 +368,7 @@ fn series_key(detail: &ItemDetail) -> String {
 fn reader_err(e: ReaderError) -> String {
     match e {
         ReaderError::Io(e) if e.kind() == std::io::ErrorKind::NotFound => GONE.into(),
+        ReaderError::Io(e) if archivist_core::cloud::is_not_local(&e) => OFFLINE.into(),
         ReaderError::Io(e) => format!("The file couldn't be read ({e})."),
         ReaderError::Unreadable(why) => format!("This file can't be shown ({why})."),
         ReaderError::TooLarge => TOO_LARGE.into(),
@@ -489,6 +552,10 @@ fn open_chosen(
     lookup: bool,
 ) -> Result<ReaderBook, String> {
     let book = match chosen.kind {
+        BookKind::Comic if !chosen.pages.is_empty() => Book::Comic(
+            ComicBook::files(chosen.pages.iter().map(|(_, p)| p.clone()).collect())
+                .map_err(reader_err)?,
+        ),
         BookKind::Comic => Book::Comic(ComicBook::open(&chosen.abs).map_err(reader_err)?),
         BookKind::Image => Book::Comic(ComicBook::image(&chosen.abs).map_err(reader_err)?),
         BookKind::Pdf => {
@@ -525,6 +592,21 @@ fn open_chosen(
     } else {
         book.kind()
     };
+    // The content of each page, in the order the book sorted the files.
+    let page_hashes = match &book {
+        Book::Comic(b) if !chosen.pages.is_empty() => {
+            let by_path: HashMap<&Path, ContentHash> = chosen
+                .pages
+                .iter()
+                .map(|(h, p)| (p.as_path(), *h))
+                .collect();
+            b.page_files()
+                .iter()
+                .filter_map(|p| by_path.get(p.as_path()).copied())
+                .collect()
+        }
+        _ => Vec::new(),
+    };
     let series = series_key(detail);
     let token = new_token();
     let book_session = Session {
@@ -533,6 +615,7 @@ fn open_chosen(
         series: series.clone(),
         lookup,
         book,
+        pages: page_hashes,
         path: Mutex::new(chosen.abs.clone()),
         used: Mutex::new(Instant::now()),
     };
@@ -696,28 +779,49 @@ fn parse(path: &str, query: Option<&str>) -> Option<(String, String, Option<u32>
     Some((token, page, width))
 }
 
-/// The file of `session`, found again after it moved (Organize ran meanwhile).
+/// The file of `session` (every page's file, for a folder of images), found again after
+/// it moved (Organize ran meanwhile).
 fn relocate<R: Runtime>(app: &AppHandle<R>, session: &Session) -> bool {
+    let wanted: Vec<ContentHash> = if session.pages.is_empty() {
+        vec![session.hash]
+    } else {
+        session.pages.clone()
+    };
     let found = app.state::<AppState>().with(|open| {
         let detail = open
             .read()
             .item_get(&session.uid)
             .map_err(items::db_err)?
             .ok_or("gone")?;
-        let path = detail
-            .blobs
-            .iter()
-            .filter(|b| b.hash == session.hash)
-            .flat_map(|b| b.locations.iter())
-            .filter(|l| is_present(&l.state))
-            .find_map(|l| files::resolve(&open.root, &l.disk_path).ok())
-            .ok_or("gone")?;
-        Ok(path)
+        let path_of = |hash: &ContentHash| {
+            detail
+                .blobs
+                .iter()
+                .filter(|b| b.hash == *hash)
+                .flat_map(|b| b.locations.iter())
+                .filter(|l| is_present(&l.state))
+                .find_map(|l| files::resolve(&open.root, &l.disk_path).ok())
+                .ok_or_else(|| "gone".to_owned())
+        };
+        wanted.iter().map(path_of).collect::<Result<Vec<_>, _>>()
     });
     match found {
-        Ok(path) => {
+        Ok(paths) if session.pages.is_empty() => {
+            let Some(path) = paths.into_iter().next() else {
+                return false;
+            };
             session.book.relocate(&path);
             *lock(&session.path) = path;
+            true
+        }
+        Ok(paths) => {
+            let Book::Comic(book) = &session.book else {
+                return false;
+            };
+            if let Some(first) = paths.first() {
+                *lock(&session.path) = first.clone();
+            }
+            book.relocate_files(paths);
             true
         }
         Err(_) => false,
@@ -850,6 +954,52 @@ mod tests {
         assert_eq!(parse(&format!("/{token}"), None), None);
         assert_eq!(parse("/../../etc/passwd", None), None);
         assert_eq!(decode("a%2Fb%zz%2"), "a/b%zz%2");
+    }
+
+    #[test]
+    fn a_folder_of_images_opens_as_one_comic_of_its_images() {
+        use archivist_core::{Library, NoProgress};
+        use std::sync::atomic::AtomicBool;
+        archivist_core::home::isolate_for_tests();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("Art/Moebius")).unwrap();
+        for name in ["p10.jpg", "p2.jpg", "p1.jpg"] {
+            std::fs::write(root.join("Art/Moebius").join(name), name.as_bytes()).unwrap();
+        }
+        std::fs::create_dir_all(root.join("Maps")).unwrap();
+        std::fs::write(root.join("Maps/world.png"), b"world").unwrap();
+        // A TTRPG library scans images (comics and books libraries leave them out).
+        let mut lib = Library::create(root, "Test", "ttrpg").unwrap();
+        let cancel = AtomicBool::new(false);
+        lib.scan(&NoProgress, &cancel).unwrap();
+        lib.analyze(&NoProgress, &cancel).unwrap();
+        let items = lib
+            .catalog()
+            .items_query(&Default::default(), None, 10)
+            .unwrap()
+            .items;
+        assert_eq!(items.len(), 2);
+        let detail = |title: &str| {
+            let item = items.iter().find(|i| i.title == title).unwrap();
+            lib.catalog().item_get(&item.uid).unwrap().unwrap()
+        };
+
+        let folder = detail("Moebius");
+        assert_eq!(read_kind(&folder).as_deref(), Some("comic"));
+        let chosen = choose(root, &folder).unwrap();
+        assert_eq!(chosen.kind, BookKind::Comic);
+        assert_eq!(chosen.rel, "Art/Moebius/p1.jpg");
+        assert_eq!(chosen.pages.len(), 3);
+        let book = ComicBook::files(chosen.pages.into_iter().map(|(_, p)| p).collect()).unwrap();
+        assert_eq!(book.page_names(), ["p1.jpg", "p2.jpg", "p10.jpg"]);
+        assert_eq!(book.page(2).unwrap().0.as_slice(), b"p10.jpg");
+
+        // A single image is still a book of one page.
+        let single = detail("world");
+        assert_eq!(read_kind(&single).as_deref(), Some("image"));
+        let chosen = choose(root, &single).unwrap();
+        assert_eq!((chosen.kind, chosen.pages.len()), (BookKind::Image, 0));
     }
 
     #[test]
