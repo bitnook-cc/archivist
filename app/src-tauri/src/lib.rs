@@ -608,6 +608,29 @@ fn reader_open(state: State<'_, AppState>, uid: String) -> CmdResult<ReaderBook>
     reader::open(&state, &uid)
 }
 
+/// Open a file of content `hash` at `at` (a search hit or a citation): that file, not
+/// the item's preferred one (indexing design §6.4).
+#[tauri::command(async)]
+fn reader_open_content(
+    state: State<'_, AppState>,
+    session: Option<u64>,
+    hash: String,
+    at: dto::ContentAt,
+) -> CmdResult<dto::ReaderContent> {
+    reader::open_content(&state, session, &hash, at)
+}
+
+/// Where `terms` are on page `page` of an open book (PDFs only).
+#[tauri::command(async)]
+fn reader_find(
+    state: State<'_, AppState>,
+    token: String,
+    page: u64,
+    terms: Vec<String>,
+) -> CmdResult<archivist_core::reader::PageFind> {
+    reader::find(&state, &token, page, &terms)
+}
+
 /// Close a book: its token stops working (a PDF's helper stops).
 #[tauri::command(async)]
 fn reader_close(state: State<'_, AppState>, token: String) -> CmdResult<()> {
@@ -1397,6 +1420,8 @@ fn with_commands<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
             cloud_cancel,
             cloud_status,
             reader_open,
+            reader_open_content,
+            reader_find,
             reader_close,
             reader_progress,
             reader_set_rtl,

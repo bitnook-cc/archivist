@@ -2651,6 +2651,222 @@ fn an_open_book_is_found_again_after_it_moved() {
     assert_eq!(body, a1);
 }
 
+/// A library for opening content by hash: a two-file item (a comic and its EPUB, joined
+/// as alternative formats), a file that will change, one that will vanish and one that
+/// will become online-only.
+fn content_library(tmp: &std::path::Path) -> std::path::PathBuf {
+    let root = tmp.join("Content");
+    fs::create_dir_all(root.join("Books")).unwrap();
+    fs::write(
+        root.join("Books/Saga v01.cbz"),
+        cbz(&[("1.png", &png(10, 15)), ("2.png", &png(10, 15))]),
+    )
+    .unwrap();
+    let epub = cbz(&[
+        ("mimetype", b"application/epub+zip"),
+        ("META-INF/container.xml", b"<container/>"),
+    ]);
+    fs::write(root.join("Books/Saga v01.epub"), epub).unwrap();
+    let pages = |n: u32, seed: u32| -> Vec<u8> {
+        let images: Vec<(String, Vec<u8>)> = (0..n)
+            .map(|i| (format!("{i:02}.png"), png(8 + i, 12 + seed)))
+            .collect();
+        let entries: Vec<(&str, &[u8])> = images
+            .iter()
+            .map(|(n, b)| (n.as_str(), b.as_slice()))
+            .collect();
+        cbz(&entries)
+    };
+    fs::write(root.join("Books/Changing v01.cbz"), pages(6, 1)).unwrap();
+    fs::write(root.join("Books/Lone v01.cbz"), pages(3, 2)).unwrap();
+    fs::write(root.join("Books/Cloudy v01.cbz"), pages(4, 3)).unwrap();
+    for i in 0..4 {
+        fs::write(root.join(format!("Books/Other v0{i}.cbz")), pages(2, 4 + i)).unwrap();
+    }
+    root
+}
+
+/// The content hashes of an item's files, by path.
+fn hashes(h: &Harness, title: &str) -> Vec<(String, String)> {
+    let item = h.ok("item_get", json!({ "uid": uid_of(h, title) }));
+    item["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| {
+            (
+                f["path"].as_str().unwrap().to_owned(),
+                f["hash"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect()
+}
+
+fn hash_of(h: &Harness, title: &str, path: &str) -> String {
+    hashes(h, title)
+        .into_iter()
+        .find(|(p, _)| p == path)
+        .unwrap_or_else(|| panic!("no {path} in {title}"))
+        .1
+}
+
+/// Indexing design §6.4: a search hit opens the file that matched, not the item's
+/// preferred file, at its page; a replaced file opens its newest version; online-only and
+/// missing content say so; a stale session is refused.
+#[test]
+fn content_opens_the_exact_file_at_a_position() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = content_library(tmp.path());
+    let h = Harness::new(&tmp.path().join("config"));
+    let info = h.create(&root, "comics");
+    let session = info["session"].clone();
+
+    // The two files are one item; `reader_open` opens one of them, the hit the other.
+    let files = hashes(&h, "Saga v01");
+    assert_eq!(files.len(), 2, "{files:?}");
+    let preferred = h.ok("reader_open", json!({ "uid": uid_of(&h, "Saga v01") }));
+    let other = files
+        .iter()
+        .find(|(p, _)| *p != preferred["path"])
+        .unwrap()
+        .clone();
+    let out = h.ok(
+        "reader_open_content",
+        json!({ "session": session, "hash": other.1, "at": { "spine": 3, "offset": 120 } }),
+    );
+    assert_eq!(out["state"], "open", "{out}");
+    assert_eq!(out["book"]["path"], other.0, "the file that matched");
+    assert_eq!(out["book"]["uid"], preferred["uid"]);
+    assert_eq!(out["newerVersion"], false);
+    if out["book"]["kind"] == "epub" {
+        assert_eq!(out["at"], json!({ "spine": 3, "offset": 120 }));
+    } else {
+        assert_eq!(out["at"], json!({ "page": 0 }));
+    }
+    // And the other way round: the comic at a page, clamped to its pages.
+    let comic = hash_of(&h, "Saga v01", "Books/Saga v01.cbz");
+    let out = h.ok(
+        "reader_open_content",
+        json!({ "hash": comic, "at": { "page": 9 } }),
+    );
+    assert_eq!(out["book"]["path"], "Books/Saga v01.cbz");
+    assert_eq!(out["book"]["kind"], "comic");
+    assert_eq!(out["at"], json!({ "page": 1 }));
+    // Its pages are served to its token like any book.
+    assert_eq!(
+        reader_get(&h.app, &page_url(&out["book"]["token"], "1")).0,
+        200
+    );
+    // Comics have no page text; EPUBs are searched in the webview.
+    let found = h.ok(
+        "reader_find",
+        json!({ "token": out["book"]["token"], "page": 1, "terms": ["grapple"] }),
+    );
+    assert_eq!(found, json!({ "matches": [], "truncated": false }));
+    assert!(h
+        .call(
+            "reader_find",
+            json!({ "token": "0123456789abcdef0123456789abcdef", "page": 0, "terms": ["a"] })
+        )
+        .is_err());
+
+    // Not a full hash, or not in this library.
+    assert_eq!(
+        h.call(
+            "reader_open_content",
+            json!({ "hash": &comic[..12], "at": { "page": 0 } })
+        )
+        .unwrap_err(),
+        json!("That isn't a full content hash.")
+    );
+    assert_eq!(
+        h.call(
+            "reader_open_content",
+            json!({ "hash": format!("b3:{}", "ab".repeat(32)), "at": { "page": 0 } })
+        )
+        .unwrap_err(),
+        json!("That file isn't in this library.")
+    );
+
+    // Replaced content opens the newest version, at the same page index (clamped).
+    let old = hash_of(&h, "Changing v01", "Books/Changing v01.cbz");
+    fs::write(
+        root.join("Books/Changing v01.cbz"),
+        cbz(&[("a.png", &png(20, 30)), ("b.png", &png(20, 30))]),
+    )
+    .unwrap();
+    // Gone without a successor: missing.
+    let lone = hash_of(&h, "Lone v01", "Books/Lone v01.cbz");
+    fs::remove_file(root.join("Books/Lone v01.cbz")).unwrap();
+    // Evicted to the cloud: the same size and time, its content still known.
+    let cloudy = hash_of(&h, "Cloudy v01", "Books/Cloudy v01.cbz");
+    let real = root.join("Books/Cloudy v01.cbz");
+    let meta = fs::metadata(&real).unwrap();
+    let stub = root.join("Books/.Cloudy v01.cbz.icloud");
+    fs::write(&stub, vec![0u8; meta.len() as usize]).unwrap();
+    fs::remove_file(&real).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&stub)
+        .unwrap()
+        .set_modified(meta.modified().unwrap())
+        .unwrap();
+    h.ok("scan_start", json!({}));
+    assert_eq!(h.wait_scan().last().unwrap()["phase"], "done");
+
+    let out = h.ok(
+        "reader_open_content",
+        json!({ "hash": old, "at": { "page": 4 } }),
+    );
+    assert_eq!(out["state"], "open", "{out}");
+    assert_eq!(out["newerVersion"], true);
+    assert_eq!(out["book"]["path"], "Books/Changing v01.cbz");
+    assert_eq!(out["book"]["pages"], 2);
+    assert_eq!(out["at"], json!({ "page": 1 }));
+
+    assert_eq!(
+        h.call(
+            "reader_open_content",
+            json!({ "hash": lone, "at": { "page": 0 } })
+        )
+        .unwrap_err(),
+        json!("That file is missing. It is no longer in the library, or it can't be found.")
+    );
+
+    let out = h.ok(
+        "reader_open_content",
+        json!({ "hash": cloudy, "at": { "page": 2 } }),
+    );
+    assert_eq!(out["state"], "online-only", "{out}");
+    assert_eq!(out["uid"], uid_of(&h, "Cloudy v01"));
+    assert_eq!(out["title"], "Cloudy v01");
+    assert!(
+        out.get("book").is_none(),
+        "nothing opened, nothing downloaded"
+    );
+
+    // A session that is no longer the library on screen is refused.
+    h.ok("library_close", json!({}));
+    let reopened = h.ok("library_open", json!({ "root": h.pick(&root) }));
+    h.wait_scan();
+    assert_ne!(reopened["info"]["session"], session);
+    assert_eq!(
+        h.call(
+            "reader_open_content",
+            json!({ "session": session, "hash": comic, "at": { "page": 0 } })
+        )
+        .unwrap_err(),
+        json!(
+            "Another library was opened in the meantime, so nothing was changed. Please try again."
+        )
+    );
+    let out = h.ok(
+        "reader_open_content",
+        json!({ "session": reopened["info"]["session"], "hash": comic, "at": { "page": 0 } }),
+    );
+    assert_eq!(out["state"], "open");
+}
+
 /// S15: on a catalog of several thousand items, with some files missing and some online
 /// only, the first page, the next page sorted by size and the sidebar counts each come back
 /// within a budget (they used to look every row up again over the whole catalog).

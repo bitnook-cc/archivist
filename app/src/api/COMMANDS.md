@@ -620,6 +620,8 @@ Foundation and File Provider files (Dropbox, OneDrive) are downloaded by reading
 | `reader_close` | `{ token: string }` | `null` — the token stops working; a PDF's helper stops | ✅ |
 | `reader_progress` | `{ token: string, position: ReaderPosition }` | `{ "reading": … }` | ✅ |
 | `reader_set_rtl` | `{ token: string, rtl: boolean }` | `null` — kept for the book's series | ✅ |
+| `reader_open_content` | `{ session?: number, hash: string, at: ContentAt }` | `ReaderContent` — opens a file *of that content*, not the item's preferred one | ✅ |
+| `reader_find` | `{ token: string, page: number, terms: string[] }` | `PageFind` — where the words are on one PDF page | ✅ |
 | `item_set_reading` | `{ uid: string, reading: "unmarked" \| "reading" \| "read" }` | `{ "reading": … }` | ✅ |
 
 ```jsonc
@@ -642,6 +644,44 @@ here. Open it in your PDF app."` (over the renderer's 4 GiB cap; PDFs over 200 M
 can't show this kind of file. Use Open to read it in another app."`, `"This file can't be shown (…)."`.
 The reader offers **Open in your PDF app** (`open_path` on the item's preferred PDF from `item_get`)
 for the errors that say "Open it in your PDF app".
+
+**Opening a search hit or a citation** (`reader_open_content`, indexing design §6.4): `hash` is the
+full content hash (`b3:` + 64 hex; a prefix is refused), `at` where to open. It opens a present
+file *of that hash* — a hit in a supplement opens the supplement, not the item's main book — with
+the same checks, token and errors as `reader_open`; a stale `session` is refused like every change.
+
+```jsonc
+// ContentAt: a physical page index (PDF, comic) or an EPUB spine item and character offset into
+// that spine document's text content (text nodes under <body> in document order, script and
+// style left out — the text foliate's search walks)
+{ "page": 194 } | { "spine": 7, "offset": 1834 }
+
+// ReaderContent
+{ "state": "open", "book": ReaderBook,
+  "at": { "page": 194 },          // where to show it: the page is clamped to the book's pages
+  "newerVersion": false }         // true: the content was replaced at its path and this is the
+                                  // newest version that is here ("the page may have moved")
+| { "state": "online-only", "uid": "itm_…", "title": "Curse of Strahd" }
+                                  // the file is online-only: offer the usual download (consent),
+                                  // never download silently
+
+// PageFind (reader_find): matches in reading order; rects are [left, top, right, bottom] as
+// fractions (0..1) of the page as it is drawn, from its top-left corner
+{ "matches": [{ "term": 0, "rects": [[0.12, 0.10, 0.25, 0.13]] }], "truncated": false }
+```
+
+When no file of the hash is here (missing, orphaned, left out by the skip rules) the newest later
+version that is here is opened instead (`blobs.supersedes`, followed forward) at the same page
+index, with `newerVersion: true`; when none is, the error is `"That file is missing. It is no
+longer in the library, or it can't be found."`. An unknown hash is `"That file isn't in this
+library."`. Online-only content (the hash's own file, else a newer version's) answers
+`online-only` instead of an error so the reader can offer the download.
+
+`reader_find` searches **that page's own text** with PDFium in the book's helper (case-insensitive,
+whole words where a term is made of words; at most 16 terms of 100 characters, more are dropped
+here; 256 matches and 3 s per page, beyond which `truncated` is set). Books that are not PDFs answer
+no matches (EPUBs are searched in the webview with foliate; comics have no text). Nothing found is
+not an error: the reader shows the hit's snippet in a small banner instead.
 
 **Pages** are not commands: the webview loads them from the **`archivist-page`** URI scheme,
 `convertFileSrc("<token>/<n>", "archivist-page")` → `archivist-page://localhost/<token>%2F<n>`

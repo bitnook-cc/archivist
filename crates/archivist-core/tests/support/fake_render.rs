@@ -179,6 +179,30 @@ fn serve_pages(name: &str, idle: Duration) {
                 .parse()
                 .ok()
         };
+        // `find`: one good match of term 0, one of a term that wasn't sent, one with a
+        // rectangle that isn't four numbers, one out of the page (clamped).
+        if line.contains("\"op\":\"find\"") {
+            let page = field("page").unwrap_or(0);
+            if page as usize >= PAGES {
+                writeln!(
+                    out,
+                    "{{\"ok\":false,\"error\":\"out-of-range\",\"message\":\"no page {page}\"}}"
+                )
+                .unwrap();
+            } else {
+                writeln!(
+                    out,
+                    "{{\"ok\":true,\"page\":{page},\"truncated\":true,\"matches\":[\
+                     {{\"term\":0,\"rects\":[[0.1,0.2,0.3,0.25]]}},\
+                     {{\"term\":99,\"rects\":[[0.1,0.2,0.3,0.25]]}},\
+                     {{\"term\":0,\"rects\":[[0.1,\"x\",0.3,0.25]]}},\
+                     {{\"term\":0,\"rects\":[[-1,0.5,2,0.6]]}}]}}"
+                )
+                .unwrap();
+            }
+            out.flush().unwrap();
+            continue;
+        }
         let (Some(page), Some(width)) = (field("page"), field("width")) else {
             writeln!(
                 out,
