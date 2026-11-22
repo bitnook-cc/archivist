@@ -38,7 +38,13 @@ export function handleScanEvent(p: ScanProgress, lastRefresh: { at: number }) {
   // The first scan is over however it ended; a later rescan must not jump to review.
   if (wasFirstRun) s.setFirstRun(false);
   if (p.phase === "cancelled") {
-    toast({ title: "Scan stopped", description: "Anything already found has been kept." });
+    const found = p.newItems ?? 0;
+    toast({
+      title: "Scan stopped",
+      description: found
+        ? `${plural(found, "item")} found so far ${found === 1 ? "is" : "are"} kept. Scan again to pick up the rest.`
+        : "Anything already found has been kept.",
+    });
     return;
   }
   if (p.phase === "error") {
