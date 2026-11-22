@@ -287,7 +287,7 @@ pub fn open(state: &AppState, uid: &str) -> Result<ReaderBook, String> {
     // archive or a PDF) outside it.
     let (root, detail, chosen) = state.with(|open| {
         let detail = open
-            .reader
+            .read()
             .item_get(uid)
             .map_err(items::db_err)?
             .ok_or("This item no longer exists. Try refreshing the list.")?;
@@ -411,7 +411,7 @@ pub fn set_reading(state: &AppState, uid: &str, reading: &str) -> Result<ReaderS
         return Err("That isn't a reading status.".into());
     }
     state.with(|open| {
-        open.reader
+        open.read()
             .item_get(uid)
             .map_err(items::db_err)?
             .ok_or("This item no longer exists. Try refreshing the list.")?;
@@ -494,7 +494,7 @@ fn parse(path: &str, query: Option<&str>) -> Option<(String, String, Option<u32>
 fn relocate<R: Runtime>(app: &AppHandle<R>, session: &Session) -> bool {
     let found = app.state::<AppState>().with(|open| {
         let detail = open
-            .reader
+            .read()
             .item_get(&session.uid)
             .map_err(items::db_err)?
             .ok_or("gone")?;

@@ -115,8 +115,8 @@ pub fn plan(
     scope: &CloudScope,
 ) -> Res<Planned> {
     let rows = match scope {
-        CloudScope::Items { uids } => open.reader.cloud_files(Some(uids)),
-        CloudScope::OnlineOnly => open.reader.cloud_files(None),
+        CloudScope::Items { uids } => open.read().cloud_files(Some(uids)),
+        CloudScope::OnlineOnly => open.read().cloud_files(None),
     }
     .map_err(items::db_err)?;
     let mut support = SupportCache::new(backend);

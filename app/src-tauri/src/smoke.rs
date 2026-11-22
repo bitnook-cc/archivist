@@ -56,7 +56,7 @@ fn run<R: Runtime>(app: &AppHandle<R>, root: PathBuf) -> Result<(), String> {
     let state = app.state::<AppState>();
     state.install(OpenLibrary::new(library)?);
     let items =
-        state.with(|open| crate::items::collect_all(&open.reader, &ItemFilter::default()))?;
+        state.with(|open| crate::items::collect_all(&open.read(), &ItemFilter::default()))?;
     eprintln!("[reader smoke] {} items", items.len());
     let mut checks = Vec::new();
     for item in items {

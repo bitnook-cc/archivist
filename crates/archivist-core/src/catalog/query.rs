@@ -773,6 +773,15 @@ impl Catalog {
         let Some(item) = self.item_summary(uid)? else {
             return Ok(None);
         };
+        self.item_detail(item).map(Some)
+    }
+
+    /// [`Catalog::item_get`] for an item whose summary row is at hand (a row of
+    /// [`Catalog::items_query`]): its blobs, locations, signals, tags and suggestion,
+    /// without computing the row again (which aggregates over the whole catalog).
+    pub fn item_detail(&self, item: ItemSummary) -> Result<ItemDetail> {
+        let uid = item.uid.clone();
+        let uid = uid.as_str();
         let conn = self.conn();
         let mut blob_stmt = conn.prepare_cached(
             "SELECT hash, size, media_type, role, preferred, supersedes, first_seen
@@ -848,7 +857,7 @@ impl Catalog {
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let tags = crate::tags::item_tags(conn, item.id)?;
         let suggestion = self.suggestion_get(uid)?;
-        Ok(Some(ItemDetail {
+        Ok(ItemDetail {
             fields: item.fields.clone(),
             item,
             blobs,
@@ -856,7 +865,7 @@ impl Catalog {
             signals,
             tags,
             suggestion,
-        }))
+        })
     }
 
     /// The catalog row of one path (relative, `/`-separated; NFC-normalized here): an

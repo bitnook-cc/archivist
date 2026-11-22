@@ -2650,3 +2650,108 @@ fn an_open_book_is_found_again_after_it_moved() {
     assert_eq!(status, 200);
     assert_eq!(body, a1);
 }
+
+/// S15: on a catalog of several thousand items, with some files missing and some online
+/// only, the first page, the next page sorted by size and the sidebar counts each come back
+/// within a budget (they used to look every row up again over the whole catalog).
+#[test]
+fn a_large_library_answers_quickly() {
+    use std::time::Instant;
+    const ITEMS: usize = 4000;
+    // Generous for a debug build on a slow runner: a page of 100 takes about 0.25 s here
+    // (it took 4.4 s before).
+    const BUDGET: Duration = Duration::from_millis(1500);
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("Big");
+    for d in 0..40 {
+        fs::create_dir_all(root.join(format!("Shelf {d:02}"))).unwrap();
+    }
+    for i in 0..ITEMS {
+        let bytes: Vec<u8> = (0..64 + i % 512)
+            .map(|b| (b ^ i) as u8)
+            .chain((i as u32).to_le_bytes())
+            .collect();
+        fs::write(
+            root.join(format!("Shelf {:02}/Document {i:05}.pdf", i % 40)),
+            bytes,
+        )
+        .unwrap();
+    }
+    for i in 0..20 {
+        fs::write(
+            root.join(format!("Shelf 00/.Cloud {i:02}.pdf.icloud")),
+            b"stub",
+        )
+        .unwrap();
+    }
+    let h = Harness::new(&tmp.path().join("config"));
+    h.create(&root, "custom");
+    for i in 0..25 {
+        fs::remove_file(root.join(format!("Shelf {:02}/Document {i:05}.pdf", i % 40))).unwrap();
+    }
+    h.ok("scan_start", json!({}));
+    assert_eq!(h.wait_scan().last().unwrap()["phase"], "done");
+
+    let timed = |what: &str, cmd: &str, args: Value| {
+        let start = Instant::now();
+        let out = h.ok(cmd, args);
+        let took = start.elapsed();
+        println!("{what}: {took:?}");
+        assert!(took < BUDGET, "{what} took {took:?}");
+        out
+    };
+    let first = timed(
+        "first page",
+        "items_query",
+        json!({ "query": { "limit": 100 } }),
+    );
+    assert_eq!(first["items"].as_array().unwrap().len(), 100);
+    let total = first["total"].as_u64().unwrap();
+    assert!(total >= ITEMS as u64, "{total}");
+    let by_size = timed(
+        "first page by size",
+        "items_query",
+        json!({ "query": { "sort": "size", "limit": 100 } }),
+    );
+    let next = timed(
+        "next page by size",
+        "items_query",
+        json!({ "query": { "sort": "size", "limit": 100, "cursor": by_size["nextCursor"] } }),
+    );
+    let sizes: Vec<u64> = by_size["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .chain(next["items"].as_array().unwrap())
+        .map(|i| i["size"].as_u64().unwrap())
+        .collect();
+    assert!(
+        sizes.windows(2).all(|w| w[0] >= w[1]),
+        "largest first, across pages"
+    );
+    let stats = timed("sidebar counts", "library_stats", json!({}));
+    assert_eq!(stats["missing"], 25, "{stats}");
+    let missing = timed(
+        "missing list",
+        "items_query",
+        json!({ "query": { "list": "missing", "limit": 100 } }),
+    );
+    assert_eq!(missing["total"], 25);
+    assert!(missing["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|i| i["missing"] == true));
+    let cloud = h.ok(
+        "items_query",
+        json!({ "query": { "search": "Cloud", "limit": 100 } }),
+    );
+    assert!(
+        cloud["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["onlineOnly"] == true),
+        "{cloud}"
+    );
+}

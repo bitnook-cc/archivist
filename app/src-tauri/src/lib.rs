@@ -221,7 +221,7 @@ fn open_root_with<R: Runtime>(
         Err(e) => return Err(open_error(e)),
     };
     let new = OpenLibrary::new(library)?;
-    let count = new.reader.stats().ok().map(|s| s.items);
+    let count = new.read().stats().ok().map(|s| s.items);
     let info = state.install(new);
     opened(app, &info, count);
     // Pick up changes made while the library was closed (fast with a warm stat
@@ -375,18 +375,21 @@ fn library_recent_remove<R: Runtime>(app: AppHandle<R>, root: PathBuf) {
 
 #[tauri::command(async)]
 fn library_stats(state: State<'_, AppState>) -> CmdResult<StatsOut> {
-    state.with(|open| {
-        let accepted = items::count(
-            &open.reader,
-            &archivist_core::ItemFilter {
-                status: Some("accepted".into()),
-                ..Default::default()
-            },
-        )?;
-        let mut base = items::stats(&open.reader)?;
-        base.to_organize = organize::to_organize(&open.reader, &open.config, &open.root);
-        Ok(StatsOut { base, accepted })
-    })
+    // The state mutex only long enough to take a handle (S15): cancels and other commands
+    // never wait for these counts.
+    let (reader, config, root) =
+        state.with(|open| Ok((open.read_handle(), open.config.clone(), open.root.clone())))?;
+    let reader = state::lock(&reader);
+    let accepted = items::count(
+        &reader,
+        &archivist_core::ItemFilter {
+            status: Some("accepted".into()),
+            ..Default::default()
+        },
+    )?;
+    let mut base = items::stats(&reader)?;
+    base.to_organize = organize::to_organize(&reader, &config, &root);
+    Ok(StatsOut { base, accepted })
 }
 
 #[tauri::command(async)]
@@ -426,13 +429,14 @@ fn scan_status(state: State<'_, AppState>) -> Option<ScanProgress> {
 
 #[tauri::command(async)]
 fn items_query(state: State<'_, AppState>, query: ItemQuery) -> CmdResult<ItemPage> {
-    state.with(|open| {
-        let mut page = items::items_query(&open.reader, &query)?;
-        detail::fill_paths(&open.reader, &mut page.items)?;
-        thumbs::fill(&open.reader, &thumbs::cache(&open.root), &mut page.items);
-        reader::fill_progress(&open.reader, &mut page.items);
-        Ok(page)
-    })
+    // The state mutex only long enough to take a handle (S15).
+    let (reader, root) = state.with(|open| Ok((open.read_handle(), open.root.clone())))?;
+    let reader = state::lock(&reader);
+    // Breadcrumbs come with the rows.
+    let mut page = items::items_query(&reader, &query)?;
+    thumbs::fill(&reader, &thumbs::cache(&root), &mut page.items);
+    reader::fill_progress(&reader, &mut page.items);
+    Ok(page)
 }
 
 #[tauri::command(async)]
@@ -441,18 +445,25 @@ fn item_get<R: Runtime>(
     state: State<'_, AppState>,
     uid: String,
 ) -> CmdResult<Item> {
-    state.with(|open| {
-        let mut item = items::item_get(&open.reader, &uid)?;
-        item.cloud = cloud::item_cloud(&app, open, &uid);
-        detail::enrich(&open.reader, &mut item, &lookups::names_at(&open.root))?;
-        thumbs::fill(
-            &open.reader,
-            &thumbs::cache(&open.root),
-            std::iter::once(&mut item.summary),
-        );
-        reader::fill_progress(&open.reader, std::iter::once(&mut item.summary));
-        Ok(item)
-    })
+    let (cloud, handle, root) = state.with(|open| {
+        Ok((
+            cloud::item_cloud(&app, open, &uid),
+            open.read_handle(),
+            open.root.clone(),
+        ))
+    })?;
+    // Outside the state mutex (S15).
+    let reader = state::lock(&handle);
+    let mut item = items::item_get(&reader, &uid)?;
+    item.cloud = cloud;
+    detail::enrich(&reader, &mut item, &lookups::names_at(&root))?;
+    thumbs::fill(
+        &reader,
+        &thumbs::cache(&root),
+        std::iter::once(&mut item.summary),
+    );
+    reader::fill_progress(&reader, std::iter::once(&mut item.summary));
+    Ok(item)
 }
 
 #[tauri::command(async)]
@@ -491,7 +502,7 @@ fn catalogued_path(state: &AppState, path: &str) -> CmdResult<PathBuf> {
     state.with(|open| {
         files::check(path)?;
         let loc = open
-            .reader
+            .read()
             .location_get(path)
             .map_err(items::db_err)?
             .filter(|l| l.item_uid.is_some())
@@ -642,7 +653,7 @@ fn item_set_reading(
 
 #[tauri::command(async)]
 fn facets_list(state: State<'_, AppState>) -> CmdResult<Vec<Facet>> {
-    state.with(|open| tags::facets_at(&open.reader, &open.config.schema.tag_levels))
+    state.with(|open| tags::facets_at(&open.read(), &open.config.schema.tag_levels))
 }
 
 #[tauri::command(async)]
@@ -682,7 +693,9 @@ fn facet_counts(
     facet: Option<String>,
     limit: Option<usize>,
 ) -> CmdResult<Vec<FacetCounts>> {
-    state.with(|open| tags::facet_counts(&open.reader, &query, facet.as_deref(), limit))
+    let reader = state.with(|open| Ok(open.read_handle()))?;
+    let reader = state::lock(&reader);
+    tags::facet_counts(&reader, &query, facet.as_deref(), limit)
 }
 
 #[tauri::command(async)]
@@ -692,7 +705,7 @@ fn tag_values(
     search: Option<String>,
     limit: Option<usize>,
 ) -> CmdResult<Vec<TagValue>> {
-    state.with(|open| tags::tag_values(&open.reader, &facet, search.as_deref(), limit))
+    state.with(|open| tags::tag_values(&open.read(), &facet, search.as_deref(), limit))
 }
 
 #[tauri::command(async)]
@@ -741,14 +754,14 @@ fn tags_remove_source(
 
 #[tauri::command(async)]
 fn tag_source_counts(state: State<'_, AppState>) -> CmdResult<BTreeMap<String, u64>> {
-    state.with(|open| open.reader.tag_source_counts().map_err(items::db_err))
+    state.with(|open| open.read().tag_source_counts().map_err(items::db_err))
 }
 
 // ---- Ontology and review ----------------------------------------------------------
 
 #[tauri::command(async)]
 fn ontology_tree(state: State<'_, AppState>) -> CmdResult<OntologyTree> {
-    state.with(|open| review::ontology_tree(&open.reader, &open.config))
+    state.with(|open| review::ontology_tree(&open.read(), &open.config))
 }
 
 #[tauri::command(async)]
@@ -830,9 +843,9 @@ fn node_reject(state: State<'_, AppState>, session: Option<u64>, id: i64) -> Cmd
 #[tauri::command(async)]
 fn proposals_list(state: State<'_, AppState>) -> CmdResult<Proposals> {
     state.with(|open| {
-        let mut proposals = review::proposals_list(&open.reader, &lookups::names_at(&open.root))?;
+        let mut proposals = review::proposals_list(&open.read(), &lookups::names_at(&open.root))?;
         thumbs::fill(
-            &open.reader,
+            &open.read(),
             &thumbs::cache(&open.root),
             proposals.items.iter_mut().map(|p| &mut p.item),
         );
@@ -952,7 +965,7 @@ fn plan_build(state: State<'_, AppState>, session: Option<u64>) -> CmdResult<Pla
         }
         let plan =
             open.with_library(|lib| lib.plan(&PlanScope::All).map_err(organize::filing_err))?;
-        let preview = organize::preview(&open.reader, &plan)?;
+        let preview = organize::preview(&open.read(), &plan)?;
         open.plan = Some(plan);
         Ok(preview)
     })

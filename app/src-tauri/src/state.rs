@@ -103,7 +103,9 @@ pub struct OpenLibrary {
     pub config: LibraryConfig,
     library: Arc<Mutex<Library>>,
     /// Query connection, independent of the scan's write connection.
-    pub reader: Catalog,
+    /// Behind its own mutex, so a long query never holds the state mutex (S15): commands
+    /// clone the handle ([`OpenLibrary::read_handle`]) and query outside it.
+    reader: Arc<Mutex<Catalog>>,
     pub warnings: Vec<LibraryWarning>,
     scan: Option<ScanTask>,
     /// Keeps this machine's stamp fresh (D2) until the library is dropped.
@@ -417,7 +419,7 @@ impl OpenLibrary {
             root,
             heartbeat,
             library,
-            reader,
+            reader: Arc::new(Mutex::new(reader)),
             scan: None,
             filing: Arc::default(),
             plan: None,
@@ -464,7 +466,7 @@ impl OpenLibrary {
     /// The reading status of `uid`, counting changes that wait.
     pub fn reading_status(&self, uid: &str) -> String {
         let stored = self
-            .reader
+            .read()
             .reading_status(uid)
             .unwrap_or_else(|_| archivist_core::catalog::reading::UNMARKED.to_owned());
         lock(&self.reading_pending)
@@ -483,7 +485,7 @@ impl OpenLibrary {
                 _ => None,
             });
         waiting.or_else(|| {
-            self.reader
+            self.read()
                 .reading_progress(uid)
                 .ok()
                 .flatten()
@@ -502,8 +504,18 @@ impl OpenLibrary {
             });
         match waiting {
             Some(value) => value,
-            None => self.reader.reading_pref(key).ok().flatten(),
+            None => self.read().reading_pref(key).ok().flatten(),
         }
+    }
+
+    /// The query connection (blocks while another query runs on it).
+    pub fn read(&self) -> MutexGuard<'_, Catalog> {
+        lock(&self.reader)
+    }
+
+    /// The query connection, to use after letting go of the state mutex (S15).
+    pub fn read_handle(&self) -> Arc<Mutex<Catalog>> {
+        self.reader.clone()
     }
 
     pub fn info(&self) -> LibraryInfo {
