@@ -1,6 +1,8 @@
 [workspace]
 resolver = "2"
 members = ["crates/archivist-core", "crates/archivist-cli", "crates/archivist-render", "app/src-tauri"]
+# Standalone measurement tools with heavy dependencies (Tantivy), built on their own.
+exclude = ["tools/index-bench"]
 
 [workspace.package]
 version = "0.1.0"
