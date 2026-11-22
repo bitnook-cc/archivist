@@ -1948,7 +1948,7 @@ first, citations instead of answers. These parts will not work as written. Items
 
 ### I1 — Catalog facts copied into the search index go stale (High)
 
-- [ ] Plan updated in: 
+- [x] Plan updated in: `docs/indexing.md` revisions 2 and 3 (draft, not committed)
 
 **Where:** §4.2, "Keeping facets in step": `place`, `tags`, `title` and `file_type` are
 stored in Tantivy, and "the indexer gets the same change list" as the catalog's own
@@ -1967,7 +1967,7 @@ those hashes. Drop `place`, `tags`, `title` and `file_type` from the index schem
 
 ### I2 — Indexed text must be bound to verified content (High)
 
-- [ ] Plan updated in: 
+- [x] Plan updated in: `docs/indexing.md` revisions 2 and 3 (draft, not committed)
 
 **Where:** §5, steps 1–4: a queued hash is read from the file's current path.
 
@@ -1981,7 +1981,7 @@ discard and re-queue.
 
 ### I3 — The two stores have no rule for replacing a document (High)
 
-- [ ] Plan updated in: 
+- [x] Plan updated in: `docs/indexing.md` revisions 2 and 3 (draft, not committed)
 
 **Where:** §4.1 (`units.id`, `passages.id` are row ids and the Tantivy key), §5 step 4.
 
@@ -2000,7 +2000,7 @@ the worker on both sides of each commit.
 
 ### I4 — The clean-up rule never fires (Medium)
 
-- [ ] Plan updated in: 
+- [x] Plan updated in: `docs/indexing.md` revisions 2 and 3 (draft, not committed)
 
 **Where:** §5 step 6: "blobs that disappear from the catalog are removed".
 
@@ -2014,7 +2014,7 @@ query time; purge text for content with no location after a retention period.
 
 ### I5 — The CLI and MCP server cannot run while the app is open (High for phase 4)
 
-- [ ] Plan updated in: 
+- [x] Plan updated in: `docs/indexing.md` revisions 2 and 3 (draft, not committed)
 
 **Where:** §4.2 ("One writer (the app); the CLI opens the index read-only"), §5 step 2
 ("a background worker in the app shell"), §7.1.
@@ -2031,7 +2031,7 @@ the design's rule that the CLI can do everything the app can.
 
 ### I6 — Passages cannot hold what the text promises (Medium)
 
-- [ ] Plan updated in: 
+- [x] Plan updated in: `docs/indexing.md` revisions 2 and 3 (draft, not committed)
 
 **Where:** §4.1: a passage has one `unit_id` and offsets into that unit, yet may
 "continue on the next page"; windows overlap; §2.2 requires all words to match.
@@ -2047,7 +2047,7 @@ limit counts books or passages and keep retrieving until it is met.
 
 ### I7 — Locators and highlights (Medium)
 
-- [ ] Plan updated in: 
+- [x] Plan updated in: `docs/indexing.md` revisions 2 and 3 (draft, not committed)
 
 **Where:** §2.2, §3, §6, §7.1.
 
@@ -2064,7 +2064,7 @@ having the reader search the page for the matched words, not by mapping offsets.
 
 ### I8 — Where the index lives (Medium)
 
-- [ ] Plan updated in: 
+- [x] Plan updated in: `docs/indexing.md` revisions 2 and 3 (draft, not committed)
 
 **Where:** §4.3, decided: `%APPDATA%\Archivist\indexes\<library id>\`.
 
@@ -2080,7 +2080,7 @@ computer, like look-up approvals.
 
 ### I9 — Size estimates (Low)
 
-- [ ] Plan updated in: 
+- [x] Plan updated in: `docs/indexing.md` revisions 2 and 3 (draft, not committed)
 
 Measured read-only on the `ttrpg-indexer` database the plan cites: 318,174 pages,
 1.69 GB of page text (about 5.3 KB per page), a 505 MB FTS5 index (30% of the text).
@@ -2091,7 +2091,7 @@ estimate on measurements.
 
 ### I10 — Tantivy is asserted, not measured (Medium, Decision)
 
-- [ ] Decided: 
+- [ ] Decided: not yet; decided by the phase 1a measurement (`docs/indexing.md` §9, §10 Q7)
 
 SQLite FTS5 with an external-content table would be one store with transactions and
 plain joins to the catalog, which removes I1 and I3 outright. Tantivy adds stemmers for
@@ -2102,7 +2102,7 @@ phase 1.
 
 ### I11 — Text quality (Medium)
 
-- [ ] Plan updated in: 
+- [x] Plan updated in: `docs/indexing.md` revisions 2 and 3 (draft, not committed)
 
 - Not addressed: reading order in multi-column layouts, hyphenation at line ends,
   ligatures, repeated headers and footers, text layers that are present but garbage.
@@ -2117,7 +2117,7 @@ phase 1.
 
 ### I12 — AI access (Medium, phase 4)
 
-- [ ] Plan updated in: 
+- [x] Plan updated in: `docs/indexing.md` revisions 2 and 3 (draft, not committed)
 
 - "Whole files never leave the computer" cannot be enforced for the CLI or MCP: an agent
   can call `read_pages` in a loop. Say so, or add a per-session budget.
@@ -2127,7 +2127,7 @@ phase 1.
 
 ### I13 — First milestone (Low)
 
-- [ ] Plan updated in: 
+- [x] Plan updated in: `docs/indexing.md` revisions 2 and 3 (draft, not committed)
 
 Phase 1 as listed is large. A smaller first step, proposed by the other review and
 worth adopting: index one rulebook and one supplement, search a phrase unique to the
