@@ -589,10 +589,13 @@ function summary(lib: MLibrary, it: MItem): ItemSummary {
     onlineOnly: !!it.onlineOnly,
     reading: it.reading ?? "unmarked",
     progress: it.progress ?? null,
-    readKind: readFile(it) ? kindOf(readFile(it)!.path) : null,
+    readKind: isImageFolder(it) ? "comic" : readFile(it) ? kindOf(readFile(it)!.path) : null,
     formats: itemFormats(it.files),
   };
 }
+
+/** A folder of images (it has `page` files): read as one comic of its images, filed as one folder. */
+const isImageFolder = (it: MItem) => it.files.some((f) => f.role === "page");
 
 /** The file the reader opens: the preferred one that can be read, else a main one, else any. */
 function readFile(it: MItem) {
@@ -614,11 +617,14 @@ const PDF_PAGES = 14;
  * leaves the reading status and position alone.
  */
 function openBook(it: MItem, file: FileEntry, lookup = false): ReaderBook {
-  const kind = kindOf(file.path)!;
+  const folder = isImageFolder(it);
+  const kind = folder ? "comic" : kindOf(file.path)!;
   if (kind === "pdf" && DEMO.has("norender")) throw new Error("PDF pages can't be shown on this computer. Open it in your PDF app instead.");
   if (kind === "pdf" && DEMO.has("bigpdf")) throw new Error("This PDF is too large to show here. Open it in your PDF app.");
   const token = Math.random().toString(16).slice(2).padEnd(16, "0") + Math.random().toString(16).slice(2).padEnd(16, "0");
-  const pages = kind === "comic" ? COMIC_PAGES : kind === "pdf" ? PDF_PAGES : kind === "image" ? 1 : 0;
+  const pages = folder
+    ? it.files.filter((f) => f.state === "present").length
+    : kind === "comic" ? COMIC_PAGES : kind === "pdf" ? PDF_PAGES : kind === "image" ? 1 : 0;
   // A supplement is its own document: its title says which file it is.
   const title = file.role === "main" || file.preferred ? it.title : `${it.title} (${file.path.split("/").pop()})`;
   books.set(token, { uid: it.uid, title, kind, pages, lookup });
@@ -659,6 +665,11 @@ function renderTarget(s: Session, it: MItem, file: string): string {
   for (const n of path) vals[n.type] = n.name;
   const base = file.split("/").pop()!;
   const ext = base.split(".").pop()!;
+  if (isImageFolder(it)) {
+    // One folder named after the item, keeping the file names.
+    const dir = s.info.kind === "comics" ? `${vals.publisher}/${vals.series}/${vals.series} v${String(vals.volume).padStart(2, "0")}` : [...path.map((n) => n.name), it.title].join("/");
+    return `${dir}/${base}`;
+  }
   if (s.info.kind === "comics") {
     if (it.files[0]?.path !== file) return `${vals.publisher}/${vals.series}/${base}`;
     return `${vals.publisher}/${vals.series}/${vals.series} v${String(vals.volume).padStart(2, "0")}.${ext}`;

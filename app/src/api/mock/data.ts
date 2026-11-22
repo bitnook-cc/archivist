@@ -468,6 +468,24 @@ function finishExtras(b: Builder) {
     });
     twin.title = victim.title;
   }
+  // A folder of scanned pages: one item, its cover the main image, the rest its pages.
+  const folder = "Downloads/Moebius Sketchbook";
+  b.push({
+    title: "Moebius Sketchbook",
+    status: "inbox",
+    leaf: null,
+    fields: {},
+    files: [
+      b.file(`${folder}/cover.jpg`, 2_400_000),
+      ...Array.from({ length: 47 }, (_, i) => b.file(`${folder}/page${i + 1}.png`, b.r.int(800, 3200) * 1_000, "page", false)),
+    ],
+    signals: [{ source: "filename", key: "cleaned", value: "Moebius Sketchbook", confidence: 1 }],
+    tags: [],
+    duplicate: false,
+    missing: false,
+    placed: false,
+    proposal: null,
+  });
 }
 
 /** On a first scan nothing is confirmed yet: nodes only used by suggestions are proposed. */
