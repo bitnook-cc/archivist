@@ -23,6 +23,7 @@ const book: ReaderBook = {
   reading: "reading",
   rtl: false,
   path: "D&D/Curse of Strahd/Handouts.pdf",
+  lookup: true,
 };
 
 const two: PageFind = {
@@ -212,5 +213,83 @@ describe("opening a hit by content hash", () => {
     render(wrap(<Reader />));
     act(() => useReader.getState().openContent({ hash: "b3:" + "c".repeat(64), at: { page: 0 } }));
     await waitFor(() => expect(screen.getByText(/That file is missing/)).toBeTruthy());
+  });
+});
+
+describe("moving between the book's matching pages", () => {
+  it("goes on from the last match of a page to the next matching page, and back", async () => {
+    localStorage.setItem("archivist.reader.pdf", JSON.stringify({ layout: "single", fit: "page" }));
+    const readerFind = backend(two);
+    const pages = [
+      { at: { page: 4 }, highlight: ["map", "letter"], snippet: "…the map and the letter…" },
+      { at: { page: 5 }, highlight: ["letter"], snippet: "…a second letter…" },
+    ];
+    render(wrap(<PagedReader book={book} hit={hit({ pages })} onProgress={() => undefined} onClose={() => undefined} onOpenElsewhere={() => undefined} />));
+    await waitFor(() => expect(screen.getByText("1 of 2")).toBeTruthy());
+    expect(screen.getByText("Page 1 of 2 with matches")).toBeTruthy();
+    fireEvent.keyDown(window, { key: "ArrowDown" });
+    expect(screen.getByText("2 of 2")).toBeTruthy();
+    // Past the last match: the next matching page, its own words searched there.
+    fireEvent.keyDown(window, { key: "ArrowDown" });
+    expect(screen.getAllByText("6 / 6").length).toBeGreaterThan(0);
+    await waitFor(() => expect(readerFind).toHaveBeenLastCalledWith(book.token, 5, ["letter"]));
+    await waitFor(() => expect(screen.getByText("1 of 2")).toBeTruthy());
+    expect(screen.getByText("Page 2 of 2 with matches")).toBeTruthy();
+    expect(marks()).toHaveLength(3);
+    // Back up before its first match: the previous matching page, at its last match.
+    fireEvent.keyDown(window, { key: "ArrowUp" });
+    expect(screen.getAllByText("5 / 6").length).toBeGreaterThan(0);
+    await waitFor(() => expect(screen.getByText("2 of 2")).toBeTruthy());
+    // The buttons move between the pages too.
+    fireEvent.click(screen.getByRole("button", { name: /Next page with matches/ }));
+    expect(screen.getAllByText("6 / 6").length).toBeGreaterThan(0);
+    expect((screen.getByRole("button", { name: /Next page with matches/ }) as HTMLButtonElement).disabled).toBe(true);
+  });
+});
+
+describe("a hit is a look-up, not reading", () => {
+  it("sends no reading progress, and asks for the book's other matching pages", async () => {
+    const readerProgress = vi.fn(async () => ({ reading: "unmarked" }));
+    const readerClose = vi.fn(async () => undefined);
+    const hash = "b3:" + "d".repeat(64);
+    const page = (n: number) => ({
+      citation: { hash, page: n, label: null, cite: `${hash}#p=${n}` },
+      at: { page: n },
+      heading: null,
+      snippet: "a map",
+      highlights: [[2, 5]],
+      matches: 1,
+      path: "x.pdf",
+      fileType: "PDF",
+      onlineOnly: false,
+      copies: 1,
+    });
+    const searchInside = vi.fn(async () => ({
+      state: "results" as const,
+      query: "map",
+      books: [{ itemUid: "itm_1", title: "Curse of Strahd", place: [], onlineOnly: false, matchedPages: 3, morePages: false, pages: [page(4), page(1), page(2)] }],
+      moreBooks: false,
+      corrections: [],
+      searched: 1,
+      indexing: null,
+    }));
+    setBackend({
+      readerOpenContent: vi.fn(async () => ({ state: "open" as const, book: { ...book, lookup: true, reading: "unmarked" }, at: { page: 2 }, newerVersion: false })),
+      readerFind: vi.fn(async () => two),
+      readerClose,
+      readerProgress,
+      searchInside,
+      readerPageUrl: () => "data:,",
+      readerSetRtl: vi.fn(async () => undefined),
+    } as unknown as Backend);
+    render(wrap(<Reader />));
+    act(() => useReader.getState().openContent({ hash, at: { page: 2 }, highlight: ["map"], search: { text: "map", uid: "itm_1" } }));
+    await waitFor(() => expect(screen.getAllByText("3 / 6").length).toBeGreaterThan(0));
+    expect(searchInside).toHaveBeenCalledWith({ text: "map", itemUid: "itm_1", books: 1, pagesPerBook: 500 });
+    await waitFor(() => expect(screen.getByText("Page 2 of 3 with matches")).toBeTruthy());
+    fireEvent.keyDown(window, { key: "ArrowRight" });
+    act(() => useReader.getState().close());
+    await waitFor(() => expect(readerClose).toHaveBeenCalled());
+    expect(readerProgress).not.toHaveBeenCalled();
   });
 });

@@ -8,7 +8,7 @@ import { clickZone, displayOrder, keyMove, pageFromPosition, progressAt, renderW
 import { pagedPrefs, savePagedPrefs } from "./prefs";
 import { useUI } from "../../state/store";
 import { OpenElsewhere } from "./Reader";
-import { matchKey, startPage, stepMatch, type Hit } from "./find";
+import { matchKey, nextHitPage, startPage, stepMatch, type Hit, type HitPage } from "./find";
 import { FindBar, PageHits, type FindStatus } from "./FindBar";
 
 /** Width ÷ height assumed for a comic page until it has loaded. */
@@ -75,13 +75,16 @@ export function PagedReader({
   const fit = prefs.fit;
   const [zoom, setZoom] = useState(1);
   const [rtl, setRtl] = useState(book.rtl && look === "comic");
+  // The matching page being shown: the hit's, then whichever of the book's matching pages the
+  // reader moved to (its words found again there).
+  const [active, setActive] = useState<HitPage | undefined>(() => (hit ? { at: hit.at, highlight: hit.highlight, snippet: hit.snippet } : undefined));
   // A search hit opens at its page (the reader's own position otherwise).
-  const hitPage = hit ? startPage(hit.at, book.pages) : null;
+  const hitPage = active ? startPage(active.at, book.pages) : null;
   const [page, setPage] = useState(() => hitPage ?? pageFromPosition(book.position, book.pages));
-  const terms = hit?.highlight ?? [];
+  const terms = useMemo(() => active?.highlight ?? [], [active]);
   // Words to mark (or, failing that, a snippet to show): PDF pages are searched by the helper;
   // comics have no text, so their hits show the snippet.
-  const searched = !!hit && (terms.length > 0 || !!hit.snippet);
+  const searched = !!active && (terms.length > 0 || !!active.snippet);
   const willSearch = kind === "pdf" && hitPage != null && terms.length > 0;
   const [find, setFind] = useState<{ status: FindStatus; matches: PageMatch[]; current: number }>(() => ({
     status: willSearch ? "searching" : "done",
@@ -90,6 +93,18 @@ export function PagedReader({
   }));
   const [findOpen, setFindOpen] = useState(() => !!hit && (searched || !!hit.newerVersion));
   const showMatches = findOpen && page === hitPage && find.matches.length > 0;
+  // The book's matching pages (they arrive after the book opened), by page index.
+  const hitPages = useMemo(() => {
+    const out = new Map<number, HitPage>();
+    for (const p of hit?.pages ?? []) {
+      const n = startPage(p.at, book.pages);
+      if (n != null && !out.has(n)) out.set(n, p);
+    }
+    return out;
+  }, [hit?.pages, book.pages]);
+  const hitPageList = useMemo(() => [...hitPages.keys()].sort((a, b) => a - b), [hitPages]);
+  // Moving back to the previous matching page starts at its last match.
+  const fromEnd = useRef(false);
   const [aspects, setAspects] = useState<Record<number, number>>(() =>
     Object.fromEntries(book.sizes.map(([w, h], i) => [i, w > 0 && h > 0 ? w / h : DEFAULT_ASPECT])),
   );
@@ -218,18 +233,49 @@ export function PagedReader({
   // ---- A search hit: its words found again on its page ---------------------------------------
 
   useEffect(() => {
-    if (!willSearch || hitPage == null || !hit) return;
+    if (!willSearch || hitPage == null) return;
     let gone = false;
     api
-      .readerFind(book.token, hitPage, hit.highlight)
-      .then((r) => !gone && setFind({ status: "done", matches: r.matches, current: 0 }))
+      .readerFind(book.token, hitPage, terms)
+      .then((r) => {
+        if (gone) return;
+        const current = fromEnd.current ? Math.max(0, r.matches.length - 1) : 0;
+        fromEnd.current = false;
+        setFind({ status: "done", matches: r.matches, current });
+      })
       .catch(() => !gone && setFind({ status: "failed", matches: [], current: 0 }));
     return () => {
       gone = true;
     };
-  }, [book.token, hit, hitPage, willSearch]);
+  }, [book.token, terms, hitPage, willSearch]);
 
   const stepFind = useCallback((dir: 1 | -1) => setFind((f) => ({ ...f, current: stepMatch(f.current, f.matches.length, dir) })), []);
+
+  /** Go to the book's next (or previous) matching page from the page on screen; false at the end. */
+  const stepHitPage = useCallback(
+    (dir: 1 | -1, atEnd = false) => {
+      const target = nextHitPage(hitPageList, page, dir);
+      const next = target == null ? undefined : hitPages.get(target);
+      if (target == null || !next) return false;
+      fromEnd.current = atEnd;
+      setActive(next);
+      setFind({ status: kind === "pdf" && next.highlight.length > 0 ? "searching" : "done", matches: [], current: 0 });
+      setFindOpen(true);
+      jump(target);
+      return true;
+    },
+    [hitPageList, hitPages, page, kind, jump],
+  );
+
+  /** Up / Down through the matches of the page, then on to the next matching page. */
+  const stepThrough = useCallback(
+    (dir: 1 | -1) => {
+      const { current, matches } = find;
+      const inside = showMatches && (dir > 0 ? current < matches.length - 1 : current > 0);
+      if (inside || (!stepHitPage(dir, dir < 0) && showMatches)) stepFind(dir);
+    },
+    [find, showMatches, stepHitPage, stepFind],
+  );
 
   // The current match is kept in view (zoomed in, or in the strip).
   const currentMatch = find.current;
@@ -244,11 +290,12 @@ export function PagedReader({
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.altKey || e.metaKey || keyForControl(e)) return;
-      // On the hit's page, Up / Down (and Enter) move between its matches; Left / Right turn pages.
-      const dir = showMatches ? matchKey(e) : null;
+      // On the hit's page, Up / Down (and Enter) move between its matches, and on to the book's
+      // other matching pages; Left / Right turn pages.
+      const dir = showMatches || (findOpen && hitPageList.length > 1) ? matchKey(e) : null;
       if (dir) {
         e.preventDefault();
-        stepFind(dir);
+        stepThrough(dir);
         return;
       }
       if (e.ctrlKey) {
@@ -274,7 +321,7 @@ export function PagedReader({
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [rtl, layout, go, showMatches, stepFind]);
+  }, [rtl, layout, go, showMatches, findOpen, hitPageList.length, stepThrough]);
 
   useEffect(() => {
     const el = scrollRef.current;
@@ -490,16 +537,23 @@ export function PagedReader({
         {stage.w > 0 && content}
       </div>
 
-      {findOpen && hit && (hit.newerVersion || page === hitPage) && (
+      {findOpen && hit && (hit.newerVersion || page === hitPage || hitPageList.length > 1) && (
         <FindBar
           status={find.status}
           count={page === hitPage ? find.matches.length : 0}
           current={find.current}
-          snippet={hit.snippet}
+          snippet={active?.snippet}
           newerVersion={hit.newerVersion}
           searched={searched && page === hitPage}
           onStep={stepFind}
           onClose={() => setFindOpen(false)}
+          pages={{
+            index: hitPageList.indexOf(page),
+            count: hitPageList.length,
+            hasPrev: nextHitPage(hitPageList, page, -1) != null,
+            hasNext: nextHitPage(hitPageList, page, 1) != null,
+            onStep: (dir) => void stepHitPage(dir),
+          }}
         />
       )}
 

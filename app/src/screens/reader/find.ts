@@ -1,7 +1,7 @@
 // Opening the reader at a search hit or a citation (indexing design §6.4): where to start, and the
 // matched words found again on that page — PDF pages by the helper's text search, EPUB sections by
 // foliate's — with the moves between them. Pure helpers, so the logic is tested without a book.
-import type { ContentAt } from "../../api";
+import type { ContentAt, InsideResults } from "../../api";
 
 /** What the reader was asked to show besides the book: the hit's words and snippet, and notes. */
 export interface Hit {
@@ -13,6 +13,51 @@ export interface Hit {
   snippet?: string;
   /** The content was replaced: this is its newest version. */
   newerVersion?: boolean;
+  /** The other matching pages of this file, in page order: the reader moves between them. */
+  pages?: HitPage[];
+}
+
+/** One matching page of the file a hit opened. */
+export interface HitPage {
+  at: ContentAt;
+  /** Its matched words. */
+  highlight: string[];
+  snippet?: string;
+}
+
+/**
+ * The matching pages of the file with content `hash` in a search restricted to its book, in
+ * reading order (PDF pages, then EPUB sections by spine and offset), each once.
+ */
+export function hitPagesFrom(results: InsideResults, hash: string, words: (p: { snippet: string; highlights: [number, number][] }) => string[]): HitPage[] {
+  if (results.state !== "results") return [];
+  const seen = new Set<string>();
+  const out: HitPage[] = [];
+  for (const book of results.books)
+    for (const p of book.pages) {
+      if (p.citation.hash !== hash) continue;
+      const key = JSON.stringify(p.at);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push({ at: p.at, highlight: words(p), snippet: p.snippet });
+    }
+  const order = (at: ContentAt) => ("page" in at ? [at.page, 0] : [at.spine, at.offset]);
+  return out.sort((a, b) => {
+    const [x1, y1] = order(a.at);
+    const [x2, y2] = order(b.at);
+    return x1 - x2 || y1 - y2;
+  });
+}
+
+/** The matching page after (`dir` 1) or before (-1) page `from`, or null at the end. */
+export function nextHitPage(pages: readonly number[], from: number, dir: 1 | -1): number | null {
+  const found = dir > 0 ? pages.find((p) => p > from) : [...pages].reverse().find((p) => p < from);
+  return found ?? null;
+}
+
+/** "Page 2 of 6 with matches", or "6 pages with matches" when the reader is on none of them. */
+export function hitPagesSummary(index: number, count: number): string {
+  return index >= 0 ? `Page ${index + 1} of ${count} with matches` : `${count} pages with matches`;
 }
 
 export const NEWER_VERSION = "Opened the newer version of this file; the page may have moved.";

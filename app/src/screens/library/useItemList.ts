@@ -26,7 +26,8 @@ export function queryForView(view: View, search: string, filters: ActiveFilter[]
 export function useViewQuery(): ItemQuery {
   const view = useUI((s) => s.view);
   const filters = useUI((s) => s.filters);
-  const search = useDebounced(useUI((s) => s.search));
+  // Searching inside the books leaves the list (and the "Browse by" counts) unfiltered by title.
+  const search = useDebounced(useUI((s) => (s.searchScope === "inside" ? "" : s.search)));
   return useMemo(() => queryForView(view, search, filters), [view, search, filters]);
 }
 

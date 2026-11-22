@@ -207,6 +207,11 @@ export interface ReaderBook {
   rtl: boolean;
   /** The file being read, library-relative (for "Open in your app"). */
   path: string;
+  /**
+   * Opened from a search hit or a citation: looking something up is not reading, so the reading
+   * status and the saved position stay as they are (the shell ignores progress for it).
+   */
+  lookup: boolean;
 }
 
 /**
@@ -228,6 +233,85 @@ export type ReaderContent =
     }
   /** Online-only: offer the usual download (with consent), never download silently. */
   | { state: "online-only"; uid: string; title: string };
+
+/** `search_inside`: what to search for inside the books, and where (the browser's view and tag filters). */
+export interface InsideQuery {
+  text: string;
+  list?: SmartList;
+  nodeId?: number;
+  /** As `ItemQuery.tags`: `t:<tag id>`, `d:<decade>`, `f:<file type>`. */
+  tags?: string[];
+  reading?: ReadingStatus;
+  /** Only this item: "more in this book". */
+  itemUid?: string;
+  /** Books (default 50) and pages per book (default 3). */
+  books?: number;
+  pagesPerBook?: number;
+}
+
+/** A page reference that stays valid: the full content hash and the physical page index. */
+export interface InsideCitation {
+  hash: string;
+  /** 0-based physical page index. */
+  page: number;
+  /** The printed page number ("195", "iv"), when the PDF has one. */
+  label: string | null;
+  /** Machine form `b3:<hash>#p=<page>`. */
+  cite: string;
+}
+
+/** One matching page. */
+export interface InsidePage {
+  citation: InsideCitation;
+  /** Where the reader opens it (`readerOpenContent`). */
+  at: ContentAt;
+  /** Outline path of the page ("Chapter 9: Combat › Grappling"). */
+  heading: string | null;
+  /** About 300 characters around the matches. */
+  snippet: string;
+  /** [start, end) character offsets of the matched words in `snippet`. */
+  highlights: [number, number][];
+  /** Matched words on the whole page. */
+  matches: number;
+  /** A file of this content that is here (library-relative), if any. */
+  path: string | null;
+  /** "PDF", "EPUB". */
+  fileType: string | null;
+  /** No file of this content is on this computer: opening offers the download. */
+  onlineOnly: boolean;
+  /** Places this same content is at (duplicates show once). */
+  copies: number;
+}
+
+/** One book (item) with its best pages. */
+export interface InsideBook {
+  itemUid: string;
+  title: string;
+  /** Place in the hierarchy, outermost first. */
+  place: string[];
+  onlineOnly: boolean;
+  matchedPages: number;
+  /** More pages matched than are shown: "more in this book". */
+  morePages: boolean;
+  pages: InsidePage[];
+}
+
+/** `search_inside`: search inside files is off on this computer, or what was found. */
+export type InsideResults =
+  | { state: "off" }
+  | {
+      state: "results";
+      /** The query as understood (corrections applied). */
+      query: string;
+      books: InsideBook[];
+      moreBooks: boolean;
+      /** Misspelled words searched as close spellings instead. */
+      corrections: { from: string; to: string }[];
+      /** Files the filters allowed. */
+      searched: number;
+      /** Still reading the text of some files: the results are partial. */
+      indexing: { indexed: number; eligible: number } | null;
+    };
 
 /** One place a term was found on a PDF page. */
 export interface PageMatch {
