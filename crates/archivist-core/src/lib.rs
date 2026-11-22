@@ -40,6 +40,7 @@ pub mod ontology;
 pub mod plan;
 pub mod preset;
 pub mod providers;
+pub mod read_only;
 pub mod reader;
 pub mod recent;
 pub mod review;
@@ -70,6 +71,7 @@ pub use providers::{
     ProviderEnv, ProviderInfo, ProviderOptions, ProviderPhase, ProviderProgress, ProviderReport,
     ProviderScope, ProviderSink, TagProvider, TagRequest, TagResponse,
 };
+pub use read_only::ReadOnlyLibrary;
 pub use recent::{RecentLibrary, RecentList};
 pub use review::{
     teach_candidates, AssignOptions, Suggestion, SuggestionCursor, SuggestionFilter,
@@ -141,6 +143,18 @@ pub enum Error {
         "unsupported catalog schema version {found} (this version supports up to {supported})"
     )]
     UnsupportedCatalog { found: usize, supported: usize },
+    /// A read-only open ([`ReadOnlyLibrary`]) found a catalog at an older schema
+    /// version: only a writing open migrates it.
+    #[error(
+        "the catalog is from an older version of Archivist (schema {found}, this version uses {supported}); open this library in the app, or with a writing command, first"
+    )]
+    CatalogNeedsUpgrade { found: usize, supported: usize },
+    /// A read-only open ([`ReadOnlyLibrary`]) found an interrupted catalog restore
+    /// ([`backup::RESTORE_MARKER`]): only a writing open finishes or undoes it.
+    #[error(
+        "a catalog restore was interrupted; finish the restore by opening the library in the app (or with a writing command)"
+    )]
+    RestorePending,
     #[error("invalid ignore pattern {0}")]
     InvalidGlob(String),
     #[error("'{0}' is not a valid hash or hash prefix")]

@@ -802,10 +802,6 @@ impl Catalog {
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
 
-        let mut loc_stmt = conn.prepare_cached(
-            "SELECT path, size, mtime, state, COALESCE(disk_path, path) FROM locations
-             WHERE hash = ?1 ORDER BY path",
-        )?;
         let mut signal_stmt = conn.prepare_cached(
             "SELECT source, key, value, confidence FROM signals WHERE hash = ?1
              ORDER BY source, key, confidence DESC, value",
@@ -813,19 +809,7 @@ impl Catalog {
         let mut signals = Vec::new();
         for blob in &mut blobs {
             let hash = blob.hash;
-            blob.locations = loc_stmt
-                .query_map([hash], |r| {
-                    Ok(LocationInfo {
-                        path: r.get(0)?,
-                        disk_path: r.get(4)?,
-                        hash: Some(hash),
-                        item_uid: Some(item.uid.clone()),
-                        size: r.get(1)?,
-                        mtime: r.get(2)?,
-                        state: r.get(3)?,
-                    })
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
+            blob.locations = self.blob_locations(&hash, Some(&item.uid))?;
             for signal in signal_stmt.query_map([hash], |r| {
                 Ok(SignalInfo {
                     hash,
@@ -866,6 +850,54 @@ impl Catalog {
             tags,
             suggestion,
         })
+    }
+
+    /// Every location of blob `hash` (present, pending, missing or excluded), sorted by
+    /// path, with `item_uid` set to `item_uid`.
+    fn blob_locations(
+        &self,
+        hash: &ContentHash,
+        item_uid: Option<&str>,
+    ) -> Result<Vec<LocationInfo>> {
+        Ok(self
+            .conn()
+            .prepare_cached(
+                "SELECT path, size, mtime, state, COALESCE(disk_path, path) FROM locations
+                 WHERE hash = ?1 ORDER BY path",
+            )?
+            .query_map([hash], |r| {
+                Ok(LocationInfo {
+                    path: r.get(0)?,
+                    disk_path: r.get(4)?,
+                    hash: Some(*hash),
+                    item_uid: item_uid.map(str::to_owned),
+                    size: r.get(1)?,
+                    mtime: r.get(2)?,
+                    state: r.get(3)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// The uid of the item owning blob `hash`: `None` for a blob of no item, and
+    /// [`Error::HashNotFound`] for an unknown blob.
+    pub fn item_uid_by_hash(&self, hash: &ContentHash) -> Result<Option<String>> {
+        self.conn()
+            .prepare_cached(
+                "SELECT i.uid FROM blobs b LEFT JOIN items i ON i.id = b.item_id
+                 WHERE b.hash = ?1",
+            )?
+            .query_row([hash], |r| r.get::<_, Option<String>>(0))
+            .optional()?
+            .ok_or_else(|| Error::HashNotFound(hash.to_string()))
+    }
+
+    /// Every location of blob `hash` (all states; check `state`, `size` and `mtime`
+    /// before reading the file), sorted by path, with the owning item's uid.
+    /// [`Error::HashNotFound`] for an unknown blob.
+    pub fn locations_by_hash(&self, hash: &ContentHash) -> Result<Vec<LocationInfo>> {
+        let uid = self.item_uid_by_hash(hash)?;
+        self.blob_locations(hash, uid.as_deref())
     }
 
     /// The catalog row of one path (relative, `/`-separated; NFC-normalized here): an
