@@ -5,7 +5,10 @@
 use crate::output::{self, StderrProgress};
 use anyhow::{bail, Context, Result};
 use archivist_core::{
-    index::{self, IndexPhase, IndexProgress, IndexSink, SearchOptions, Switch, TextIndex, Worker},
+    index::{
+        self, manage, IndexPhase, IndexProgress, IndexSink, SearchOptions, Switch, TextIndex,
+        Worker,
+    },
     ContentFilter, ItemFilter, ReadOnlyLibrary, RenderConfig,
 };
 
@@ -29,26 +32,69 @@ pub struct IndexArgs {
     pub status: bool,
     pub on: bool,
     pub off: bool,
+    pub delete: bool,
+    pub estimate: bool,
+    pub purge_unused: bool,
     pub json: bool,
 }
 
-/// `archivist index [dir] [--status] [--on|--off]`.
+/// Explain an index that is being written elsewhere.
+fn busy(e: archivist_core::Error) -> anyhow::Error {
+    match e {
+        archivist_core::Error::IndexBusy(_) => anyhow::anyhow!(
+            "this library is being indexed right now (by the app or another command); \
+             try again later"
+        ),
+        e => e.into(),
+    }
+}
+
+/// `archivist index [dir] [--status|--estimate|--purge-unused] [--on|--off [--delete]]`.
 pub fn index_command(library: &ReadOnlyLibrary, args: &IndexArgs) -> Result<()> {
     let (id, root) = (library.id(), library.root());
+    // Using the index keeps it from the 90-day rule.
+    let _ = manage::touch(id, root);
     let mut switch = index::switch(id, root);
-    if args.on || args.off {
-        switch = Switch {
-            enabled: args.on,
-            ..switch
-        };
-        index::set_switch(id, root, switch)?;
-        if args.off {
+    if args.off {
+        let freed = manage::turn_off(id, root, args.delete).map_err(busy)?;
+        if args.delete {
+            println!(
+                "Indexing is off for this library on this computer and its index is deleted \
+                 ({} freed).",
+                output::human_bytes(freed)
+            );
+        } else {
             println!(
                 "Indexing is off for this library on this computer (the index is kept; \
-                 `archivist index --on` turns it on again)."
+                 `archivist index --on` turns it on again, `--off --delete` deletes it)."
             );
-            return Ok(());
         }
+        return Ok(());
+    }
+    if args.on {
+        switch = Switch {
+            enabled: true,
+            prompt_dismissed: true,
+        };
+        index::set_switch(id, root, switch)?;
+    }
+    if args.estimate {
+        let estimate = manage::estimate(library)?;
+        if args.json {
+            println!("{}", serde_json::to_string_pretty(&estimate)?);
+        } else {
+            print_estimate(library, &estimate);
+        }
+        return Ok(());
+    }
+    if args.purge_unused {
+        let purged = manage::purge_unused(library).map_err(busy)?;
+        if args.json {
+            println!("{}", serde_json::json!({ "purged": purged }));
+        } else {
+            println!("Removed the text of {purged} files no longer in this library.");
+        }
+        return Ok(());
     }
     if args.status {
         let status = index::status(library)?;
@@ -66,10 +112,15 @@ pub fn index_command(library: &ReadOnlyLibrary, args: &IndexArgs) -> Result<()> 
         );
     }
     let renderer = RenderConfig::from_env().filter(RenderConfig::is_available);
-    let mut writer = TextIndex::open_writer(library)?;
+    let mut writer = TextIndex::open_writer(library).map_err(busy)?;
     let progress = StderrProgress::new();
     let cancel = archivist_core::interrupt::cancel_on_ctrl_c();
+    let started = std::time::Instant::now();
     let report = Worker::new(library, &mut writer, renderer.as_ref()).run(&progress, cancel)?;
+    // This computer's reading speed refines the estimate.
+    let _ = manage::record_speed(&writer, report.pages, started.elapsed());
+    drop(writer);
+    let _ = manage::touch(id, root);
     progress.clear();
     if args.json {
         println!("{}", serde_json::to_string_pretty(&report)?);
@@ -114,6 +165,110 @@ pub fn index_command(library: &ReadOnlyLibrary, args: &IndexArgs) -> Result<()> 
     if report.cancelled {
         println!("  stopped early; run it again to continue");
     }
+    Ok(())
+}
+
+fn print_estimate(library: &ReadOnlyLibrary, e: &manage::Estimate) {
+    if e.files == 0 {
+        println!("No PDFs or EPUBs on this computer to index.");
+    } else {
+        println!(
+            "About {} pages in {} files: up to {} and roughly {} minute{}.",
+            e.pages,
+            e.files,
+            output::human_bytes(e.bytes),
+            e.minutes,
+            if e.minutes == 1 { "" } else { "s" }
+        );
+        println!(
+            "  page counts known for {} files, the rest estimated from their size",
+            e.pages_known
+        );
+        if e.measured {
+            println!("  figures per page measured on this computer");
+        }
+    }
+    if e.online_only > 0 {
+        println!(
+            "  {} files are online-only (indexed once they are on this computer)",
+            e.online_only
+        );
+    }
+    let switch = index::switch(library.id(), library.root());
+    println!(
+        "Indexing is {} for this library on this computer.",
+        if switch.enabled { "on" } else { "off" }
+    );
+}
+
+/// `archivist index --list | --delete-all | --delete-old`: every index on this
+/// computer (no library needed).
+pub fn indexes_command(list: bool, delete_all: bool, delete_old: bool, json: bool) -> Result<()> {
+    let indexes = manage::Indexes::user()?;
+    if delete_all {
+        let report = indexes.delete_all();
+        if json {
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        } else {
+            println!(
+                "Deleted {} search indexes ({} freed).",
+                report.deleted,
+                output::human_bytes(report.bytes)
+            );
+            for folder in &report.busy {
+                println!("  {folder} is in use right now; try again later");
+            }
+        }
+        return Ok(());
+    }
+    if delete_old {
+        let deleted = indexes.delete_unused(manage::UNUSED_AFTER, None);
+        if json {
+            println!("{}", serde_json::to_string_pretty(&deleted)?);
+        } else {
+            println!(
+                "Deleted {} indexes of libraries not opened for 90 days.",
+                deleted.len()
+            );
+        }
+        return Ok(());
+    }
+    debug_assert!(list);
+    let entries = indexes.list();
+    if json {
+        println!("{}", serde_json::to_string_pretty(&entries)?);
+        return Ok(());
+    }
+    if entries.is_empty() {
+        println!("No search indexes on this computer.");
+        return Ok(());
+    }
+    for e in &entries {
+        let name = e.name.as_deref().unwrap_or("(unknown library)");
+        let opened = e
+            .last_opened
+            .map(|t| {
+                archivist_core::iso_utc(t)
+                    .chars()
+                    .take(10)
+                    .collect::<String>()
+            })
+            .unwrap_or_else(|| "never".into());
+        println!(
+            "{:>10}  {name}{}  · last opened {opened}{}",
+            output::human_bytes(e.bytes),
+            if e.enabled { "" } else { " (indexing off)" },
+            if e.root_exists { "" } else { " · folder gone" }
+        );
+        if let Some(root) = &e.root {
+            println!("            {root}");
+        }
+    }
+    println!(
+        "{:>10}  in {}",
+        output::human_bytes(indexes.total_bytes()),
+        indexes.base().display()
+    );
     Ok(())
 }
 
@@ -204,6 +359,7 @@ pub fn search_command(library: &ReadOnlyLibrary, args: SearchArgs) -> Result<()>
         filter.item_uids.push(item.clone());
     }
     let reader = index::open_for_search(library)?;
+    let _ = manage::touch(library.id(), library.root());
     let results = index::search(
         library,
         &reader,

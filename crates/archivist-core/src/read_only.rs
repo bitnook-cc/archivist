@@ -160,6 +160,11 @@ impl ReadOnlyLibrary {
         self.catalog.content_states(filter)
     }
 
+    /// See [`Catalog::page_counts`] (the search index's estimate).
+    pub fn page_counts(&self) -> Result<std::collections::HashMap<ContentHash, u32>> {
+        self.catalog.page_counts()
+    }
+
     /// See [`Catalog::node_resolve_path`].
     pub fn node_resolve_path(&self, names: &[&str]) -> Result<Option<i64>> {
         self.catalog.node_resolve_path(names)

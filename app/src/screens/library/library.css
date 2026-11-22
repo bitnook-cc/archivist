@@ -1340,4 +1340,34 @@ button.chip:hover {
     padding-left: var(--space-3);
     padding-right: var(--space-3);
   }
+/* The calm line while the text of the books is read (search inside files). */
+.index-line {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: 0 var(--space-2) 0 var(--space-4);
+  height: 36px;
+  border-bottom: 1px solid var(--border);
+  font-size: var(--text-sm);
+  color: var(--text-2);
+  background: var(--surface-1);
+  flex-shrink: 0;
+  animation: fade-in var(--dur) var(--ease);
+}
+.index-line svg {
+  flex-shrink: 0;
+  color: var(--text-3);
+}
+.index-line__label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.index-line__bar {
+  flex: 1;
+  max-width: 200px;
+  min-width: 48px;
+  margin-left: auto;
 }

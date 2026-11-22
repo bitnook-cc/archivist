@@ -40,6 +40,7 @@ pub mod lock;
 pub mod ontology;
 pub mod plan;
 pub mod preset;
+pub mod priority;
 pub mod providers;
 pub mod read_only;
 pub mod reader;

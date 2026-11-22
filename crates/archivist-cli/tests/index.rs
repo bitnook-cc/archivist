@@ -145,6 +145,32 @@ fn index_search_and_page_work_while_the_library_is_open_elsewhere() {
     let status: serde_json::Value =
         serde_json::from_str(&ok(&run(&["index", "--status", "--json"]))).unwrap();
     assert_eq!(status["enabled"], false);
+
+    // Managing indexes: the estimate, the list of every index here, turning off with
+    // Delete, removing unused text.
+    let estimate: serde_json::Value =
+        serde_json::from_str(&ok(&run(&["index", "--estimate", "--json"]))).unwrap();
+    assert_eq!(estimate["files"], 2, "{estimate}");
+    assert!(estimate["bytes"].as_u64().unwrap() > 0);
+    let purged: serde_json::Value =
+        serde_json::from_str(&ok(&run(&["index", "--purge-unused", "--json"]))).unwrap();
+    assert_eq!(purged["purged"], 0);
+    let list: serde_json::Value =
+        serde_json::from_str(&ok(&run(&["index", "--list", "--json"]))).unwrap();
+    let list = list.as_array().unwrap();
+    assert_eq!(list.len(), 1, "{list:?}");
+    assert_eq!(list[0]["name"], "Test");
+    assert_eq!(list[0]["enabled"], false);
+    assert!(ok(&run(&["index", "--list"])).contains("Test"));
+    let text = ok(&run(&["index", "--off", "--delete"]));
+    assert!(text.contains("deleted"), "{text}");
+    let list: serde_json::Value =
+        serde_json::from_str(&ok(&run(&["index", "--list", "--json"]))).unwrap();
+    assert_eq!(list.as_array().unwrap().len(), 0);
+    assert!(
+        !run(&["index", "--delete"]).status.success(),
+        "--delete needs --off"
+    );
     // The writer kept the library the whole time.
     library.ensure_owner().unwrap();
 }

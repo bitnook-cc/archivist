@@ -7,6 +7,7 @@ mod clues;
 mod detail;
 mod dto;
 mod files;
+mod indexing;
 mod items;
 mod lookups;
 mod menu;
@@ -1453,6 +1454,16 @@ fn with_commands<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
             providers_run,
             providers_cancel,
             providers_status,
+            indexing::index_overview,
+            indexing::index_set_enabled,
+            indexing::index_dismiss_prompt,
+            indexing::index_pause,
+            indexing::index_status,
+            indexing::index_purge_unused,
+            indexing::indexes_list,
+            indexing::indexes_delete,
+            indexing::index_for_root,
+            indexing::index_delete_for_root,
             updates::updater_enabled,
             updates::app_prepare_update,
             updates::app_restart,
@@ -1481,6 +1492,8 @@ pub fn run() {
         .setup(|app| {
             updates::init(app)?;
             thumbs::init_renderer(app.handle());
+            // Search indexes of libraries not opened for 90 days go (§4.6).
+            indexing::forget_old_indexes();
             smoke::start(app.handle());
             app.manage(RecentStore::user());
             let menu = menu::build(app.handle())?;
@@ -1506,6 +1519,7 @@ pub fn run() {
 #[doc(hidden)]
 pub mod testing {
     pub use crate::cloud::PROGRESS_EVENT as CLOUD_EVENT;
+    pub use crate::indexing::PROGRESS_EVENT as INDEX_EVENT;
     pub use crate::lookups::PROGRESS_EVENT as PROVIDERS_EVENT;
     pub use crate::organize::PLAN_EVENT;
     pub use crate::recent::RecentStore;

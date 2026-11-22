@@ -806,3 +806,93 @@ export interface LookupProgress {
   result?: LookupResult;
   error?: string;
 }
+
+// ---- Search inside files (docs/indexing.md §2.1, §4.6) ----------------------------------------
+
+/** Payload of `index://progress`: the background reading of the books' text. */
+export interface IndexProgress {
+  /** The library opening it belongs to (S13). */
+  session?: number | null;
+  /** `checking`: comparing with the library; `waiting`: another Archivist is indexing this library. */
+  phase: "checking" | "reading" | "paused" | "waiting" | "done" | "error";
+  /** Pages with text, and that plus the estimated pages still to read ("1,240 of 14,800 pages"). */
+  pagesDone: number;
+  pagesTotal: number;
+  /** Files read in this pass, and to read. */
+  filesDone: number;
+  filesTotal: number;
+  /** The user paused it. */
+  paused: boolean;
+  /** What it waits for in the app. */
+  heldBy: "scan" | "organize" | "lookups" | null;
+  /** `done`: files still waiting (online-only, changed since the scan, no PDF helper). */
+  waiting: number;
+  /** `done`: the PDF helper is missing, so PDFs wait. */
+  noRenderer: boolean;
+  error: string | null;
+}
+
+/** What indexing a library would take. */
+export interface IndexEstimate {
+  files: number;
+  pages: number;
+  bytes: number;
+  minutes: number;
+  /** The figures per page were measured on this computer. */
+  measured: boolean;
+}
+
+/** Settings › Search inside files, for the open library on this computer. */
+export interface IndexOverview {
+  enabled: boolean;
+  /** The one-time "Also make the text of your books searchable?" prompt is due. */
+  prompt: boolean;
+  promptDismissed: boolean;
+  /** This computer has an index of this library (also while indexing is off: kept). */
+  exists: boolean;
+  /** This library is a copy of the one at this folder; it has its own index. */
+  copyOf: string | null;
+  estimate: IndexEstimate;
+  pagesDone: number;
+  pagesTotal: number;
+  filesWaiting: number;
+  /** PDFs and eBooks only online, waiting until they are on this computer. */
+  onlineOnlyWaiting: number;
+  /** Books that look scanned (their text can't be searched yet). */
+  looksScanned: number;
+  /** Space this library's index takes. */
+  bytes: number;
+  /** Space all search indexes on this computer take. */
+  totalBytes: number;
+  noRenderer: boolean;
+  paused: boolean;
+  /** The running pass, if any. */
+  progress: IndexProgress | null;
+}
+
+/** One search index on this computer. */
+export interface IndexEntry {
+  /** Its folder name (what `indexesDelete` takes). */
+  folder: string;
+  name: string | null;
+  root: string | null;
+  /** The library's folder is still there. */
+  rootExists: boolean;
+  enabled: boolean;
+  bytes: number;
+  lastOpened: string | null;
+  /** It belongs to the open library. */
+  current: boolean;
+}
+
+export interface IndexList {
+  totalBytes: number;
+  indexes: IndexEntry[];
+}
+
+export interface IndexDeleted {
+  deleted: number;
+  bytes: number;
+  /** Indexes in use right now, left alone. */
+  busy: number;
+}

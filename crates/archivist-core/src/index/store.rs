@@ -177,6 +177,22 @@ fn write_owner(folder: &Path, owner: &Owner) -> Result<()> {
     Ok(())
 }
 
+/// `(library id, root)` recorded in the index folder `folder`, if any.
+pub(crate) fn read_owner_of(folder: &Path) -> Option<(String, String)> {
+    read_owner(folder).map(|o| (o.library_id, o.root))
+}
+
+#[cfg(test)]
+pub(crate) fn write_owner_of(folder: &Path, library_id: &str, root: &str) -> Result<()> {
+    write_owner(
+        folder,
+        &Owner {
+            library_id: library_id.to_owned(),
+            root: root.to_owned(),
+        },
+    )
+}
+
 /// Whether the library at `root` has the id `id` (reads `library.toml` only).
 fn holds_library(root: &str, id: &str) -> bool {
     crate::library::read_config(Path::new(root)).is_ok_and(|c| c.id == id)
@@ -276,6 +292,10 @@ pub fn set_switch(library_id: &str, root: &Path, switch: Switch) -> Result<()> {
     let file = switch_file()
         .ok_or_else(|| Error::Io(std::io::Error::other("no folder for search indexes")))?;
     let root = normalize_root(root);
+    // Read-modify-write: one at a time in this process; a temporary file of its own
+    // so a writer in another process never renames ours.
+    static WRITING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = WRITING.lock().unwrap_or_else(|e| e.into_inner());
     let mut entries = read_switches();
     entries.retain(|e| !(e.library_id == library_id && e.root == root));
     entries.push(SwitchEntry {
@@ -286,7 +306,7 @@ pub fn set_switch(library_id: &str, root: &Path, switch: Switch) -> Result<()> {
     if let Some(dir) = file.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let tmp = file.with_extension("json.tmp");
+    let tmp = file.with_extension(format!("json.{}.tmp", std::process::id()));
     std::fs::write(
         &tmp,
         serde_json::to_vec_pretty(&entries).expect("serializes"),
@@ -444,6 +464,16 @@ impl TextIndex {
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
         pragmas(&conn)?;
+        // A writer that is creating the database right now has not made its tables yet:
+        // no index so far, for a reader.
+        let ready: bool = conn.query_row(
+            "SELECT count(*) > 0 FROM sqlite_master WHERE type = 'table' AND name = 'docs'",
+            [],
+            |r| r.get(0),
+        )?;
+        if !ready {
+            return Ok(None);
+        }
         Ok(Some(TextIndex {
             conn,
             folder,

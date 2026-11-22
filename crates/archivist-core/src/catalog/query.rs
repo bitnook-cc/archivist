@@ -1022,6 +1022,27 @@ impl Catalog {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// Page counts known from PDF info (the `pdfinfo` extractor's `page_count` signal),
+    /// per content hash: what the search index's size and time estimate starts from
+    /// (`docs/indexing.md` §2.1, §4.4). Hashes without one are left out.
+    pub fn page_counts(&self) -> Result<std::collections::HashMap<ContentHash, u32>> {
+        let mut stmt = self.conn().prepare(
+            "SELECT hash, max(CAST(value AS INTEGER)) FROM signals
+             WHERE source = ?1 AND key = 'page_count' GROUP BY hash",
+        )?;
+        let rows = stmt.query_map([crate::extract::SOURCE_PDFINFO], |r| {
+            Ok((r.get::<_, ContentHash>(0)?, r.get::<_, Option<i64>>(1)?))
+        })?;
+        let mut out = std::collections::HashMap::new();
+        for row in rows {
+            let (hash, pages) = row?;
+            if let Some(pages) = pages.and_then(|p| u32::try_from(p).ok()).filter(|p| *p > 0) {
+                out.insert(hash, pages);
+            }
+        }
+        Ok(out)
+    }
+
     /// Every later version of blob `hash`: the blobs that replaced it at its path
     /// (`blobs.supersedes`), the ones that replaced those, and so on, newest first (by
     /// when the content was first seen). At most [`MAX_VERSIONS`] are followed, so a
