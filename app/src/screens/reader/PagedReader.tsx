@@ -1,6 +1,6 @@
 import { ChevronLeft, ChevronRight, GalleryHorizontal, Minus, Plus } from "lucide-react";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react";
-import { api, type ReaderBook, type ReaderPosition } from "../../api";
+import { api, type PageMatch, type ReaderBook, type ReaderPosition } from "../../api";
 
 import { IconButton, Segmented } from "../../ui";
 import { BottomBar, keyForControl, OptionRow, OptionsPanel, TopBar, useChrome } from "./Chrome";
@@ -8,6 +8,8 @@ import { clickZone, displayOrder, keyMove, pageFromPosition, progressAt, renderW
 import { pagedPrefs, savePagedPrefs } from "./prefs";
 import { useUI } from "../../state/store";
 import { OpenElsewhere } from "./Reader";
+import { matchKey, startPage, stepMatch, type Hit } from "./find";
+import { FindBar, PageHits, type FindStatus } from "./FindBar";
 
 /** Width ÷ height assumed for a comic page until it has loaded. */
 const DEFAULT_ASPECT = 2 / 3;
@@ -50,11 +52,14 @@ function layoutView(pages: number[], aspect: (p: number) => number, fit: Fit, zo
 
 export function PagedReader({
   book,
+  hit,
   onProgress,
   onClose,
   onOpenElsewhere,
 }: {
   book: ReaderBook;
+  /** Opened from a search hit: start at its page and mark its words there. */
+  hit?: Hit;
   onProgress: (p: ReaderPosition) => void;
   onClose: () => void;
   onOpenElsewhere: () => void;
@@ -70,7 +75,21 @@ export function PagedReader({
   const fit = prefs.fit;
   const [zoom, setZoom] = useState(1);
   const [rtl, setRtl] = useState(book.rtl && look === "comic");
-  const [page, setPage] = useState(() => pageFromPosition(book.position, book.pages));
+  // A search hit opens at its page (the reader's own position otherwise).
+  const hitPage = hit ? startPage(hit.at, book.pages) : null;
+  const [page, setPage] = useState(() => hitPage ?? pageFromPosition(book.position, book.pages));
+  const terms = hit?.highlight ?? [];
+  // Words to mark (or, failing that, a snippet to show): PDF pages are searched by the helper;
+  // comics have no text, so their hits show the snippet.
+  const searched = !!hit && (terms.length > 0 || !!hit.snippet);
+  const willSearch = kind === "pdf" && hitPage != null && terms.length > 0;
+  const [find, setFind] = useState<{ status: FindStatus; matches: PageMatch[]; current: number }>(() => ({
+    status: willSearch ? "searching" : "done",
+    matches: [],
+    current: 0,
+  }));
+  const [findOpen, setFindOpen] = useState(() => !!hit && (searched || !!hit.newerVersion));
+  const showMatches = findOpen && page === hitPage && find.matches.length > 0;
   const [aspects, setAspects] = useState<Record<number, number>>(() =>
     Object.fromEntries(book.sizes.map(([w, h], i) => [i, w > 0 && h > 0 ? w / h : DEFAULT_ASPECT])),
   );
@@ -196,11 +215,42 @@ export function PagedReader({
     onProgress({ position: String(p.page), page: p.page, pages: book.pages, fraction: p.fraction, finished: p.finished });
   }, [layout, list, at, page, stripEnd, book.pages, onProgress]);
 
+  // ---- A search hit: its words found again on its page ---------------------------------------
+
+  useEffect(() => {
+    if (!willSearch || hitPage == null || !hit) return;
+    let gone = false;
+    api
+      .readerFind(book.token, hitPage, hit.highlight)
+      .then((r) => !gone && setFind({ status: "done", matches: r.matches, current: 0 }))
+      .catch(() => !gone && setFind({ status: "failed", matches: [], current: 0 }));
+    return () => {
+      gone = true;
+    };
+  }, [book.token, hit, hitPage, willSearch]);
+
+  const stepFind = useCallback((dir: 1 | -1) => setFind((f) => ({ ...f, current: stepMatch(f.current, f.matches.length, dir) })), []);
+
+  // The current match is kept in view (zoomed in, or in the strip).
+  const currentMatch = find.current;
+  useEffect(() => {
+    if (!showMatches) return;
+    const frame = requestAnimationFrame(() => scrollRef.current?.querySelector(".reader__hit.is-current")?.scrollIntoView?.({ block: "nearest", inline: "nearest" }));
+    return () => cancelAnimationFrame(frame);
+  }, [showMatches, currentMatch, zoom]);
+
   // ---- Keys, wheel, clicks and dragging ------------------------------------------------------
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.altKey || e.metaKey || keyForControl(e)) return;
+      // On the hit's page, Up / Down (and Enter) move between its matches; Left / Right turn pages.
+      const dir = showMatches ? matchKey(e) : null;
+      if (dir) {
+        e.preventDefault();
+        stepFind(dir);
+        return;
+      }
       if (e.ctrlKey) {
         if (e.key === "=" || e.key === "+") setZoom((z) => zoomStep(z, 1));
         else if (e.key === "-") setZoom((z) => zoomStep(z, -1));
@@ -224,7 +274,7 @@ export function PagedReader({
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [rtl, layout, go]);
+  }, [rtl, layout, go, showMatches, stepFind]);
 
   useEffect(() => {
     const el = scrollRef.current;
@@ -310,6 +360,12 @@ export function PagedReader({
       <div key={p} className="reader__page reader__page--failed" style={{ width: w, height: layout === "vertical" ? h : undefined, minHeight: Math.min(h, 360) }} data-page={layout === "vertical" ? p : undefined}>
         <p>This page couldn’t be shown.</p>
         {kind === "pdf" && <OpenElsewhere kind="pdf" onClick={onOpenElsewhere} />}
+      </div>
+    ) : showMatches && p === hitPage ? (
+      // The hit's page carries its matches, positioned as fractions of the page.
+      <div key={p} className="reader__page-wrap" style={{ width: w, height: h }} data-page={layout === "vertical" ? p : undefined}>
+        <PageImage src={url(p, w)} w={w} h={h} label={pageLabel(p)} lazy={lazy} onRatio={(r) => learn(p, r)} onFail={() => fail(p)} />
+        <PageHits matches={find.matches} current={find.current} />
       </div>
     ) : (
       <PageImage key={p} src={url(p, w)} w={w} h={h} label={pageLabel(p)} lazy={lazy} page={layout === "vertical" ? p : undefined} onRatio={(r) => learn(p, r)} onFail={() => fail(p)} />
@@ -433,6 +489,19 @@ export function PagedReader({
       >
         {stage.w > 0 && content}
       </div>
+
+      {findOpen && hit && (hit.newerVersion || page === hitPage) && (
+        <FindBar
+          status={find.status}
+          count={page === hitPage ? find.matches.length : 0}
+          current={find.current}
+          snippet={hit.snippet}
+          newerVersion={hit.newerVersion}
+          searched={searched && page === hitPage}
+          onStep={stepFind}
+          onClose={() => setFindOpen(false)}
+        />
+      )}
 
       {!single && (
         <BottomBar chrome={chrome}>
