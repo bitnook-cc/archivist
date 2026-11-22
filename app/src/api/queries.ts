@@ -2,6 +2,7 @@
 // Every query about the open library is keyed by its root (F4), so a library opened after
 // another never shows the previous one's cached counts, tree or items.
 import { QueryClient, useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { adoptingIfNeeded } from "../state/adopt";
 import { useUI } from "../state/store";
 import { api } from "./index";
 import type { ItemQuery, LibrarySettings, Lookups } from "./types";
@@ -139,8 +140,13 @@ export const useNodeCreate = () =>
     api.nodeCreate(type, name, parentId),
   );
 export const useUndo = () => useLibMutation((id: string) => api.planUndo(id));
-export const useResume = () => useLibMutation((id: string) => api.journalResume(id));
-export const useRollback = () => useLibMutation((id: string) => api.journalRollback(id));
+// A run another computer started is finished here only after the user said so (state/adopt.ts).
+export const useResume = () => useLibMutation((id: string) => adoptingIfNeeded(id, () => api.journalResume(id)));
+export const useRollback = () => useLibMutation((id: string) => adoptingIfNeeded(id, () => api.journalRollback(id)));
+export const useJournalStrays = () => {
+  const root = useRoot();
+  return useQuery({ queryKey: [...libKey(root), "journalStrays"], queryFn: () => api.journalStrays(), enabled: !!root });
+};
 export const useItemTagAdd = () => useLibMutation(({ uid, facet, name }: { uid: string; facet: string; name: string }) => api.itemTagAdd(uid, facet, name));
 export const useItemTagRemove = () => useLibMutation(({ uid, id }: { uid: string; id: number }) => api.itemTagRemove(uid, id));
 export const useFacetAdd = () => useLibMutation((label: string) => api.facetAdd(label));
@@ -163,4 +169,16 @@ export function useLookupChange<A>(fn: (a: A) => Promise<Lookups>) {
     onSuccess: (list) => qc.setQueryData(keys.providers(root), list),
     onError: () => qc.invalidateQueries({ queryKey: keys.providers(root) }),
   });
+}
+
+/**
+ * Run a mutation's outcome callbacks from its promise (`mutateAsync`), not per-call `mutate`
+ * options: those never fire once the component that called them unmounted, so a failed undo
+ * would say nothing if the user switched view meanwhile (F15).
+ */
+export function settle<T>(p: Promise<T>, on: { onSuccess?: (data: T) => void; onError?: (e: unknown) => void; onSettled?: () => void }): void {
+  p.then(
+    (data) => on.onSuccess?.(data),
+    (e) => on.onError?.(e),
+  ).finally(() => on.onSettled?.());
 }

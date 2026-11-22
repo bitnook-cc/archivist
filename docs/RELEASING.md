@@ -1,11 +1,14 @@
 # Releasing Archivist
 
 Releases are only made from `main`. GitHub Actions (`.github/workflows/release.yml`) runs
-on every merge (push) to `main`: if the app version has no `v<version>` tag yet, it builds
-on `macos-latest` (one universal app for Apple Silicon and Intel) and `windows-latest`,
+on every merge (push) to `main`: if the app version has no `v<version>` tag and no release
+(a draft included) yet, it runs the tests and lint (cargo fmt, clippy and test, npm test and
+lint, on `windows-latest`) and then builds on `macos-latest` (one universal app for Apple Silicon and Intel) and `windows-latest`,
 and uploads the installers to a **draft** GitHub release tagged `v<version>` on that
-commit. Merges that don't change the version release nothing. Nothing is public until you
-publish the draft.
+commit. Merges that don't change the version release nothing, and neither do later merges
+while that version's draft exists: a draft is never rebuilt from another commit. Runs never
+overlap (one waits for the other). The workflow's actions are pinned by commit. Nothing is
+public until you publish the draft.
 
 What a release contains:
 
@@ -43,9 +46,11 @@ pages of the in-app PDF reader (`--serve`); without it, PDFs open in the system'
    Once published, `…/releases/latest/download/latest.json` points at it, and installed
    apps offer the update (they check quietly at most once a day).
 
-Nothing runs CI automatically, and the release workflow doesn't wait for it: run CI on the
-branch before every merge into `main`. If a release build fails, fix it on a branch, run
-CI, and merge again; nothing is released until the `v<version>` tag exists.
+Nothing runs CI automatically (Actions minutes are limited): run CI on the branch before
+every merge into `main`. The release workflow runs the same tests and lint itself before it
+builds, on one platform. If the tests or a build fail, fix it on a branch, run CI, delete the
+draft release of that version if one was made, and merge again; nothing is released until
+the draft is published.
 
 ## Secrets
 

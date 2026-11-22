@@ -155,7 +155,13 @@ Decisions:
   or ours vanished after a gap longer than the stale time (this machine slept and
   someone took over and closed meanwhile), the session has lost the library: it never
   writes the stamp again, and every write operation of `Library` fails with
-  `Error::TakenOver` (`Library::ensure_owner`). After close the handle does nothing,
+  `Error::TakenOver` (`Library::ensure_owner`). The desktop app's heartbeat notices it
+  too: it closes the library there and says calmly "This library was opened on <host>.
+  It was closed here to keep it safe." In the app, restoring a backup while another
+  computer seems to have the library open offers "Restore anyway", and records that are
+  missing altogether offer the latest backup or "Start new, empty records"; an
+  interrupted organize another computer started is finished here only after "This
+  organize was started on <host>. Finish it here?". After close the handle does nothing,
   so it never brings a removed stamp back. It is written atomically and removed on a
   clean close (unless it is another machine's by then). On open (and restore), a fresh
   stamp of another machine refuses
@@ -1839,19 +1845,30 @@ Drawn pages are kept in a 64 MB LRU per (page, width).
 
 **EPUB sandboxing.** The EPUB file is fetched whole through its token and unpacked by
 foliate-js in the webview (zip.js without workers); its chapters render in iframes from
-`blob:` URLs, which inherit the app's CSP. Three locks: (1) the CSP allows scripts only
-from the app (`script-src 'self'`, no `blob:`, no inline), so book scripts never run —
-foliate-js needs `allow-scripts` on its frames (WebKit bug 218086), which is exactly why
-the CSP matters; (2) before a chapter or stylesheet is handed to the renderer
-(foliate's `transformTarget` `data` hook) `<script>`, frames, `<object>`/`<embed>`,
-forms, `<base>`, `meta refresh`, `on*` attributes and every URL that leaves the book
-(`https:`, `//`, `javascript:`, `file:`…) are removed, also from CSS `@import` / `url()`
-(`app/src/screens/reader/sanitize.ts`, tested) — this also covers `npm run dev`, where
-the CSP is not applied; (3) nothing in the CSP allows a remote host (`connect-src`,
-`img-src`, `font-src` and `style-src` name only the app, IPC, the asset and page schemes,
-`data:` and `blob:`), and links out of the book (`external-link`) are cancelled instead of
-opening a window. Styles in the book stay. The CFI of the current location is the stored
-position.
+`blob:` URLs, which inherit the app's CSP. Four locks: (1) the CSP allows scripts only
+from the app (`script-src 'self'`, no `blob:`, no inline), so book scripts never run;
+(2) the page frames have no `allow-scripts` where the engine allows it (Chromium, i.e.
+WebView2 on Windows; foliate's sandbox is patched at build time in `vite.config.ts`).
+WebKit (macOS) only delivers the app's events to frames that may run scripts (WebKit bug
+218086), so there the frames keep it and the other locks hold; (3) every resource goes
+through foliate's `transformTarget` `data` hook, whatever type it declares: the type is
+normalised (lower case, no parameters), and anything a browser would show as a document
+(HTML, XHTML, SVG, any XML), as text or as a Blob, is rebuilt from an allow-list of
+elements and attributes and always served as XML, so it is read exactly as it was
+cleaned (no `<noscript>` or raw-text surprises). Scripts, frames, `<object>`/`<embed>`,
+forms, `<base>`, `meta refresh`, `on*`, `target`, `xml:base`, XSLT, link-setting SVG
+animation and every URL that leaves the book (`https:`, `//`, `javascript:`, `file:`,
+non-image `data:`, as the browser normalises them) are removed, also from stylesheets,
+`<style>` and `style=` (`url()`, `@import`, `image-set()`, CSS escapes). Types that
+aren't known are handed over as plain text (`app/src/screens/reader/sanitize.ts`,
+tested) — this also covers `npm run dev`, where the CSP is not applied; (4) nothing in the
+CSP allows a remote host (`connect-src`, `img-src`, `font-src` and `style-src` name
+only the app, IPC, the page and cover schemes, `data:` and `blob:`), and links out of the
+book (`external-link`) are cancelled instead of opening a window. Styles in the book stay.
+The CFI of the current location is the stored position. foliate-js needs a few built-ins
+older Safari lacks (`Object.groupBy`, `Map.groupBy`, `Array.prototype.at`,
+`findLast(Index)`): `app/src/lib/polyfills.ts` adds them, and its one lookbehind regular
+expression is rewritten at build time, so EPUBs open on macOS 11.
 
 **Mock.** `npm run dev` without Tauri reads demo books: generated comic pages (24, SVG),
 pre-drawn PDF text pages (14) and a three-chapter EPUB built in memory (one chapter
@@ -1916,20 +1933,31 @@ PDF app), no per-book zoom memory, and no touch gestures beyond the mouse equiva
   sidebar (and Settings › Check for updates); never a blocking dialog, and not while files
   are being organized. Windows installs through NSIS in passive mode.
 - **Webview security**: CSP `default-src 'self'; script-src 'self'`, `connect-src` IPC
-  and the reader's page scheme, images from `'self'`, the asset protocol, the page
-  scheme, `data:` and `blob:`, styles `'self' 'unsafe-inline' blob:`, fonts `'self'
+  and the reader's page scheme, images from `'self'`, the page and cover schemes,
+  `data:` and `blob:`, styles `'self' 'unsafe-inline' blob:`, fonts `'self'
   data: blob:`, frames only `blob:` (the EPUB renderer), no workers, no objects, no
-  forms; no remote host anywhere. The asset protocol is scoped to
-  `**/.archivist/thumbs/**` (plus the open library's thumbnail folder at runtime): the
-  only files the webview can load are cover thumbnails, and the pages of a book open in
-  the reader through its token on the `archivist-page` scheme (§9.1).
+  forms; no remote host anywhere. There is no asset protocol: cover thumbnails come on
+  the `archivist-thumb` scheme, only from the open library's `.archivist/thumbs` folder,
+  only as images (`nosniff`, a sandbox CSP), and the pages of a book open in the reader
+  through its token on the `archivist-page` scheme (§9.1). A navigation guard keeps the
+  window on the app's own pages (and `blob:` book frames): a file dropped on the window or
+  a link never replaces the app; the webview also ignores `dragover`/`drop`.
+- **Library sessions**: every opening of a library has a session number
+  (`LibraryInfo.session`). The webview names it in every call and the changing commands
+  refuse another one, so an action meant for a library that was replaced meanwhile never
+  lands on the new one; scan, plan and cloud events carry it. A replaced or closed
+  library's events stop at once, and the old screen takes no input while another library
+  opens. Queries use their own connection behind their own lock, so lists and counts never
+  hold the app state while a cancel or a write waits.
 - **CI**: GitHub Actions matrix `macos-latest` + `windows-latest`, started by hand
   (`workflow_dispatch`) on a branch before it is merged into `main` (Actions minutes are
   limited; macOS minutes count ×10): `npm ci`, `npm run build` (includes the typecheck), `npm test`, `npm run lint`,
   `scripts/fetch-pdfium.sh` (sets `ARCHIVIST_PDFIUM`, so the real-PDFium tests in
   `crates/archivist-render/tests/pdfium.rs` run), `scripts/build-render-helper.sh`,
   `cargo fmt --check`, `cargo clippy --workspace --all-targets -D warnings`,
-  `cargo test --workspace`. The release workflow fetches PDFium (`mac-univ` /
+  `cargo test --workspace`. The release workflow runs the same checks (on
+  `windows-latest` only) before it builds, never builds a version that already has a
+  release (a draft included), runs one at a time, and pins its actions by commit. It fetches PDFium (`mac-univ` /
   `win-x64`), builds the helper (universal on macOS), checks that it loads the library
   (`--probe`) and passes the render config to `tauri build`.
 

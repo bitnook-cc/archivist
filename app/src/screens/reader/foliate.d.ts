@@ -11,6 +11,8 @@ declare module "foliate-js/view.js" {
     metadata?: { title?: unknown; language?: unknown };
     /** Fires `data` with `{ data, type, name }` for every resource before it is handed to the renderer. */
     transformTarget?: EventTarget;
+    /** Revokes the blob URLs of its resources. */
+    destroy?(): void;
   }
 
   export interface RelocateDetail {

@@ -2,9 +2,10 @@ import { useMutation } from "@tanstack/react-query";
 import { Check, Folder } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { api } from "../../api";
-import { invalidateLibrary, usePresets } from "../../api/queries";
+import { usePresets } from "../../api/queries";
 import { basename } from "../../lib/format";
 import { presetMeta } from "../../lib/presets";
+import { whileSwitching } from "../../state/openFlow";
 import { useUI } from "../../state/store";
 import { Button, Dialog, ExamplePath, TextField, toast, Truncate } from "../../ui";
 import logo from "../../../app-icon.svg";
@@ -24,10 +25,11 @@ export function CreateLibrarySheet({ open, onOpenChange }: { open: boolean; onOp
   const picking = useRef(false);
 
   const create = useMutation({
-    mutationFn: () => api.libraryCreate(folder!, name.trim(), kind),
-    onSuccess: async (lib) => {
-      await invalidateLibrary();
-      // The first scan (and sorting) starts by itself in the core.
+    // While it is being created, a library on screen takes no input (S13).
+    mutationFn: () => whileSwitching(() => api.libraryCreate(folder!, name.trim(), kind)),
+    onSuccess: (lib) => {
+      // The first scan (and sorting) starts by itself in the core. Opening it drops the
+      // previous library's cache; nothing of the new one is cached yet (F4).
       openLibrary(lib, { firstRun: true });
     },
   });

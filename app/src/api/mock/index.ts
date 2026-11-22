@@ -45,6 +45,8 @@ import { applied, decorate, DECADE, facetCounts, itemDecade, matchesTags } from 
 /** Series read right to left (by series node, else item). */
 const rtlSeries = new Set<number | string>();
 
+/** Numbers library openings, like the shell (S13). */
+let nextSession = 1;
 const delay = (ms = 140) => new Promise((r) => setTimeout(r, ms + Math.random() * 80));
 
 const PRESETS: PresetInfo[] = [
@@ -78,6 +80,8 @@ const TYPE_LABELS: Record<string, string> = {
  * - lowspace: little free space on the library's drive (the download confirmation says so)
  * - elsewhere: opening a library finds it open on another computer ("Open anyway")
  * - damaged: opening a library finds its catalog damaged ("Restore the latest backup")
+ * - missing: opening a library finds its records missing (backup, or "Start new, empty records")
+ * - strays: History mentions a copy of an organize record under another name
  * - update: a newer version is available ("Restart to update"; the daily check runs 8 s after start)
  * - lookups: the library defines look-ups, so "Ask …" and Settings › Look-ups can be tried. A comics
  *   library lists Metron (allowed, but its login isn't saved: a run skips it) and ComicVine (allowed,
@@ -862,7 +866,7 @@ export const mockBackend: Backend = {
   async libraryCreate(root, name, kind) {
     await delay(300);
     const schema = PRESET_SCHEMA[kind] ?? PRESET_SCHEMA.custom;
-    const info: LibraryInfo = { root, name, kind, ...schema, tagLevels: [], warnings: warningsFor(root) };
+    const info: LibraryInfo = { root, name, kind, ...schema, tagLevels: [], warnings: warningsFor(root), session: nextSession++ };
     openSession(info, emptyLibrary(kind));
     // Like the app: the first scan starts by itself.
     setTimeout(() => mockBackend.scanStart().catch(() => undefined), 300);
@@ -871,14 +875,15 @@ export const mockBackend: Backend = {
   async libraryOpen(root, force) {
     await delay(250);
     if (DEMO.has("elsewhere") && !force) return { kind: "open-elsewhere", host: "STUDIO-PC", since: new Date(Date.now() - 6e5).toISOString() };
-    if (DEMO.has("damaged")) return { kind: "catalog-damaged", wrongLibrary: false, backup: backupsFor()[0] };
+    if (DEMO.has("damaged")) return { kind: "catalog-damaged", wrongLibrary: false, missing: false, backup: backupsFor()[0] };
+    if (DEMO.has("missing")) return { kind: "catalog-damaged", wrongLibrary: false, missing: true, backup: backupsFor()[0] };
     if (force) DEMO.add("took-over");
     const known = recent.find((r) => r.root === root);
     const kind = known?.kind ?? (/rpg|tabletop/i.test(root) ? "ttrpg" : "comics");
     const schema = PRESET_SCHEMA[kind] ?? PRESET_SCHEMA.custom;
     if (known && !known.available) throw new Error("That folder can't be found. If it's on an external drive, check that the drive is connected.");
     if (filing) throw new Error("Archivist is organizing your files right now. Please wait until it's finished.");
-    const info: LibraryInfo = { root, name: known?.name ?? root.split(/[\\/]/).pop() ?? "Library", kind, ...schema, tagLevels: [], warnings: warningsFor(root) };
+    const info: LibraryInfo = { root, name: known?.name ?? root.split(/[\\/]/).pop() ?? "Library", kind, ...schema, tagLevels: [], warnings: warningsFor(root), session: nextSession++ };
     DEMO.delete("took-over");
     openSession(info, kind === "ttrpg" ? buildTtrpg(false) : buildComics(1950, false));
     // Like the app: opening a library checks for changes and sorts anything new, unless
@@ -889,7 +894,17 @@ export const mockBackend: Backend = {
   async libraryRestoreBackup(root) {
     await delay(600);
     DEMO.delete("damaged");
+    DEMO.delete("missing");
     return mockBackend.libraryOpen(root);
+  },
+  async libraryNewCatalog(root) {
+    await delay(400);
+    DEMO.delete("missing");
+    return mockBackend.libraryOpen(root);
+  },
+  async onTakenOver() {
+    // One computer in the browser.
+    return () => undefined;
   },
   async libraryClose() {
     if (filing) throw new Error("Archivist is organizing your files right now. Please wait until it's finished.");
@@ -1436,6 +1451,15 @@ export const mockBackend: Backend = {
     afterRecovery(s);
     return r;
   },
+  async journalAdopt() {
+    await delay(80);
+    needIdle();
+  },
+  async journalStrays() {
+    await delay(60);
+    need();
+    return DEMO.has("strays") ? ["20261121-153012-ab12 (STUDIO-PC's conflicted copy).json"] : [];
+  },
   async journalRollback(id) {
     const s = need();
     const j = s.journals.find((x) => x.entry.id === id && x.entry.status === "interrupted");
@@ -1453,7 +1477,9 @@ export const mockBackend: Backend = {
   async backupRestore() {
     const s = needIdle();
     await delay(500);
-    return { kind: "opened" as const, info: s.info };
+    // Like the shell: closed and opened again, as a new session.
+    s.info = { ...s.info, session: nextSession++ };
+    return { outcome: { kind: "opened" as const, info: s.info }, error: null };
   },
   async settingsGet() {
     await delay(80);

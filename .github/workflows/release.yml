@@ -4,7 +4,10 @@ name: Release
 # (app/package.json, kept in step with Cargo.toml) has no `v<version>` tag yet builds
 # installers for macOS and Windows and attaches them to a *draft* GitHub release
 # tagged v<version> on that commit (publish it by hand once checked). Merges that
-# don't bump the version build nothing. See docs/RELEASING.md.
+# don't bump the version build nothing, and neither does a version that already has a
+# release, draft or published (a draft has no tag until it is published): fixing a draft
+# means deleting it first. Tests and lint run before anything is built. See
+# docs/RELEASING.md.
 # Every secret is optional: without them the build is unsigned and has no auto-update.
 
 on:
@@ -14,6 +17,11 @@ on:
 permissions:
   contents: write
 
+# One release run at a time: a second merge waits instead of racing the first one's draft.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
 jobs:
   version:
     runs-on: ubuntu-latest
@@ -21,7 +29,7 @@ jobs:
       version: ${{ steps.v.outputs.version }}
       release: ${{ steps.v.outputs.release }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Read the app version and check for an existing release
         id: v
@@ -42,15 +50,69 @@ jobs:
             exit 1
           fi
           echo "version=$pkg" >> "$GITHUB_OUTPUT"
+          # A tag, or a release of that version (drafts included: they have no tag yet).
+          releases=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/releases?per_page=100" --jq ".[] | select(.tag_name == \"v$pkg\" or .name == \"Archivist v$pkg\") | .id")
           if gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/v$pkg" >/dev/null 2>&1; then
-            echo "v$pkg already exists: nothing to release."
+            echo "v$pkg is already tagged: nothing to release."
+            echo "release=false" >> "$GITHUB_OUTPUT"
+          elif [ -n "$releases" ]; then
+            echo "A release of v$pkg (perhaps a draft) already exists: nothing to build. Delete the draft to rebuild it."
             echo "release=false" >> "$GITHUB_OUTPUT"
           else
             echo "release=true" >> "$GITHUB_OUTPUT"
           fi
 
-  build:
+  # The checks CI runs, before anything is built (CI itself is manual: Actions minutes
+  # are limited). One platform only, for the same reason; the builds below compile both.
+  check:
     needs: version
+    if: needs.version.outputs.release == 'true'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          # Pinned by commit, so the toolchain is named here (the action otherwise reads it from the ref).
+          toolchain: stable
+          components: clippy, rustfmt
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+
+      - name: Install frontend dependencies
+        working-directory: app
+        run: npm ci
+
+      # The Tauri crate embeds app/dist at compile time, so build the frontend first.
+      - name: Typecheck and build frontend
+        working-directory: app
+        run: npm run build
+
+      - name: Frontend tests
+        working-directory: app
+        run: npm test
+
+      - name: Frontend lint
+        working-directory: app
+        run: npm run lint
+
+      - name: rustfmt
+        run: cargo fmt --all --check
+
+      - name: clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: test
+        run: cargo test --workspace
+
+  build:
+    needs: [version, check]
     if: needs.version.outputs.release == 'true'
     strategy:
       fail-fast: false
@@ -71,15 +133,17 @@ jobs:
             helper-target: x86_64-pc-windows-msvc
     runs-on: ${{ matrix.platform }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
+          # Pinned by commit, so the toolchain is named here (the action otherwise reads it from the ref).
+          toolchain: stable
           targets: ${{ matrix.rust-targets }}
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22
           cache: npm
@@ -163,7 +227,7 @@ jobs:
           fi
 
       - name: Build and upload
-        uses: tauri-apps/tauri-action@v0
+        uses: tauri-apps/tauri-action@84b9d35b5fc46c1e45415bdb6144030364f7ebc5 # v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:

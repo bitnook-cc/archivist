@@ -2,9 +2,9 @@
 //! arguments, JSON shapes and `scan://progress` events, as the webview sees them.
 
 use archivist_app_lib::testing::{
-    allow, confirm_lookups, confirm_prompts, hold_scans, open_error, provider_env, reader_get,
-    with_commands, OpenLog, RecentStore, PLAN_EVENT, PROVIDERS_EVENT, SCAN_EVENT, THUMBS_PROGRESS,
-    THUMBS_READY,
+    allow, confirm_lookups, confirm_prompts, heartbeat_now, hold_scans, navigation_allowed,
+    open_error, provider_env, reader_get, thumb_get, with_commands, OpenLog, RecentStore,
+    PLAN_EVENT, PROVIDERS_EVENT, SCAN_EVENT, TAKEN_OVER_EVENT, THUMBS_PROGRESS, THUMBS_READY,
 };
 use serde_json::{json, Value};
 use std::{
@@ -272,8 +272,11 @@ fn create_scan_browse_reopen() {
     h.ok("scan_start", json!({}));
     let events = h.wait_scan();
     assert!(h.quiet(), "one scan, one terminal event");
-    assert_eq!(h.ok("scan_status", json!({})), json!(null));
     let done = events.last().unwrap();
+    // A finished scan stays answerable (S18: the webview may have missed the event), and
+    // every event names the library opening it belongs to (S13).
+    assert_eq!(&h.ok("scan_status", json!({})), done);
+    assert!(events.iter().all(|e| e["session"] == info["session"]));
     assert_eq!(done["phase"], "done", "{events:?}");
     assert_eq!(done["newItems"], 24); // 25 files, one duplicate, .txt excluded
     assert!(events.iter().any(|e| e["phase"] == "walking"));
@@ -451,7 +454,7 @@ fn cancel_scan_emits_cancelled() {
     let events = h.wait_scan();
     assert_eq!(events.last().unwrap()["phase"], "cancelled", "{events:?}");
     assert!(h.quiet());
-    assert_eq!(h.ok("scan_status", json!({})), json!(null));
+    assert_eq!(h.ok("scan_status", json!({}))["phase"], "cancelled");
     // Not stuck: a new scan runs to the end.
     h.ok("scan_start", json!({}));
     assert_eq!(h.wait_scan().last().unwrap()["phase"], "done");
@@ -931,6 +934,14 @@ fn organize_preview_apply_undo_and_history() {
     assert!(report.cancelled);
     let first = plan.moves[0].clone();
     drop(lib);
+    // As if another computer had started it (a synced library).
+    let journal = root
+        .join(".archivist/journal")
+        .join(format!("{}.json", report.journal_id));
+    let mut record: Value = serde_json::from_slice(&fs::read(&journal).unwrap()).unwrap();
+    record["machine_id"] = json!("another-computer");
+    record["host"] = json!("STUDIO-PC");
+    fs::write(&journal, serde_json::to_vec(&record).unwrap()).unwrap();
 
     h.ok("library_open", json!({ "root": root.to_string_lossy() }));
     assert!(h.quiet(), "the scan waits until the user decided");
@@ -954,6 +965,15 @@ fn organize_preview_apply_undo_and_history() {
         .unwrap_err(),
         interrupted
     );
+    // Started elsewhere: the user is asked first, and says yes by adopting it.
+    assert_eq!(
+        h.call("journal_rollback", json!({ "id": pending[0]["id"] }))
+            .unwrap_err(),
+        json!("This organize was started on STUDIO-PC. Finish it here?")
+    );
+    assert_eq!(h.wait_plan().last().unwrap()["phase"], "error");
+    assert_eq!(h.ok("journal_strays", json!({})), json!([]));
+    h.ok("journal_adopt", json!({ "id": pending[0]["id"] }));
     let back = h.ok("journal_rollback", json!({ "id": pending[0]["id"] }));
     assert_eq!(h.wait_plan().last().unwrap()["phase"], "done");
     assert_eq!(back["entry"]["status"], "undone", "{back}");
@@ -1197,13 +1217,66 @@ fn open_elsewhere_and_damaged_catalog_can_be_resolved() {
     assert!(!backups.as_array().unwrap().is_empty(), "{backups}");
     let id = out["backup"]["id"].clone();
     assert!(out["backup"]["createdAt"].as_str().unwrap().ends_with('Z'));
+    assert_eq!(out["missing"], false);
+    // Restoring while another computer seems to have it open: the same choice as opening.
+    fs::write(meta.join("open-on.json"), stamp.to_string()).unwrap();
     let out = h.ok(
         "library_restore_backup",
         json!({ "root": root_s, "id": id }),
     );
+    assert_eq!(out["kind"], "open-elsewhere", "{out}");
+    assert_eq!(out["host"], "STUDIO-PC");
+    let out = h.ok(
+        "library_restore_backup",
+        json!({ "root": root_s, "id": id, "force": true }),
+    );
     assert_eq!(out["kind"], "opened", "{out}");
     assert_eq!(h.ok("library_stats", json!({}))["all"], 24);
     h.wait_scan();
+
+    // Another computer takes it over while it is open here: the app is told, calmly, and
+    // the library is closed here.
+    let (tx, rx) = mpsc::channel();
+    let tx = Mutex::new(tx);
+    h.app.listen_any(TAKEN_OVER_EVENT, move |e| {
+        let _ = tx
+            .lock()
+            .unwrap()
+            .send(serde_json::from_str::<Value>(e.payload()).unwrap());
+    });
+    let session = out["info"]["session"].clone();
+    fs::write(meta.join("open-on.json"), stamp.to_string()).unwrap();
+    heartbeat_now(&h.app);
+    let told = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(told, json!({ "session": session, "host": "STUDIO-PC" }));
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while h.call("library_stats", json!({})).is_ok() {
+        assert!(std::time::Instant::now() < deadline, "closed here");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        h.call("library_stats", json!({})).unwrap_err(),
+        json!("No library is open")
+    );
+    let _ = fs::remove_file(meta.join("open-on.json"));
+
+    // The records are missing altogether: say so, and offer new, empty ones. (Closing
+    // finishes on its own thread: wait until the files are let go.)
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while catalog.exists() {
+        for ext in ["", "-wal", "-shm"] {
+            let _ = fs::remove_file(format!("{}{ext}", catalog.display()));
+        }
+        assert!(std::time::Instant::now() < deadline, "catalog let go");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let out = h.ok("library_open", json!({ "root": root_s }));
+    assert_eq!(out["kind"], "catalog-damaged", "{out}");
+    assert_eq!(out["missing"], true);
+    let out = h.ok("library_new_catalog", json!({ "root": root_s }));
+    assert_eq!(out["kind"], "opened", "{out}");
+    h.wait_scan();
+    assert_eq!(h.ok("library_stats", json!({}))["all"], 24, "found again");
 }
 
 // ---- Thumbnails (M6) ---------------------------------------------------------------
@@ -1271,6 +1344,51 @@ fn covers_are_generated_in_the_background_and_listed_as_paths() {
         .to_string_lossy()
         .replace('\\', "/");
     assert!(rel.starts_with(".archivist/thumbs/"), "{rel}");
+
+    // S14: covers come on their own scheme, only from this library's thumbs folder and
+    // always as images; a document planted there, or any other file, is not served.
+    let thumb_url = |path: &str| {
+        let encoded: String = path
+            .bytes()
+            .map(|b| match b {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' => {
+                    (b as char).to_string()
+                }
+                _ => format!("%{b:02X}"),
+            })
+            .collect();
+        format!("http://archivist-thumb.localhost/{encoded}")
+    };
+    let (status, mime, body) = thumb_get(&h.app, &thumb_url(&small));
+    assert_eq!((status, mime.as_str()), (200, "image/jpeg"));
+    assert_eq!(body, fs::read(&small).unwrap());
+    let thumbs_dir = std::path::Path::new(&small).parent().unwrap().to_owned();
+    fs::write(thumbs_dir.join("evil.html"), "<script>x()</script>").unwrap();
+    fs::write(thumbs_dir.join("evil.jpg.html"), "<script>x()</script>").unwrap();
+    let outside = std::path::absolute(root.join("Image/Saga/Saga v01.cbz")).unwrap();
+    let elsewhere = tmp.path().join("elsewhere.jpg");
+    fs::write(&elsewhere, b"jpeg?").unwrap();
+    for path in [
+        thumbs_dir.join("evil.html"),
+        thumbs_dir.join("evil.jpg.html"),
+        outside,
+        std::path::absolute(&elsewhere).unwrap(),
+        thumbs_dir.join("..").join("..").join("library.toml"),
+    ] {
+        let url = thumb_url(&path.to_string_lossy());
+        assert_eq!(thumb_get(&h.app, &url).0, 404, "{url}");
+    }
+    assert!(navigation_allowed("http://tauri.localhost/index.html"));
+    assert!(navigation_allowed("tauri://localhost/"));
+    assert!(navigation_allowed("blob:http://tauri.localhost/1234"));
+    for url in [
+        "file:///C:/Users/me/Downloads/book.html",
+        "https://example.com/",
+        "http://archivist-thumb.localhost/x.jpg",
+        "javascript:alert(1)",
+    ] {
+        assert!(!navigation_allowed(url), "{url}");
+    }
 
     // Item rows (and the inspector) carry the cached paths.
     let page = h.ok("items_query", json!({ "query": {} }));
@@ -2335,7 +2453,9 @@ fn progress_waits_while_a_scan_holds_the_library() {
     assert_eq!(out["reading"], "read", "what it will be");
     drop(held);
     h.wait_scan();
-    // Written once the library is free (here: on close).
+    // Written when the scan lets go of the library (S18): lists read from the catalog.
+    let page = h.ok("items_query", json!({ "query": { "search": "Saga v01" } }));
+    assert_eq!(page["items"][0]["reading"], "read");
     h.ok("reader_close", json!({ "token": token }));
     let page = h.ok("items_query", json!({ "query": { "search": "Saga v01" } }));
     assert_eq!(page["items"][0]["reading"], "read");
@@ -2395,4 +2515,243 @@ fn an_epub_is_served_whole_to_its_token() {
     h.ok("reader_close", json!({ "token": book["token"] }));
     let again = h.ok("reader_open", json!({ "uid": uid }));
     assert_eq!(again["position"], "epubcfi(/6/4!/4/2/1:0)");
+}
+
+/// S13: while one library replaces another, the screen still shows the first one. A change
+/// it sends names that opening and is refused once another library is open; ids that
+/// happen to exist in the new library are never touched.
+#[test]
+fn changes_meant_for_a_library_that_was_replaced_are_refused() {
+    let tmp = tempfile::tempdir().unwrap();
+    let a = tmp.path().join("A");
+    let b = tmp.path().join("B");
+    for root in [&a, &b] {
+        fs::create_dir_all(root).unwrap();
+        comics_fixture(root);
+    }
+    let h = Harness::new(&tmp.path().join("config"));
+    let a_info = h.create(&a, "comics");
+    let a_session = a_info["session"].clone();
+    let b_info = h.create(&b, "comics");
+    let b_session = b_info["session"].clone();
+    assert!(a_session.is_u64() && b_session.is_u64());
+    assert_ne!(a_session, b_session);
+
+    // B has proposals with ids A's screen could have shown.
+    let ids: Vec<Value> = h.ok("proposals_list", json!({}))["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["id"].clone())
+        .collect();
+    assert!(!ids.is_empty());
+    let refused =
+        "Another library was opened in the meantime, so nothing was changed. Please try again.";
+    for (cmd, args) in [
+        (
+            "proposal_reject",
+            json!({ "ids": ids, "session": a_session }),
+        ),
+        ("proposal_accept_all", json!({ "session": a_session })),
+        (
+            "node_create",
+            json!({ "type": "publisher", "name": "X", "session": a_session }),
+        ),
+        ("scan_start", json!({ "session": a_session })),
+        ("plan_build", json!({ "session": a_session })),
+        ("journal_resume", json!({ "id": "x", "session": a_session })),
+        ("backup_restore", json!({ "id": "x", "session": a_session })),
+        (
+            "item_set_reading",
+            json!({ "uid": "x", "reading": "read", "session": a_session }),
+        ),
+    ] {
+        assert_eq!(h.call(cmd, args).unwrap_err(), json!(refused), "{cmd}");
+    }
+    let still = h.ok("proposals_list", json!({}))["items"]
+        .as_array()
+        .unwrap()
+        .len();
+    assert_eq!(still, ids.len(), "nothing of B was touched");
+    // B's own session (and a caller that names none) is accepted.
+    assert_eq!(
+        h.ok(
+            "proposal_reject",
+            json!({ "ids": [ids[0]], "session": b_session })
+        ),
+        1
+    );
+    h.ok("scan_start", json!({ "session": b_session }));
+    let events = h.wait_scan();
+    assert!(
+        events.iter().all(|e| e["session"] == b_session),
+        "{events:?}"
+    );
+}
+
+/// S16: restoring a backup closes the library first. Whatever happens next, the answer
+/// says where the library is now, never an error that leaves the screen on a closed one.
+#[test]
+fn a_backup_restore_always_says_where_the_library_is() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("Comics");
+    fs::create_dir_all(&root).unwrap();
+    fixture(&root);
+    let h = Harness::new(&tmp.path().join("config"));
+    let info = h.create(&root, "comics");
+    h.ok("library_close", json!({}));
+    let reopened = h.ok("library_open", json!({ "root": h.pick(&root) }));
+    h.wait_scan();
+    let session = reopened["info"]["session"].clone();
+    assert_ne!(session, info["session"], "each opening is its own session");
+
+    // A backup that doesn't exist: the library was closed and is open again, with a new
+    // session; the error says why nothing was restored.
+    let out = h.ok(
+        "backup_restore",
+        json!({ "id": "no-such-backup", "session": session }),
+    );
+    assert_eq!(out["outcome"]["kind"], "opened", "{out}");
+    assert_ne!(out["outcome"]["info"]["session"], session);
+    assert_eq!(
+        out["error"],
+        "That backup no longer exists. Try refreshing."
+    );
+    h.wait_scan();
+    assert_eq!(h.ok("library_stats", json!({}))["all"], 24);
+
+    // A real one restores and reopens.
+    let backups = h.ok("backups_list", json!({}));
+    let id = backups[0]["id"].clone();
+    let out = h.ok("backup_restore", json!({ "id": id }));
+    assert_eq!(out["outcome"]["kind"], "opened", "{out}");
+    assert_eq!(out["error"], json!(null));
+}
+
+/// S18: after Organize (or anything) moved an open book, a page that wasn't read yet is
+/// still served: the reader finds the file again.
+#[test]
+fn an_open_book_is_found_again_after_it_moved() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (root, _, a1, _) = reader_library(tmp.path());
+    let h = Harness::new(&tmp.path().join("config"));
+    h.create(&root, "comics");
+    let saga = uid_of(&h, "Saga v01");
+    let book = h.ok("reader_open", json!({ "uid": saga }));
+    fs::create_dir_all(root.join("Moved")).unwrap();
+    fs::rename(
+        root.join("Image/Saga/Saga v01.cbz"),
+        root.join("Moved/Saga v01.cbz"),
+    )
+    .unwrap();
+    h.ok("scan_start", json!({}));
+    assert_eq!(h.wait_scan().last().unwrap()["phase"], "done");
+    let (status, _, body) = reader_get(&h.app, &page_url(&book["token"], "1"));
+    assert_eq!(status, 200);
+    assert_eq!(body, a1);
+}
+
+/// S15: on a catalog of several thousand items, with some files missing and some online
+/// only, the first page, the next page sorted by size and the sidebar counts each come back
+/// within a budget (they used to look every row up again over the whole catalog).
+#[test]
+fn a_large_library_answers_quickly() {
+    use std::time::Instant;
+    const ITEMS: usize = 4000;
+    // Generous for a debug build on a slow runner: a page of 100 takes about 0.25 s here
+    // (it took 4.4 s before).
+    const BUDGET: Duration = Duration::from_millis(1500);
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("Big");
+    for d in 0..40 {
+        fs::create_dir_all(root.join(format!("Shelf {d:02}"))).unwrap();
+    }
+    for i in 0..ITEMS {
+        let bytes: Vec<u8> = (0..64 + i % 512)
+            .map(|b| (b ^ i) as u8)
+            .chain((i as u32).to_le_bytes())
+            .collect();
+        fs::write(
+            root.join(format!("Shelf {:02}/Document {i:05}.pdf", i % 40)),
+            bytes,
+        )
+        .unwrap();
+    }
+    for i in 0..20 {
+        fs::write(
+            root.join(format!("Shelf 00/.Cloud {i:02}.pdf.icloud")),
+            b"stub",
+        )
+        .unwrap();
+    }
+    let h = Harness::new(&tmp.path().join("config"));
+    h.create(&root, "custom");
+    for i in 0..25 {
+        fs::remove_file(root.join(format!("Shelf {:02}/Document {i:05}.pdf", i % 40))).unwrap();
+    }
+    h.ok("scan_start", json!({}));
+    assert_eq!(h.wait_scan().last().unwrap()["phase"], "done");
+
+    let timed = |what: &str, cmd: &str, args: Value| {
+        let start = Instant::now();
+        let out = h.ok(cmd, args);
+        let took = start.elapsed();
+        println!("{what}: {took:?}");
+        assert!(took < BUDGET, "{what} took {took:?}");
+        out
+    };
+    let first = timed(
+        "first page",
+        "items_query",
+        json!({ "query": { "limit": 100 } }),
+    );
+    assert_eq!(first["items"].as_array().unwrap().len(), 100);
+    let total = first["total"].as_u64().unwrap();
+    assert!(total >= ITEMS as u64, "{total}");
+    let by_size = timed(
+        "first page by size",
+        "items_query",
+        json!({ "query": { "sort": "size", "limit": 100 } }),
+    );
+    let next = timed(
+        "next page by size",
+        "items_query",
+        json!({ "query": { "sort": "size", "limit": 100, "cursor": by_size["nextCursor"] } }),
+    );
+    let sizes: Vec<u64> = by_size["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .chain(next["items"].as_array().unwrap())
+        .map(|i| i["size"].as_u64().unwrap())
+        .collect();
+    assert!(
+        sizes.windows(2).all(|w| w[0] >= w[1]),
+        "largest first, across pages"
+    );
+    let stats = timed("sidebar counts", "library_stats", json!({}));
+    assert_eq!(stats["missing"], 25, "{stats}");
+    let missing = timed(
+        "missing list",
+        "items_query",
+        json!({ "query": { "list": "missing", "limit": 100 } }),
+    );
+    assert_eq!(missing["total"], 25);
+    assert!(missing["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|i| i["missing"] == true));
+    let cloud = h.ok(
+        "items_query",
+        json!({ "query": { "search": "Cloud", "limit": 100 } }),
+    );
+    assert!(
+        cloud["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["onlineOnly"] == true),
+        "{cloud}"
+    );
 }

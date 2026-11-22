@@ -16,9 +16,17 @@ Conventions
   `LibraryInfo.root` / `RecentLibrary.root` are absolute.
 - **Hashes** are `"b3:" + lowercase hex`.
 - All commands except `core_version`, `presets`, `folder_pick`, `library_create`, `library_open`,
-  `library_restore_backup`, `library_close`, `library_recent*`, `updater_enabled` and
-  `app_restart` act on the currently open library and should fail with
+  `library_restore_backup`, `library_close`, `library_recent*`, `updater_enabled`,
+  `app_prepare_update` and `app_restart` act on the currently open library and should fail with
   `"No library is open"` otherwise.
+- **Sessions (S13).** Every opening of a library has a number, `LibraryInfo.session`. `tauri.ts`
+  adds `session` to every call; the commands that change something (review, ontology, tags,
+  settings, scans, Organize, backups, cloud, look-ups, `item_set_reading`) refuse a session that is
+  not the open one with "Another library was opened in the meantime, so nothing was changed. Please
+  try again." Calls without `session` are not checked. `scan://progress`, `plan://progress` and
+  `cloud://progress` carry `session`, and the UI ignores events of another opening. When a library
+  is replaced or closed, its scan, look-up and cloud events stop at once. While another library
+  opens, the UI makes the one still on screen take no input.
 - Types referenced below are defined in `src/api/types.ts` (source of truth for field lists).
 
 Status today: ✅ = implemented in `src-tauri/src/lib.rs`.
@@ -30,9 +38,10 @@ Status today: ✅ = implemented in `src-tauri/src/lib.rs`.
 | `core_version` | – | `string` | ✅ |
 | `presets` | – | `PresetInfo[]` `{ id, label, description }` | ✅ |
 | `folder_pick` | `{ title: string }` | `string \| null` — native folder dialog, shown by the core | ✅ |
-| `library_create` | `{ root: string, name: string, kind: string }` (`root` from `folder_pick`) | `LibraryInfo` `{ root, name, kind, levels: string[], tagLevels: string[], template, warnings: LibraryWarning[] }` | ✅ |
+| `library_create` | `{ root: string, name: string, kind: string }` (`root` from `folder_pick`) | `LibraryInfo` `{ root, name, kind, levels: string[], tagLevels: string[], template, warnings: LibraryWarning[], session: number }` | ✅ |
 | `library_open` | `{ root: string, force?: boolean }` (any folder inside the library; picked or on the recent list) | `OpenOutcome` | ✅ |
-| `library_restore_backup` | `{ root: string, id: string }` (library not open) | `OpenOutcome` — restores that snapshot, then opens | ✅ |
+| `library_restore_backup` | `{ root: string, id: string, force?: boolean }` (library not open) | `OpenOutcome` — restores that snapshot, then opens. `open-elsewhere` when another computer seems to have it open: the UI offers "Restore anyway" (`force: true`) | ✅ |
+| `library_new_catalog` | `{ root: string, force?: boolean }` | `OpenOutcome` — opens a library whose records are missing (`catalog-damaged` with `missing`) with new, empty ones ("Start new, empty records") | ✅ |
 | `library_close` | – | `null` (stops a running scan, releases the library lock); refused while organizing | ✅ |
 | `library_recent` | – | `RecentLibrary[]` `{ root, name, kind, openedAt: ISO string, itemCount?: number, available: boolean }`, most recent first | ✅ |
 | `library_recent_remove` | `{ root: string }` | `null` | ✅ |
@@ -53,11 +62,14 @@ put back that run.
 // OpenOutcome
 { "kind": "opened", "info": LibraryInfo }
 { "kind": "open-elsewhere", "host": "STUDIO-PC", "since": "ISO" }   // another computer has it open → offer "Open anyway" (force: true)
-{ "kind": "catalog-damaged", "wrongLibrary": false,
+{ "kind": "catalog-damaged", "wrongLibrary": false, "missing": false, // missing: the records aren't there at all → also offer library_new_catalog
   "backup": { "id": "…", "createdAt": "ISO", "size": 123 } | null } // offer "Restore the latest backup" (library_restore_backup)
+{ "kind": "closed", "message": "…" }  // backup_restore only: closed, and it couldn't be opened again
 
 // LibraryWarning (LibraryInfo.warnings), found when the library was opened
 { "kind": "sync-folder" } | { "kind": "network-share" } | { "kind": "conflict-copy", "file": "…" }
+| { "kind": "took-over", "host": "…", "since": 0 } | { "kind": "not-closed-cleanly" }
+| { "kind": "snapshot-failed", "detail": "…" } | { "kind": "restore-recovered" }   // kinds the UI doesn't know are not shown
 | { "kind": "took-over", "host": "…", "since": 1795239572 /* unix s */ } | { "kind": "not-closed-cleanly" }
 ```
 
@@ -82,6 +94,10 @@ Smart-list definitions used by `library_stats` and `items_query.list`:
 - `toOrganize`: `status = "filed"` items whose files are not at their rendered template path (0 in
   catalog-only mode); "ready to organize" in the UI is `accepted + toOrganize`
 
+Event **`library://taken-over`**, payload `{ "session": 4, "host": "STUDIO-PC" }`: another computer
+opened the library while it was open here (its stamp replaced ours, noticed by the heartbeat). The
+shell closes it here; the UI leaves it and says so calmly.
+
 ## Scanning
 
 | Command | Args | Returns | |
@@ -89,7 +105,7 @@ Smart-list definitions used by `library_stats` and `items_query.list`:
 | `scan_start` | – | `null` (returns immediately; work runs in the background) | ✅ |
 | `scan_confirm_missing` | – | `null` — rescan that marks vanished files missing after a `suspiciousVanish` | ✅ |
 | `scan_cancel` | – | `null` | ✅ |
-| `scan_status` | – | `ScanProgress \| null` — the running scan's latest progress (to catch up after a reload) | ✅ |
+| `scan_status` | – | `ScanProgress \| null` — the scan's latest progress; once it ended, its terminal event (so a scan that finished before the UI listened is not missed). `null` before the first scan | ✅ |
 
 Event **`scan://progress`**, payload `ScanProgress`:
 
@@ -354,6 +370,8 @@ first, then by item count.
 | `journal_pending` | – | `HistoryEntry[]` — interrupted runs (offer on open) | ✅ |
 | `journal_resume` | `{ id: string }` | `FilingResult` — finish an interrupted run | ✅ |
 | `journal_rollback` | `{ id: string }` | `FilingResult` — put back what an interrupted run did | ✅ |
+| `journal_adopt` | `{ id: string }` | `null` — take over an interrupted run another computer (or an older version) started. `journal_resume` / `journal_rollback` refuse such a run with "This organize was started on <host>. Finish it here?"; the UI asks exactly that and, on yes, adopts and tries again | ✅ |
+| `journal_strays` | – | `string[]` — copies of Organize records under another name (a sync service's conflict copies), ignored; History mentions them quietly. Empty while the library is busy | ✅ |
 
 ```jsonc
 // PlanPreview
@@ -433,7 +451,7 @@ their own commands below, because each one also needs this computer's permission
 
 | `backups_list` | – | `BackupRef[]` `{ id, createdAt, size }`, newest first | ✅ |
 |---|---|---|---|
-| `backup_restore` | `{ id: string }` | `OpenOutcome` — closes the library, restores the snapshot, reopens | ✅ |
+| `backup_restore` | `{ id: string }` | `{ outcome: OpenOutcome, error: string \| null }` — closes the library, restores the snapshot, reopens (a new session). Once closed it never fails: `outcome` says whether the library is open again or `closed`, `error` why the restore didn't work (the library is then as it was) | ✅ |
 
 ## Look-ups (tag providers, M7)
 
@@ -672,6 +690,7 @@ a time. Closing or switching libraries cancels it (no events afterwards).
 | Command | Args | Returns | |
 |---|---|---|---|
 | `updater_enabled` | – | `boolean` — false in builds without an update key (dev builds); the UI then never checks | ✅ |
+| `app_prepare_update` | – | `null` — before installing an update: stops the scan and look-ups and closes the library (on Windows the installer ends the process directly); refused while organizing | ✅ |
 | `app_restart` | – | never returns; refused while organizing | ✅ |
 
 The check, download and install use `@tauri-apps/plugin-updater` from `src/api/tauri.ts`

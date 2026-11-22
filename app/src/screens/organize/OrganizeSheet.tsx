@@ -2,10 +2,14 @@ import { ArrowRight, CheckCircle2, ChevronRight, CircleSlash, Copy, Folder, Fold
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { api, type FilingResult, type PlanPreview, type PlanProgress } from "../../api";
 import { invalidateLibrary } from "../../api/queries";
+import { isCurrent } from "../../api/session";
 import { basename, formatBytes, plural } from "../../lib/format";
 import { useBusy, useUI } from "../../state/store";
-import { Button, Dialog, EmptyState, Loading, ProgressBar, Truncate } from "../../ui";
+import { Button, Dialog, EmptyState, Loading, ProgressBar, toast, Truncate } from "../../ui";
 import "./organize.css";
+import { adoptingIfNeeded, isNotAdopted } from "../../state/adopt";
+import { outcomeOf } from "./outcome";
+import { pendingText } from "./PendingPrompt";
 
 type Phase = "loading" | "preview" | "working" | "done" | "stopped" | "undone" | "error";
 type Work = "applying" | "undoing" | "resuming" | "rolling-back";
@@ -32,6 +36,7 @@ export function OrganizeSheet() {
   const [progress, setProgress] = useState<PlanProgress | null>(null);
   const [result, setResult] = useState<FilingResult | null>(null);
   const [attempt, setAttempt] = useState(0);
+  const [stopping, setStopping] = useState(false);
   const running = useRef(false);
 
   useEffect(() => {
@@ -57,7 +62,7 @@ export function OrganizeSheet() {
     let dead = false;
     api
       .onPlanProgress((p) => {
-        if (!["done", "cancelled", "error"].includes(p.phase)) setProgress(p);
+        if (isCurrent(p) && !["done", "cancelled", "error"].includes(p.phase)) setProgress(p);
       })
       .then((u) => (dead ? u() : (un = u)))
       .catch(() => undefined);
@@ -78,13 +83,21 @@ export function OrganizeSheet() {
     if (running.current) return;
     running.current = true;
     setWork(kind);
+    setStopping(false);
     setPhase("working");
     setProgress({ planId: id, done: 0, total, current: null, phase: kind });
     try {
       const r = await call();
       setResult(r);
-      setPhase(r.cancelled || r.entry.status === "interrupted" ? "stopped" : kind === "undoing" || kind === "rolling-back" ? "undone" : "done");
+      // What the journal says happened, not which button was pressed (F11).
+      const outcome = outcomeOf(r);
+      setPhase(outcome === "stopped" ? "stopped" : outcome === "undone" ? "undone" : "done");
     } catch (e) {
+      // "Not now" to finishing a run another computer started: back to where it stopped.
+      if (isNotAdopted(e) && result) {
+        setPhase("stopped");
+        return;
+      }
       setError(String(e));
       setPhase("error");
     } finally {
@@ -96,9 +109,13 @@ export function OrganizeSheet() {
   const included = useMemo(() => plan?.groups.flatMap((g) => g.moves).filter((m) => !excluded.has(m.itemUid)) ?? [], [plan, excluded]);
   const apply = () => plan && run("applying", included.length, plan.id, () => api.planApply(plan.id, [...excluded]));
   const undo = () => result && run("undoing", result.moved, result.entry.id, () => api.planUndo(result.entry.id));
-  const resume = () => result && run("resuming", 0, result.entry.id, () => api.journalResume(result.entry.id));
-  const rollback = () => result && run("rolling-back", result.moved, result.entry.id, () => api.journalRollback(result.entry.id));
+  const resume = () => result && run("resuming", 0, result.entry.id, () => adoptingIfNeeded(result.entry.id, () => api.journalResume(result.entry.id)));
+  const rollback = () =>
+    result && run("rolling-back", result.moved, result.entry.id, () => adoptingIfNeeded(result.entry.id, () => api.journalRollback(result.entry.id)));
   const close = () => openSheet(null);
+  // A stopped run is an organize or an undo; the labels say what each button does to the files.
+  const stoppedText = result ? pendingText(result.entry) : null;
+  const stoppedUndo = result?.entry.interrupted === "undo";
 
   const catalogOnly = plan?.mode === "catalog-only";
   const nothing = !!plan && plan.ready === 0 && plan.moveCount === 0;
@@ -110,7 +127,9 @@ export function OrganizeSheet() {
       : phase === "done"
         ? "All organized"
         : phase === "stopped"
-          ? "Organizing stopped"
+          ? stoppedUndo
+            ? "Undo stopped"
+            : "Organizing stopped"
           : phase === "undone"
             ? "Changes undone"
             : "Organize files";
@@ -134,8 +153,18 @@ export function OrganizeSheet() {
       <>
         <span className="org__foot-note">Stopping is safe: you can finish or put things back afterwards.</span>
         <div className="spacer" />
-        <Button variant="secondary" onClick={() => api.planCancel()}>
-          Stop
+        <Button
+          variant="secondary"
+          disabled={stopping}
+          onClick={() => {
+            setStopping(true);
+            api.planCancel().catch((e) => {
+              setStopping(false);
+              toast({ tone: "error", title: "Couldn’t stop", description: String(e) });
+            });
+          }}
+        >
+          {stopping ? "Stopping…" : "Stop"}
         </Button>
       </>
     );
@@ -156,15 +185,15 @@ export function OrganizeSheet() {
   else if (phase === "stopped")
     footer = (
       <>
-        <Button variant="secondary" icon={<Undo2 size={15} />} onClick={rollback}>
-          Put everything back
+        <Button variant="secondary" icon={stoppedUndo ? undefined : <Undo2 size={15} />} onClick={rollback}>
+          {stoppedText?.rollback ?? "Put everything back"}
         </Button>
         <div className="spacer" />
         <Button variant="secondary" onClick={close}>
           Decide later
         </Button>
         <Button variant="primary" onClick={resume} autoFocus>
-          Finish organizing
+          {stoppedText?.resume ?? "Finish organizing"}
         </Button>
       </>
     );
@@ -229,10 +258,7 @@ export function OrganizeSheet() {
         <div className="org__result">
           <PauseCircle size={44} className="org__result-icon org__result-icon--muted" />
           <h3>Stopped part-way</h3>
-          <p className="muted">
-            {result.moved > 0 ? `${plural(result.moved, "file")} ${result.moved === 1 ? "was" : "were"} moved so far.` : "No files were moved yet."} Finish the rest
-            now, or put everything back where it was.
-          </p>
+          <p className="muted">{stoppedUndo ? undoStoppedText(result.restored) : organizeStoppedText(result.moved)}</p>
         </div>
       )}
       {phase === "undone" && (
@@ -245,6 +271,16 @@ export function OrganizeSheet() {
       )}
     </Dialog>
   );
+}
+
+function organizeStoppedText(moved: number) {
+  const sofar = moved > 0 ? `${plural(moved, "file")} ${moved === 1 ? "was" : "were"} moved so far.` : "No files were moved yet.";
+  return `${sofar} Finish the rest now, or put everything back where it was.`;
+}
+
+function undoStoppedText(restored: number) {
+  const sofar = restored > 0 ? `${plural(restored, "file")} ${restored === 1 ? "was" : "were"} put back so far.` : "No files were put back yet.";
+  return `${sofar} Finish putting them back, or keep them organized.`;
 }
 
 function Failed({ result }: { result: FilingResult }) {

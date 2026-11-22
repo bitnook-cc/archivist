@@ -1,7 +1,7 @@
 import { Check, MoreHorizontal, Pencil, Sparkles, Tags, Undo2 } from "lucide-react";
 import { useState } from "react";
 import type { NodeProposal } from "../../api";
-import { useNodeConfirm, useNodeMerge, useNodeReject, useNodeRename, useTree } from "../../api/queries";
+import { useNodeConfirm, useNodeMerge, useNodeReject, useNodeRename, useTree, settle } from "../../api/queries";
 import { levelLabel, plural } from "../../lib/format";
 import { BUSY_HINT, useBusy } from "../../state/store";
 import { Button, DropdownMenu, EmptyState, IconButton, TextField, toast, type MenuEntry } from "../../ui";
@@ -27,6 +27,33 @@ export function NewTags({ nodes }: { nodes: NodeProposal[] }) {
   );
 }
 
+/** How long a merge or removal waits for "Undo" before it happens (F14). */
+export const UNDO_WINDOW = 6000;
+
+/**
+ * Merging a name into another and removing it can't be taken back in the catalog, so they wait
+ * a moment first: the row goes away at once, a toast offers "Undo", and only then does the
+ * change happen. Undo (or leaving before then) changes nothing.
+ */
+export function afterUndoWindow(opts: { title: string; description?: string; run: () => void; hide: (hidden: boolean) => void }) {
+  opts.hide(true);
+  let undone = false;
+  const timer = setTimeout(() => !undone && opts.run(), UNDO_WINDOW);
+  toast({
+    title: opts.title,
+    description: opts.description,
+    duration: UNDO_WINDOW,
+    action: {
+      label: "Undo",
+      onClick: () => {
+        undone = true;
+        clearTimeout(timer);
+        opts.hide(false);
+      },
+    },
+  });
+}
+
 function NodeRow({ p }: { p: NodeProposal }) {
   const confirm = useNodeConfirm();
   const rename = useNodeRename();
@@ -34,6 +61,7 @@ function NodeRow({ p }: { p: NodeProposal }) {
   const reject = useNodeReject();
   const tree = useTree();
   const [editing, setEditing] = useState(false);
+  const [waiting, setWaiting] = useState(false);
   const [name, setName] = useState(p.node.name);
   const scanning = useBusy();
   const busy = scanning || confirm.isPending || rename.isPending || merge.isPending || reject.isPending;
@@ -44,10 +72,23 @@ function NodeRow({ p }: { p: NodeProposal }) {
     .filter((n) => n.type === p.node.type && n.parentId === p.node.parentId && !similarIds.has(n.id) && n.id !== p.node.id)
     .sort((a, b) => b.count + (b.pending ?? 0) - (a.count + (a.pending ?? 0)))
     .slice(0, 8);
+  const failedLater = (e: unknown) => {
+    setWaiting(false);
+    onErr(e);
+  };
   const mergeTo = (id: number, target: string) =>
-    merge.mutate({ id: p.node.id, intoId: id }, { onError: onErr, onSuccess: () => toast({ tone: "success", title: `Merged into ${target}` }) });
+    afterUndoWindow({
+      title: `“${p.node.name}” will be merged into ${target}`,
+      hide: setWaiting,
+      run: () => settle(merge.mutateAsync({ id: p.node.id, intoId: id }), { onError: failedLater }),
+    });
   const doReject = () =>
-    reject.mutate(p.node.id, { onError: onErr, onSuccess: () => toast({ title: `Removed “${p.node.name}”`, description: "Its items went back to Unsorted." }) });
+    afterUndoWindow({
+      title: `“${p.node.name}” will be removed`,
+      description: "Its items go back to Unsorted.",
+      hide: setWaiting,
+      run: () => settle(reject.mutateAsync(p.node.id), { onError: failedLater }),
+    });
   // Everything but the main answer sits in one menu: rename, merge into another name, or drop it.
   const mergeTargets = [...p.similar, ...siblings];
   const menu: MenuEntry[] = [
@@ -59,6 +100,7 @@ function NodeRow({ p }: { p: NodeProposal }) {
     { label: "Not a real name", icon: <Undo2 size={15} />, onSelect: doReject },
   ];
 
+  if (waiting) return null;
   return (
     <li className="ntag card" title={scanning ? BUSY_HINT : undefined}>
       <div className="ntag__icon"><Sparkles size={16} /></div>
@@ -69,7 +111,7 @@ function NodeRow({ p }: { p: NodeProposal }) {
             onSubmit={(e) => {
               e.preventDefault();
               if (!name.trim()) return;
-              rename.mutate({ id: p.node.id, name: name.trim() }, { onError: onErr, onSuccess: () => setEditing(false) });
+              settle(rename.mutateAsync({ id: p.node.id, name: name.trim() }), { onError: onErr, onSuccess: () => setEditing(false) });
             }}
           >
             <TextField autoFocus aria-label="New name" value={name} onChange={(e) => setName(e.target.value)} onKeyDown={(e) => e.key === "Escape" && (e.stopPropagation(), setEditing(false))} />
@@ -98,7 +140,7 @@ function NodeRow({ p }: { p: NodeProposal }) {
       </div>
       {!editing && (
         <div className="ntag__actions">
-          <Button size="sm" variant="secondary" icon={<Check size={14} />} loading={confirm.isPending} disabled={busy} onClick={() => confirm.mutate(p.node.id, { onError: onErr })}>
+          <Button size="sm" variant="secondary" icon={<Check size={14} />} loading={confirm.isPending} disabled={busy} onClick={() => settle(confirm.mutateAsync(p.node.id), { onError: onErr })}>
             Looks right
           </Button>
           <DropdownMenu trigger={<IconButton label={`More for “${p.node.name}”`} icon={<MoreHorizontal size={16} />} disabled={busy} />} items={menu} />

@@ -581,7 +581,8 @@
   /* The whole window, dimmed and softened: nothing behind a sheet competes with it. */
   position: fixed;
   inset: 0;
-  z-index: 50;
+  /* Above the reader (60): a sheet opened while reading (Settings from the menu) must be seen (F13). */
+  z-index: 70;
   background: var(--bg-overlay);
   backdrop-filter: blur(3px) saturate(0.8);
   -webkit-backdrop-filter: blur(3px) saturate(0.8);
@@ -592,7 +593,7 @@
 }
 .dialog {
   position: fixed;
-  z-index: 51;
+  z-index: 71;
   top: 50%;
   left: 50%;
   transform: translate(-50%, -50%);

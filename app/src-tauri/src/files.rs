@@ -24,6 +24,33 @@ pub fn check(rel: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// "Open" hands a file to its default app. A library may catalogue any type (the extension
+/// list can be empty), so only documents, pictures, archives and media are opened that
+/// way: never a program or script (S18).
+pub const NOT_OPENED: &str =
+    "Archivist only opens documents, pictures, archives and media files. Use “Show in folder” to find this one.";
+
+const OPENABLE: &[&str] = &[
+    // Books and documents
+    "pdf", "epub", "mobi", "azw", "azw3", "kfx", "fb2", "djvu", "djv", "xps", "oxps", "txt", "md",
+    "rtf", "doc", "docx", "odt", "pages", "xls", "xlsx", "ods", "numbers", "csv", "ppt", "pptx",
+    "odp", "key", "chm", // Comics and archives
+    "cbz", "cbr", "cb7", "cbt", "cba", "zip", "rar", "7z", "tar", "gz", "tgz", "bz2", "xz",
+    // Pictures
+    "jpg", "jpeg", "png", "gif", "webp", "avif", "heic", "heif", "bmp", "tif", "tiff", "jxl", "psd",
+    // Audio and video
+    "mp3", "m4a", "m4b", "aac", "ogg", "oga", "opus", "flac", "wav", "mp4", "m4v", "mkv", "avi",
+    "mov", "webm",
+];
+
+/// Whether "Open" may hand `rel` to its default app.
+pub fn openable(rel: &str) -> bool {
+    Path::new(rel)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| OPENABLE.iter().any(|k| k.eq_ignore_ascii_case(e)))
+}
+
 /// Resolve a library-relative path (as spelled on disk) against `root`: [`check`]ed,
 /// and refused if it (through links) ends up outside the library. The file must exist.
 pub fn resolve(root: &Path, rel: &str) -> Result<PathBuf, String> {
@@ -79,5 +106,38 @@ mod tests {
             assert!(resolve(&root, bad).is_err(), "{bad} should be refused");
         }
         assert!(resolve(&root, "a/missing.pdf").is_err());
+    }
+
+    #[test]
+    fn opens_documents_never_programs() {
+        for ok in [
+            "a/x.pdf",
+            "Comics/Saga v01.CBZ",
+            "b/c.epub",
+            "p.jpeg",
+            "notes.txt",
+        ] {
+            assert!(openable(ok), "{ok}");
+        }
+        for bad in [
+            "setup.exe",
+            "run.bat",
+            "x.cmd",
+            "x.ps1",
+            "x.sh",
+            "x.app",
+            "x.lnk",
+            "x.js",
+            "x.vbs",
+            "x.msi",
+            "x.jar",
+            "x.scr",
+            "x.html",
+            "x.svg",
+            "noext",
+            "x.pdf.exe",
+        ] {
+            assert!(!openable(bad), "{bad}");
+        }
     }
 }

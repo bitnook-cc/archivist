@@ -37,6 +37,20 @@ pub fn updater_enabled<R: Runtime>(app: AppHandle<R>) -> bool {
     app.try_state::<UpdaterEnabled>().is_some_and(|u| u.0)
 }
 
+/// Get ready for an update to be installed: on Windows the installer ends the process
+/// directly, so the scan, look-ups and the library lock are stopped cleanly first (S18).
+/// Refused while files are being organized. The library is closed afterwards.
+#[tauri::command(async)]
+pub fn app_prepare_update<R: Runtime>(
+    app: AppHandle<R>,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    state.ensure_replaceable()?;
+    state.shutdown(std::time::Duration::from_secs(5));
+    crate::menu::set_library_open(&app, false);
+    Ok(())
+}
+
 /// Restart the app (after an update was installed). Refused while files are being
 /// organized; a running scan is stopped cleanly on exit.
 #[tauri::command(async)]

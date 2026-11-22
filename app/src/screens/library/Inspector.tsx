@@ -3,7 +3,7 @@ import { useState } from "react";
 import { api, type FileEntry, type Item, type ReadingStatus } from "../../api";
 import { applyReading, useReader } from "../../state/reader";
 import { useAssignPath, useItem } from "../../api/queries";
-import { basename, clueStrength, clueText, coverSeed, dirname, fieldLabel, formatBytes, formatNote, itemSubtitle, sourceLabel, STATUS } from "../../lib/format";
+import { basename, clueStrength, clueText, coverSeed, dirname, fieldLabel, formatBytes, formatNote, itemSubtitle, sourceLabel, statusOf } from "../../lib/format";
 import { BUSY_HINT, fileManager, useBusy, useUI } from "../../state/store";
 import { Badge, Button, Cover, EmptyState, IconButton, Loading, Segmented, toast, Truncate } from "../../ui";
 import { HierarchyPicker } from "../review/HierarchyPicker";
@@ -49,7 +49,7 @@ function InspectorBody({ item }: { item: Item }) {
   const busy = useBusy();
   const assign = useAssignPath();
   const [picking, setPicking] = useState(false);
-  const status = STATUS[item.status];
+  const status = statusOf(item.status);
 
   return (
     <div className="insp" key={item.uid}>
