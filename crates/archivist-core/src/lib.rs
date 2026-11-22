@@ -134,6 +134,11 @@ pub enum Error {
     JournalNotFound(String),
     #[error("invalid journal {0}")]
     InvalidJournal(String),
+    /// The interrupted Organize run `id` was recorded on another computer (`host`, if
+    /// known) or by an older version: ask the user, then
+    /// [`Library::journal_adopt`] it before resuming or rolling it back.
+    #[error("plan {id} was interrupted on {}; confirm before finishing it here", host.as_deref().unwrap_or("another computer or an older version of Archivist"))]
+    JournalForeign { id: String, host: Option<String> },
     /// A tag provider failed, or its configuration, approval or key is unusable.
     #[error("{0}")]
     Provider(String),
