@@ -289,8 +289,10 @@ enum Command {
     },
     /// Search inside books: read the text of the library's PDFs into this computer's
     /// search index (`index --on` turns indexing on for this library here and runs a
-    /// pass; `--off` turns it off, keeping the index; `--status` shows what is covered).
-    /// Works while the app has the library open.
+    /// pass; `--off` turns it off, keeping the index, `--off --delete` also deletes it;
+    /// `--status` shows what is covered, `--estimate` what indexing would take; `--list`
+    /// and `--delete-all` manage every index on this computer). Works while the app has
+    /// the library open.
     Index {
         /// Any folder inside the library (defaults to the current directory).
         dir: Option<PathBuf>,
@@ -300,9 +302,31 @@ enum Command {
         /// Turn indexing on for this library on this computer, then index.
         #[arg(long, conflicts_with = "off")]
         on: bool,
-        /// Turn indexing off for this library on this computer (keeps the index).
+        /// Turn indexing off for this library on this computer (keeps the index unless
+        /// `--delete` is given too).
         #[arg(long)]
         off: bool,
+        /// With `--off`: also delete this library's index on this computer.
+        #[arg(long, requires = "off")]
+        delete: bool,
+        /// Show how many pages, how much space and roughly how long indexing this
+        /// library takes.
+        #[arg(long)]
+        estimate: bool,
+        /// List every search index on this computer with its size (no library needed).
+        #[arg(long, conflicts_with_all = ["on", "off", "status", "estimate"])]
+        list: bool,
+        /// Delete every search index on this computer and turn indexing off for those
+        /// libraries (no library needed).
+        #[arg(long, conflicts_with_all = ["on", "off", "status", "estimate", "list"])]
+        delete_all: bool,
+        /// Delete the indexes of libraries not opened for 90 days (no library needed).
+        #[arg(long, conflicts_with_all = ["on", "off", "status", "estimate", "list", "delete_all"])]
+        delete_old: bool,
+        /// Delete the text of files no longer in this library now, instead of after 30
+        /// days.
+        #[arg(long, conflicts_with_all = ["on", "off", "status", "estimate"])]
+        purge_unused: bool,
         /// Print JSON instead of text.
         #[arg(long)]
         json: bool,
@@ -927,18 +951,31 @@ fn main() -> Result<()> {
             status,
             on,
             off,
+            delete,
+            estimate,
+            list,
+            delete_all,
+            delete_old,
+            purge_unused,
             json,
         } => {
-            let library = open_read_only(dir)?;
-            index::index_command(
-                &library,
-                &index::IndexArgs {
-                    status,
-                    on,
-                    off,
-                    json,
-                },
-            )?;
+            if list || delete_all || delete_old {
+                index::indexes_command(list, delete_all, delete_old, json)?;
+            } else {
+                let library = open_read_only(dir)?;
+                index::index_command(
+                    &library,
+                    &index::IndexArgs {
+                        status,
+                        on,
+                        off,
+                        delete,
+                        estimate,
+                        purge_unused,
+                        json,
+                    },
+                )?;
+            }
         }
         Command::Search {
             args,
