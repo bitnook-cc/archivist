@@ -14,7 +14,7 @@ export interface IndexContext {
 
 const BYTES_PER_PAGE = 4_400;
 const PAGES_PER_MINUTE = 6_000;
-const PDF_BYTES_PER_PAGE = 100_000;
+const PDF_BYTES_PER_PAGE = 300_000;
 const EPUB_BYTES_PER_PAGE = 3_000;
 const DAY = 864e5;
 
@@ -42,7 +42,7 @@ const others: IndexEntry[] = [
 
 const textFiles = (files: FileEntry[]) => files.filter((f) => f.state === "present" && (f.mediaType === "application/pdf" || f.mediaType === "application/epub+zip"));
 const pagesOf = (f: FileEntry) =>
-  f.mediaType === "application/pdf" ? Math.min(900, Math.max(1, Math.ceil(f.size / PDF_BYTES_PER_PAGE))) : Math.max(1, Math.ceil(f.size / EPUB_BYTES_PER_PAGE));
+  f.mediaType === "application/pdf" ? Math.min(1_500, Math.max(1, Math.ceil(f.size / PDF_BYTES_PER_PAGE))) : Math.min(1_500, Math.max(1, Math.ceil(f.size / EPUB_BYTES_PER_PAGE)));
 
 export function createIndexMock(ctx: IndexContext) {
   const listeners = new Set<(p: IndexProgress) => void>();

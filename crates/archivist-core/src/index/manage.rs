@@ -35,11 +35,14 @@ pub const BYTES_PER_PAGE: u64 = 4_400;
 /// desktop in the foreground; the app indexes at low priority with one helper, and
 /// many computers are slower, so the estimate assumes well under half of that.
 pub const PAGES_PER_MINUTE: u64 = 6_000;
-/// Pages assumed per byte of a PDF whose page count is not known (no PDF info): game
-/// books and scanned books average about 100 KB a page.
-pub const PDF_BYTES_PER_PAGE: u64 = 100_000;
-/// Pages assumed per byte of an EPUB (compressed text and a few images).
+/// Bytes per page assumed for a PDF whose page count is not known (no PDF info): the
+/// game books of the test library with known counts average about 350 KB a page.
+pub const PDF_BYTES_PER_PAGE: u64 = 300_000;
+/// Bytes per page assumed for an EPUB (compressed text and a few images).
 pub const EPUB_BYTES_PER_PAGE: u64 = 3_000;
+/// A file whose page count is estimated from its size counts at most this many pages
+/// (large files are large because of pictures, not text).
+pub const MAX_ESTIMATED_PAGES: u64 = 1_500;
 /// A library's own figures replace the defaults once it has this many pages indexed.
 pub const MEASURE_MIN_PAGES: u64 = 200;
 
@@ -93,7 +96,7 @@ fn file_pages(media_type: &str, size: u64, known: Option<u32>) -> u64 {
     } else {
         EPUB_BYTES_PER_PAGE
     };
-    size.div_ceil(per).max(1)
+    size.div_ceil(per).clamp(1, MAX_ESTIMATED_PAGES)
 }
 
 /// This computer's figures for an index: `(bytes per page, pages per minute)`, each
@@ -708,11 +711,11 @@ mod tests {
     fn estimate_uses_file_sizes_and_the_defaults() {
         let (_dir, library) = library_with(
             "ttrpg",
-            &[("a.pdf", 250_000), ("b.pdf", 40_000), ("c.txt", 10)],
+            &[("a.pdf", 650_000), ("b.pdf", 40_000), ("c.txt", 10)],
         );
         let e = estimate(&library).unwrap();
         assert_eq!(e.files, 2);
-        // 250,009 bytes → 3 pages; 40,009 → 1 page (no PDF info without a renderer).
+        // 650,009 bytes → 3 pages; 40,009 → 1 page (no PDF info without a renderer).
         assert_eq!(e.pages, 4);
         assert_eq!(e.pages_known, 0);
         assert_eq!(e.bytes, 4 * BYTES_PER_PAGE);
@@ -721,6 +724,10 @@ mod tests {
         assert_eq!(file_pages(TEXT_TYPES[0], 1, Some(320)), 320);
         assert_eq!(file_pages(TEXT_TYPES[1], 30_000, None), 10);
         assert_eq!(file_pages(TEXT_TYPES[1], 0, None), 1);
+        assert_eq!(
+            file_pages(TEXT_TYPES[1], 120_000_000, None),
+            MAX_ESTIMATED_PAGES
+        );
     }
 
     #[test]

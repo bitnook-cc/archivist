@@ -1223,7 +1223,7 @@ background scheduling (below), and "Inside books" search.
   alongside). `index::page` returns a cited page's stored text.
 - **Managing indexes** (`index::manage`). *Estimate*: PDFs and EPUBs with a present
   location; pages from the PDF info page count (`Catalog::page_counts`, the `pdfinfo`
-  `page_count` signal), else the file size (100 KB a page for a PDF, 3 KB for an EPUB);
+  `page_count` signal), else the file size (300 KB a page for a PDF, 3 KB for an EPUB, at most 1,500 pages a file);
   times 4,400 bytes a page (the FTS5 measurement, 4.26 KB, plus row overhead) and 6,000
   pages a minute (the smoke test read about 14,500 a minute in the foreground; the app
   reads at low priority on slower computers too). Once this computer's index of the library
