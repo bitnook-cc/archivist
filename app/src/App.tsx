@@ -9,6 +9,7 @@ import { useUI } from "./state/store";
 import { useMenuEvents } from "./state/useMenuEvents";
 import { useLookupEvents } from "./state/useLookupEvents";
 import { useCloudEvents } from "./state/cloud";
+import { useIndexEvents } from "./state/indexing";
 import { useScanEvents } from "./state/useScanEvents";
 import { useTakenOver } from "./state/useTakenOver";
 import { useUpdates } from "./state/updates";
@@ -43,6 +44,7 @@ export function App() {
   useTakenOver();
   useLookupEvents();
   useCloudEvents();
+  useIndexEvents();
   useThumbEvents();
   useUpdates();
   return (

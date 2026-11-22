@@ -1,6 +1,6 @@
-import { ChevronLeft, ChevronRight, GalleryHorizontal, Minus, Plus } from "lucide-react";
+import { ChevronLeft, ChevronRight, GalleryHorizontal, List, Minus, Plus } from "lucide-react";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react";
-import { api, type ReaderBook, type ReaderPosition } from "../../api";
+import { api, type OutlineItem, type PageMatch, type ReaderBook, type ReaderPosition } from "../../api";
 
 import { IconButton, Segmented } from "../../ui";
 import { BottomBar, keyForControl, OptionRow, OptionsPanel, TopBar, useChrome } from "./Chrome";
@@ -8,6 +8,9 @@ import { clickZone, displayOrder, keyMove, pageFromPosition, progressAt, renderW
 import { pagedPrefs, savePagedPrefs } from "./prefs";
 import { useUI } from "../../state/store";
 import { OpenElsewhere } from "./Reader";
+import { matchKey, nextHitPage, startPage, stepMatch, type Hit, type HitPage } from "./find";
+import { FindBar, PageHits, type FindStatus } from "./FindBar";
+import { currentEntry, outlineTree, type OutlineNode } from "./outline";
 
 /** Width ÷ height assumed for a comic page until it has loaded. */
 const DEFAULT_ASPECT = 2 / 3;
@@ -50,11 +53,14 @@ function layoutView(pages: number[], aspect: (p: number) => number, fit: Fit, zo
 
 export function PagedReader({
   book,
+  hit,
   onProgress,
   onClose,
   onOpenElsewhere,
 }: {
   book: ReaderBook;
+  /** Opened from a search hit: start at its page and mark its words there. */
+  hit?: Hit;
   onProgress: (p: ReaderPosition) => void;
   onClose: () => void;
   onOpenElsewhere: () => void;
@@ -70,13 +76,56 @@ export function PagedReader({
   const fit = prefs.fit;
   const [zoom, setZoom] = useState(1);
   const [rtl, setRtl] = useState(book.rtl && look === "comic");
-  const [page, setPage] = useState(() => pageFromPosition(book.position, book.pages));
+  // The matching page being shown: the hit's, then whichever of the book's matching pages the
+  // reader moved to (its words found again there).
+  const [active, setActive] = useState<HitPage | undefined>(() => (hit ? { at: hit.at, highlight: hit.highlight, snippet: hit.snippet } : undefined));
+  // A search hit opens at its page (the reader's own position otherwise).
+  const hitPage = active ? startPage(active.at, book.pages) : null;
+  const [page, setPage] = useState(() => hitPage ?? pageFromPosition(book.position, book.pages));
+  const terms = useMemo(() => active?.highlight ?? [], [active]);
+  // Words to mark (or, failing that, a snippet to show): PDF pages are searched by the helper;
+  // comics have no text, so their hits show the snippet.
+  const searched = !!active && (terms.length > 0 || !!active.snippet);
+  const willSearch = kind === "pdf" && hitPage != null && terms.length > 0;
+  const [find, setFind] = useState<{ status: FindStatus; matches: PageMatch[]; current: number }>(() => ({
+    status: willSearch ? "searching" : "done",
+    matches: [],
+    current: 0,
+  }));
+  const [findOpen, setFindOpen] = useState(() => !!hit && (searched || !!hit.newerVersion));
+  const showMatches = findOpen && page === hitPage && find.matches.length > 0;
+  // The book's matching pages (they arrive after the book opened), by page index.
+  const hitPages = useMemo(() => {
+    const out = new Map<number, HitPage>();
+    for (const p of hit?.pages ?? []) {
+      const n = startPage(p.at, book.pages);
+      if (n != null && !out.has(n)) out.set(n, p);
+    }
+    return out;
+  }, [hit?.pages, book.pages]);
+  const hitPageList = useMemo(() => [...hitPages.keys()].sort((a, b) => a - b), [hitPages]);
+  // Moving back to the previous matching page starts at its last match.
+  const fromEnd = useRef(false);
   const [aspects, setAspects] = useState<Record<number, number>>(() =>
     Object.fromEntries(book.sizes.map(([w, h], i) => [i, w > 0 && h > 0 ? w / h : DEFAULT_ASPECT])),
   );
   const [failed, setFailed] = useState<Record<number, true>>({});
   const [optionsOpen, setOptionsOpen] = useState(false);
   const [stripOpen, setStripOpen] = useState(false);
+  // A PDF's bookmarks, from the PDF helper: the contents panel (no button when there are none).
+  const [outline, setOutline] = useState<OutlineItem[]>([]);
+  const [tocOpen, setTocOpen] = useState(false);
+  useEffect(() => {
+    if (book.kind !== "pdf") return;
+    let gone = false;
+    api
+      .readerOutline(book.token)
+      .then((items) => !gone && setOutline(items))
+      .catch(() => undefined); // no contents panel then
+    return () => {
+      gone = true;
+    };
+  }, [book.kind, book.token]);
   const chrome = useChrome();
   const scrollRef = useRef<HTMLDivElement>(null);
   const stage = useSize(scrollRef);
@@ -196,11 +245,74 @@ export function PagedReader({
     onProgress({ position: String(p.page), page: p.page, pages: book.pages, fraction: p.fraction, finished: p.finished });
   }, [layout, list, at, page, stripEnd, book.pages, onProgress]);
 
+  // ---- A search hit: its words found again on its page ---------------------------------------
+
+  useEffect(() => {
+    if (!willSearch || hitPage == null) return;
+    let gone = false;
+    api
+      .readerFind(book.token, hitPage, terms)
+      .then((r) => {
+        if (gone) return;
+        const current = fromEnd.current ? Math.max(0, r.matches.length - 1) : 0;
+        fromEnd.current = false;
+        setFind({ status: "done", matches: r.matches, current });
+      })
+      .catch(() => !gone && setFind({ status: "failed", matches: [], current: 0 }));
+    return () => {
+      gone = true;
+    };
+  }, [book.token, terms, hitPage, willSearch]);
+
+  const stepFind = useCallback((dir: 1 | -1) => setFind((f) => ({ ...f, current: stepMatch(f.current, f.matches.length, dir) })), []);
+
+  /** Go to the book's next (or previous) matching page from the page on screen; false at the end. */
+  const stepHitPage = useCallback(
+    (dir: 1 | -1, atEnd = false) => {
+      const target = nextHitPage(hitPageList, page, dir);
+      const next = target == null ? undefined : hitPages.get(target);
+      if (target == null || !next) return false;
+      fromEnd.current = atEnd;
+      setActive(next);
+      setFind({ status: kind === "pdf" && next.highlight.length > 0 ? "searching" : "done", matches: [], current: 0 });
+      setFindOpen(true);
+      jump(target);
+      return true;
+    },
+    [hitPageList, hitPages, page, kind, jump],
+  );
+
+  /** Up / Down through the matches of the page, then on to the next matching page. */
+  const stepThrough = useCallback(
+    (dir: 1 | -1) => {
+      const { current, matches } = find;
+      const inside = showMatches && (dir > 0 ? current < matches.length - 1 : current > 0);
+      if (inside || (!stepHitPage(dir, dir < 0) && showMatches)) stepFind(dir);
+    },
+    [find, showMatches, stepHitPage, stepFind],
+  );
+
+  // The current match is kept in view (zoomed in, or in the strip).
+  const currentMatch = find.current;
+  useEffect(() => {
+    if (!showMatches) return;
+    const frame = requestAnimationFrame(() => scrollRef.current?.querySelector(".reader__hit.is-current")?.scrollIntoView?.({ block: "nearest", inline: "nearest" }));
+    return () => cancelAnimationFrame(frame);
+  }, [showMatches, currentMatch, zoom]);
+
   // ---- Keys, wheel, clicks and dragging ------------------------------------------------------
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.altKey || e.metaKey || keyForControl(e)) return;
+      // On the hit's page, Up / Down (and Enter) move between its matches, and on to the book's
+      // other matching pages; Left / Right turn pages.
+      const dir = showMatches || (findOpen && hitPageList.length > 1) ? matchKey(e) : null;
+      if (dir) {
+        e.preventDefault();
+        stepThrough(dir);
+        return;
+      }
       if (e.ctrlKey) {
         if (e.key === "=" || e.key === "+") setZoom((z) => zoomStep(z, 1));
         else if (e.key === "-") setZoom((z) => zoomStep(z, -1));
@@ -224,7 +336,7 @@ export function PagedReader({
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [rtl, layout, go]);
+  }, [rtl, layout, go, showMatches, findOpen, hitPageList.length, stepThrough]);
 
   useEffect(() => {
     const el = scrollRef.current;
@@ -311,6 +423,12 @@ export function PagedReader({
         <p>This page couldn’t be shown.</p>
         {kind === "pdf" && <OpenElsewhere kind="pdf" onClick={onOpenElsewhere} />}
       </div>
+    ) : showMatches && p === hitPage ? (
+      // The hit's page carries its matches, positioned as fractions of the page.
+      <div key={p} className="reader__page-wrap" style={{ width: w, height: h }} data-page={layout === "vertical" ? p : undefined}>
+        <PageImage src={url(p, w)} w={w} h={h} label={pageLabel(p)} lazy={lazy} onRatio={(r) => learn(p, r)} onFail={() => fail(p)} />
+        <PageHits matches={find.matches} current={find.current} />
+      </div>
     ) : (
       <PageImage key={p} src={url(p, w)} w={w} h={h} label={pageLabel(p)} lazy={lazy} page={layout === "vertical" ? p : undefined} onRatio={(r) => learn(p, r)} onFail={() => fail(p)} />
     );
@@ -358,7 +476,35 @@ export function PagedReader({
           setOptionsOpen((o) => !o);
           chrome.pin("options", !optionsOpen);
         }}
+        extra={
+          outline.length > 0 ? (
+            <IconButton
+              label={tocOpen ? "Hide contents" : "Contents"}
+              icon={<List size={17} />}
+              active={tocOpen}
+              aria-expanded={tocOpen}
+              onClick={() => {
+                setTocOpen((o) => !o);
+                chrome.pin("toc", !tocOpen);
+              }}
+            />
+          ) : undefined
+        }
       />
+      {tocOpen && outline.length > 0 && (
+        <nav className="reader__toc" aria-label="Contents">
+          <h2>Contents</h2>
+          <OutlineList
+            nodes={outlineTree(outline)}
+            current={currentEntry(outline, page)}
+            onPick={(p) => {
+              jump(p);
+              setTocOpen(false);
+              chrome.pin("toc", false);
+            }}
+          />
+        </nav>
+      )}
       <OptionsPanel
         open={optionsOpen}
         label="View options"
@@ -433,6 +579,26 @@ export function PagedReader({
       >
         {stage.w > 0 && content}
       </div>
+
+      {findOpen && hit && (hit.newerVersion || page === hitPage || hitPageList.length > 1) && (
+        <FindBar
+          status={find.status}
+          count={page === hitPage ? find.matches.length : 0}
+          current={find.current}
+          snippet={active?.snippet}
+          newerVersion={hit.newerVersion}
+          searched={searched && page === hitPage}
+          onStep={stepFind}
+          onClose={() => setFindOpen(false)}
+          pages={{
+            index: hitPageList.indexOf(page),
+            count: hitPageList.length,
+            hasPrev: nextHitPage(hitPageList, page, -1) != null,
+            hasNext: nextHitPage(hitPageList, page, 1) != null,
+            onStep: (dir) => void stepHitPage(dir),
+          }}
+        />
+      )}
 
       {!single && (
         <BottomBar chrome={chrome}>
@@ -525,5 +691,30 @@ function PageStrip({ book, page, rtl, url, onPick }: { book: ReaderBook; page: n
         </button>
       ))}
     </div>
+  );
+}
+
+/** A PDF's bookmarks, nested; one pointing nowhere in this file is shown but can't be picked. */
+function OutlineList({ nodes, current, onPick }: { nodes: OutlineNode[]; current: number | null; onPick: (page: number) => void }) {
+  return (
+    <ol>
+      {nodes.map((node) => {
+        const here = node.index === current;
+        return (
+          <li key={node.index}>
+            <button
+              type="button"
+              className={["reader__toc-item", here && "is-current"].filter(Boolean).join(" ")}
+              aria-current={here ? "location" : undefined}
+              disabled={node.page == null}
+              onClick={() => node.page != null && onPick(node.page)}
+            >
+              {node.title}
+            </button>
+            {node.children.length > 0 && <OutlineList nodes={node.children} current={current} onPick={onPick} />}
+          </li>
+        );
+      })}
+    </ol>
   );
 }

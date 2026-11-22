@@ -7,6 +7,7 @@ mod clues;
 mod detail;
 mod dto;
 mod files;
+mod indexing;
 mod items;
 mod lookups;
 mod menu;
@@ -14,6 +15,7 @@ mod organize;
 mod reader;
 mod recent;
 mod review;
+mod search;
 mod settings;
 mod smoke;
 mod state;
@@ -625,6 +627,50 @@ fn cloud_status(state: State<'_, AppState>) -> Option<CloudProgress> {
 #[tauri::command(async)]
 fn reader_open(state: State<'_, AppState>, uid: String) -> CmdResult<ReaderBook> {
     reader::open(&state, &uid)
+}
+
+/// Open a file of content `hash` at `at` (a search hit or a citation): that file, not
+/// the item's preferred one (indexing design §6.4).
+#[tauri::command(async)]
+fn reader_open_content(
+    state: State<'_, AppState>,
+    session: Option<u64>,
+    hash: String,
+    at: dto::ContentAt,
+) -> CmdResult<dto::ReaderContent> {
+    reader::open_content(&state, session, &hash, at)
+}
+
+/// Search inside the books of the open library (indexing design §2.2): pages grouped
+/// by book, with the browser's filters; runs outside the state lock.
+#[tauri::command(async)]
+fn search_inside(
+    state: State<'_, AppState>,
+    session: Option<u64>,
+    query: dto::InsideQuery,
+) -> CmdResult<dto::InsideResults> {
+    search::search_inside(&state, session, query)
+}
+
+/// Where `terms` are on page `page` of an open book (PDFs only).
+#[tauri::command(async)]
+fn reader_find(
+    state: State<'_, AppState>,
+    token: String,
+    page: u64,
+    terms: Vec<String>,
+) -> CmdResult<archivist_core::reader::PageFind> {
+    reader::find(&state, &token, page, &terms)
+}
+
+/// The bookmarks (table of contents) of an open PDF, read by the PDF helper; empty for
+/// other books (an EPUB's contents come from the book itself in the webview).
+#[tauri::command(async)]
+fn reader_outline(
+    state: State<'_, AppState>,
+    token: String,
+) -> CmdResult<Vec<archivist_core::reader::OutlineItem>> {
+    reader::outline(&state, &token)
 }
 
 /// Close a book: its token stops working (a PDF's helper stops).
@@ -1416,6 +1462,10 @@ fn with_commands<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
             cloud_cancel,
             cloud_status,
             reader_open,
+            reader_open_content,
+            search_inside,
+            reader_find,
+            reader_outline,
             reader_close,
             reader_progress,
             reader_set_rtl,
@@ -1435,6 +1485,16 @@ fn with_commands<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
             providers_run,
             providers_cancel,
             providers_status,
+            indexing::index_overview,
+            indexing::index_set_enabled,
+            indexing::index_dismiss_prompt,
+            indexing::index_pause,
+            indexing::index_status,
+            indexing::index_purge_unused,
+            indexing::indexes_list,
+            indexing::indexes_delete,
+            indexing::index_for_root,
+            indexing::index_delete_for_root,
             updates::updater_enabled,
             updates::app_prepare_update,
             updates::app_restart,
@@ -1463,6 +1523,8 @@ pub fn run() {
         .setup(|app| {
             updates::init(app)?;
             thumbs::init_renderer(app.handle());
+            // Search indexes of libraries not opened for 90 days go (§4.6).
+            indexing::forget_old_indexes();
             smoke::start(app.handle());
             app.manage(RecentStore::user());
             let menu = menu::build(app.handle())?;
@@ -1488,6 +1550,7 @@ pub fn run() {
 #[doc(hidden)]
 pub mod testing {
     pub use crate::cloud::PROGRESS_EVENT as CLOUD_EVENT;
+    pub use crate::indexing::PROGRESS_EVENT as INDEX_EVENT;
     pub use crate::lookups::PROGRESS_EVENT as PROVIDERS_EVENT;
     pub use crate::organize::PLAN_EVENT;
     pub use crate::recent::RecentStore;

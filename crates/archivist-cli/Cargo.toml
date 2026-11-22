@@ -17,5 +17,8 @@ clap.workspace = true
 serde_json.workspace = true
 rpassword = "7.5.5"
 
+[dev-dependencies]
+tempfile.workspace = true
+
 [lints]
 workspace = true

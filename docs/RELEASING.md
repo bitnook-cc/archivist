@@ -148,6 +148,40 @@ cover are tried again.
 An app built without these pieces still works: PDF covers then come from embedded
 images only.
 
+## Uninstalling and app data
+
+Search inside files keeps a search index per library on each computer
+(`docs/indexing.md` §4.5): `%LOCALAPPDATA%\Archivist\indexes\` and the per-computer switch
+file `%LOCALAPPDATA%\Archivist\indexing.json` on Windows, `~/Library/Caches/Archivist/`
+on macOS. Indexes can be rebuilt, so they go with the app:
+
+- **NSIS installer** (Windows, per user): `app/src-tauri/windows/hooks.nsh` is Tauri's
+  `NSIS_HOOK_POSTUNINSTALL` (`bundle.windows.nsis.installerHooks`). On every real uninstall
+  it deletes the `indexes` folder and `indexing.json`. It does nothing during an update: the
+  updater runs the old uninstaller with `/UPDATE`, which sets Tauri's `$UpdateMode`. When the
+  user ticks the uninstaller's **Delete the application data**, Tauri removes its own
+  folders (`%APPDATA%\cc.bitnook.archivist` and `%LOCALAPPDATA%\cc.bitnook.archivist`:
+  window size, webview data) and the hook also removes `%APPDATA%\Archivist` (recent
+  libraries, look-up approvals) and `%LOCALAPPDATA%\Archivist` (this installation's machine
+  id). Without the tick those stay for a reinstall. Libraries and their `.archivist` folders
+  are never touched. Look-up keys live in Windows Credential Manager and stay either way.
+- **MSI** (per machine, admin): has no such hook. Uninstalling it leaves every user's
+  indexes in place. Each user can delete them in Settings › Search inside files (or with
+  `archivist index --delete-all`), and the app deletes indexes of libraries not opened for
+  90 days anyway. A WiX custom action could remove the indexes of the user who runs the
+  uninstall only; it is not built.
+- **macOS**: an app is removed by moving it to the Bin, with no step to hook. The app cleans
+  up after itself instead: Settings › Search inside files deletes indexes (one or all),
+  turning indexing off offers to delete, forgetting a library from Recent offers to delete
+  its index, and indexes of libraries not opened for 90 days are deleted when the app
+  starts. macOS may also clear the caches folder; indexes are then rebuilt.
+
+To check that the hook compiles without building an installer, include it in a small script
+that declares `Var UpdateMode` and `Var DeleteAppDataCheckboxState`, inserts the macro in an
+`Uninstall` section, and run `makensis` from `%LOCALAPPDATA%\tauri\NSIS\Bin` on it (Tauri
+downloads NSIS there on the first `tauri build`). `npm run tauri build -- --bundles nsis`
+builds the real installer.
+
 ## Checking a build locally
 
 From the repository root, in a POSIX shell (Git Bash on Windows):

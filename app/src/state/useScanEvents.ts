@@ -7,6 +7,7 @@ import { invalidateLibrary } from "../api/queries";
 import { isCurrent } from "../api/session";
 import { plural } from "../lib/format";
 import { toast } from "../ui";
+import { checkIndexPrompt } from "./indexing";
 import { noticeFor, useUI } from "./store";
 
 const TERMINAL = ["done", "cancelled", "error"];
@@ -47,6 +48,8 @@ export function handleScanEvent(p: ScanProgress, lastRefresh: { at: number }) {
     return;
   }
   s.setScanNotice(noticeFor(p, s.library.root));
+  // Search inside files: the one-time prompt, for libraries with a lot of text.
+  void checkIndexPrompt();
   const skipped = { excluded: p.excluded ?? 0, skippedEmpty: p.skippedEmpty ?? 0 };
   s.setLastSkipped(skipped);
   const { view, go } = useUI.getState();

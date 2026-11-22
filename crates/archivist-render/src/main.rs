@@ -12,6 +12,8 @@
 //!                  [--max-bytes <n>] [--timeout <secs>] [--idle <secs>]
 //! archivist-render --pdfium <library> --info --input <pdf>
 //!                  [--text-chars <n>] [--text-pages <n>] [--max-bytes <n>] [--timeout <secs>]
+//! archivist-render --pdfium <library> --text --input <pdf>
+//!                  [--max-bytes <n>] [--timeout <secs>]
 //! archivist-render --pdfium <library> --probe
 //! archivist-render --version
 //! ```
@@ -30,12 +32,22 @@
 //! `--info` (details and look-up text excerpts): title, author and the other document
 //! information fields, the page count and optionally the text of the first pages as
 //! one JSON line, see [`info`]. Same limits and exit codes as one-shot.
+//!
+//! `--text` (the search index): every page's text and page label and the outline, as
+//! JSON lines streamed page by page, see [`text`]. Same exit codes as one-shot; the
+//! watchdog allows `--timeout` until the document is open and then a time that grows
+//! with the page count ([`text::limit`]).
 
 use pdfium_render::prelude::*;
-use std::{path::PathBuf, process::ExitCode, time::Duration};
+use std::{
+    path::PathBuf,
+    process::ExitCode,
+    time::{Duration, Instant},
+};
 
 mod info;
 mod serve;
+mod text;
 
 /// Exit codes (the protocol; `archivist_core::thumbs::render` maps them).
 mod exit {
@@ -58,8 +70,8 @@ mod exit {
 }
 
 /// Version of the argv / exit code protocol, printed by `--version` (2: `--serve`; 3:
-/// `--info`).
-const PROTOCOL: u32 = 3;
+/// `--info`; 4: `--text`; 5: `--serve` answers `find`; 6: `--serve` answers `outline`).
+const PROTOCOL: u32 = 6;
 /// Largest long edge drawn for a cover, whatever is asked: 2048² RGBA is 16 MB.
 const MAX_SIZE: u32 = 2048;
 const MIN_SIZE: u32 = 16;
@@ -83,6 +95,8 @@ struct Request {
     /// `--info`: characters of text wanted (0: none) and from how many pages.
     text_chars: usize,
     text_pages: u32,
+    /// `--text`: every page's text.
+    text: bool,
 }
 
 fn parse(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<Request, String> {
@@ -100,6 +114,7 @@ fn parse(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<Request, 
         info: false,
         text_chars: 0,
         text_pages: 3,
+        text: false,
     };
     while let Some(arg) = args.next() {
         let arg = arg
@@ -127,6 +142,7 @@ fn parse(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<Request, 
             "--probe" => req.probe = true,
             "--serve" => req.serve = true,
             "--info" => req.info = true,
+            "--text" => req.text = true,
             "--text-chars" => {
                 req.text_chars = usize::try_from(number(value()?)?)
                     .unwrap_or(usize::MAX)
@@ -137,13 +153,23 @@ fn parse(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<Request, 
         }
     }
     req.pdfium = pdfium.ok_or("--pdfium is required")?;
-    if (req.serve || req.info) && req.input.is_none() {
-        return Err("--serve and --info need --input".into());
+    if (req.serve || req.info || req.text) && req.input.is_none() {
+        return Err("--serve, --info and --text need --input".into());
     }
-    if req.serve && req.info {
-        return Err("--serve and --info do not go together".into());
+    if [req.serve, req.info, req.text]
+        .iter()
+        .filter(|m| **m)
+        .count()
+        > 1
+    {
+        return Err("--serve, --info and --text do not go together".into());
     }
-    if !req.probe && !req.serve && !req.info && (req.input.is_none() || req.output.is_none()) {
+    if !req.probe
+        && !req.serve
+        && !req.info
+        && !req.text
+        && (req.input.is_none() || req.output.is_none())
+    {
         return Err("--input and --output are required".into());
     }
     Ok(req)
@@ -220,12 +246,15 @@ fn draw(page: &PdfPage, width: u32, height: u32, max: u32) -> Result<image::RgbI
     Ok(image::DynamicImage::ImageRgba8(image).into_rgb8())
 }
 
-fn run(req: &Request) -> Result<(), Fail> {
+fn run(req: &Request, started: Instant) -> Result<(), Fail> {
     // `--serve`: the watchdog runs from the start, so loading PDFium and opening the
     // document are bounded like a page (the hello line clears it).
     let watch = req
         .serve
         .then(|| serve::start_watchdog(req.timeout, req.idle));
+    // `--text`: `--timeout` until the document is open, then a whole-run deadline that
+    // grows with the page count.
+    let deadline = req.text.then(|| text::start_watchdog(req.timeout));
     let bindings = Pdfium::bind_to_library(&req.pdfium).map_err(fail(exit::NO_LIBRARY))?;
     let pdfium = Pdfium::new(bindings);
     if req.probe {
@@ -241,6 +270,9 @@ fn run(req: &Request) -> Result<(), Fail> {
     }
     if req.info {
         return info::run(&document, req.text_pages, req.text_chars);
+    }
+    if let Some(deadline) = &deadline {
+        return text::run(&document, deadline, started, req.timeout);
     }
     let Some(output) = &req.output else {
         return Err(Fail(exit::USAGE, "--output is required".into()));
@@ -280,8 +312,10 @@ fn main() -> ExitCode {
         }
     };
     // Whatever PDFium does, this process ends in time (also when the caller is gone).
-    // `--serve` has its own watchdog, per request (see `serve`).
-    if !req.serve {
+    // `--serve` has its own watchdog, per request (see `serve`), and `--text` one whose
+    // deadline grows once the page count is known (see `text`).
+    let started = Instant::now();
+    if !req.serve && !req.text {
         let timeout = req.timeout;
         std::thread::spawn(move || {
             std::thread::sleep(timeout);
@@ -289,7 +323,7 @@ fn main() -> ExitCode {
             std::process::exit(i32::from(exit::TIMEOUT));
         });
     }
-    match run(&req) {
+    match run(&req, started) {
         Ok(()) => ExitCode::from(exit::OK),
         Err(Fail(code, message)) => {
             eprintln!("archivist-render: {message}");
@@ -360,6 +394,18 @@ mod tests {
         assert!(parse(args(&["--pdfium", "p", "--info"])).is_err());
         assert!(parse(args(&[
             "--pdfium", "p", "--info", "--serve", "--input", "a"
+        ]))
+        .is_err());
+    }
+
+    #[test]
+    fn text_needs_only_an_input_and_goes_alone() {
+        let req = parse(args(&["--pdfium", "p", "--text", "--input", "a.pdf"])).unwrap();
+        assert!(req.text && !req.info && !req.serve && req.output.is_none());
+        assert!(parse(args(&["--pdfium", "p", "--text"])).is_err());
+        assert!(parse(args(&["--pdfium", "p", "--text", "--info", "--input", "a"])).is_err());
+        assert!(parse(args(&[
+            "--pdfium", "p", "--text", "--serve", "--input", "a"
         ]))
         .is_err());
     }

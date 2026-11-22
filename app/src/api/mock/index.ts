@@ -31,6 +31,8 @@ import type {
   PlanPreview,
   PlanProgress,
   PresetInfo,
+  ContentAt,
+  FileEntry,
   ReaderBook,
   ReadingStatus,
   CoverChoice,
@@ -40,9 +42,11 @@ import type {
   ThumbReady,
 } from "../types";
 import { coverArt } from "./covers";
-import { demoComicPage, demoEpub, demoPdfPage, kindOf } from "./reader";
+import { createIndexMock } from "./indexing";
+import { demoComicPage, demoEpub, demoPdfFind, demoPdfOutline, demoPdfPage, kindOf } from "./reader";
 import { buildComics, buildTtrpg, emptyLibrary, fakeHash, markFreshNodes, rng, type MItem, type MLibrary } from "./data";
 import { applied, decorate, DECADE, facetCounts, itemDecade, matchesTags } from "./tags";
+import { mockSearchInside } from "./search";
 
 /** Series read right to left (by series node, else item). */
 const rtlSeries = new Set<number | string>();
@@ -90,6 +94,11 @@ const TYPE_LABELS: Record<string, string> = {
  *   key saved); other libraries Open Library (not allowed yet), a local AI model (allowed) and a
  *   script (changed since it was allowed). Without it, comics libraries list Metron and ComicVine,
  *   neither allowed, like a new library.
+ * - searchoff: "Inside books" says search inside files is off (with the way to Settings)
+ * - indexing: "Inside books" results come with "Still reading the text of your books"
+ * - slowsearch: "Inside books" takes a moment to answer
+ *   Without them, every PDF has made-up rulebook text (try "grapple", "dragon lair", the typo
+ *   "grappel", or "xyz" for nothing found), and one PDF went online-only after it was indexed.
  */
 const DEMO = new Set(
   (typeof location !== "undefined" ? new URLSearchParams(location.search).get("demo") ?? "" : "")
@@ -594,10 +603,42 @@ function readFile(it: MItem) {
 // ---- Reader ----------------------------------------------------------------------------
 
 /** Open books: token → item. */
-const books = new Map<string, { uid: string; title: string; kind: ReaderBook["kind"]; pages: number }>();
+const books = new Map<string, { uid: string; title: string; kind: ReaderBook["kind"]; pages: number; lookup: boolean }>();
+/** Libraries where one indexed PDF was made online-only after indexing (search shows it "online-only"). */
+const evicted = new WeakSet<MLibrary>();
 let epubUrl: string | null = null;
 const COMIC_PAGES = 24;
 const PDF_PAGES = 14;
+/**
+ * Open `file` of `it` under a fresh token (as the shell's `open_chosen`). A `lookup` (a search hit)
+ * leaves the reading status and position alone.
+ */
+function openBook(it: MItem, file: FileEntry, lookup = false): ReaderBook {
+  const kind = kindOf(file.path)!;
+  if (kind === "pdf" && DEMO.has("norender")) throw new Error("PDF pages can't be shown on this computer. Open it in your PDF app instead.");
+  if (kind === "pdf" && DEMO.has("bigpdf")) throw new Error("This PDF is too large to show here. Open it in your PDF app.");
+  const token = Math.random().toString(16).slice(2).padEnd(16, "0") + Math.random().toString(16).slice(2).padEnd(16, "0");
+  const pages = kind === "comic" ? COMIC_PAGES : kind === "pdf" ? PDF_PAGES : kind === "image" ? 1 : 0;
+  // A supplement is its own document: its title says which file it is.
+  const title = file.role === "main" || file.preferred ? it.title : `${it.title} (${file.path.split("/").pop()})`;
+  books.set(token, { uid: it.uid, title, kind, pages, lookup });
+  if (!lookup) it.reading = forward(it.reading ?? "unmarked", "reading");
+  const series = it.leaf ?? it.uid;
+  return {
+    token,
+    uid: it.uid,
+    kind,
+    title,
+    pages,
+    sizes: kind === "pdf" ? Array.from({ length: pages }, (): [number, number] => [595, 842]) : [],
+    position: it.position ?? null,
+    reading: it.reading ?? "unmarked",
+    rtl: rtlSeries.has(series),
+    path: file.path,
+    lookup,
+  };
+}
+
 const rank = (r: ReadingStatus) => (r === "read" ? 2 : r === "reading" ? 1 : 0);
 const forward = (from: ReadingStatus, to: ReadingStatus) => (rank(to) > rank(from) ? to : from);
 
@@ -887,8 +928,19 @@ function startCloud(s: Session, action: CloudAction, scope: CloudScope) {
   }, action === "download" ? 120 : 260);
 }
 
+/** Search inside files (`./indexing`): a pass after every scan while it is on. */
+const indexMock = createIndexMock({
+  info: () => session?.info ?? null,
+  files: () => session?.lib.items.flatMap((it) => it.files) ?? [],
+  busy: () => (scanTimer ? "scan" : filing ? "organize" : lookupTimer ? "lookups" : null),
+});
+scanListeners.add((p) => {
+  if (p.phase === "done") setTimeout(indexMock.afterScan, 0);
+});
+
 export const mockBackend: Backend = {
   kind: "mock",
+  ...indexMock.methods,
 
   async coreVersion() {
     return "0.1.0-mock";
@@ -965,6 +1017,7 @@ export const mockBackend: Backend = {
     }
     session = null;
     stopThumbs();
+    indexMock.close();
   },
   async libraryRecentRemove(root) {
     const i = recent.findIndex((r) => r.root === root);
@@ -1693,26 +1746,57 @@ export const mockBackend: Backend = {
     const file = readFile(it);
     if (it.onlineOnly || file?.state === "pending") throw new Error("Make it available offline to read it.");
     if (!file) throw new Error("Archivist can't show this kind of file. Use Open to read it in another app.");
-    const kind = kindOf(file.path)!;
-    if (kind === "pdf" && DEMO.has("norender")) throw new Error("PDF pages can't be shown on this computer. Open it in your PDF app instead.");
-    if (kind === "pdf" && DEMO.has("bigpdf")) throw new Error("This PDF is too large to show here. Open it in your PDF app.");
-    const token = Math.random().toString(16).slice(2).padEnd(16, "0") + Math.random().toString(16).slice(2).padEnd(16, "0");
-    const pages = kind === "comic" ? COMIC_PAGES : kind === "pdf" ? PDF_PAGES : kind === "image" ? 1 : 0;
-    books.set(token, { uid, title: it.title, kind, pages });
-    it.reading = forward(it.reading ?? "unmarked", "reading");
-    const series = it.leaf ?? it.uid;
-    return {
-      token,
-      uid,
-      kind,
-      title: it.title,
-      pages,
-      sizes: kind === "pdf" ? Array.from({ length: pages }, (): [number, number] => [595, 842]) : [],
-      position: it.position ?? null,
-      reading: it.reading,
-      rtl: rtlSeries.has(series),
-      path: file.path,
-    };
+    return openBook(it, file);
+  },
+  async readerOpenContent(hash, at) {
+    await delay(DEMO.has("slowbook") ? 1200 : 160);
+    if (!/^(b3:)?[0-9a-f]{64}$/i.test(hash)) throw new Error("That isn't a full content hash.");
+    const { lib } = need();
+    const it = lib.items.find((i) => i.files.some((f) => f.hash === hash));
+    const file = it?.files.find((f) => f.hash === hash);
+    if (!it || !file) throw new Error("That file isn't in this library.");
+    if (file.state === "pending") return { state: "online-only", uid: it.uid, title: it.title };
+    if (file.state === "missing") throw new Error("That file is missing. It is no longer in the library, or it can't be found.");
+    if (!kindOf(file.path)) throw new Error("Archivist can't show this kind of file. Use Open to read it in another app.");
+    const book = openBook(it, file, true);
+    const where: ContentAt =
+      book.kind === "epub"
+        ? { spine: "spine" in at ? at.spine : 0, offset: "spine" in at ? at.offset : 0 }
+        : { page: Math.max(0, Math.min(book.pages - 1, "page" in at ? at.page : 0)) };
+    // ?demo=newer: the hit's file was replaced; this is "the newer version".
+    return { state: "open", book, at: where, newerVersion: DEMO.has("newer") };
+  },
+  async searchInside(q) {
+    await delay(DEMO.has("slowsearch") ? 1500 : 180);
+    const { lib } = need();
+    // ?demo=searchoff: search inside files is off for this library on this computer.
+    if (DEMO.has("searchoff")) return { state: "off" };
+    // One PDF that was indexed went online-only since: it shows "online-only" and offers the download.
+    if (!evicted.has(lib)) {
+      evicted.add(lib);
+      const pdfs = lib.items.filter((i) => !i.onlineOnly && i.files[0]?.hash && kindOf(i.files[0].path) === "pdf");
+      const it = pdfs[Math.min(4, pdfs.length - 1)];
+      if (it) it.files[0] = { ...it.files[0], state: "pending" };
+    }
+    const items = baseList(lib, { list: q.list, nodeId: q.nodeId })
+      .filter((i) => matchesTags(lib, i, q.tags))
+      .filter((i) => !q.reading || (i.reading ?? "unmarked") === q.reading);
+    const placeOf = (it: MItem) => (it.leaf != null ? ancestors(lib, it.leaf).map((n) => n.name) : []);
+    // ?demo=indexing: the first pass is still reading files.
+    return mockSearchInside({ items, placeOf, query: q, indexing: DEMO.has("indexing") });
+  },
+  async readerFind(token, page, terms) {
+    await delay(80);
+    const book = books.get(token);
+    if (!book) throw new Error("This book was closed. Please open it again.");
+    if (book.kind !== "pdf") return { matches: [], truncated: false };
+    return demoPdfFind(book.title, page, terms);
+  },
+  async readerOutline(token) {
+    await delay(60);
+    const book = books.get(token);
+    if (!book) throw new Error("This book was closed. Please open it again.");
+    return book.kind === "pdf" ? demoPdfOutline(book.pages) : [];
   },
   async readerClose(token) {
     books.delete(token);
@@ -1722,6 +1806,8 @@ export const mockBackend: Backend = {
     if (!book) throw new Error("This book was closed. Please open it again.");
     const it = need().lib.items.find((i) => i.uid === book.uid);
     if (!it) throw new Error("This item no longer exists.");
+    // A search hit is a look-up: nothing about reading changes.
+    if (book.lookup) return { reading: it.reading ?? "unmarked" };
     it.position = pos.position;
     it.progress = pos.finished ? 1 : Math.max(0, Math.min(1, pos.fraction));
     it.reading = forward(it.reading ?? "unmarked", pos.finished ? "read" : "reading");

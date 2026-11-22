@@ -4,7 +4,8 @@
 use archivist_app_lib::testing::{
     allow, confirm_lookups, confirm_prompts, heartbeat_now, hold_scans, navigation_allowed,
     open_error, provider_env, reader_get, thumb_get, with_commands, OpenLog, RecentStore,
-    PLAN_EVENT, PROVIDERS_EVENT, SCAN_EVENT, TAKEN_OVER_EVENT, THUMBS_PROGRESS, THUMBS_READY,
+    INDEX_EVENT, PLAN_EVENT, PROVIDERS_EVENT, SCAN_EVENT, TAKEN_OVER_EVENT, THUMBS_PROGRESS,
+    THUMBS_READY,
 };
 use serde_json::{json, Value};
 use std::{
@@ -2651,6 +2652,494 @@ fn an_open_book_is_found_again_after_it_moved() {
     assert_eq!(body, a1);
 }
 
+/// A library for opening content by hash: a two-file item (a comic and its EPUB, joined
+/// as alternative formats), a file that will change, one that will vanish and one that
+/// will become online-only.
+fn content_library(tmp: &std::path::Path) -> std::path::PathBuf {
+    let root = tmp.join("Content");
+    fs::create_dir_all(root.join("Books")).unwrap();
+    fs::write(
+        root.join("Books/Saga v01.cbz"),
+        cbz(&[("1.png", &png(10, 15)), ("2.png", &png(10, 15))]),
+    )
+    .unwrap();
+    let epub = cbz(&[
+        ("mimetype", b"application/epub+zip"),
+        ("META-INF/container.xml", b"<container/>"),
+    ]);
+    fs::write(root.join("Books/Saga v01.epub"), epub).unwrap();
+    let pages = |n: u32, seed: u32| -> Vec<u8> {
+        let images: Vec<(String, Vec<u8>)> = (0..n)
+            .map(|i| (format!("{i:02}.png"), png(8 + i, 12 + seed)))
+            .collect();
+        let entries: Vec<(&str, &[u8])> = images
+            .iter()
+            .map(|(n, b)| (n.as_str(), b.as_slice()))
+            .collect();
+        cbz(&entries)
+    };
+    fs::write(root.join("Books/Changing v01.cbz"), pages(6, 1)).unwrap();
+    fs::write(root.join("Books/Lone v01.cbz"), pages(3, 2)).unwrap();
+    fs::write(root.join("Books/Cloudy v01.cbz"), pages(4, 3)).unwrap();
+    for i in 0..4 {
+        fs::write(root.join(format!("Books/Other v0{i}.cbz")), pages(2, 4 + i)).unwrap();
+    }
+    root
+}
+
+/// The content hashes of an item's files, by path.
+fn hashes(h: &Harness, title: &str) -> Vec<(String, String)> {
+    let item = h.ok("item_get", json!({ "uid": uid_of(h, title) }));
+    item["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| {
+            (
+                f["path"].as_str().unwrap().to_owned(),
+                f["hash"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect()
+}
+
+fn hash_of(h: &Harness, title: &str, path: &str) -> String {
+    hashes(h, title)
+        .into_iter()
+        .find(|(p, _)| p == path)
+        .unwrap_or_else(|| panic!("no {path} in {title}"))
+        .1
+}
+
+/// Indexing design §6.4: a search hit opens the file that matched, not the item's
+/// preferred file, at its page; a replaced file opens its newest version; online-only and
+/// missing content say so; a stale session is refused.
+#[test]
+fn content_opens_the_exact_file_at_a_position() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = content_library(tmp.path());
+    let h = Harness::new(&tmp.path().join("config"));
+    let info = h.create(&root, "comics");
+    let session = info["session"].clone();
+
+    // The two files are one item; `reader_open` opens one of them, the hit the other.
+    let files = hashes(&h, "Saga v01");
+    assert_eq!(files.len(), 2, "{files:?}");
+    let preferred = h.ok("reader_open", json!({ "uid": uid_of(&h, "Saga v01") }));
+    let other = files
+        .iter()
+        .find(|(p, _)| *p != preferred["path"])
+        .unwrap()
+        .clone();
+    let out = h.ok(
+        "reader_open_content",
+        json!({ "session": session, "hash": other.1, "at": { "spine": 3, "offset": 120 } }),
+    );
+    assert_eq!(out["state"], "open", "{out}");
+    assert_eq!(out["book"]["path"], other.0, "the file that matched");
+    assert_eq!(out["book"]["uid"], preferred["uid"]);
+    assert_eq!(out["newerVersion"], false);
+    if out["book"]["kind"] == "epub" {
+        assert_eq!(out["at"], json!({ "spine": 3, "offset": 120 }));
+    } else {
+        assert_eq!(out["at"], json!({ "page": 0 }));
+    }
+    // And the other way round: the comic at a page, clamped to its pages.
+    let comic = hash_of(&h, "Saga v01", "Books/Saga v01.cbz");
+    let out = h.ok(
+        "reader_open_content",
+        json!({ "hash": comic, "at": { "page": 9 } }),
+    );
+    assert_eq!(out["book"]["path"], "Books/Saga v01.cbz");
+    assert_eq!(out["book"]["kind"], "comic");
+    assert_eq!(out["at"], json!({ "page": 1 }));
+    // Its pages are served to its token like any book.
+    assert_eq!(
+        reader_get(&h.app, &page_url(&out["book"]["token"], "1")).0,
+        200
+    );
+    // Comics have no page text; EPUBs are searched in the webview.
+    let found = h.ok(
+        "reader_find",
+        json!({ "token": out["book"]["token"], "page": 1, "terms": ["grapple"] }),
+    );
+    assert_eq!(found, json!({ "matches": [], "truncated": false }));
+    assert!(h
+        .call(
+            "reader_find",
+            json!({ "token": "0123456789abcdef0123456789abcdef", "page": 0, "terms": ["a"] })
+        )
+        .is_err());
+
+    // Not a full hash, or not in this library.
+    assert_eq!(
+        h.call(
+            "reader_open_content",
+            json!({ "hash": &comic[..12], "at": { "page": 0 } })
+        )
+        .unwrap_err(),
+        json!("That isn't a full content hash.")
+    );
+    assert_eq!(
+        h.call(
+            "reader_open_content",
+            json!({ "hash": format!("b3:{}", "ab".repeat(32)), "at": { "page": 0 } })
+        )
+        .unwrap_err(),
+        json!("That file isn't in this library.")
+    );
+
+    // Replaced content opens the newest version, at the same page index (clamped).
+    let old = hash_of(&h, "Changing v01", "Books/Changing v01.cbz");
+    fs::write(
+        root.join("Books/Changing v01.cbz"),
+        cbz(&[("a.png", &png(20, 30)), ("b.png", &png(20, 30))]),
+    )
+    .unwrap();
+    // Gone without a successor: missing.
+    let lone = hash_of(&h, "Lone v01", "Books/Lone v01.cbz");
+    fs::remove_file(root.join("Books/Lone v01.cbz")).unwrap();
+    // Evicted to the cloud: the same size and time, its content still known.
+    let cloudy = hash_of(&h, "Cloudy v01", "Books/Cloudy v01.cbz");
+    let real = root.join("Books/Cloudy v01.cbz");
+    let meta = fs::metadata(&real).unwrap();
+    let stub = root.join("Books/.Cloudy v01.cbz.icloud");
+    fs::write(&stub, vec![0u8; meta.len() as usize]).unwrap();
+    fs::remove_file(&real).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&stub)
+        .unwrap()
+        .set_modified(meta.modified().unwrap())
+        .unwrap();
+    h.ok("scan_start", json!({}));
+    assert_eq!(h.wait_scan().last().unwrap()["phase"], "done");
+
+    let out = h.ok(
+        "reader_open_content",
+        json!({ "hash": old, "at": { "page": 4 } }),
+    );
+    assert_eq!(out["state"], "open", "{out}");
+    assert_eq!(out["newerVersion"], true);
+    assert_eq!(out["book"]["path"], "Books/Changing v01.cbz");
+    assert_eq!(out["book"]["pages"], 2);
+    assert_eq!(out["at"], json!({ "page": 1 }));
+
+    assert_eq!(
+        h.call(
+            "reader_open_content",
+            json!({ "hash": lone, "at": { "page": 0 } })
+        )
+        .unwrap_err(),
+        json!("That file is missing. It is no longer in the library, or it can't be found.")
+    );
+
+    let out = h.ok(
+        "reader_open_content",
+        json!({ "hash": cloudy, "at": { "page": 2 } }),
+    );
+    assert_eq!(out["state"], "online-only", "{out}");
+    assert_eq!(out["uid"], uid_of(&h, "Cloudy v01"));
+    assert_eq!(out["title"], "Cloudy v01");
+    assert!(
+        out.get("book").is_none(),
+        "nothing opened, nothing downloaded"
+    );
+
+    // A session that is no longer the library on screen is refused.
+    h.ok("library_close", json!({}));
+    let reopened = h.ok("library_open", json!({ "root": h.pick(&root) }));
+    h.wait_scan();
+    assert_ne!(reopened["info"]["session"], session);
+    assert_eq!(
+        h.call(
+            "reader_open_content",
+            json!({ "session": session, "hash": comic, "at": { "page": 0 } })
+        )
+        .unwrap_err(),
+        json!(
+            "Another library was opened in the meantime, so nothing was changed. Please try again."
+        )
+    );
+    let out = h.ok(
+        "reader_open_content",
+        json!({ "session": reopened["info"]["session"], "hash": comic, "at": { "page": 0 } }),
+    );
+    assert_eq!(out["state"], "open");
+}
+
+/// Indexing design §6.4, decided by the owner: opening a search hit or a citation is
+/// looking something up, not reading. The reading status and the saved position stay as
+/// they were on open, while paging and on close; opening the book normally still records
+/// both.
+#[test]
+fn a_content_open_leaves_reading_progress_alone() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = content_library(tmp.path());
+    let h = Harness::new(&tmp.path().join("config"));
+    h.create(&root, "comics");
+    let title = "Changing v01";
+    let uid = uid_of(&h, title);
+    let hash = hash_of(&h, title, "Books/Changing v01.cbz");
+    let row = |h: &Harness| h.ok("item_get", json!({ "uid": uid }));
+    let progress = |token: &Value, page: u32, finished: bool| {
+        json!({ "token": token, "position": {
+            "position": page.to_string(), "page": page, "pages": 6,
+            "fraction": f64::from(page + 1) / 6.0, "finished": finished,
+        }})
+    };
+    assert_eq!(row(&h)["reading"], "unmarked");
+
+    // Unmarked: a hit opens it, pages around, reaches the end, closes. Nothing changes.
+    let out = h.ok(
+        "reader_open_content",
+        json!({ "hash": hash, "at": { "page": 3 } }),
+    );
+    assert_eq!(out["state"], "open", "{out}");
+    assert_eq!(out["book"]["lookup"], true);
+    assert_eq!(out["book"]["reading"], "unmarked");
+    let token = out["book"]["token"].clone();
+    for (page, finished) in [(3, false), (4, false), (5, true)] {
+        let r = h.ok("reader_progress", progress(&token, page, finished));
+        assert_eq!(r["reading"], "unmarked");
+    }
+    h.ok("reader_close", json!({ "token": token }));
+    assert_eq!(row(&h)["reading"], "unmarked");
+    assert_eq!(row(&h)["progress"], json!(null));
+
+    // Opening it normally records the status and the position.
+    let book = h.ok("reader_open", json!({ "uid": uid }));
+    assert_eq!(book["lookup"], false);
+    assert_eq!(book["reading"], "reading");
+    assert_eq!(
+        book["position"],
+        json!(null),
+        "nothing saved by the look-up"
+    );
+    let token = book["token"].clone();
+    h.ok("reader_progress", progress(&token, 1, false));
+    h.ok("reader_close", json!({ "token": token }));
+    let saved = row(&h);
+    assert_eq!(saved["reading"], "reading");
+    assert!(
+        (saved["progress"].as_f64().unwrap() - 2.0 / 6.0).abs() < 1e-6,
+        "{saved}"
+    );
+
+    // Now in progress: another hit leaves the status and the saved place as they are.
+    let out = h.ok(
+        "reader_open_content",
+        json!({ "hash": hash, "at": { "page": 5 } }),
+    );
+    let token = out["book"]["token"].clone();
+    assert_eq!(out["book"]["reading"], "reading");
+    let r = h.ok("reader_progress", progress(&token, 5, true));
+    assert_eq!(r["reading"], "reading", "the end of a look-up is not read");
+    h.ok("reader_close", json!({ "token": token }));
+    let after = row(&h);
+    assert_eq!(after["reading"], "reading");
+    assert_eq!(after["progress"], saved["progress"]);
+    let again = h.ok("reader_open", json!({ "uid": uid }));
+    assert_eq!(again["position"], "1", "where the reading left off");
+}
+
+/// The core's fake PDF helper (`archivist-fake-render`: a file's `%%page <text>` lines
+/// are its pages), built next to the test binaries by `cargo test --workspace`; a fake
+/// PDFium library for it in `dir`.
+fn fake_render(dir: &std::path::Path) -> Option<archivist_core::RenderConfig> {
+    let name = format!("archivist-fake-render{}", std::env::consts::EXE_SUFFIX);
+    let exe = std::env::current_exe().ok()?;
+    let helper = exe
+        .ancestors()
+        .map(|d| d.join(&name))
+        .find(|p| p.is_file())?;
+    let pdfium = dir.join("pdfium.fake");
+    fs::write(&pdfium, b"").ok()?;
+    Some(archivist_core::RenderConfig::new(helper, pdfium))
+}
+
+/// Stops an indexing pass once `after` files are done.
+struct StopAfter<'a> {
+    after: u64,
+    cancel: &'a std::sync::atomic::AtomicBool,
+}
+
+impl archivist_core::index::IndexSink for StopAfter<'_> {
+    fn progress(&self, update: archivist_core::index::IndexProgress) {
+        if update.done >= self.after {
+            self.cancel
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+/// Turn search inside files on for the library at `root` on this computer and index it
+/// (at most about `after` files) with `render`, as the app's worker will.
+fn index_library(
+    root: &std::path::Path,
+    render: Option<&archivist_core::RenderConfig>,
+    after: u64,
+) {
+    use archivist_core::index;
+    let library = archivist_core::ReadOnlyLibrary::open(root).unwrap();
+    let switch = index::switch(library.id(), library.root());
+    index::set_switch(
+        library.id(),
+        library.root(),
+        index::Switch {
+            enabled: true,
+            ..switch
+        },
+    )
+    .unwrap();
+    let mut writer = index::TextIndex::open_writer(&library).unwrap();
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let stop = StopAfter {
+        after,
+        cancel: &cancel,
+    };
+    index::Worker::new(&library, &mut writer, render)
+        .run(&stop, &cancel)
+        .unwrap();
+}
+
+fn pdf_pages(pages: &[&str]) -> String {
+    let mut out = "%PDF-1.4\n".to_owned();
+    for p in pages {
+        out += &format!("%%page {p}\n");
+    }
+    out
+}
+
+/// Indexing design §2.2, §6: "Inside books" finds pages grouped by book, with the
+/// browser's filters, a close spelling for a typo and "more in this book"; off until
+/// turned on; a hit opens that file at its page.
+#[test]
+fn search_inside_finds_pages_grouped_by_book() {
+    let tmp = tempfile::tempdir().unwrap();
+    let Some(render) = fake_render(tmp.path()) else {
+        eprintln!("archivist-fake-render not built: skipped (run cargo test --workspace)");
+        return;
+    };
+    let root = tmp.path().join("Rules");
+    fs::create_dir_all(root.join("Core")).unwrap();
+    fs::create_dir_all(root.join("Other")).unwrap();
+    fs::write(
+        root.join("Core/Core.pdf"),
+        pdf_pages(&[
+            "Contents.",
+            "You can grapple a creature. A grapple ends when you move away.",
+            "The ice dragon lair.",
+            "More on how to grapple.",
+            "Grapple and shove.",
+            "Grapple once more.",
+        ]),
+    )
+    .unwrap();
+    fs::write(
+        root.join("Core/Core - Maps.pdf"),
+        pdf_pages(&["Maps.", "The frost giant citadel, carved from ice."]),
+    )
+    .unwrap();
+    fs::write(
+        root.join("Other/Bestiary.pdf"),
+        pdf_pages(&["A dragon can grapple you."]),
+    )
+    .unwrap();
+    let h = Harness::new(&tmp.path().join("config"));
+    let info = h.create(&root, "ttrpg");
+    let session = info["session"].clone();
+    let query = |q: Value| h.ok("search_inside", json!({ "session": session, "query": q }));
+
+    // Off until it is turned on for this library on this computer.
+    assert_eq!(
+        query(json!({ "text": "grapple" })),
+        json!({ "state": "off" })
+    );
+
+    index_library(&root, Some(&render), u64::MAX);
+    let found = query(json!({ "text": "grapple" }));
+    assert_eq!(found["state"], "results", "{found}");
+    assert_eq!(found["indexing"], json!(null), "all read: {found}");
+    let books = found["books"].as_array().unwrap();
+    let core = books
+        .iter()
+        .find(|b| b["pages"][0]["path"] == "Core/Core.pdf")
+        .unwrap_or_else(|| panic!("{found}"));
+    assert_eq!(core["pages"].as_array().unwrap().len(), 3, "best 3 pages");
+    assert_eq!(core["morePages"], true);
+    assert_eq!(core["onlineOnly"], false);
+    let page = &core["pages"][0];
+    assert_eq!(page["fileType"], "PDF");
+    assert_eq!(page["copies"], 1);
+    assert!(page["matches"].as_u64().unwrap() >= 1, "{page}");
+    let hash = page["citation"]["hash"].as_str().unwrap().to_owned();
+    assert!(hash.starts_with("b3:") && hash.len() == 67, "{hash}");
+    assert_eq!(page["at"]["page"], page["citation"]["page"]);
+    let [a, b] = [0, 1].map(|i| page["highlights"][0][i].as_u64().unwrap() as usize);
+    let marked: String = page["snippet"]
+        .as_str()
+        .unwrap()
+        .chars()
+        .skip(a)
+        .take(b - a)
+        .collect();
+    assert_eq!(marked.to_lowercase(), "grapple");
+
+    // More in this book: the same query, that item only, every page.
+    let more = query(json!({ "text": "grapple", "itemUid": core["itemUid"], "pagesPerBook": 500 }));
+    assert_eq!(more["books"].as_array().unwrap().len(), 1, "{more}");
+    let core_pages: Vec<&Value> = more["books"][0]["pages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|p| p["path"] == "Core/Core.pdf")
+        .collect();
+    assert_eq!(core_pages.len(), 4, "{more}");
+    assert_eq!(more["books"][0]["morePages"], false);
+
+    // The browser's filters: a reading status (and a bad one), a file type.
+    let read = query(json!({ "text": "grapple", "reading": "read" }));
+    assert_eq!(read["books"], json!([]));
+    assert!(h
+        .call(
+            "search_inside",
+            json!({ "query": { "text": "x", "reading": "skimmed" } })
+        )
+        .is_err());
+    let epubs = query(json!({ "text": "grapple", "tags": ["f:EPUB"] }));
+    assert_eq!(epubs["books"], json!([]));
+
+    // A typo: the close spelling is searched instead, and said.
+    let typo = query(json!({ "text": "citadle" }));
+    assert_eq!(
+        typo["corrections"],
+        json!([{ "from": "citadle", "to": "citadel" }]),
+        "{typo}"
+    );
+    assert_eq!(typo["books"][0]["pages"][0]["path"], "Core/Core - Maps.pdf");
+
+    // The hit names that exact file and page, which is what `reader_open_content` opens
+    // (`content_opens_the_exact_file_at_a_position`; no page renderer in these tests).
+    let hit = &typo["books"][0]["pages"][0];
+    assert_eq!(hit["at"], json!({ "page": 1 }));
+    let title = typo["books"][0]["title"].as_str().unwrap();
+    assert_eq!(
+        hit["citation"]["hash"],
+        hash_of(&h, title, "Core/Core - Maps.pdf")
+    );
+
+    // Nothing found, and a session that is not the one on screen.
+    let none = query(json!({ "text": "xylophone" }));
+    assert_eq!(none["books"], json!([]));
+    assert!(h
+        .call(
+            "search_inside",
+            json!({ "session": 999_999, "query": { "text": "grapple" } })
+        )
+        .is_err());
+}
+
 /// S15: on a catalog of several thousand items, with some files missing and some online
 /// only, the first page, the next page sorted by size and the sidebar counts each come back
 /// within a budget (they used to look every row up again over the whole catalog).
@@ -2692,14 +3181,15 @@ fn a_large_library_answers_quickly() {
     h.ok("scan_start", json!({}));
     assert_eq!(h.wait_scan().last().unwrap()["phase"], "done");
 
-    let timed = |what: &str, cmd: &str, args: Value| {
+    let timed_with = |budget: Duration, what: &str, cmd: &str, args: Value| {
         let start = Instant::now();
         let out = h.ok(cmd, args);
         let took = start.elapsed();
         println!("{what}: {took:?}");
-        assert!(took < BUDGET, "{what} took {took:?}");
+        assert!(took < budget, "{what} took {took:?}");
         out
     };
+    let timed = |what: &str, cmd: &str, args: Value| timed_with(BUDGET, what, cmd, args);
     let first = timed(
         "first page",
         "items_query",
@@ -2754,4 +3244,153 @@ fn a_large_library_answers_quickly() {
             .any(|i| i["onlineOnly"] == true),
         "{cloud}"
     );
+
+    // Search inside books (indexing design §9, phase 1a item 3), outside the state lock.
+    // The catalog step covers every file, the index only part of them (the worker is
+    // still reading: partial results and a note). Its own budget: the filter is resolved
+    // over all 4,000 files, the coverage counted, then the index, snippets and places.
+    const SEARCH_BUDGET: Duration = Duration::from_millis(2500);
+    index_library(&root, fake_render(tmp.path()).as_ref(), 120);
+    let found = timed_with(
+        SEARCH_BUDGET,
+        "search inside",
+        "search_inside",
+        json!({ "query": { "text": "text page" } }),
+    );
+    assert_eq!(found["state"], "results", "{found}");
+    assert!(
+        found["searched"].as_u64().unwrap() >= ITEMS as u64 - 25,
+        "{found}"
+    );
+    assert!(!found["indexing"].is_null(), "still reading: {found}");
+    timed_with(
+        SEARCH_BUDGET,
+        "search inside, filtered",
+        "search_inside",
+        json!({ "query": { "text": "text page", "nodeId": null, "tags": ["f:PDF"] } }),
+    );
+}
+
+/// Index events until the terminal one (`done` or `error`), or until `until` matches.
+fn wait_index(rx: &mpsc::Receiver<Value>, until: impl Fn(&Value) -> bool) -> Vec<Value> {
+    let mut seen = Vec::new();
+    loop {
+        let e = rx
+            .recv_timeout(Duration::from_secs(30))
+            .unwrap_or_else(|_| panic!("index event; seen {seen:?}"));
+        let stop = until(&e) || ["done", "error"].contains(&e["phase"].as_str().unwrap());
+        seen.push(e);
+        if stop {
+            return seen;
+        }
+    }
+}
+
+#[test]
+fn search_inside_books_is_scheduled_paused_and_stopped_with_the_library() {
+    // No other test holds scans meanwhile (this one does, below).
+    let _one = HOLD.lock().unwrap_or_else(|e| e.into_inner());
+    let config = tempfile::tempdir().unwrap();
+    let h = Harness::new(config.path());
+    let (tx, rx) = mpsc::channel();
+    let tx = Mutex::new(tx);
+    h.app.listen_any(INDEX_EVENT, move |e| {
+        let _ = tx
+            .lock()
+            .unwrap()
+            .send(serde_json::from_str::<Value>(e.payload()).unwrap());
+    });
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("Core.pdf"), "%PDF-1.4\n%%page Grapple.\n").unwrap();
+    fs::write(dir.path().join("Maps.pdf"), "%PDF-1.4\n%%page Citadel.\n").unwrap();
+    let info = h.create(dir.path(), "ttrpg");
+    let session = info["session"].clone();
+
+    // Off by default: no pass after the scan, and the one-time prompt is due.
+    let o = h.ok("index_overview", json!({}));
+    assert_eq!(o["enabled"], false, "{o}");
+    assert_eq!(o["prompt"], true, "{o}");
+    assert_eq!(o["estimate"]["files"], 2, "{o}");
+    assert!(rx.recv_timeout(Duration::from_millis(300)).is_err());
+
+    // Turned on: a pass runs at once. Without the PDF helper (tests) the PDFs wait.
+    let o = h.ok("index_set_enabled", json!({ "on": true }));
+    assert_eq!(o["enabled"], true, "{o}");
+    assert_eq!(o["prompt"], false, "{o}");
+    let events = wait_index(&rx, |_| false);
+    let done = events.last().unwrap();
+    assert_eq!(done["phase"], "done", "{events:?}");
+    assert_eq!(done["session"], session);
+    assert_eq!(done["noRenderer"], true, "{done}");
+    assert_eq!(done["waiting"], 2, "{done}");
+    assert!(events.iter().all(|e| e["session"] == session));
+    assert_eq!(h.ok("index_overview", json!({}))["exists"], true);
+
+    // The user's Pause: the pass after a scan waits until Resume.
+    h.ok("index_pause", json!({ "paused": true }));
+    h.ok("scan_start", json!({}));
+    h.wait_scan();
+    let events = wait_index(&rx, |e| e["phase"] == "paused");
+    let paused = events.last().unwrap();
+    assert_eq!(paused["phase"], "paused", "{events:?}");
+    assert_eq!(paused["paused"], true, "{events:?}");
+    assert!(h.ok("index_status", json!({})).is_object());
+    h.ok("index_pause", json!({ "paused": false }));
+    assert_eq!(wait_index(&rx, |_| false).last().unwrap()["phase"], "done");
+
+    // A scan running in the app holds the pass back; the scan's end runs it again.
+    hold_scans(true);
+    h.ok("scan_start", json!({}));
+    h.ok("index_set_enabled", json!({ "on": true }));
+    let events = wait_index(&rx, |e| e["phase"] == "paused");
+    hold_scans(false);
+    assert_eq!(events.last().unwrap()["heldBy"], "scan", "{events:?}");
+    h.wait_scan();
+    assert_eq!(wait_index(&rx, |_| false).last().unwrap()["phase"], "done");
+
+    // Turned off with Delete: the index is gone, indexing is off.
+    let o = h.ok("index_set_enabled", json!({ "on": false, "delete": true }));
+    assert_eq!(o["enabled"], false, "{o}");
+    assert_eq!(o["exists"], false, "{o}");
+    let list = h.ok("indexes_list", json!({}));
+    assert!(
+        !list["indexes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["current"] == true),
+        "{list}"
+    );
+    h.ok("index_dismiss_prompt", json!({}));
+    assert_eq!(h.ok("index_overview", json!({}))["prompt"], false);
+
+    // Closing the library stops a waiting pass at once: the index lock is free and no
+    // event of the closed library goes out.
+    h.ok("index_set_enabled", json!({ "on": true }));
+    wait_index(&rx, |_| false);
+    h.ok("index_pause", json!({ "paused": true }));
+    h.ok("scan_start", json!({}));
+    h.wait_scan();
+    wait_index(&rx, |e| e["phase"] == "paused");
+    h.ok("library_close", json!({}));
+    let reader = archivist_core::ReadOnlyLibrary::open(dir.path()).unwrap();
+    drop(archivist_core::index::TextIndex::open_writer(&reader).unwrap());
+    drop(reader);
+    assert!(rx.recv_timeout(Duration::from_millis(500)).is_err());
+
+    // Forgetting it from Recent offers its index (only for libraries on the list).
+    let root = dir.path().to_string_lossy().into_owned();
+    let entry = h.ok("index_for_root", json!({ "root": root }));
+    assert!(entry["bytes"].as_u64().unwrap() > 0, "{entry}");
+    assert!(
+        h.ok("index_delete_for_root", json!({ "root": root }))
+            .as_u64()
+            .unwrap()
+            > 0
+    );
+    assert!(h.ok("index_for_root", json!({ "root": root })).is_null());
+    let elsewhere = tempfile::tempdir().unwrap();
+    assert!(h
+        .call("index_delete_for_root", json!({ "root": elsewhere.path() }))
+        .is_err());
 }

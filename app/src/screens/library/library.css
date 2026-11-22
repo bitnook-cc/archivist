@@ -1183,3 +1183,203 @@ button.chip:hover {
   font-size: var(--text-sm);
 }
 .insp__read { display: flex; align-items: center; gap: var(--space-3); flex-wrap: wrap; }
+
+/* ---------------------------------------------------------- search inside books */
+.inside {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+.inside__bar {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  padding: var(--space-2) var(--space-4);
+  border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+}
+.inside__count {
+  flex: 1;
+  min-width: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  font-size: var(--text-sm);
+  color: var(--text-2);
+}
+.inside__reading select {
+  height: var(--control-sm);
+  font-size: var(--text-sm);
+}
+.inside__note {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-2);
+  margin: 0;
+  padding: var(--space-2) var(--space-4);
+  border-bottom: 1px solid var(--border);
+  background: var(--surface-1);
+  color: var(--text-2);
+  font-size: var(--text-sm);
+  flex-shrink: 0;
+}
+.inside__note svg {
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+.inside__note b {
+  color: var(--text);
+  font-weight: var(--weight-semibold);
+}
+.inside__scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+}
+.inside__books {
+  list-style: none;
+  margin: 0;
+  padding: var(--space-2) var(--space-4) var(--space-6);
+  max-width: 860px;
+}
+.inside__more {
+  margin: 0;
+  padding: 0 var(--space-4) var(--space-6);
+  color: var(--text-3);
+  font-size: var(--text-sm);
+}
+.inside-book {
+  padding: var(--space-3) 0;
+  border-bottom: 1px solid var(--border);
+}
+.inside-book:last-child {
+  border-bottom: 0;
+}
+.inside-book__head {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: var(--space-1) var(--space-3);
+  margin-bottom: var(--space-1);
+  min-width: 0;
+}
+.inside-book__title {
+  margin: 0;
+  font-size: var(--text-base);
+  font-weight: var(--weight-semibold);
+  overflow-wrap: anywhere;
+}
+.inside-book__place {
+  color: var(--text-2);
+  font-size: var(--text-sm);
+  overflow-wrap: anywhere;
+}
+.inside-book__badge {
+  align-self: center;
+}
+.inside-book__hits {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.inside-hit {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  width: 100%;
+  margin: 0;
+  padding: var(--space-2);
+  box-sizing: border-box;
+  border: 0;
+  border-radius: var(--radius-md);
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.inside-hit:hover {
+  background: var(--surface-1);
+}
+.inside-hit:focus-visible {
+  outline: none;
+  background: var(--primary-soft);
+  box-shadow: var(--focus-ring);
+}
+.inside-hit__meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 var(--space-3);
+  color: var(--text-2);
+  font-size: var(--text-sm);
+}
+.inside-hit__page {
+  color: var(--text);
+  font-weight: var(--weight-medium);
+}
+.inside-hit__file,
+.inside-hit__heading {
+  color: var(--text-3);
+  overflow-wrap: anywhere;
+}
+.inside-hit__snippet {
+  font-size: var(--text-md);
+  line-height: var(--leading);
+  color: var(--text-2);
+  overflow-wrap: anywhere;
+}
+.inside-hit__snippet b {
+  color: var(--text);
+  font-weight: var(--weight-semibold);
+}
+.inside-book__more {
+  margin-top: var(--space-1);
+  font-size: var(--text-sm);
+}
+.inside-book__note {
+  margin: var(--space-1) 0 0;
+  color: var(--text-3);
+  font-size: var(--text-sm);
+}
+@container content (max-width: 560px) {
+  .inside__bar,
+  .inside__note,
+  .inside__books,
+  .inside__more {
+    padding-left: var(--space-3);
+    padding-right: var(--space-3);
+  }
+}
+/* The calm line while the text of the books is read (search inside files). */
+.index-line {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: 0 var(--space-2) 0 var(--space-4);
+  height: 36px;
+  border-bottom: 1px solid var(--border);
+  font-size: var(--text-sm);
+  color: var(--text-2);
+  background: var(--surface-1);
+  flex-shrink: 0;
+  animation: fade-in var(--dur) var(--ease);
+}
+.index-line svg {
+  flex-shrink: 0;
+  color: var(--text-3);
+}
+.index-line__label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.index-line__bar {
+  flex: 1;
+  max-width: 200px;
+  min-width: 48px;
+  margin-left: auto;
+}

@@ -1,9 +1,11 @@
+mod index;
 mod output;
 
 use anyhow::{Context, Result};
 use archivist_core::{
-    backup, providers, recent, teach_candidates, AssignOptions, CoverChoice, ItemFilter, Library,
-    OpenOptions, PlanScope, Preset, ProviderScope, RenderConfig, SuggestionFilter, HIGH_CONFIDENCE,
+    backup, providers, recent, stamp, teach_candidates, AssignOptions, CoverChoice, ItemFilter,
+    Library, LibraryConfig, LibraryWarning, LocationWarning, OpenOptions, PlanScope, Preset,
+    ProviderScope, ReadOnlyLibrary, RenderConfig, SuggestionFilter, HIGH_CONFIDENCE, META_DIR,
 };
 use clap::{Parser, Subcommand};
 use std::{
@@ -296,6 +298,94 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Search inside books: read the text of the library's PDFs into this computer's
+    /// search index (`index --on` turns indexing on for this library here and runs a
+    /// pass; `--off` turns it off, keeping the index, `--off --delete` also deletes it;
+    /// `--status` shows what is covered, `--estimate` what indexing would take; `--list`
+    /// and `--delete-all` manage every index on this computer). Works while the app has
+    /// the library open.
+    Index {
+        /// Any folder inside the library (defaults to the current directory).
+        dir: Option<PathBuf>,
+        /// Show what the index covers instead.
+        #[arg(long)]
+        status: bool,
+        /// Turn indexing on for this library on this computer, then index.
+        #[arg(long, conflicts_with = "off")]
+        on: bool,
+        /// Turn indexing off for this library on this computer (keeps the index unless
+        /// `--delete` is given too).
+        #[arg(long)]
+        off: bool,
+        /// With `--off`: also delete this library's index on this computer.
+        #[arg(long, requires = "off")]
+        delete: bool,
+        /// Show how many pages, how much space and roughly how long indexing this
+        /// library takes.
+        #[arg(long)]
+        estimate: bool,
+        /// List every search index on this computer with its size (no library needed).
+        #[arg(long, conflicts_with_all = ["on", "off", "status", "estimate"])]
+        list: bool,
+        /// Delete every search index on this computer and turn indexing off for those
+        /// libraries (no library needed).
+        #[arg(long, conflicts_with_all = ["on", "off", "status", "estimate", "list"])]
+        delete_all: bool,
+        /// Delete the indexes of libraries not opened for 90 days (no library needed).
+        #[arg(long, conflicts_with_all = ["on", "off", "status", "estimate", "list", "delete_all"])]
+        delete_old: bool,
+        /// Delete the text of files no longer in this library now, instead of after 30
+        /// days.
+        #[arg(long, conflicts_with_all = ["on", "off", "status", "estimate"])]
+        purge_unused: bool,
+        /// Print JSON instead of text.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Search inside books: `search [dir] <query>`. Words must all be on one page
+    /// ("grappling" also finds "grapple"), "exact phrase", -word to exclude, a OR b.
+    /// Each hit cites the exact file (full hash) and page.
+    Search {
+        /// Optional library folder, then the query.
+        args: Vec<String>,
+        /// Only books under this place (names separated by `/`, e.g. "D&D/5e").
+        #[arg(long)]
+        place: Option<String>,
+        /// Only books with this tag, `group=name` (repeatable; groups must all match).
+        #[arg(long = "tag")]
+        tags: Vec<String>,
+        /// Only books with a file of this type (PDF, EPUB, …; repeatable).
+        #[arg(long = "type")]
+        types: Vec<String>,
+        /// Only books with this reading status (unmarked, reading, read).
+        #[arg(long)]
+        reading: Option<String>,
+        /// Only items with this status (inbox, proposed, accepted, filed).
+        #[arg(long)]
+        status: Option<String>,
+        /// Only this item (uid): "more in this book".
+        #[arg(long)]
+        item: Option<String>,
+        /// Books to show.
+        #[arg(long, default_value_t = 50)]
+        books: usize,
+        /// Pages shown per book.
+        #[arg(long, default_value_t = 3)]
+        pages: usize,
+        /// Print JSON instead of text.
+        #[arg(long)]
+        json: bool,
+    },
+    /// The stored text of one page: `page [dir] <hash> <page>` (the page index of a
+    /// citation, 0-based; `b3:…#p=12` works too), or of the EPUB section a citation
+    /// `b3:…#spine=4&char=1830` points into.
+    Page {
+        /// Optional library folder, then the hash (or a unique prefix) and the page.
+        args: Vec<String>,
+        /// Print JSON instead of text.
+        #[arg(long)]
+        json: bool,
+    },
     /// Finish (or with --rollback, reverse) interrupted plans.
     Resume {
         /// Any folder inside the library (defaults to the current directory).
@@ -329,17 +419,45 @@ fn open_library(dir: Option<PathBuf>) -> Result<Library> {
     // PDF covers, details and text excerpts need the PDF helper: from the environment
     // here (`thumbs` also takes it as options).
     library.set_renderer(RenderConfig::from_env().filter(RenderConfig::is_available));
-    remember(&library);
+    remember(library.root(), library.config());
     Ok(library)
 }
 
-/// Put `library` at the top of the recent list (shared with the app).
-fn remember(library: &Library) {
-    let root: PathBuf = std::path::absolute(library.root())
-        .unwrap_or_else(|_| library.root().to_owned())
+/// Open the library enclosing `dir` (or the current directory) for reading only: no
+/// lock and no stamp, so the command works while the app has the library open (design
+/// §3). What only a writing open can do first (migrate an older catalog, finish an
+/// interrupted restore, start a catalog with `--new-catalog`) is done by opening it
+/// for writing once, as these commands always did; if that fails too (the app has it
+/// open), the read-only open's explanation is shown.
+fn open_read_only(dir: Option<PathBuf>) -> Result<ReadOnlyLibrary> {
+    use archivist_core::Error as E;
+    let root = library_root(dir)?;
+    let writing_open_fixes = |e: &E| match e {
+        E::CatalogNeedsUpgrade { .. } | E::RestorePending => true,
+        E::CatalogMissing { .. } => NEW_CATALOG.load(Ordering::Relaxed),
+        _ => false,
+    };
+    let library = match ReadOnlyLibrary::open(&root) {
+        Ok(library) => library,
+        Err(e) if writing_open_fixes(&e) => {
+            match open_library(Some(root.clone())) {
+                Ok(writer) => drop(writer),
+                Err(_) => return Err(e.into()),
+            }
+            ReadOnlyLibrary::open(&root)?
+        }
+        Err(e) => return Err(e.into()),
+    };
+    remember(library.root(), library.config());
+    Ok(library)
+}
+
+/// Put the library at `root` at the top of the recent list (shared with the app).
+fn remember(root: &Path, config: &LibraryConfig) {
+    let root: PathBuf = std::path::absolute(root)
+        .unwrap_or_else(|_| root.to_owned())
         .components()
         .collect();
-    let config = library.config();
     recent::touch(&root, &config.name, &config.kind, None);
 }
 
@@ -364,6 +482,18 @@ fn quiet_broken_pipe() {
 fn main() -> Result<()> {
     // Started as the archive helper (RAR / 7z are parsed out of process): serve and exit.
     archivist_core::unpack::init();
+    // The command dispatch below is one large function; unoptimised builds need more
+    // than the 1 MB main-thread stack Windows gives, so it runs on a thread of its own.
+    std::thread::Builder::new()
+        .name("archivist".into())
+        .stack_size(16 * 1024 * 1024)
+        .spawn(run)
+        .context("starting the main thread")?
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+}
+
+fn run() -> Result<()> {
     quiet_broken_pipe();
     let cli = Cli::parse();
     FORCE_OPEN.store(cli.force_open, Ordering::Relaxed);
@@ -380,7 +510,7 @@ fn main() -> Result<()> {
                     .unwrap_or_else(|| "Library".into()),
             };
             let library = Library::create(&dir, &name, &kind)?;
-            remember(&library);
+            remember(library.root(), library.config());
             println!(
                 "Created {} library '{}' in {}",
                 library.config().kind,
@@ -464,15 +594,28 @@ fn main() -> Result<()> {
             }
         }
         Command::Info { dir, json } => {
-            let library = open_library(dir)?;
+            let library = open_read_only(dir)?;
             let config = library.config();
-            let warnings = library.warnings();
+            // What opening found that still holds: the location and conflict copies.
+            let warnings: Vec<LibraryWarning> = library
+                .location_warning()
+                .map(|w| match w {
+                    LocationWarning::SyncFolder => LibraryWarning::SyncFolder,
+                    LocationWarning::NetworkShare => LibraryWarning::NetworkShare,
+                })
+                .into_iter()
+                .chain(
+                    stamp::conflict_copies(&library.root().join(META_DIR))
+                        .into_iter()
+                        .map(|file| LibraryWarning::ConflictCopy { file }),
+                )
+                .collect();
             if json {
                 let info = serde_json::json!({
                     "config": config,
                     "location_warning": library.location_warning(),
                     "warnings": warnings,
-                    "backups": library.backups()?.len(),
+                    "backups": backup::list(library.root())?.len(),
                 });
                 println!("{}", serde_json::to_string_pretty(&info)?);
             } else {
@@ -481,8 +624,8 @@ fn main() -> Result<()> {
                 println!("Root:     {}", library.root().display());
                 println!("Levels:   {}", config.schema.levels.join(" › "));
                 println!("Template: {}", config.schema.template);
-                println!("Backups:  {}", library.backups()?.len());
-                for warning in warnings {
+                println!("Backups:  {}", backup::list(library.root())?.len());
+                for warning in &warnings {
                     println!("Warning:  {warning}");
                 }
             }
@@ -522,7 +665,7 @@ fn main() -> Result<()> {
             limit,
             json,
         } => {
-            let library = open_library(dir)?;
+            let library = open_read_only(dir)?;
             let filter = ItemFilter {
                 text: search,
                 status,
@@ -533,10 +676,7 @@ fn main() -> Result<()> {
             let mut cursor = None;
             let mut more = false;
             while items.len() < limit {
-                let page =
-                    library
-                        .catalog()
-                        .items_query(&filter, cursor.as_ref(), limit - items.len())?;
+                let page = library.items_query(&filter, cursor.as_ref(), limit - items.len())?;
                 items.extend(page.items);
                 match page.next {
                     Some(next) => {
@@ -559,8 +699,8 @@ fn main() -> Result<()> {
             }
         }
         Command::Dups { dir, json } => {
-            let library = open_library(dir)?;
-            let groups = library.catalog().duplicates()?;
+            let library = open_read_only(dir)?;
+            let groups = library.duplicates()?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&groups)?);
             } else {
@@ -568,8 +708,8 @@ fn main() -> Result<()> {
             }
         }
         Command::Stats { dir, json } => {
-            let library = open_library(dir)?;
-            let stats = library.catalog().stats()?;
+            let library = open_read_only(dir)?;
+            let stats = library.stats()?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&stats)?);
             } else {
@@ -591,8 +731,8 @@ fn main() -> Result<()> {
             }
         }
         Command::Tree { dir, ids, json } => {
-            let library = open_library(dir)?;
-            let tree = library.catalog().ontology_tree()?;
+            let library = open_read_only(dir)?;
+            let tree = library.ontology_tree()?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&tree)?);
             } else {
@@ -606,7 +746,7 @@ fn main() -> Result<()> {
             limit,
             json,
         } => {
-            let library = open_library(dir)?;
+            let library = open_read_only(dir)?;
             let filter = SuggestionFilter {
                 min_confidence: min,
                 max_confidence: max,
@@ -615,7 +755,7 @@ fn main() -> Result<()> {
             let mut cursor = None;
             let mut more = false;
             while suggestions.len() < limit {
-                let page = library.catalog().suggestions_list(
+                let page = library.suggestions_list(
                     &filter,
                     cursor.as_ref(),
                     limit - suggestions.len(),
@@ -840,7 +980,7 @@ fn main() -> Result<()> {
             output::print_filing_report("Undid", &report);
         }
         Command::History { dir, json } => {
-            let library = open_library(dir)?;
+            let library = open_read_only(dir)?;
             let history = library.history_list()?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&history)?);
@@ -855,6 +995,85 @@ fn main() -> Result<()> {
             refresh,
             json,
         } => providers_command(args, yes, all, refresh, json)?,
+        Command::Index {
+            dir,
+            status,
+            on,
+            off,
+            delete,
+            estimate,
+            list,
+            delete_all,
+            delete_old,
+            purge_unused,
+            json,
+        } => {
+            if list || delete_all || delete_old {
+                index::indexes_command(list, delete_all, delete_old, json)?;
+            } else {
+                let library = open_read_only(dir)?;
+                index::index_command(
+                    &library,
+                    &index::IndexArgs {
+                        status,
+                        on,
+                        off,
+                        delete,
+                        estimate,
+                        purge_unused,
+                        json,
+                    },
+                )?;
+            }
+        }
+        Command::Search {
+            args,
+            place,
+            tags,
+            types,
+            reading,
+            status,
+            item,
+            books,
+            pages,
+            json,
+        } => {
+            let (dir, words) = split_dir(args, 1);
+            if words.is_empty() {
+                anyhow::bail!("give a query, e.g. archivist search \"ice dragon\" lair");
+            }
+            let library = open_read_only(dir)?;
+            index::search_command(
+                &library,
+                index::SearchArgs {
+                    query: words.join(" "),
+                    place,
+                    tags,
+                    types,
+                    reading,
+                    status,
+                    item,
+                    books,
+                    pages,
+                    json,
+                },
+            )?;
+        }
+        Command::Page { args, json } => {
+            let (dir, rest) = split_dir(args, 1);
+            let (hash, page) = match rest.as_slice() {
+                [cite] if cite.contains('#') => {
+                    let (hash, place) = cite.split_once('#').expect("checked");
+                    (hash.to_owned(), place.to_owned())
+                }
+                [hash, page] => (hash.clone(), page.clone()),
+                _ => anyhow::bail!(
+                    "give a hash and a page index (or a citation b3:…#p=N or b3:…#spine=S&char=N)"
+                ),
+            };
+            let library = open_read_only(dir)?;
+            index::page_command(&library, &hash, &page, json)?;
+        }
         Command::Resume { dir, rollback } => {
             let mut library = open_library(dir)?;
             let pending = library.pending_journals()?;
