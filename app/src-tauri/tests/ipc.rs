@@ -2867,6 +2867,81 @@ fn content_opens_the_exact_file_at_a_position() {
     assert_eq!(out["state"], "open");
 }
 
+/// Indexing design §6.4, decided by the owner: opening a search hit or a citation is
+/// looking something up, not reading. The reading status and the saved position stay as
+/// they were on open, while paging and on close; opening the book normally still records
+/// both.
+#[test]
+fn a_content_open_leaves_reading_progress_alone() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = content_library(tmp.path());
+    let h = Harness::new(&tmp.path().join("config"));
+    h.create(&root, "comics");
+    let title = "Changing v01";
+    let uid = uid_of(&h, title);
+    let hash = hash_of(&h, title, "Books/Changing v01.cbz");
+    let row = |h: &Harness| h.ok("item_get", json!({ "uid": uid }));
+    let progress = |token: &Value, page: u32, finished: bool| {
+        json!({ "token": token, "position": {
+            "position": page.to_string(), "page": page, "pages": 6,
+            "fraction": f64::from(page + 1) / 6.0, "finished": finished,
+        }})
+    };
+    assert_eq!(row(&h)["reading"], "unmarked");
+
+    // Unmarked: a hit opens it, pages around, reaches the end, closes. Nothing changes.
+    let out = h.ok(
+        "reader_open_content",
+        json!({ "hash": hash, "at": { "page": 3 } }),
+    );
+    assert_eq!(out["state"], "open", "{out}");
+    assert_eq!(out["book"]["lookup"], true);
+    assert_eq!(out["book"]["reading"], "unmarked");
+    let token = out["book"]["token"].clone();
+    for (page, finished) in [(3, false), (4, false), (5, true)] {
+        let r = h.ok("reader_progress", progress(&token, page, finished));
+        assert_eq!(r["reading"], "unmarked");
+    }
+    h.ok("reader_close", json!({ "token": token }));
+    assert_eq!(row(&h)["reading"], "unmarked");
+    assert_eq!(row(&h)["progress"], json!(null));
+
+    // Opening it normally records the status and the position.
+    let book = h.ok("reader_open", json!({ "uid": uid }));
+    assert_eq!(book["lookup"], false);
+    assert_eq!(book["reading"], "reading");
+    assert_eq!(
+        book["position"],
+        json!(null),
+        "nothing saved by the look-up"
+    );
+    let token = book["token"].clone();
+    h.ok("reader_progress", progress(&token, 1, false));
+    h.ok("reader_close", json!({ "token": token }));
+    let saved = row(&h);
+    assert_eq!(saved["reading"], "reading");
+    assert!(
+        (saved["progress"].as_f64().unwrap() - 2.0 / 6.0).abs() < 1e-6,
+        "{saved}"
+    );
+
+    // Now in progress: another hit leaves the status and the saved place as they are.
+    let out = h.ok(
+        "reader_open_content",
+        json!({ "hash": hash, "at": { "page": 5 } }),
+    );
+    let token = out["book"]["token"].clone();
+    assert_eq!(out["book"]["reading"], "reading");
+    let r = h.ok("reader_progress", progress(&token, 5, true));
+    assert_eq!(r["reading"], "reading", "the end of a look-up is not read");
+    h.ok("reader_close", json!({ "token": token }));
+    let after = row(&h);
+    assert_eq!(after["reading"], "reading");
+    assert_eq!(after["progress"], saved["progress"]);
+    let again = h.ok("reader_open", json!({ "uid": uid }));
+    assert_eq!(again["position"], "1", "where the reading left off");
+}
+
 /// S15: on a catalog of several thousand items, with some files missing and some online
 /// only, the first page, the next page sorted by size and the sidebar counts each come back
 /// within a budget (they used to look every row up again over the whole catalog).

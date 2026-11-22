@@ -92,6 +92,9 @@ pub struct Session {
     pub hash: ContentHash,
     /// Key of reader choices shared by the item's series (`rtl:<key>`).
     pub series: String,
+    /// Opened from a search hit or a citation: reading progress is left alone (indexing
+    /// design §6.4, decided by the owner: looking something up is not reading).
+    pub lookup: bool,
     pub book: Book,
     /// Where the file was when last opened or found again.
     path: Mutex<PathBuf>,
@@ -327,7 +330,7 @@ pub fn open(state: &AppState, uid: &str) -> Result<ReaderBook, String> {
         let chosen = choose(&open.root, &detail)?;
         Ok((open.root.clone(), open.session, detail, chosen))
     })?;
-    open_chosen(state, &root, session, &detail, &chosen)
+    open_chosen(state, &root, session, &detail, &chosen, false)
 }
 
 /// What [`find_content`] found for a content hash.
@@ -415,7 +418,7 @@ pub fn open_content(
             newer,
         } => (detail, chosen, newer),
     };
-    let book = open_chosen(state, &root, session, &detail, &chosen)?;
+    let book = open_chosen(state, &root, session, &detail, &chosen, true)?;
     let at = match book.kind.as_str() {
         "epub" => ContentAt {
             page: None,
@@ -457,13 +460,15 @@ pub fn find(
 }
 
 /// Open `chosen`, a file of `detail`, under a fresh token; refused when the library
-/// (`root`, `session`) was closed or replaced meanwhile.
+/// (`root`, `session`) was closed or replaced meanwhile. Opening normally marks an
+/// unmarked item "Reading"; a `lookup` (a search hit, a citation) changes nothing.
 fn open_chosen(
     state: &AppState,
     root: &Path,
     session: u64,
     detail: &ItemDetail,
     chosen: &Chosen,
+    lookup: bool,
 ) -> Result<ReaderBook, String> {
     let book = match chosen.kind {
         BookKind::Comic => Book::Comic(ComicBook::open(&chosen.abs).map_err(reader_err)?),
@@ -508,6 +513,7 @@ fn open_chosen(
         uid: detail.item.uid.clone(),
         hash: chosen.hash,
         series: series.clone(),
+        lookup,
         book,
         path: Mutex::new(chosen.abs.clone()),
         used: Mutex::new(Instant::now()),
@@ -519,7 +525,11 @@ fn open_chosen(
         let uid = detail.item.uid.clone();
         let progress = open.reading_progress(&uid);
         let rtl = open.reading_pref(&format!("rtl:{series}")).as_deref() == Some("1");
-        let reading = open.reading_write(crate::state::ReadingOp::Opened(uid.clone()));
+        let reading = if lookup {
+            open.reading_status(&uid)
+        } else {
+            open.reading_write(crate::state::ReadingOp::Opened(uid.clone()))
+        };
         open.books.insert(token.clone(), book_session);
         Ok(ReaderBook {
             token: token.clone(),
@@ -532,6 +542,7 @@ fn open_chosen(
             reading,
             rtl,
             path: chosen.rel.clone(),
+            lookup,
         })
     })
 }
@@ -547,7 +558,8 @@ pub fn close(state: &AppState, token: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// The reader moved to `update`; returns the reading status.
+/// The reader moved to `update`; returns the reading status. A book opened from a
+/// search hit or a citation saves nothing (indexing design §6.4).
 pub fn progress(
     state: &AppState,
     token: &str,
@@ -555,6 +567,11 @@ pub fn progress(
 ) -> Result<ReaderState, String> {
     state.with(|open| {
         let session = open.books.get(token).ok_or(CLOSED)?;
+        if session.lookup {
+            return Ok(ReaderState {
+                reading: open.reading_status(&session.uid),
+            });
+        }
         let reading = open.reading_write(crate::state::ReadingOp::Progress(
             session.uid.clone(),
             update,

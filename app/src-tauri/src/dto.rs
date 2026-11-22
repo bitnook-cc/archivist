@@ -261,6 +261,10 @@ pub struct ReaderBook {
     pub rtl: bool,
     /// The file being read, library-relative (for "Open in your app").
     pub path: String,
+    /// Opened from a search hit or a citation (`reader_open_content`): looking something
+    /// up is not reading, so neither the reading status nor the saved position changes
+    /// (indexing design §6.4); `reader_progress` leaves them alone.
+    pub lookup: bool,
 }
 
 /// `reader_open_content`: where to open a file of a content hash. A physical page index
