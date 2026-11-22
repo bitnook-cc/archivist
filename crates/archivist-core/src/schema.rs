@@ -340,18 +340,32 @@ fn is_reserved(base: &str) -> bool {
         return false;
     };
     matches!((a, b, c), ('C', 'O', 'M') | ('L', 'P', 'T'))
-        && matches!(digit, '1'..='9' | '¹' | '²' | '³')
+        && matches!(digit, '0'..='9' | '¹' | '²' | '³')
+}
+
+/// Zero-width and bidirectional formatting characters: invisible, and able to make a
+/// name display differently from what it is (review O9).
+fn is_invisible(c: char) -> bool {
+    matches!(
+        c,
+        '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{061C}'
+            | '\u{FEFF}'
+    )
 }
 
 /// Make one file or folder name valid on both Windows and macOS: NFC; no control
-/// characters; `:` → ` -`; `<>"/\|?*` → `_`; whitespace runs collapsed; no leading dots
+/// characters, no zero-width or bidi formatting characters; `:` → ` -`; `<>"/\|?*` → `_`; whitespace runs collapsed; no leading dots
 /// (hidden files) or spaces; no trailing dots or spaces; Windows device names get a `_`;
 /// at most [`MAX_COMPONENT_BYTES`] bytes, keeping the extension. Never empty.
 pub fn sanitize_component(name: &str) -> String {
     let mut out = String::with_capacity(name.len());
     for c in name.nfc() {
         match c {
-            c if c.is_control() => {}
+            c if c.is_control() || is_invisible(c) => {}
             ':' => out.push_str(" -"),
             '<' | '>' | '"' | '/' | '\\' | '|' | '?' | '*' => out.push('_'),
             c if c.is_whitespace() => {
@@ -607,6 +621,12 @@ mod tests {
             ("CONSOLE", "CONSOLE"),
             ("AUX .pdf", "AUX_ .pdf"),
             ("Cafe\u{301}", "Café"),
+            // Review O9: COM0/LPT0 are reserved too; invisible formatting is dropped.
+            ("COM0", "COM0_"),
+            ("lpt0.pdf", "lpt0_.pdf"),
+            ("Saga\u{202E}fdp.exe", "Sagafdp.exe"),
+            ("zero\u{200B}width\u{FEFF}", "zerowidth"),
+            ("\u{2066}iso\u{2069}", "iso"),
         ];
         for (input, expected) in cases {
             assert_eq!(sanitize_component(input), *expected, "{input:?}");

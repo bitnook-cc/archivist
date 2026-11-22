@@ -233,9 +233,10 @@ pub struct Library {
     baseline: u64,
     warnings: Vec<LibraryWarning>,
     snapshot: Option<BackupInfo>,
-    /// Id of an interrupted Organize journal, if any (journals are only written through
-    /// this handle, which holds the lock, so it is refreshed after each filing call).
-    organize_pending: Option<String>,
+    /// An interrupted Organize journal or an unusable journal file, if any (journals
+    /// are only written through this handle, which holds the lock, so it is refreshed
+    /// after each filing call).
+    organize_pending: Option<journal::Blocker>,
     /// PDF page renderer for thumbnails ([`Library::set_renderer`]).
     renderer: Option<RenderConfig>,
 }
@@ -387,19 +388,11 @@ impl Library {
                 .into_iter()
                 .map(|file| LibraryWarning::ConflictCopy { file }),
         );
-        let pending_ids: Vec<String> = journal::load_all(&root.join(META_DIR))
-            .map(|all| {
-                all.into_iter()
-                    .filter(Journal::is_pending)
-                    .map(|j| j.id)
-                    .collect()
-            })
-            .unwrap_or_default();
-        let pending = pending_ids.len();
-        if pending > 0 {
+        let blocker = journal_blocker(&meta);
+        if let Some(blocker) = &blocker {
             tracing::warn!(
-                pending,
-                "interrupted filing journals; resume or roll them back"
+                ?blocker,
+                "interrupted or unreadable filing journal; resume or roll it back"
             );
         }
         let baseline = catalog.total_changes();
@@ -412,7 +405,7 @@ impl Library {
             baseline,
             warnings,
             snapshot,
-            organize_pending: pending_ids.into_iter().next(),
+            organize_pending: blocker,
             renderer: None,
         })
     }
@@ -629,17 +622,31 @@ impl Library {
     /// [`Error::OrganizePending`] while an Organize run (apply or undo) is interrupted:
     /// scans and assignments would change what its journal relies on. The app offers
     /// [`Library::journal_resume`] or [`Library::journal_rollback`] first.
+    /// A journal file that cannot be read or trusted blocks the same way, with
+    /// [`Error::InvalidJournal`] naming the file (review O8).
     pub fn ensure_no_pending_organize(&self) -> Result<()> {
         match &self.organize_pending {
-            Some(id) => Err(Error::OrganizePending { id: id.clone() }),
+            Some(blocker) => Err(blocker.clone().into_error()),
             None => Ok(()),
         }
     }
 
     fn refresh_organize_pending(&mut self) {
-        if let Ok(all) = journal::load_all(&self.meta_dir()) {
-            self.organize_pending = all.into_iter().find(Journal::is_pending).map(|j| j.id);
-        }
+        self.organize_pending = journal_blocker(&self.meta_dir());
+    }
+
+    /// Take over the interrupted Organize run `id`, recorded on another computer or by
+    /// an older version ([`Error::JournalForeign`]), after the user confirmed it:
+    /// [`Library::journal_resume`] and [`Library::journal_rollback`] then accept it.
+    pub fn journal_adopt(&mut self, id: &str) -> Result<()> {
+        filing::adopt(self, id)
+    }
+
+    /// Copies of Organize journals under another file name in `.archivist/journal/`
+    /// (a sync client's conflict copies): ignored, but worth telling the user (file
+    /// names).
+    pub fn stray_journals(&self) -> Result<Vec<String>> {
+        Ok(journal::list(&self.meta_dir())?.strays)
     }
 
     /// The most recent plan that can be undone.
@@ -651,12 +658,30 @@ impl Library {
     }
 
     /// Journals of interrupted applies or undos, newest first. Offer each for
-    /// [`Library::journal_resume`] or [`Library::journal_rollback`].
+    /// [`Library::journal_resume`] or [`Library::journal_rollback`]. Journal files that
+    /// cannot be used are listed last as interrupted runs whose summary says why (their
+    /// resume fails with [`Error::InvalidJournal`]): they may be one, so work waits.
     pub fn pending_journals(&self) -> Result<Vec<HistoryEntry>> {
-        Ok(filing::pending_journals(self)?
+        let listing = journal::list(&self.meta_dir())?;
+        let mut out: Vec<HistoryEntry> = listing
+            .journals
             .iter()
+            .filter(|j| j.is_pending())
             .map(Journal::history_entry)
-            .collect())
+            .collect();
+        out.extend(listing.unreadable.iter().map(|u| HistoryEntry {
+            id: u.file.strip_suffix(".json").unwrap_or(&u.file).to_owned(),
+            created: 0,
+            finished: None,
+            state: JournalState::Applying,
+            mode: FilingMode::Move,
+            moved: 0,
+            failed: 0,
+            items: 0,
+            undone: false,
+            summary: u.message(),
+        }));
+        Ok(out)
     }
 
     /// Finish an interrupted apply or undo.
@@ -914,6 +939,17 @@ impl Library {
 pub(crate) fn config_write_lock() -> std::sync::MutexGuard<'static, ()> {
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// What blocks work in the library at `meta` (an interrupted run, an unusable journal
+/// file, or a journal folder that cannot be read at all).
+fn journal_blocker(meta: &Path) -> Option<journal::Blocker> {
+    match journal::list(meta) {
+        Ok(listing) => journal::blocker(&listing, None),
+        Err(e) => Some(journal::Blocker::Unreadable(format!(
+            "the Organize records in .archivist/journal can't be read ({e})"
+        ))),
+    }
 }
 
 pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
