@@ -10,7 +10,7 @@
 
 use super::{Signal, SOURCE_PDFINFO};
 use crate::thumbs::render::{self, InfoOutcome, PdfDetails, RenderConfig};
-use std::path::Path;
+use std::{path::Path, sync::atomic::AtomicBool};
 
 /// Why a PDF has no details.
 #[derive(Debug)]
@@ -21,8 +21,13 @@ pub(crate) struct NoDetails {
     pub retry: bool,
 }
 
-/// The content signals of the PDF at `path`.
-pub(crate) fn extract(config: &RenderConfig, path: &Path) -> Result<Vec<Signal>, NoDetails> {
+/// The content signals of the PDF at `path`. Once `cancel` is set the helper is stopped
+/// (or never started) and the file is left for next time (`retry`).
+pub(crate) fn extract(
+    config: &RenderConfig,
+    path: &Path,
+    cancel: &AtomicBool,
+) -> Result<Vec<Signal>, NoDetails> {
     let size = std::fs::metadata(path)
         .map_err(|e| NoDetails {
             message: e.to_string(),
@@ -36,7 +41,7 @@ pub(crate) fn extract(config: &RenderConfig, path: &Path) -> Result<Vec<Signal>,
         });
     }
     let fail = |message: String, retry: bool| Err(NoDetails { message, retry });
-    match render::info(config, path, 0, 0) {
+    match render::info_until(config, path, 0, 0, Some(cancel)) {
         InfoOutcome::Details(details) => Ok(signals_from(&details)),
         InfoOutcome::Declined(message) => fail(message, false),
         InfoOutcome::Crashed(message) => fail(format!("the PDF helper failed: {message}"), false),
@@ -121,10 +126,10 @@ mod tests {
         let path = dir.path().join("a.pdf");
         std::fs::write(&path, b"%PDF-1.4").unwrap();
         let config = RenderConfig::new(dir.path().join("nope"), dir.path().join("lib"));
-        let err = extract(&config, &path).unwrap_err();
+        let err = extract(&config, &path, &AtomicBool::new(false)).unwrap_err();
         assert!(err.retry, "{err:?}");
         let small = config.with_max_bytes(2);
-        let err = extract(&small, &path).unwrap_err();
+        let err = extract(&small, &path, &AtomicBool::new(false)).unwrap_err();
         assert!(!err.retry && err.message.starts_with("skipped"), "{err:?}");
     }
 }

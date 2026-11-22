@@ -319,7 +319,10 @@ fn analyze_round(
     let dirs = group::DirIndex::new(files.iter().map(|f| f.path.as_str()));
     let classifier = |name: &str| is_classifier(&vocab, name);
     let groups = group::plan(&files, &dirs, products, &classifier);
-    for g in &groups {
+    for (i, g) in groups.iter().enumerate() {
+        if i % 256 == 0 && cancel.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
         round.joined += apply_group(tx, &files, g)?;
     }
     crate::attach::prune(tx)?;
@@ -336,7 +339,7 @@ fn analyze_round(
     let product_dirs: Vec<Option<String>> = items
         .iter()
         .map(|item| {
-            if products {
+            if products && !item.folder {
                 dirs.product_dir_of(&item.path, &|n| is_classifier(&vocab, n))
                     .map(|(dir, _)| dir)
             } else {
@@ -346,13 +349,22 @@ fn analyze_round(
         .collect();
     let depth = depth_map(&vocab, &items, &product_dirs);
     let empty = Vec::new();
+    let folder_signals: HashMap<i64, Vec<Signal>> = items
+        .iter()
+        .filter(|item| item.folder)
+        .map(|item| {
+            let own = item.hash.and_then(|h| signals.get(&h)).unwrap_or(&empty);
+            (item.id, folder_signals(&item.path, own))
+        })
+        .collect();
     let mut evidence: Vec<evidence::Evidence> = items
         .iter()
         .zip(&product_dirs)
         .map(|(item, product_dir)| {
-            let signals = match item.hash {
-                Some(hash) => signals.get(&hash).unwrap_or(&empty),
-                None => placeholder_signals.get(&item.id).unwrap_or(&empty),
+            let signals = match (folder_signals.get(&item.id), item.hash) {
+                (Some(folder), _) => folder,
+                (None, Some(hash)) => signals.get(&hash).unwrap_or(&empty),
+                (None, None) => placeholder_signals.get(&item.id).unwrap_or(&empty),
             };
             evidence::build(
                 &vocab,
@@ -400,7 +412,11 @@ fn analyze_round(
         current_path: None,
     });
     let now = unix_now();
-    for outcome in &outcomes {
+    for (i, outcome) in outcomes.iter().enumerate() {
+        // The round's transaction is rolled back on a cancel, so stopping here is safe.
+        if i % 256 == 0 && cancel.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
         if outcome.rejected {
             // Never suggest a rejected path again; the item stays in the inbox.
             tx.prepare_cached("DELETE FROM suggestions WHERE item_id = ?1")?
@@ -551,7 +567,8 @@ fn load_files(conn: &Connection) -> Result<Vec<group::FileRef>> {
     let mut stmt = conn.prepare(
         "SELECT b.hash, min(l.path),
                 i.grouping = 'auto' AND i.status IN ('inbox', 'proposed') AND i.assigned_by IS NULL,
-                i.grouping = 'auto'
+                i.grouping = 'auto',
+                b.item_id
          FROM blobs b
          JOIN locations l ON l.hash = b.hash AND l.state = 'present'
          LEFT JOIN items i ON i.id = b.item_id
@@ -564,6 +581,7 @@ fn load_files(conn: &Connection) -> Result<Vec<group::FileRef>> {
             path: r.get(1)?,
             groupable: r.get::<_, Option<bool>>(2)?.unwrap_or(false),
             attachable: r.get::<_, Option<bool>>(3)?.unwrap_or(false),
+            item: r.get(4)?,
         })
     })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -574,11 +592,16 @@ fn load_files(conn: &Connection) -> Result<Vec<group::FileRef>> {
 /// attached to it, leaving its assignment and preferred file alone, and review shows
 /// them as added, with an undo (review C9). Items grouped by hand (`grouping = 'user'`)
 /// are never changed: their late files are offered in review instead.
+///
+/// A group with an anchor joins into the anchor's item instead of the main file's (a
+/// folder of images that is one item already). An undecided folder of images is
+/// named after its folder, unless its title is no longer the one a file name gave it.
 fn apply_group(conn: &Connection, files: &[group::FileRef], g: &group::Group) -> Result<usize> {
     let Some(&(main, _)) = g.members.first() else {
         return Ok(0);
     };
     let main_file = &files[main];
+    let anchor_file = &files[g.anchor.unwrap_or(main)];
     // The item each blob belongs to now: an earlier group of this round may have
     // joined it elsewhere already (review C18).
     let mut current = conn.prepare_cached("SELECT item_id FROM blobs WHERE hash = ?1")?;
@@ -588,11 +611,11 @@ fn apply_group(conn: &Connection, files: &[group::FileRef], g: &group::Group) ->
             .optional()?
             .flatten())
     };
-    let Some(target) = item_of(&main_file.hash)? else {
+    let Some(target) = item_of(&anchor_file.hash)? else {
         return Ok(0);
     };
-    let attach_only = !main_file.groupable;
-    let offer_only = !main_file.groupable && !main_file.attachable;
+    let attach_only = !anchor_file.groupable;
+    let offer_only = !anchor_file.groupable && !anchor_file.attachable;
     let mut roles: HashMap<ContentHash, &str> = HashMap::new();
     let mut sources: Vec<i64> = Vec::new();
     for &(index, role) in &g.members {
@@ -600,6 +623,12 @@ fn apply_group(conn: &Connection, files: &[group::FileRef], g: &group::Group) ->
         if !file.groupable {
             continue;
         }
+        // A decided item keeps its main file: a late image is one more page.
+        let role = if attach_only && g.anchor.is_some() && role == "main" {
+            group::PAGE
+        } else {
+            role
+        };
         roles.insert(file.hash, role);
         if let Some(item) = item_of(&file.hash)?.filter(|&i| i != target) {
             if offer_only {
@@ -632,7 +661,40 @@ fn apply_group(conn: &Connection, files: &[group::FileRef], g: &group::Group) ->
     )?;
     let main_hash = (!attach_only || !has_preferred).then_some(main_file.hash);
     crate::review::join_items(conn, target, &sources, &roles, main_hash)?;
+    if g.images && !attach_only {
+        let dir = main_file.path.rsplit_once('/').map_or("", |(dir, _)| dir);
+        name_after_folder(conn, target, dir)?;
+    }
     Ok(sources.len())
+}
+
+/// Title the undecided item `item` after its folder `dir`, unless its title is not one
+/// a file name gave it (the user's own, or one a suggestion they took back left).
+fn name_after_folder(conn: &Connection, item: i64, dir: &str) -> Result<()> {
+    let title: String = conn.query_row("SELECT title FROM items WHERE id = ?1", [item], |r| {
+        r.get(0)
+    })?;
+    let folder = group::folder_title(dir);
+    if title == folder {
+        return Ok(());
+    }
+    let paths: Vec<String> = conn
+        .prepare_cached(
+            "SELECT l.path FROM locations l JOIN blobs b ON b.hash = l.hash WHERE b.item_id = ?1",
+        )?
+        .query_map([item], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    if paths
+        .iter()
+        .any(|path| crate::scan::title_from_path(path) == title)
+    {
+        conn.execute(
+            "UPDATE items SET title = ?2 WHERE id = ?1",
+            params![item, folder],
+        )?;
+        crate::catalog::refresh_fts(conn, [item])?;
+    }
+    Ok(())
 }
 
 struct ItemRow {
@@ -640,7 +702,11 @@ struct ItemRow {
     /// `None` for a placeholder item (an online-only file never read): its evidence is
     /// its path and file name only.
     hash: Option<ContentHash>,
+    /// The main file's path; for a folder of images, the folder's: the folder is the
+    /// item's own name, as a file name is for other items.
     path: String,
+    /// A folder of images (it has `page` files).
+    folder: bool,
 }
 
 /// Undecided items with their main blob's first present path, then undecided items
@@ -648,7 +714,8 @@ struct ItemRow {
 /// that file's path.
 fn load_items(conn: &Connection) -> Result<Vec<ItemRow>> {
     let mut stmt = conn.prepare(
-        "SELECT i.id, b.hash, min(l.path)
+        "SELECT i.id, b.hash, min(l.path),
+                EXISTS (SELECT 1 FROM blobs p WHERE p.item_id = i.id AND p.role = 'page')
          FROM items i
          JOIN blobs b ON b.item_id = i.id
          JOIN locations l ON l.hash = b.hash AND l.state = 'present'
@@ -662,12 +729,19 @@ fn load_items(conn: &Connection) -> Result<Vec<ItemRow>> {
             id: r.get(0)?,
             hash: r.get(1)?,
             path: r.get(2)?,
+            folder: r.get(3)?,
         })
     })?;
     for row in rows {
-        let row = row?;
+        let mut row = row?;
         if items.last().is_some_and(|last| last.id == row.id) {
             continue;
+        }
+        if row.folder {
+            match row.path.rsplit_once('/') {
+                Some((dir, _)) => row.path = dir.to_owned(),
+                None => row.folder = false,
+            }
         }
         items.push(row);
     }
@@ -686,6 +760,7 @@ fn load_items(conn: &Connection) -> Result<Vec<ItemRow>> {
             id: r.get(0)?,
             hash: None,
             path: r.get(1)?,
+            folder: false,
         })
     })?;
     for row in rows {
@@ -695,6 +770,21 @@ fn load_items(conn: &Connection) -> Result<Vec<ItemRow>> {
         }
     }
     Ok(items)
+}
+
+/// Signals of a folder of images at `dir`: the folder's name read like a file name
+/// (`Saga v01` is series Saga, volume 1) and its parent folders, instead of the main
+/// image's own name (`cover.jpg` says nothing), plus the main image's other signals
+/// (the user's decisions, a provider's answers).
+fn folder_signals(dir: &str, own: &[Signal]) -> Vec<Signal> {
+    // A made-up extension, so a dot in the folder's name is never taken for one.
+    let mut out = extract::path_signals(&format!("{dir}.dir"));
+    out.extend(
+        own.iter()
+            .filter(|s| s.source != extract::SOURCE_FILENAME && s.source != extract::SOURCE_PATH)
+            .cloned(),
+    );
+    out
 }
 
 /// Evidence of placeholder items, which have no content to keep signals on: the

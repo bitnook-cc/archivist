@@ -1,7 +1,7 @@
 id = "ttrpg"
 label = "Tabletop RPGs"
 description = "Game system › Edition › Category › Product › Files"
-extensions = ["pdf", "epub", "zip", "png", "jpg", "webp"]
+extensions = ["pdf", "epub", "zip", "jpg", "jpeg", "png", "gif", "webp"]
 
 [schema]
 levels = ["system", "edition", "category", "product"]

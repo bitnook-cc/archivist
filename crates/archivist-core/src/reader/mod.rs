@@ -1,5 +1,5 @@
-//! The in-app reader's file side (design §9.1): pages of comic archives and image
-//! files ([`comic`]), PDF pages drawn by the `archivist-render` helper in its
+//! The in-app reader's file side (design §9.1): pages of comic archives, image files
+//! and folders of images ([`comic`]), PDF pages drawn by the `archivist-render` helper in its
 //! long-lived `--serve` mode ([`pdf`]), and EPUB files handed whole to the webview's
 //! EPUB renderer ([`epub_bytes`]).
 //!

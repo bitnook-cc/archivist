@@ -464,10 +464,8 @@ fn scan_confirm_missing<R: Runtime>(
 
 #[tauri::command(async)]
 fn scan_cancel(state: State<'_, AppState>, session: Option<u64>) -> CmdResult<()> {
-    state.with_session(session, |open| {
-        open.cancel_scan();
-        Ok(())
-    })
+    // Not through the state mutex: Cancel answers even while another command holds it.
+    state.cancel_scan(session)
 }
 
 /// The running scan's latest progress, or `null` when none runs (or no library is
@@ -1703,6 +1701,16 @@ pub mod testing {
     ) {
         use tauri::Manager;
         app.manage(crate::cloud::Override { backend, options });
+    }
+
+    /// Hold the state mutex for `time`, as a slow command would (e.g. one waiting for
+    /// the query connection).
+    pub fn hold_state<R: tauri::Runtime>(app: &tauri::AppHandle<R>, time: std::time::Duration) {
+        use tauri::Manager;
+        let _ = app.state::<crate::state::AppState>().with(|_| {
+            std::thread::sleep(time);
+            Ok(())
+        });
     }
 
     /// While set, scans wait before they start (so tests can act on a running scan).

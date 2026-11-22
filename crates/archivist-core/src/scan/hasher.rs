@@ -2,14 +2,18 @@
 
 use crate::hash::ContentHash;
 use std::{
-    fs::File,
     io::{self, Read},
     path::Path,
+    sync::atomic::{AtomicBool, Ordering},
 };
 
-/// Read buffer; chunks this big are hashed on all cores. Files are streamed, never
+/// Files at least this big are hashed on all cores (BLAKE3's `update_rayon`); smaller
+/// ones are hashed in parallel with each other instead. Files are streamed, never
 /// memory-mapped: a file truncated while mapped would crash the process (SIGBUS).
-const CHUNK: usize = 16 * 1024 * 1024;
+const PARALLEL_FROM: u64 = 16 * 1024 * 1024;
+/// Read buffer. The cancel flag is checked before each read, so a cancel takes effect
+/// within one buffer even inside a file of many gigabytes (or on a slow disk).
+const CHUNK: usize = 4 * 1024 * 1024;
 /// Bytes read from the start of a file for content sniffing.
 const SNIFF_LEN: usize = 8192;
 
@@ -26,6 +30,13 @@ pub(crate) struct Hashed {
 /// Fails if the file changed while it was read (size or modification time differ
 /// afterwards), so a half-written file is never recorded; the next scan retries.
 pub(crate) fn hash_file(path: &Path) -> io::Result<Hashed> {
+    let never = AtomicBool::new(false);
+    hash_file_until(path, &never).map(|hashed| hashed.expect("not cancelled"))
+}
+
+/// [`hash_file`] that stops between chunks once `cancel` is set: `Ok(None)`, nothing
+/// hashed.
+pub(crate) fn hash_file_until(path: &Path, cancel: &AtomicBool) -> io::Result<Option<Hashed>> {
     // Never download an online-only file to hash it (review C13).
     let mut file = crate::cloud::open_local(path)?;
     let before = file.metadata()?;
@@ -35,17 +46,8 @@ pub(crate) fn hash_file(path: &Path) -> io::Result<Hashed> {
 
     let mut hasher = blake3::Hasher::new();
     hasher.update(&head);
-    if before.len() >= CHUNK as u64 {
-        let mut buffer = vec![0u8; CHUNK];
-        loop {
-            let n = read_up_to(&mut file, &mut buffer)?;
-            if n == 0 {
-                break;
-            }
-            hasher.update_rayon(&buffer[..n]);
-        }
-    } else {
-        io::copy(&mut file, &mut hasher)?;
+    if !stream(&mut file, &mut hasher, before.len(), cancel)? {
+        return Ok(None);
     }
     let size = hasher.count();
     let after = std::fs::metadata(path)?;
@@ -61,14 +63,41 @@ pub(crate) fn hash_file(path: &Path) -> io::Result<Hashed> {
         .extension()
         .and_then(|e| e.to_str())
         .unwrap_or_default();
-    Ok(Hashed {
+    Ok(Some(Hashed {
         hash: hasher.finalize().into(),
         size,
         media_type: media_type(&head, ext),
-    })
+    }))
 }
 
-fn read_up_to(file: &mut File, buf: &mut [u8]) -> io::Result<usize> {
+/// Hash the rest of `reader` (about `len` bytes) into `hasher`, one [`CHUNK`] at a
+/// time; `false` when `cancel` was set first.
+fn stream(
+    reader: &mut impl Read,
+    hasher: &mut blake3::Hasher,
+    len: u64,
+    cancel: &AtomicBool,
+) -> io::Result<bool> {
+    let parallel = len >= PARALLEL_FROM;
+    let size = usize::try_from(len).unwrap_or(CHUNK).saturating_add(1);
+    let mut buffer = vec![0u8; size.clamp(SNIFF_LEN, CHUNK)];
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(false);
+        }
+        let n = read_up_to(reader, &mut buffer)?;
+        if n == 0 {
+            return Ok(true);
+        }
+        if parallel {
+            hasher.update_rayon(&buffer[..n]);
+        } else {
+            hasher.update(&buffer[..n]);
+        }
+    }
+}
+
+fn read_up_to(file: &mut impl Read, buf: &mut [u8]) -> io::Result<usize> {
     let mut filled = 0;
     while filled < buf.len() {
         match file.read(&mut buf[filled..]) {
@@ -173,5 +202,58 @@ mod tests {
         assert_eq!(hashed.hash, blake3::hash(b"%PDF-1.4 hello").into());
         assert_eq!(hashed.size, 14);
         assert_eq!(hashed.media_type, "application/pdf");
+    }
+
+    #[test]
+    fn large_files_hash_in_chunks_like_a_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("big.bin");
+        let content: Vec<u8> = (0..(PARALLEL_FROM as usize + CHUNK + 12_345))
+            .map(|i| (i % 251) as u8)
+            .collect();
+        std::fs::write(&path, &content).unwrap();
+        let hashed = hash_file(&path).unwrap();
+        assert_eq!(hashed.hash, blake3::hash(&content).into());
+        assert_eq!(hashed.size, content.len() as u64);
+    }
+
+    /// An endless file that sets `cancel` on its second read.
+    struct Endless<'a> {
+        reads: usize,
+        cancel: &'a AtomicBool,
+    }
+
+    impl Read for Endless<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.reads += 1;
+            if self.reads == 2 {
+                self.cancel.store(true, Ordering::Relaxed);
+            }
+            buf.fill(1);
+            Ok(buf.len())
+        }
+    }
+
+    #[test]
+    fn a_cancel_stops_a_large_file_within_a_chunk() {
+        let cancel = AtomicBool::new(false);
+        let mut file = Endless {
+            reads: 0,
+            cancel: &cancel,
+        };
+        let mut hasher = blake3::Hasher::new();
+        // "1 TB": without the check between chunks this would never return.
+        let done = stream(&mut file, &mut hasher, 1 << 40, &cancel).unwrap();
+        assert!(!done);
+        assert!(hasher.count() <= 2 * CHUNK as u64, "{}", hasher.count());
+    }
+
+    #[test]
+    fn a_cancelled_hash_stops_between_chunks() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.bin");
+        std::fs::write(&path, vec![7u8; CHUNK * 3]).unwrap();
+        let cancel = AtomicBool::new(true);
+        assert!(hash_file_until(&path, &cancel).unwrap().is_none());
     }
 }

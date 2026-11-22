@@ -52,9 +52,21 @@ export function ScanBanner() {
   );
 }
 
+/** Cancel the running scan: the banner says so at once, before the scan has wound down. */
+export function cancelScan() {
+  const s = useUI.getState();
+  if (s.scanCancelling) return;
+  s.setScanCancelling(true);
+  api.scanCancel().catch((e) => {
+    useUI.getState().setScanCancelling(false);
+    toast({ tone: "error", title: "Couldn't stop the scan", description: String(e) });
+  });
+}
+
 function ScanProgressBanner({ scan }: { scan: ScanProgress }) {
-  const label = scanLabel(scan);
-  const indeterminate = scan.phase === "walking" || !scan.total;
+  const cancelling = useUI((s) => s.scanCancelling);
+  const label = cancelling ? "Stopping the scan…" : scanLabel(scan);
+  const indeterminate = cancelling || scan.phase === "walking" || !scan.total;
   // Which file is being worked on, on request (it changes too fast to read by default).
   const [showFile, setShowFile] = useState(false);
   return (
@@ -72,8 +84,8 @@ function ScanProgressBanner({ scan }: { scan: ScanProgress }) {
         <div className="scan-banner__bar">
           <ProgressBar value={indeterminate ? undefined : scan.done} max={scan.total || 1} size="sm" label="Scan progress" />
         </div>
-        <Button size="sm" variant="ghost" onClick={() => api.scanCancel()}>
-          Cancel
+        <Button size="sm" variant="ghost" onClick={cancelScan} disabled={cancelling}>
+          {cancelling ? "Cancelling…" : "Cancel"}
         </Button>
       </div>
       {showFile && (

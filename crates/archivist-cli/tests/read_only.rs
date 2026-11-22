@@ -87,3 +87,33 @@ fn a_pending_restore_is_finished_first_when_the_library_is_free() {
     let items: serde_json::Value = serde_json::from_slice(&ls.stdout).unwrap();
     assert_eq!(items.as_array().unwrap().len(), 1);
 }
+
+/// `ls` shows a folder of images as one item with its image count.
+#[test]
+fn ls_shows_a_folder_of_images_with_its_count() {
+    archivist_core::home::isolate_for_tests();
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir_all(dir.path().join("Art/Moebius")).unwrap();
+    for name in ["p1.png", "p2.png", "p3.png"] {
+        fs::write(dir.path().join("Art/Moebius").join(name), name).unwrap();
+    }
+    let mut library = Library::create(dir.path(), "Test", "ttrpg").unwrap();
+    library.scan(&NoProgress, &AtomicBool::new(false)).unwrap();
+    library
+        .analyze(&NoProgress, &AtomicBool::new(false))
+        .unwrap();
+    drop(library);
+
+    let ls = archivist(&["ls"], dir.path());
+    assert!(
+        ls.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ls.stderr)
+    );
+    let text = String::from_utf8_lossy(&ls.stdout);
+    assert_eq!(text.lines().count(), 1, "{text}");
+    assert!(text.contains("Moebius  (3 images)"), "{text}");
+    let ls = archivist(&["ls", "--json"], dir.path());
+    let items: serde_json::Value = serde_json::from_slice(&ls.stdout).unwrap();
+    assert_eq!(items[0]["images"], 3);
+}
