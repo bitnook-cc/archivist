@@ -246,7 +246,9 @@ fn resolve_rounds(
             break;
         }
         if rounds >= MAX_ROUNDS {
-            tracing::debug!(rounds, "analysis did not reach a fixed point");
+            // Committed as it is, but said (review C2): analyzing again may change it.
+            tracing::warn!(rounds, "analysis did not settle");
+            report.unsettled = true;
             break;
         }
     }

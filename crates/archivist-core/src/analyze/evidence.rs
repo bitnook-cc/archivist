@@ -351,9 +351,14 @@ pub(crate) fn build(vocab: &Vocab, depth: &DepthMap, input: &ItemInput<'_>) -> E
             hit = hit.max(b.markers(name, 0.9, source));
         }
         if hit.is_none() {
-            // Exact name of an existing node at some level.
+            // Exact name of a known node at some level (not one analysis proposed,
+            // review C2: that is the folder's own guess from the previous round).
             for level in 0..vocab.levels.len() {
-                if let Some(&node) = vocab.find_anywhere(level, name).first() {
+                if let Some(&node) = vocab
+                    .find_anywhere(level, name)
+                    .iter()
+                    .find(|&&n| vocab.is_known(n))
+                {
                     b.push(
                         level,
                         CandValue::Known(Target::Node(node)),

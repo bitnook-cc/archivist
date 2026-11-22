@@ -27,6 +27,11 @@ const MISSING_OPTIONAL: f64 = 0.5;
 const INCOMPLETE_CAP: f64 = 0.3;
 /// Factor applied when the result equals a path the user rejected.
 const REJECTED_FACTOR: f64 = 0.3;
+/// Highest confidence of a suggestion with no confirmed or seeded node in its path:
+/// just below [`super::HIGH_CONFIDENCE`].
+const UNKNOWN_PATH_CAP: f64 = 0.79;
+/// [`Option_::tier`] of embedded metadata (ComicInfo, OPF) and the user.
+const EMBEDDED_TIER: u8 = 3;
 /// Highest confidence of a level matched only fuzzily (never bulk-acceptable).
 const FUZZY_CAP: f64 = 0.7;
 /// Highest confidence a tag provider's value gets unless it names a confirmed or seeded
@@ -267,6 +272,8 @@ pub(crate) fn resolve(vocab: &mut Vocab, ev: &Evidence) -> Outcome {
     let mut path = Vec::new();
     // Per path entry: chosen on evidence other than look-ups (see `Option_::direct`).
     let mut independent = Vec::new();
+    // Per path entry: the strongest kind of source that named it (`Option_::tier`).
+    let mut tiers = Vec::new();
     let mut confs = Vec::new();
     let mut reasons = Vec::new();
     let mut missing = None;
@@ -419,6 +426,7 @@ pub(crate) fn resolve(vocab: &mut Vocab, ev: &Evidence) -> Outcome {
         }
         confs.push(conf);
         independent.push(option.independent());
+        tiers.push(option.tier());
         path.push(node);
         parent = Some(node);
     }
@@ -432,6 +440,14 @@ pub(crate) fn resolve(vocab: &mut Vocab, ev: &Evidence) -> Outcome {
     };
     if missing.is_some() {
         confidence = confidence.min(INCOMPLETE_CAP);
+    }
+    let embedded = !tiers.is_empty() && tiers.iter().all(|&t| t >= EMBEDDED_TIER);
+    if !embedded && !path.iter().any(|&n| vocab.is_known(n)) {
+        // A place made only of nodes analysis proposed is its own guess, however many
+        // folders and file names agree: never bulk-acceptable (review C2). Only what
+        // the files themselves say (ComicInfo, OPF) or the user said for every level
+        // can carry it.
+        confidence = confidence.min(UNKNOWN_PATH_CAP);
     }
     let mut rejected = false;
     if let Some(rejected_path) = &ev.rejected_path {
@@ -662,4 +678,67 @@ fn series_title(vocab: &Vocab, ev: &Evidence, path: &[usize]) -> Option<String> 
             None => base,
         },
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{analyze::LevelSpec, catalog::Catalog, preset::Preset};
+
+    fn cand(level: usize, raw: &str, source: &str, conf: f64) -> Cand {
+        Cand {
+            level,
+            value: CandValue::Text,
+            conf,
+            source: source.into(),
+            raw: raw.into(),
+        }
+    }
+
+    fn comics_vocab(catalog: &Catalog) -> Vocab {
+        let preset = Preset::get("comics").unwrap();
+        Vocab::load(
+            catalog.conn(),
+            LevelSpec::from_schema(&preset.schema),
+            &preset.seed,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_place_of_proposed_nodes_only_is_never_confident() {
+        let catalog = Catalog::open_in_memory().unwrap();
+        let ev = |cands: Vec<Cand>| Evidence {
+            item_id: 1,
+            cands,
+            ..Evidence::default()
+        };
+        // Folders and file name agree on names nobody confirmed (review C2).
+        let mut vocab = comics_vocab(&catalog);
+        let guessed = resolve(
+            &mut vocab,
+            &ev(vec![
+                cand(0, "Acme Funnies", "path", 0.95),
+                cand(0, "Acme Funnies", "filename", 0.9),
+                cand(1, "Foo Bar", "path", 0.95),
+                cand(1, "Foo Bar", "filename", 0.9),
+            ]),
+        );
+        assert_eq!(guessed.path.len(), 2);
+        assert!(
+            guessed.confidence < crate::analyze::HIGH_CONFIDENCE,
+            "{}",
+            guessed.confidence
+        );
+        // What the file itself says for every level still can be.
+        let mut vocab = comics_vocab(&catalog);
+        let embedded = resolve(
+            &mut vocab,
+            &ev(vec![
+                cand(0, "Acme Funnies", "comicinfo", 0.95),
+                cand(1, "Foo Bar", "comicinfo", 0.95),
+            ]),
+        );
+        assert!(embedded.confidence >= crate::analyze::HIGH_CONFIDENCE);
+    }
 }

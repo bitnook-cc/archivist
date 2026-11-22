@@ -432,6 +432,12 @@ impl Vocab {
         self.rejected.contains(&(level, scope, key.to_owned()))
     }
 
+    /// Whether node `n` is known vocabulary: confirmed by the user or from the seed.
+    /// Nodes analysis proposed are guesses, not names to look for.
+    pub fn is_known(&self, n: usize) -> bool {
+        self.nodes[n].status == Status::Confirmed || self.nodes[n].seeded
+    }
+
     /// Whether choosing node `n` would create a name the user rejected: it is not in
     /// the catalog yet and one of its names is rejected under its parent. Checked
     /// against the node, not the text that led to it, so another spelling of a
@@ -614,7 +620,10 @@ impl Vocab {
         candidates
             .iter()
             .copied()
-            .filter(|&i| !self.node_rejected(i))
+            // A node analysis only proposed (in this run or an earlier one) is no
+            // known name: spotting it would make the next round find its own guess
+            // again, at a higher confidence (review C2).
+            .filter(|&i| self.is_known(i) && !self.node_rejected(i))
             .max_by_key(|&i| {
                 (
                     self.nodes[i].status == Status::Confirmed,
@@ -681,6 +690,40 @@ mod tests {
         assert_eq!(spotted_names(&v, "Cyberpunk RED Core Rulebook"), ["RED"]);
         assert!(spotted_names(&v, "The Red Hand of Doom").is_empty());
         assert!(spotted_names(&v, "Twist of fate").is_empty());
+    }
+
+    #[test]
+    fn proposed_nodes_are_not_spotted() {
+        let catalog = Catalog::open_in_memory().unwrap();
+        catalog
+            .conn()
+            .execute_batch(
+                "INSERT INTO node_types(id, label, hierarchical) VALUES ('system', 'System', 1);
+                 INSERT INTO nodes(type_id, name, sort_name, status)
+                   VALUES ('system', 'Kingdoms of Ash', 'kingdoms of ash', 'proposed');",
+            )
+            .unwrap();
+        let text = "Kingdoms of Ash - Core Rulebook";
+        // Review C2: analysis's own guess is no known name for the next round.
+        assert!(spotted_names(&ttrpg_vocab_of(&catalog), text).is_empty());
+        catalog
+            .conn()
+            .execute("UPDATE nodes SET status = 'confirmed'", [])
+            .unwrap();
+        assert_eq!(
+            spotted_names(&ttrpg_vocab_of(&catalog), text),
+            ["Kingdoms of Ash"]
+        );
+    }
+
+    fn ttrpg_vocab_of(catalog: &Catalog) -> Vocab {
+        let preset = Preset::get("ttrpg").unwrap();
+        Vocab::load(
+            catalog.conn(),
+            LevelSpec::from_schema(&preset.schema),
+            &preset.seed,
+        )
+        .unwrap()
     }
 
     #[test]
