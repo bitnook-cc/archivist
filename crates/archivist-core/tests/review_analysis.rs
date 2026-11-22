@@ -421,3 +421,51 @@ fn c31_a_rejected_tag_value_stays_rejected() {
         .item_tag_add(&uid, "genre", "Space Opera", &seed)
         .unwrap();
 }
+
+#[test]
+fn c33_a_refused_assignment_leaves_no_places() {
+    archivist_core::home::isolate_for_tests();
+    let (_dir, mut lib) = library("comics", &["In/x1.cbz"]);
+    scan(&mut lib);
+    analyze(&mut lib);
+    let uid = uid_of(&lib, "In/x1.cbz");
+    let options = archivist_core::AssignOptions {
+        teach: vec!["nothing analysis found".into()],
+    };
+    let err = lib
+        .item_assign_path_with(&uid, &["Brand New", "Series"], Map::new(), &options)
+        .unwrap_err();
+    assert!(matches!(err, Error::Conflict(_)), "{err}");
+    assert!(lib
+        .catalog()
+        .node_find("publisher", None, "Brand New")
+        .unwrap()
+        .is_none());
+}
+
+#[test]
+fn c33_items_without_files_lose_their_suggestion() {
+    archivist_core::home::isolate_for_tests();
+    let (dir, mut lib) = library(
+        "comics",
+        &["Image/Saga/Saga v01.cbz", "Image/Saga/Saga v02.cbz"],
+    );
+    scan(&mut lib);
+    analyze(&mut lib);
+    let gone = uid_of(&lib, "Image/Saga/Saga v02.cbz");
+    assert!(lib.catalog().suggestion_get(&gone).unwrap().is_some());
+    fs::remove_file(dir.path().join("Image/Saga/Saga v02.cbz")).unwrap();
+    scan(&mut lib);
+    // Even before analysis runs again, "accept all" leaves it.
+    assert_eq!(lib.catalog_mut().accept_all(0.0).unwrap(), 1);
+    assert_eq!(
+        lib.catalog().item_get(&gone).unwrap().unwrap().item.status,
+        "proposed"
+    );
+    analyze(&mut lib);
+    assert!(lib.catalog().suggestion_get(&gone).unwrap().is_none());
+    assert_eq!(
+        lib.catalog().item_get(&gone).unwrap().unwrap().item.status,
+        "inbox"
+    );
+}

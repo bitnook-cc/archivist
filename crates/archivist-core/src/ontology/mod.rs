@@ -227,6 +227,50 @@ pub(crate) fn clear_rejection(
     Ok(())
 }
 
+/// Renew the aliases stored from node names by an older [`normalize_name`]
+/// (review C33: `й` and `и` were one letter). For each node whose name normalizes
+/// differently now, the old form is replaced by the new one. Aliases learned from
+/// other spellings keep their stored form (their text is not kept). Runs once per
+/// [`normalize::NORMALIZE_VERSION`].
+pub(crate) fn renormalize_aliases(conn: &Connection) -> Result<()> {
+    const KEY: &str = "normalize_version";
+    let version: i64 = conn
+        .query_row("SELECT value FROM meta WHERE key = ?1", [KEY], |r| {
+            r.get::<_, String>(0)
+        })
+        .optional()?
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1);
+    if version >= normalize::NORMALIZE_VERSION {
+        return Ok(());
+    }
+    let nodes: Vec<(i64, String)> = conn
+        .prepare("SELECT id, name FROM nodes")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    for (id, name) in nodes {
+        let (old, new) = (normalize::normalize_name_v1(&name), normalize_name(&name));
+        if old == new {
+            continue;
+        }
+        conn.execute(
+            "DELETE FROM node_aliases WHERE node_id = ?1 AND alias = ?2",
+            params![id, old],
+        )?;
+        add_alias(conn, id, &name)?;
+        conn.execute(
+            "UPDATE nodes SET sort_name = ?2 WHERE id = ?1",
+            params![id, new],
+        )?;
+    }
+    conn.execute(
+        "INSERT INTO meta(key, value) VALUES (?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![KEY, normalize::NORMALIZE_VERSION.to_string()],
+    )?;
+    Ok(())
+}
+
 /// Add a (normalized) alias to a node; empty aliases are ignored.
 pub(crate) fn add_alias(conn: &Connection, node: i64, alias: &str) -> Result<()> {
     let alias = normalize_name(alias);
@@ -661,6 +705,32 @@ mod tests {
             .sync_node_types(&["system", "edition", "category"].map(String::from))
             .unwrap();
         catalog
+    }
+
+    #[test]
+    fn old_aliases_are_renormalized_once() {
+        let mut c = catalog();
+        let id = c.node_create("system", None, "Йошкар", CONFIRMED).unwrap();
+        // As version 1 stored it: `й` folded into `и`.
+        let old = normalize::normalize_name_v1("Йошкар");
+        c.conn()
+            .execute_batch(&format!(
+                "DELETE FROM node_aliases; INSERT INTO node_aliases VALUES ({id}, '{old}');
+                 DELETE FROM meta WHERE key = 'normalize_version';"
+            ))
+            .unwrap();
+        renormalize_aliases(c.conn()).unwrap();
+        let aliases: Vec<String> = c
+            .conn()
+            .prepare("SELECT alias FROM node_aliases")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(aliases, [normalize_name("Йошкар")]);
+        assert_ne!(aliases[0], old);
+        assert!(c.node_find("system", None, "Иошкар").unwrap().is_none());
     }
 
     #[test]

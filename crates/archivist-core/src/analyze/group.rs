@@ -46,6 +46,9 @@ pub(crate) struct DirIndex {
     subdirs: HashMap<String, HashSet<String>>,
     /// Cache of product-folder decisions: dir → main file name.
     product: std::cell::RefCell<HashMap<String, Option<String>>>,
+    /// Cache of [`DirIndex::gatherable`] per folder (review C33: it was computed
+    /// again for every file of a folder).
+    gatherable: std::cell::RefCell<HashMap<String, bool>>,
 }
 
 /// Subfolder names that mark their parent as a product folder.
@@ -294,6 +297,15 @@ impl DirIndex {
 
     /// Whether a product folder above `dir` may gather the files in `dir`.
     fn gatherable(&self, dir: &str, is_classifier: &dyn Fn(&str) -> bool) -> bool {
+        if let Some(&cached) = self.gatherable.borrow().get(dir) {
+            return cached;
+        }
+        let decided = self.decide_gatherable(dir, is_classifier);
+        self.gatherable.borrow_mut().insert(dir.to_owned(), decided);
+        decided
+    }
+
+    fn decide_gatherable(&self, dir: &str, is_classifier: &dyn Fn(&str) -> bool) -> bool {
         let (_, name) = split_path(dir);
         if EXTRA_DIRS.contains(&normalize_text(name).as_str()) {
             return true;

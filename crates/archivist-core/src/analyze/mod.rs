@@ -225,6 +225,7 @@ fn resolve_rounds(
     // identical results. Everything happens in one transaction; a cancelled run
     // writes nothing (grouping included).
     let tx = catalog.conn_mut().transaction()?;
+    ontology::renormalize_aliases(&tx)?;
     let proposed_before: HashSet<i64> = tx
         .prepare("SELECT id FROM nodes WHERE status = 'proposed'")?
         .query_map([], |r| r.get(0))?
@@ -460,6 +461,25 @@ fn analyze_round(
         }
     }
     round.items = outcomes.len();
+    // Undecided items analysis no longer sees (no file present, none online) keep no
+    // suggestion and no `proposed` status (review C33).
+    let analyzed: HashSet<i64> = outcomes.iter().map(|o| o.item_id).collect();
+    let stale: Vec<i64> = tx
+        .prepare(
+            "SELECT i.id FROM items i JOIN suggestions s ON s.item_id = i.id
+             WHERE i.status IN ('inbox', 'proposed') AND i.assigned_by IS NULL",
+        )?
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<Vec<i64>>>()?
+        .into_iter()
+        .filter(|id| !analyzed.contains(id))
+        .collect();
+    for id in stale {
+        tx.prepare_cached("DELETE FROM suggestions WHERE item_id = ?1")?
+            .execute([id])?;
+        tx.prepare_cached("UPDATE items SET status = 'inbox' WHERE id = ?1")?
+            .execute([id])?;
+    }
     round.pruned = prune_proposed(tx)?;
     Ok(Some(round))
 }

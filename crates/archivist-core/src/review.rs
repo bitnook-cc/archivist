@@ -484,9 +484,14 @@ impl Catalog {
         let tx = self.conn_mut().transaction()?;
         let ids: Vec<i64> = tx
             .prepare(
-                "SELECT item_id FROM suggestions
-                 WHERE confidence >= ?1 AND leaf_node IS NOT NULL AND missing IS NULL
-                 ORDER BY item_id",
+                "SELECT s.item_id FROM suggestions s
+                 WHERE s.confidence >= ?1 AND s.leaf_node IS NOT NULL AND s.missing IS NULL
+                   -- Only items with a file here or online (review C33).
+                   AND (EXISTS (SELECT 1 FROM blobs b JOIN locations l ON l.hash = b.hash
+                                WHERE b.item_id = s.item_id AND l.state = 'present')
+                        OR EXISTS (SELECT 1 FROM locations l
+                                   WHERE l.item_id = s.item_id AND l.state = 'pending'))
+                 ORDER BY s.item_id",
             )?
             .query_map([min_confidence], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?;
@@ -604,6 +609,11 @@ impl Catalog {
                 [hash],
             )?;
         }
+        // A placeholder item keeps its choice here instead (review C33).
+        tx.execute(
+            "DELETE FROM placeholder_signals WHERE item_id = ?1 AND key != 'rejected_path'",
+            [id],
+        )?;
         tx.execute(
             "UPDATE items SET status = 'inbox', leaf_node = NULL, assigned_by = NULL WHERE id = ?1",
             [id],

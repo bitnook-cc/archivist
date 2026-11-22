@@ -15,9 +15,16 @@ use unicode_normalization::{char::is_combining_mark, UnicodeNormalization};
 ///
 /// This is the form used for spotting known names inside longer text.
 pub fn normalize_text(text: &str) -> String {
+    let mut base = ' ';
     let stripped: String = text
         .nfkd()
-        .filter(|c| !('\u{300}'..='\u{36f}').contains(c))
+        .filter(|&c| {
+            if !is_combining_mark(c) {
+                base = c;
+                return true;
+            }
+            !(('\u{300}'..='\u{36f}').contains(&c) && strips_accent(base, c))
+        })
         .collect();
     let chars: Vec<char> = stripped.nfc().flat_map(char::to_lowercase).collect();
     let mut out = String::with_capacity(chars.len());
@@ -46,6 +53,35 @@ pub fn normalize_text(text: &str) -> String {
         }
     }
     out
+}
+
+/// Whether the combining accent `mark` is dropped from the letter `base`. Cyrillic
+/// letters keep the breve and the diaeresis that make them letters of their own
+/// (`й` ≠ `и`, `ї` ≠ `і`, review C33), except `ё`, commonly written `е`.
+fn strips_accent(base: char, mark: char) -> bool {
+    let cyrillic = ('\u{400}'..='\u{4ff}').contains(&base);
+    if !cyrillic {
+        return true;
+    }
+    match mark {
+        '\u{306}' => false,
+        '\u{308}' => matches!(base, 'е' | 'Е'),
+        _ => true,
+    }
+}
+
+/// Version of [`normalize_name`]: stored aliases made by an older version are
+/// renewed by [`super::renormalize_aliases`].
+pub(crate) const NORMALIZE_VERSION: i64 = 2;
+
+/// [`normalize_name`] as version 1 made it: every combining accent in U+0300–U+036F
+/// dropped, Cyrillic letters included (`й` → `и`).
+pub(crate) fn normalize_name_v1(text: &str) -> String {
+    let stripped: String = text
+        .nfkd()
+        .filter(|c| !('\u{300}'..='\u{36f}').contains(c))
+        .collect();
+    normalize_name(&stripped)
 }
 
 /// [`normalize_text`] plus a leading article stripped (`The Walking Dead` →
@@ -186,6 +222,10 @@ mod tests {
         assert_eq!(normalize_text("D&D 3.5e"), "d and d 3.5e");
         assert_eq!(normalize_text("Vol. 3"), "vol 3");
         assert_eq!(normalize_text("Glénat"), "glenat");
+        // Letters of their own in Cyrillic (review C33); `ё` is commonly `е`.
+        assert_ne!(normalize_text("Йошкар"), normalize_text("Иошкар"));
+        assert_ne!(normalize_text("Їжак"), normalize_text("Іжак"));
+        assert_eq!(normalize_text("Ёлка"), normalize_text("Елка"));
         assert_eq!(normalize_text("Ｆｕｌｌｗｉｄｔｈ"), "fullwidth");
         assert_eq!(normalize_text("Boom! Studios"), "boom studios");
         assert_eq!(normalize_text("  "), "");
