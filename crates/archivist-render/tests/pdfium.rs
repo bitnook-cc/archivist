@@ -835,6 +835,52 @@ fn text_mode_streams_pages_labels_and_the_outline() {
 }
 
 #[test]
+fn the_reader_gets_the_outline_from_the_serve_helper() {
+    let Some(lib) = pdfium() else {
+        eprintln!("ARCHIVIST_PDFIUM not set: skipped");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("book.pdf");
+    fs::write(&input, labelled_pdf(4, false)).unwrap();
+    let config = RenderConfig::new(HELPER, &lib);
+    let book =
+        archivist_core::reader::PdfBook::open(&config, &input, std::time::Duration::from_secs(60))
+            .unwrap();
+    let outline: Vec<(String, u32, Option<usize>)> = book
+        .outline()
+        .unwrap()
+        .into_iter()
+        .map(|i| (i.title, i.depth, i.page))
+        .collect();
+    assert_eq!(
+        outline,
+        [
+            ("Chapter 1".to_owned(), 0, Some(0)),
+            ("Section 1.1".to_owned(), 1, Some(1)),
+            ("Chapter 2".to_owned(), 0, Some(2)),
+        ]
+    );
+    // A looping bookmark list stays bounded; a document without one has none.
+    let looping = dir.path().join("loop.pdf");
+    fs::write(&looping, labelled_pdf(3, true)).unwrap();
+    let book = archivist_core::reader::PdfBook::open(
+        &config,
+        &looping,
+        std::time::Duration::from_secs(60),
+    )
+    .unwrap();
+    let outline = book.outline().unwrap();
+    assert!(!outline.is_empty() && outline.len() <= 5_000);
+    let plain = dir.path().join("plain.pdf");
+    fs::write(&plain, text_pdf_pages(2)).unwrap();
+    let book =
+        archivist_core::reader::PdfBook::open(&config, &plain, std::time::Duration::from_secs(60))
+            .unwrap();
+    assert!(book.outline().unwrap().is_empty());
+}
+
+#[test]
 fn text_mode_survives_hostile_pdfs() {
     let Some(lib) = pdfium() else {
         eprintln!("ARCHIVIST_PDFIUM not set: skipped");
@@ -970,7 +1016,7 @@ fn serve_mode_finds_words_on_one_page() {
     let input = dir.path().join("search.pdf");
     fs::write(&input, search_pdf(false)).unwrap();
     let (mut served, hello) = Served::start(&lib, &input);
-    assert_eq!(hello["protocol"], 5);
+    assert_eq!(hello["protocol"], 6);
 
     // Whole words, any case, in reading order: "grapple" and "GRAPPLE", not "Grappled".
     let found = served.ask(r#"{"op":"find","page":1,"terms":["grapple"]}"#);
@@ -1140,6 +1186,128 @@ fn pdf_with_pages(pages: &[&str]) -> Vec<u8> {
     out
 }
 
+/// A PDF whose pages have these lines of Helvetica text, top to bottom.
+fn pdf_with_lines(pages: &[Vec<String>]) -> Vec<u8> {
+    let mut doc = Document::with_version("1.5");
+    let pages_id = doc.new_object_id();
+    let font = doc.add_object(dictionary! {
+        "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica",
+    });
+    let kids: Vec<Object> = pages
+        .iter()
+        .map(|lines| {
+            let mut ops = String::from("BT /F1 11 Tf 50 800 Td 14 TL ");
+            for line in lines {
+                ops += &format!("({line}) Tj T* ");
+            }
+            ops += "ET";
+            let content = doc.add_object(Stream::new(dictionary! {}, ops.into_bytes()));
+            doc.add_object(dictionary! {
+                "Type" => "Page",
+                "Parent" => pages_id,
+                "Contents" => content,
+                "Resources" => dictionary! { "Font" => dictionary! { "F1" => font } },
+                "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+            })
+            .into()
+        })
+        .collect();
+    doc.objects.insert(
+        pages_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Pages", "Kids" => kids, "Count" => pages.len() as i64,
+        }),
+    );
+    let catalog = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+    doc.trailer.set("Root", catalog);
+    let mut out = Vec::new();
+    doc.save_to(&mut out).unwrap();
+    out
+}
+
+/// The clean-up rules on text as PDFium really gives it (`docs/indexing.md` §3.1): a
+/// running head and page numbers on every page, a storefront watermark at the foot of
+/// every page, a word split at a line end.
+#[test]
+fn clean_up_rules_on_real_pdf_text() {
+    use archivist_core::{
+        index::{self, Locator, SearchOptions, TextIndex, Worker},
+        Library, NoProgress, ReadOnlyLibrary,
+    };
+    use std::sync::atomic::AtomicBool;
+    let Some(lib) = pdfium() else {
+        eprintln!("ARCHIVIST_PDFIUM not set: skipped");
+        return;
+    };
+    archivist_core::home::isolate_for_tests();
+    let dir = tempfile::tempdir().unwrap();
+    let prose = [
+        "Travel across the northern wastes takes many days.",
+        "Merchants in the river towns trade salt for furs.",
+        "Each camp needs a watch through the long night.",
+        "Storms come down from the mountains without warning.",
+        "The old roads are marked by cairns of grey stone.",
+        "Wolves follow the herds when the snow is deep.",
+    ];
+    let pages: Vec<Vec<String>> = (0..6)
+        .map(|n| {
+            let mut lines = vec!["Atlas of the Frozen Reach".to_owned()];
+            lines.push(prose[n].to_owned());
+            if n == 3 {
+                lines.push("Instead of an attack you can try to grap-".to_owned());
+                lines.push("ple a creature of your size.".to_owned());
+            }
+            lines.push(prose[(n + 2) % 6].to_owned());
+            lines.push("Licensed to Jane Doe, Order 4417215".to_owned());
+            lines.push((n + 1).to_string());
+            lines
+        })
+        .collect();
+    fs::write(dir.path().join("Atlas.pdf"), pdf_with_lines(&pages)).unwrap();
+    let mut library = Library::create(dir.path(), "T", "ttrpg").unwrap();
+    library.scan(&NoProgress, &AtomicBool::new(false)).unwrap();
+    let reader = ReadOnlyLibrary::open(dir.path()).unwrap();
+    let config = RenderConfig::new(HELPER, &lib);
+    {
+        let mut writer = TextIndex::open_writer(&reader).unwrap();
+        let report = Worker::new(&reader, &mut writer, Some(&config))
+            .run(&NoProgress, &AtomicBool::new(false))
+            .unwrap();
+        assert_eq!(report.indexed, 1, "{report:?}");
+    }
+    let index = index::open_for_search(&reader).unwrap();
+    let find = |q: &str| {
+        index::search(&reader, &index, q, &SearchOptions::default())
+            .unwrap()
+            .books
+            .into_iter()
+            .flat_map(|b| b.pages)
+            .map(|p| (p.citation.at.page.unwrap(), p.snippet))
+            .collect::<Vec<_>>()
+    };
+    let grapple = find("grapple");
+    assert_eq!(grapple.len(), 1, "{grapple:?}");
+    assert_eq!(grapple[0].0, 3);
+    assert!(find("jane").is_empty() && find("4417215").is_empty());
+    assert!(find("atlas").is_empty(), "the running head is not searched");
+    let hash = library
+        .catalog()
+        .location_get("Atlas.pdf")
+        .unwrap()
+        .unwrap()
+        .hash
+        .unwrap();
+    let page = index::page(&reader, &index, &hash, Locator::page(2))
+        .unwrap()
+        .unwrap();
+    assert!(
+        page.text.contains("Atlas of the Frozen Reach"),
+        "{}",
+        page.text
+    );
+    assert!(!page.text.contains("Jane"), "{}", page.text);
+}
+
 /// Search inside books end to end with real PDFs and PDFium (`docs/indexing.md` §9,
 /// phase 1a): a phrase only in the supplement cites the supplement's hash and page;
 /// replacing the supplement replaces its text.
@@ -1190,7 +1358,7 @@ fn search_inside_books_with_real_pdfs() {
             .books
             .into_iter()
             .flat_map(|b| b.pages)
-            .map(|p| (p.citation.hash, p.citation.page))
+            .map(|p| (p.citation.hash, p.citation.at.page.unwrap()))
             .collect::<Vec<_>>()
     };
     let report = pass();
