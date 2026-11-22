@@ -458,6 +458,9 @@ fn open_path<R: Runtime>(
     state: State<'_, AppState>,
     path: String,
 ) -> CmdResult<()> {
+    if !files::openable(&path) {
+        return Err(files::NOT_OPENED.into());
+    }
     let abs = catalogued_path(&state, &path)?;
     open_with(&app, abs, false)
 }
