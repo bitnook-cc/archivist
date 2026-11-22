@@ -518,7 +518,50 @@ pub(crate) fn plan(
         }
     }
     groups.extend(gather_images(files, &grouped));
+    attach_lone_images(files, &mut groups);
     groups
+}
+
+/// A single image next to exactly one other file (`cover.jpg` beside a Calibre book's
+/// EPUB, `folder.jpg` beside the one CBZ of a folder) joins that file's item as an
+/// `extra` instead of being an item of its own. With several other files in the folder
+/// it is not clear whose it is, so it stays alone.
+fn attach_lone_images(files: &[FileRef], groups: &mut Vec<Group>) {
+    let grouped: HashSet<usize> = groups
+        .iter()
+        .flat_map(|g| g.members.iter().map(|(i, _)| *i))
+        .collect();
+    let mut by_dir: BTreeMap<&str, (Vec<usize>, Vec<usize>)> = BTreeMap::new();
+    for (i, file) in files.iter().enumerate() {
+        let (dir, name) = split_path(&file.path);
+        if dir.is_empty() || name.starts_with('.') {
+            continue;
+        }
+        let entry = by_dir.entry(dir).or_default();
+        if is_image_name(name) {
+            if !grouped.contains(&i) {
+                entry.0.push(i);
+            }
+        } else {
+            entry.1.push(i);
+        }
+    }
+    for (images, others) in by_dir.into_values() {
+        let ([image], [other]) = (images.as_slice(), others.as_slice()) else {
+            continue;
+        };
+        let (image, other) = (*image, *other);
+        if !files[image].groupable {
+            continue;
+        }
+        match groups
+            .iter_mut()
+            .find(|g| g.members.iter().any(|(i, _)| *i == other))
+        {
+            Some(group) => group.members.push((image, "extra")),
+            None => groups.push(Group::of(vec![(other, "main"), (image, "extra")])),
+        }
+    }
 }
 
 /// Folders of images: the images not in `claimed` (taken by a product, a shared
@@ -783,12 +826,46 @@ mod tests {
             ],
             false,
         );
+        // The poster is the only other image beside the one comic, so it joins it.
         assert_eq!(
             got,
             vec![owned(&[
                 ("Saga/Saga v01.cbz", "main"),
                 ("Saga/Saga v01.jpg", "alt-format"),
+                ("Saga/poster.jpg", "extra"),
             ])]
+        );
+    }
+
+    #[test]
+    fn a_lone_image_joins_the_one_file_beside_it() {
+        let got = images(
+            &[
+                // Calibre: the cover joins the book.
+                "Frank Herbert/Dune (12)/Dune - Frank Herbert.epub",
+                "Frank Herbert/Dune (12)/cover.jpg",
+                // Several comics: whose folder.jpg it is is not clear.
+                "Saga/Saga 001.cbz",
+                "Saga/Saga 002.cbz",
+                "Saga/folder.jpg",
+                // One comic and its folder image.
+                "Paper Girls/Paper Girls v01.cbz",
+                "Paper Girls/folder.jpg",
+            ],
+            false,
+        );
+        assert_eq!(
+            got,
+            vec![
+                owned(&[
+                    ("Frank Herbert/Dune (12)/Dune - Frank Herbert.epub", "main"),
+                    ("Frank Herbert/Dune (12)/cover.jpg", "extra"),
+                ]),
+                owned(&[
+                    ("Paper Girls/Paper Girls v01.cbz", "main"),
+                    ("Paper Girls/folder.jpg", "extra"),
+                ]),
+            ]
         );
     }
 

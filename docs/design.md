@@ -297,7 +297,7 @@ inbox     = "_Inbox"
 keep      = 5             # catalog snapshots kept in .archivist/backups/; 0 = off
 
 [scan]
-extensions = ["cbz", "cbr", "cb7", "pdf", "epub"]
+extensions = ["cbz", "cbr", "cb7", "pdf", "epub", "jpg", "jpeg", "png", "gif", "webp"]
 ignore     = ["**/Scans in progress/**"]
 
 [providers]                  # tag providers (§7): definitions only. A provider runs only
@@ -1110,9 +1110,14 @@ signals (`dir`)
   signals (`Saga v01` → series Saga, volume 1) and its parent folders are the path, so
   the folder is never taken for a series or publisher level; the main image's own name
   (`cover.jpg`) is not used. Existing libraries are joined by the next analysis where
-  these rules allow. Presets decide which files are scanned at all: the TTRPG preset
-  scans images, the comics and books presets do not unless `[scan] extensions` lists
-  them.
+  these rules allow. Every built-in preset except `custom` scans images (`jpg`, `jpeg`,
+  `png`, `gif`, `webp`); an existing library scans them once its `[scan] extensions`
+  lists them.
+- **A lone image beside one file** (after folders of images): a single image left in a
+  folder that holds exactly one other file joins that file's item as an `extra`
+  (Calibre's `cover.jpg` beside the book's EPUB, a `folder.jpg` beside the one CBZ of a
+  folder), so it is not an item of its own. With several other files in the folder it
+  is not clear whose image it is, and it stays an item of its own.
 - **Review API** (`Catalog`): `suggestions_list(filter, cursor, limit)` (keyset by
   confidence desc), `suggestion_get`, `suggestion_accept`, `accept_all(min)`,
   `suggestion_reject` (stores a `user` signal `rejected_path`; since M3 that exact path
