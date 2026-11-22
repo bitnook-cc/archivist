@@ -949,7 +949,7 @@ Build state: 406 Rust tests pass (4 ignored); `cargo fmt --check` and
 
 ### C17 — A value with no letters or digits stops analysis for the whole library (High, Reproduced)
 
-- [ ] Fixed in: 
+- [x] Fixed in: 5137388
 
 **Where:** `Vocab::match_text` (`analyze/vocab.rs:441`), `target_of`
 (`analyze/resolve.rs:259`), the write loop (`analyze/mod.rs:411`).
@@ -971,7 +971,7 @@ item's suggestion, not abort the run.
 
 ### C18 — Chained supplements stop analysis with a foreign-key error (High, Reproduced)
 
-- [ ] Fixed in: 
+- [x] Fixed in: 5137388
 
 Found by the other review (`docs/reviews/2026-11-22-app-and-indexing.md`); confirmed.
 
@@ -990,7 +990,7 @@ planned groups), so every member joins the surviving item once.
 
 ### C19 — The fuzzy-match cap is bypassed (Medium, Reproduced)
 
-- [ ] Fixed in: 
+- [x] Fixed in: 5137388
 
 **Where:** `resolve` adds the raw value of a fuzzy match as an alias while the node is
 unsaved (`analyze/resolve.rs:398-407`); `similarity` returns 1.0 for reordered words
@@ -1012,7 +1012,7 @@ so they are fuzzy too. `resolve_user_path` should treat only exact matches as ex
 
 ### C20 — Alt-format grouping ignores the year in brackets (Medium, Reproduced)
 
-- [ ] Fixed in: 
+- [x] Fixed in: 5137388
 
 **Where:** `group::plan` keys on `stem_key(name)` (`analyze/group.rs:397`), which drops
 bracket groups.
@@ -1026,7 +1026,7 @@ agree or are absent on both.
 
 ### C21 — Extracted details are bound to a path, not to verified content (High, Reproduced)
 
-- [ ] Fixed in: 
+- [x] Fixed in: 5137388 (helper path kept in merge 529dc2f)
 
 Found by the other review; confirmed.
 
@@ -1049,7 +1049,7 @@ and analyze is reported as "changed, scan again" instead of being read.
 
 ### C22 — A downloaded cloud file can merge two different books (High, Reproduced)
 
-- [ ] Fixed in: 
+- [x] Fixed in: ff396d7
 
 Found by the other review; confirmed.
 
@@ -1069,7 +1069,7 @@ its paths.
 
 ### C23 — Copy, then edit, gives two files one identity depending on file names (Medium, Reproduced)
 
-- [ ] Fixed in: 
+- [x] Fixed in: ff396d7
 
 Found by the other review; confirmed.
 
@@ -1088,7 +1088,7 @@ old hashes still have a live path in this scan (old or newly found), then assign
 
 ### C24 — A missing catalog opens as a new, empty library (High, Reproduced)
 
-- [ ] Fixed in: 
+- [x] Fixed in: 78805d3, app 694daf8
 
 **Where:** `backup::on_open` returns early when there is no catalog (`backup.rs:131`);
 `Catalog::open` then creates one (`catalog/mod.rs:38`).
@@ -1109,7 +1109,7 @@ metadata).
 
 ### C25 — Restore ignores the other-computer stamp, and has unsafe steps (High, Reproduced)
 
-- [ ] Fixed in: 
+- [x] Fixed in: 78805d3, app 694daf8
 
 Found by the other review; confirmed.
 
@@ -1128,7 +1128,7 @@ undone on the next open.
 
 ### C26 — A failed snapshot blocks opening; a foreign catalog is snapshotted first (Medium, Read)
 
-- [ ] Fixed in: 
+- [x] Fixed in: 78805d3, app 694daf8
 
 **Where:** `library.rs:364-368`: `backup::on_open(…)?` runs before `Catalog::open` and
 before the library-id check.
@@ -1145,7 +1145,7 @@ leftovers.
 
 ### C27 — The machine stamp does not stop two writers (Medium, Read)
 
-- [ ] Fixed in: 
+- [x] Fixed in: 78805d3, app 694daf8
 
 Remaining part of D2.
 
@@ -1169,7 +1169,7 @@ user can share it.
 
 ### C28 — After a crash or Ctrl-C, innocent files are marked as the cause (Medium, Read)
 
-- [ ] Fixed in: 
+- [x] Fixed in: 68588e7
 
 **Where:** `attempt::begin` (`attempt.rs:51-53`); used by extraction
 (`extract/mod.rs:438-441`) and covers (`thumbs/mod.rs:302-308`). The CLI has no Ctrl-C
@@ -1185,7 +1185,7 @@ recorded. Wire Ctrl-C to the cancel flag in the CLI and clear markers on a clean
 
 ### C29 — Excluding files deletes online-only items, and leaves empty ones behind (Medium, Read and Reproduced)
 
-- [ ] Fixed in: 
+- [x] Fixed in: ff396d7, 68588e7
 
 **Where:** `Recorder::mark_missing` (`scan/record.rs:461`, `:480-494`).
 
@@ -1200,7 +1200,7 @@ listed and counted in the inbox with no files (reproduced: narrowing `extensions
 
 ### C30 — The mass-vanish guard miscounts online-only files (Medium, Reproduced)
 
-- [ ] Fixed in: 
+- [x] Fixed in: ff396d7
 
 Found by the other review; confirmed.
 
@@ -1215,7 +1215,7 @@ both sides of the ratio. Add a test for the guard together with exclusions (C5).
 
 ### C31 — Rejections: three leaks (Low, Reported)
 
-- [ ] Fixed in: 
+- [x] Fixed in: 5137388
 
 - `node_rejections.parent_id` has no foreign key and node ids are reused
   (`catalog/schema.rs:109-114`, `:87`), so a rejection can attach to a later node or be
@@ -1230,7 +1230,7 @@ both sides of the ratio. Add a test for the guard together with exclusions (C5).
 
 ### C32 — Saving settings over an unreadable `library.toml` drops look-ups and comments (Medium, Reproduced)
 
-- [ ] Fixed in: 
+- [x] Fixed in: 78805d3
 
 Found by the other review; confirmed.
 
@@ -1247,7 +1247,7 @@ parsed.
 
 ### C33 — Smaller core items (Low, Reported)
 
-- [ ] Fixed in: 
+- [~] Fixed in: 5137388, 04b5310, 2d5be12 (partial: see 2d5be12)
 
 - `item_assign_path_with` commits `resolve_user_path` (new confirmed nodes, cleared
   rejections) before the assignment; a refused `teach` value leaves those nodes behind
@@ -1279,7 +1279,7 @@ streams and reserved names, and the cleanup's refusal to delete non-junk files.
 
 ### O1 — `plan` panics when a duplicate lies outside the item's folder (High, Reproduced)
 
-- [ ] Fixed in: 
+- [x] Fixed in: f87edbc
 
 **Where:** `plan_build` (`plan.rs:513-518`, `:547-550`): `common` is computed from the
 first copy of each blob, then `loc.path[common.len() + 1..]` is taken for every copy.
@@ -1299,7 +1299,7 @@ non-ASCII names.
 
 ### O2 — Journal paths are not validated (High, Read)
 
-- [ ] Fixed in: 
+- [x] Fixed in: f87edbc
 
 **Where:** `journal::load` checks only `format` (`journal.rs:264`); `fsops::abs_path`
 pushes every part of `from`, `to` and `from_disk` (`filing/fsops.rs:28-33`).
@@ -1318,7 +1318,7 @@ journal this machine did not write.
 
 ### O3 — A crash during dependent moves loses Undo (High, Reproduced by simulation)
 
-- [ ] Fixed in: 
+- [x] Fixed in: f87edbc
 
 Found by the other review and, independently, by my filing reviewer; confirmed.
 
@@ -1342,7 +1342,7 @@ and asserts file names and hashes after resume, after rollback and after undo.
 
 ### O4 — Resume deletes the source when an identical file is already at the target (Medium, Reproduced)
 
-- [ ] Fixed in: 
+- [x] Fixed in: f87edbc
 
 Found by the other review; confirmed.
 
@@ -1360,7 +1360,7 @@ the conflict.
 
 ### O5 — The fallback rename is check-then-replace (Medium, Read)
 
-- [ ] Fixed in: 
+- [x] Fixed in: f87edbc
 
 **Where:** `checked_rename` (`filing/fsops.rs:157-165`), reached on macOS for
 `ENOTSUP`/`EINVAL` and elsewhere when `link` is unsupported: exFAT and SMB volumes.
@@ -1373,7 +1373,7 @@ refuse to file on volumes without an atomic no-replace rename and say so.
 
 ### O6 — Cross-volume moves: cleanup and leftovers (Medium, Read)
 
-- [ ] Fixed in: 
+- [x] Fixed in: f87edbc
 
 **Where:** `copy_verified` (`filing/fsops.rs:225-236`, `:263-265`).
 
@@ -1390,7 +1390,7 @@ leftover part files.
 
 ### O7 — Targets are not checked for links, nested libraries or ignore rules (Medium, Read)
 
-- [ ] Fixed in: 
+- [x] Fixed in: f87edbc
 
 **Where:** `plan.rs:685`, `filing/fsops.rs:209` (`create_dir_all` on the target's
 parent).
@@ -1405,7 +1405,7 @@ is a link, a nested library or matched by `[scan] ignore`.
 
 ### O8 — Journal file name and inner id; unreadable journals (Medium, Read)
 
-- [ ] Fixed in: 
+- [x] Fixed in: f87edbc, CLI b2733b8, app b192571
 
 **Where:** `journal.rs:289-296`, `filing/mod.rs:797`.
 
@@ -1420,7 +1420,7 @@ not. Treat an unreadable journal as pending: block, and tell the user which file
 
 ### O9 — Smaller filing items (Low, Reported)
 
-- [ ] Fixed in: 
+- [x] Fixed in: f87edbc
 
 - Undoing an older plan resets the status of items that plan did not move
   (`filing/mod.rs:657-662`).
@@ -1436,7 +1436,7 @@ not. Treat an unreadable journal as pending: block, and tell the user which file
 
 ### O10 — Filing test gaps (Low, Reported)
 
-- [ ] Fixed in: 
+- [x] Fixed in: f87edbc
 
 Crash injection has one injection point and at most six moves. Not covered: the 32-entry
 flush boundary, a crash between catalog commit and flush, a crash in `finish`, during
@@ -1456,7 +1456,7 @@ and are killed as a tree on timeout.
 
 ### P1 — Listing look-ups touches any path named in `library.toml`, before consent (High, Read)
 
-- [ ] Fixed in: 
+- [x] Fixed in: 2142489
 
 **Where:** `config::library_path` (`providers/config.rs:567-584`): an absolute candidate
 is used as is and `path.exists()` is called on it. Reached for every command argument
@@ -1474,7 +1474,7 @@ dialog for that provider.
 
 ### P2 — On Windows the program that runs can be outside the approved hash (High, Read)
 
-- [ ] Fixed in: 
+- [x] Fixed in: 2142489
 
 **Where:** `CommandProvider::program` (`providers/command.rs:73-83`) and the hashing in
 `config.rs:376-477`.
@@ -1490,7 +1490,7 @@ that file, and refuse otherwise.
 
 ### P3 — The consent text can mislead (Medium, Read)
 
-- [ ] Fixed in: 
+- [x] Fixed in: 2142489, 8750b60
 
 - `is_loopback` accepts any host starting with `127.` (`providers/secrets.rs:131-137`;
   the same test in `app/src-tauri/src/lookups.rs:277`), so
@@ -1505,7 +1505,7 @@ that file, and refuse otherwise.
 
 ### P4 — Approval can be given by the page alone (Medium, Read)
 
-- [ ] Fixed in: 
+- [x] Fixed in: 8750b60
 
 **Where:** `provider_allow(id, configHash)` then `providers_run`
 (`app/src-tauri/src/lib.rs:951-962`, `:1079-1088`).
@@ -1519,7 +1519,7 @@ Rust, with the text built in Rust.
 
 ### P5 — A key is bound to an origin, not an endpoint, and plain HTTP is allowed (Medium, Read)
 
-- [ ] Fixed in: 
+- [x] Fixed in: 2142489, 8750b60
 
 **Where:** `providers/secrets.rs:93-128`; the summary shows only the origin
 (`providers/mod.rs:462`).
@@ -1535,7 +1535,7 @@ require an explicit override.
 
 ### P6 — Answers are trusted more than the design says (Medium, Read)
 
-- [ ] Fixed in: 
+- [x] Fixed in: 2142489
 
 - A suggestion can reach "Sure" on provider output alone when every level names a
   confirmed or seeded node (`analyze/resolve.rs:153-162`; `tests/providers.rs:269-270`
@@ -1550,7 +1550,7 @@ require an explicit override.
 
 ### P7 — More leaves the computer than the consent lists (Medium, Read)
 
-- [ ] Fixed in: 
+- [x] Fixed in: 2142489
 
 **Where:** request building in `providers/mod.rs:62` and `providers/run.rs:579-580`;
 consent text at `providers/mod.rs:408-411`.
@@ -1566,7 +1566,7 @@ test that every field sent is named.
 
 ### P8 — `auto` is controlled by the library and covered by no approval (Medium, Read)
 
-- [ ] Fixed in: 
+- [x] Fixed in: 2142489, 8750b60
 
 **Where:** `providers/config.rs:243`; `archivist-cli/src/main.rs:476-478`;
 `app/src-tauri/src/lookups.rs:426-429`.
@@ -1578,7 +1578,7 @@ scan send new items to already-approved providers without asking.
 
 ### P9 — Smaller provider items (Low, Reported)
 
-- [ ] Fixed in: 
+- [x] Fixed in: 2142489
 
 - Cancel is checked only between files (`run.rs:346`); a timeout can be 3,600 s; one LLM
   file can make four requests; the app holds the library lock throughout. Add a stop
@@ -1607,7 +1607,7 @@ image types with `nosniff`.
 
 ### X1 — A tiny `.cb7` aborts the app (High, Read)
 
-- [ ] Fixed in: 
+- [x] Fixed in: 9d52535
 
 **Where:** `sevenz::open` (`extract/archive.rs:386-392`) calls `Archive::read` and only
 then checks the entry count; `sevenz-rust2` allocates `vec![…; num_files]` from the
@@ -1624,7 +1624,7 @@ size before calling the library. Set an LZMA dictionary limit.
 
 ### X2 — A small PDF aborts the app through lopdf (High, Read)
 
-- [ ] Fixed in: 
+- [x] Fixed in: d78d0b8
 
 **Where:** `pdfsafe::load_filtered` and `guard_object_stream`
 (`extract/pdfsafe.rs:314-326`); lopdf `parser_aux.rs:287`
@@ -1642,7 +1642,7 @@ lopdf in the same helper. This also closes C10 and X3.
 
 ### X3 — The nesting pre-scan can be bypassed (Medium, Read)
 
-- [ ] Fixed in: 
+- [x] Fixed in: d78d0b8 (lopdf and the pre-scan are gone)
 
 **Where:** `extract/pdfsafe.rs:129`, `:173-178`, `:188-193`. The scanner reads the file
 linearly; lopdf parses wherever the xref points and recurses without limit.
@@ -1657,7 +1657,7 @@ for text.
 
 ### X4 — unRAR parses hostile archives inside the app process (Medium, Read)
 
-- [ ] Fixed in: 
+- [x] Fixed in: 9d52535
 
 **Where:** `extract/archive.rs:211-213`, `:273`. The design keeps PDFium out of process
 for this reason (`docs/design.md:304-306`). A RAR5 dictionary of up to 4 GB is allocated
@@ -1669,7 +1669,7 @@ stored-only, so no test exercises decompression.
 
 ### X5 — Comic pages stored with backslash names cannot be read (Medium, Read)
 
-- [ ] Fixed in: 
+- [x] Fixed in: 9d52535
 
 Also reported, with a real ZIP, by the other review.
 
@@ -1683,7 +1683,7 @@ right page count, and every page fails.
 
 ### X6 — A slow file is recorded as a crashing one (Medium, Read)
 
-- [ ] Fixed in: 
+- [x] Fixed in: d78d0b8
 
 **Where:** `thumbs/mod.rs:264-271`; `reader/pdf.rs:466-467`.
 
@@ -1697,7 +1697,7 @@ never make them permanent.
 
 ### X7 — Smaller parsing items (Low, Reported)
 
-- [ ] Fixed in: 
+- [x] Fixed in: d78d0b8, 8883a2e
 
 - The ZIP entry-count check looks only at the last end-of-directory record
   (`extract/mod.rs:265-268`); the `zip` crate can fall back to an earlier one.
@@ -1719,7 +1719,7 @@ handling and the command contract are clean.
 
 ### S13 — During a library switch, commands act on the wrong library (Medium, Read)
 
-- [ ] Fixed in: 
+- [x] Fixed in: 8e41dc0
 
 Found by my shell reviewer and by the other review.
 
@@ -1736,7 +1736,7 @@ refused on mismatch. Disable the old view as soon as a switch starts.
 
 ### S14 — Nothing restricts navigation, and the asset scope is wide (Medium, Read)
 
-- [ ] Fixed in: 
+- [x] Fixed in: c470cc9
 
 **Where:** `tauri.conf.json:21` (`dragDropEnabled: false`), `:28`
 (`"scope": ["**/.archivist/thumbs/**"]`); no `on_navigation` in `lib.rs:1195-1217`; no
@@ -1755,7 +1755,7 @@ explicit image type.
 
 ### S15 — The state mutex is held across catalog-wide work (Medium, Read)
 
-- [ ] Fixed in: 
+- [x] Fixed in: cd0cc45
 
 Also reported by the other review, with timings.
 
@@ -1778,7 +1778,7 @@ size, and the sidebar counts, and each stays within a stated budget.
 
 ### S16 — `backup_restore` closes the library first (Low, Read)
 
-- [ ] Fixed in: 
+- [x] Fixed in: 8e41dc0
 
 **Where:** `lib.rs:279-284`. If the reopen fails, the UI keeps showing the library and
 every command answers "No library is open" (the S1 shape again). Reopen on failure, or
@@ -1786,7 +1786,7 @@ return a result the UI treats as "closed".
 
 ### S17 — The release workflow rebuilds the draft on every push (Medium, Read)
 
-- [ ] Fixed in: 
+- [x] Fixed in: d49e6f3 (workflow not run yet)
 
 **Where:** `.github/workflows/release.yml:45` checks for tag `v<version>`; the build
 creates a draft release (`:172`), which has no tag.
@@ -1800,7 +1800,7 @@ otherwise. Actions are pinned by mutable tag in the job that holds the signing k
 
 ### S18 — Smaller shell items (Low, Reported)
 
-- [ ] Fixed in: 
+- [x] Fixed in: 8e41dc0, 8127e38
 
 - On Windows the updater's `install()` exits the process directly
   (`app/src/api/tauri.ts:156-157`), so `shutdown` never runs: a scan or look-up is
@@ -1829,7 +1829,7 @@ navigation bounds are clean.
 
 ### F10 — The EPUB sanitiser can be skipped (High, Read)
 
-- [ ] Fixed in: 
+- [x] Fixed in: 1f96003
 
 **Where:** `EpubReader.tsx:113-120` cleans only when the data is a string and the type
 is not SVG. foliate-js passes a string only when the manifest type is exactly one of
@@ -1856,7 +1856,7 @@ app's CSP inside `blob:` frames.
 
 ### F11 — After stopping an Undo, the recovery buttons do the opposite (Medium, Read)
 
-- [ ] Fixed in: 
+- [x] Fixed in: 8e98ec7
 
 Found by the other review; confirmed.
 
@@ -1872,7 +1872,7 @@ direction-aware labels, and take the final state from the journal entry returned
 
 ### F12 — EPUBs cannot open on older macOS (Medium, Reported)
 
-- [ ] Fixed in: 
+- [x] Fixed in: 1f96003
 
 `foliate-js/epub.js:180` calls `Object.groupBy` (Safari 17.4) and `paginator.js:648`
 uses a lookbehind (Safari 16.4), while `vite.config.ts:15` targets `safari15` and
@@ -1881,7 +1881,7 @@ macOS version.
 
 ### F13 — A sheet opened while reading is hidden behind the reader (Medium, Reported)
 
-- [ ] Fixed in: 
+- [x] Fixed in: 31c774f
 
 `.reader` is `z-index: 60` (`reader.css:10`), dialogs are 50/51
 (`components.css:584`, `:595`), and `useMenuEvents.ts:47-48` has no reader check. The
@@ -1890,7 +1890,7 @@ until Esc. Close the reader first, or raise the sheets above it.
 
 ### F14 — One-click irreversible actions (Medium, Reported)
 
-- [ ] Fixed in: 
+- [~] Fixed in: 31c774f (partial: no confirmation for "Remove key" in Look-ups yet)
 
 "Use X instead", the merge menu and "Not a real name" in `NewTags.tsx:47-50`, `:93`
 merge or reject at once; bulk accept (`ReviewScreen.tsx:128-135`) has no undo and is
@@ -1899,7 +1899,7 @@ immediately. Add an undo toast for the first two and a confirmation for the key.
 
 ### F15 — Smaller frontend items (Low, Reported)
 
-- [ ] Fixed in: 
+- [~] Fixed in: 8e98ec7, 31c774f (partial: the vertical comic strip is not virtualised; smaller comic thumbnails not done)
 
 - Esc in a text field closes the whole sheet (`TagsPane.tsx:106-110`, `ui/Field.tsx:103-110`):
   Radix listens on `document` in capture, so React's `stopPropagation` is too late.
@@ -1919,7 +1919,7 @@ immediately. Add an undo toast for the first two and a confirmation for the key.
 
 ### D6 — Acceptance rules to add to `docs/design.md` (Medium, doc)
 
-- [ ] Fixed in: 
+- [x] Fixed in: 1c96184
 
 Proposed by the other review; I agree with all four. They state, as design rules, what
 the fixes above implement, so the same classes of bug are caught by tests next time.
