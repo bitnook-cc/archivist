@@ -6,6 +6,7 @@ import { changedText, detailsUnreadableText, dismissOnlineOnly, onlineOnlyText, 
 import { Button, IconButton, ProgressBar, Spinner, toast } from "../../ui";
 import { LookupBanner } from "./LookupBanner";
 import { CloudBanner, DownloadAllButton } from "./CloudActions";
+import { IndexBanner } from "./IndexBanner";
 
 const of = (p: ScanProgress) => (p.total ? ` ${p.done.toLocaleString()} of ${p.total.toLocaleString()}` : "");
 
@@ -44,6 +45,7 @@ export function ScanBanner() {
     <>
       {scan ? <ScanProgressBanner scan={scan} /> : <ScanNoticeBanner />}
       {!scan && <LookupBanner />}
+      {!scan && <IndexBanner />}
       <CloudBanner />
       <WarningsBanner />
     </>

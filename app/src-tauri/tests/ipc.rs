@@ -4,7 +4,8 @@
 use archivist_app_lib::testing::{
     allow, confirm_lookups, confirm_prompts, heartbeat_now, hold_scans, navigation_allowed,
     open_error, provider_env, reader_get, thumb_get, with_commands, OpenLog, RecentStore,
-    PLAN_EVENT, PROVIDERS_EVENT, SCAN_EVENT, TAKEN_OVER_EVENT, THUMBS_PROGRESS, THUMBS_READY,
+    INDEX_EVENT, PLAN_EVENT, PROVIDERS_EVENT, SCAN_EVENT, TAKEN_OVER_EVENT, THUMBS_PROGRESS,
+    THUMBS_READY,
 };
 use serde_json::{json, Value};
 use std::{
@@ -3268,4 +3269,128 @@ fn a_large_library_answers_quickly() {
         "search_inside",
         json!({ "query": { "text": "text page", "nodeId": null, "tags": ["f:PDF"] } }),
     );
+}
+
+/// Index events until the terminal one (`done` or `error`), or until `until` matches.
+fn wait_index(rx: &mpsc::Receiver<Value>, until: impl Fn(&Value) -> bool) -> Vec<Value> {
+    let mut seen = Vec::new();
+    loop {
+        let e = rx
+            .recv_timeout(Duration::from_secs(30))
+            .unwrap_or_else(|_| panic!("index event; seen {seen:?}"));
+        let stop = until(&e) || ["done", "error"].contains(&e["phase"].as_str().unwrap());
+        seen.push(e);
+        if stop {
+            return seen;
+        }
+    }
+}
+
+#[test]
+fn search_inside_books_is_scheduled_paused_and_stopped_with_the_library() {
+    // No other test holds scans meanwhile (this one does, below).
+    let _one = HOLD.lock().unwrap_or_else(|e| e.into_inner());
+    let config = tempfile::tempdir().unwrap();
+    let h = Harness::new(config.path());
+    let (tx, rx) = mpsc::channel();
+    let tx = Mutex::new(tx);
+    h.app.listen_any(INDEX_EVENT, move |e| {
+        let _ = tx
+            .lock()
+            .unwrap()
+            .send(serde_json::from_str::<Value>(e.payload()).unwrap());
+    });
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("Core.pdf"), "%PDF-1.4\n%%page Grapple.\n").unwrap();
+    fs::write(dir.path().join("Maps.pdf"), "%PDF-1.4\n%%page Citadel.\n").unwrap();
+    let info = h.create(dir.path(), "ttrpg");
+    let session = info["session"].clone();
+
+    // Off by default: no pass after the scan, and the one-time prompt is due.
+    let o = h.ok("index_overview", json!({}));
+    assert_eq!(o["enabled"], false, "{o}");
+    assert_eq!(o["prompt"], true, "{o}");
+    assert_eq!(o["estimate"]["files"], 2, "{o}");
+    assert!(rx.recv_timeout(Duration::from_millis(300)).is_err());
+
+    // Turned on: a pass runs at once. Without the PDF helper (tests) the PDFs wait.
+    let o = h.ok("index_set_enabled", json!({ "on": true }));
+    assert_eq!(o["enabled"], true, "{o}");
+    assert_eq!(o["prompt"], false, "{o}");
+    let events = wait_index(&rx, |_| false);
+    let done = events.last().unwrap();
+    assert_eq!(done["phase"], "done", "{events:?}");
+    assert_eq!(done["session"], session);
+    assert_eq!(done["noRenderer"], true, "{done}");
+    assert_eq!(done["waiting"], 2, "{done}");
+    assert!(events.iter().all(|e| e["session"] == session));
+    assert_eq!(h.ok("index_overview", json!({}))["exists"], true);
+
+    // The user's Pause: the pass after a scan waits until Resume.
+    h.ok("index_pause", json!({ "paused": true }));
+    h.ok("scan_start", json!({}));
+    h.wait_scan();
+    let events = wait_index(&rx, |e| e["phase"] == "paused");
+    let paused = events.last().unwrap();
+    assert_eq!(paused["phase"], "paused", "{events:?}");
+    assert_eq!(paused["paused"], true, "{events:?}");
+    assert!(h.ok("index_status", json!({})).is_object());
+    h.ok("index_pause", json!({ "paused": false }));
+    assert_eq!(wait_index(&rx, |_| false).last().unwrap()["phase"], "done");
+
+    // A scan running in the app holds the pass back; the scan's end runs it again.
+    hold_scans(true);
+    h.ok("scan_start", json!({}));
+    h.ok("index_set_enabled", json!({ "on": true }));
+    let events = wait_index(&rx, |e| e["phase"] == "paused");
+    hold_scans(false);
+    assert_eq!(events.last().unwrap()["heldBy"], "scan", "{events:?}");
+    h.wait_scan();
+    assert_eq!(wait_index(&rx, |_| false).last().unwrap()["phase"], "done");
+
+    // Turned off with Delete: the index is gone, indexing is off.
+    let o = h.ok("index_set_enabled", json!({ "on": false, "delete": true }));
+    assert_eq!(o["enabled"], false, "{o}");
+    assert_eq!(o["exists"], false, "{o}");
+    let list = h.ok("indexes_list", json!({}));
+    assert!(
+        !list["indexes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["current"] == true),
+        "{list}"
+    );
+    h.ok("index_dismiss_prompt", json!({}));
+    assert_eq!(h.ok("index_overview", json!({}))["prompt"], false);
+
+    // Closing the library stops a waiting pass at once: the index lock is free and no
+    // event of the closed library goes out.
+    h.ok("index_set_enabled", json!({ "on": true }));
+    wait_index(&rx, |_| false);
+    h.ok("index_pause", json!({ "paused": true }));
+    h.ok("scan_start", json!({}));
+    h.wait_scan();
+    wait_index(&rx, |e| e["phase"] == "paused");
+    h.ok("library_close", json!({}));
+    let reader = archivist_core::ReadOnlyLibrary::open(dir.path()).unwrap();
+    drop(archivist_core::index::TextIndex::open_writer(&reader).unwrap());
+    drop(reader);
+    assert!(rx.recv_timeout(Duration::from_millis(500)).is_err());
+
+    // Forgetting it from Recent offers its index (only for libraries on the list).
+    let root = dir.path().to_string_lossy().into_owned();
+    let entry = h.ok("index_for_root", json!({ "root": root }));
+    assert!(entry["bytes"].as_u64().unwrap() > 0, "{entry}");
+    assert!(
+        h.ok("index_delete_for_root", json!({ "root": root }))
+            .as_u64()
+            .unwrap()
+            > 0
+    );
+    assert!(h.ok("index_for_root", json!({ "root": root })).is_null());
+    let elsewhere = tempfile::tempdir().unwrap();
+    assert!(h
+        .call("index_delete_for_root", json!({ "root": elsewhere.path() }))
+        .is_err());
 }

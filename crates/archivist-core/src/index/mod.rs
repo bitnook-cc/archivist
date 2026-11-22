@@ -16,7 +16,9 @@
 //! - [`sections`]: EPUB and plain-text / HTML files as sections with spine locators;
 //! - [`worker`]: an indexing pass (reconcile with the catalog, verified reads, writes);
 //! - [`search`]: searching with catalog filters, book-counted limits, snippets and
-//!   citations.
+//!   citations;
+//! - [`manage`]: the estimate, the one-time prompt, every index on this computer
+//!   (list, delete, the 90-day rule) and "Delete unused text now".
 //!
 //! ```no_run
 //! # fn main() -> archivist_core::Result<()> {
@@ -33,6 +35,7 @@
 pub mod clean;
 pub mod engine;
 pub mod fts;
+pub mod manage;
 pub mod query;
 pub mod search;
 pub mod sections;
@@ -48,6 +51,7 @@ pub use engine::{
     Correction, EngineResults, SearchEngine, StoredDoc, UnitData, UnitHit, UnitText, UnitsKey,
 };
 pub use fts::Fts5Engine;
+pub use manage::{Coverage, Estimate, IndexEntry, Indexes, Overview};
 pub use query::{parse, Query, Term};
 pub use search::{
     page, parse_citation, search, BookHit, Citation, Locator, PageHit, PageText, SearchOptions,

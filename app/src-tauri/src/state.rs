@@ -18,15 +18,18 @@
 //! library, started by `providers_run` or by the scan thread after a scan when the library asks
 //! for it (`[providers] auto`). Writes, scans and Organize are refused meanwhile.
 //!
-//! Three helpers never take the library lock: the heartbeat (a `StampHandle`), so the
+//! Four helpers never take the library lock: the heartbeat (a `StampHandle`), so the
 //! machine stamp stays fresh during long scans and Organize runs, the thumbnail
-//! worker (`thumbs::ThumbWorker`), which renders covers after each scan, and cloud
+//! worker (`thumbs::ThumbWorker`), which renders covers after each scan, cloud
 //! requests (`cloud::CloudTask`: downloads and freeing up space), which only wait for
-//! the cloud app and then ask for a rescan.
+//! the cloud app and then ask for a rescan, and search inside books
+//! (`indexing::IndexTask`), which reads the text of the library's books after each scan
+//! with a read-only handle of its own and the index lock.
 
 use crate::{
     cloud::CloudTask,
     dto::{LibraryInfo, Lookups, ScanProgress},
+    indexing::{IndexTask, Target},
     items,
     lookups::{self, LookupTask},
     organize,
@@ -127,6 +130,8 @@ pub struct OpenLibrary {
     reading_pending: Arc<Mutex<Vec<ReadingOp>>>,
     /// A download or "free up space" request (it needs no library lock).
     pub cloud: Arc<CloudTask>,
+    /// Search inside books: indexing passes after scans (no library lock).
+    indexing: Arc<IndexTask>,
 }
 
 struct ScanTask {
@@ -172,6 +177,7 @@ impl Drop for OpenLibrary {
         self.filing.cancel.store(true, Ordering::Release);
         self.lookups.cancel();
         self.cloud.detach();
+        self.indexing.detach();
         if let Some(scan) = &mut self.scan {
             scan.stop(SCAN_STOP_WAIT);
         }
@@ -179,6 +185,9 @@ impl Drop for OpenLibrary {
         // look-ups). A request in flight may hold the library a little longer.
         self.lookups.stop(Duration::from_secs(3));
         self.thumbs.stop();
+        // After the scan: a finishing scan may still trigger a pass (it is detached, so
+        // that is a no-op). The pass lets go of the index lock before this returns.
+        self.indexing.stop();
         if let Some(hb) = self.heartbeat.take() {
             hb.stop.store(true, Ordering::Release);
             if let Some(handle) = hb.handle {
@@ -431,7 +440,35 @@ impl OpenLibrary {
             books: Books::default(),
             reading_pending: Arc::default(),
             cloud: Arc::default(),
+            indexing: Arc::default(),
         })
+    }
+
+    /// Search inside books for this opening (`indexing.rs`).
+    pub fn indexing(&self) -> Arc<IndexTask> {
+        self.indexing.clone()
+    }
+
+    /// What an indexing pass of this opening reads.
+    pub fn index_target(&self) -> Target {
+        Target {
+            root: self.root.clone(),
+            id: self.config.id.clone(),
+            session: self.session,
+        }
+    }
+
+    /// What an indexing pass waits for in the app (`scan`, `organize`, `lookups`).
+    pub fn index_hold(&self) -> Option<&'static str> {
+        if self.scanning() {
+            Some("scan")
+        } else if self.organizing() {
+            Some("organize")
+        } else if self.looking_up() {
+            Some("lookups")
+        } else {
+            None
+        }
     }
 
     /// Write a reading change now, or keep it until the library is free. Returns the
@@ -567,6 +604,7 @@ impl OpenLibrary {
         }
         self.lookups.stop(Duration::ZERO);
         self.cloud.detach();
+        self.indexing.detach();
     }
 
     pub fn scanning(&self) -> bool {
@@ -697,6 +735,8 @@ impl OpenLibrary {
         } else {
             self.scan_deferred = true;
             self.start_thumbs(app);
+            // No scan to wait for: indexing starts now (it waits while Organize runs).
+            self.indexing.trigger(app, &self.index_target());
             Ok(())
         }
     }
@@ -763,6 +803,8 @@ impl OpenLibrary {
             thumbs: self.thumbs.clone(),
             lookups: self.lookups.clone(),
             reading_pending: self.reading_pending.clone(),
+            indexing: self.indexing.clone(),
+            index_target: self.index_target(),
         };
         let throttle = Throttle {
             app: app.clone(),
@@ -850,6 +892,8 @@ struct ScanJob<R: Runtime> {
     thumbs: Arc<ThumbWorker>,
     lookups: Arc<LookupTask>,
     reading_pending: Arc<Mutex<Vec<ReadingOp>>>,
+    indexing: Arc<IndexTask>,
+    index_target: Target,
 }
 
 /// What a finished scan job hands back: the terminal event, the covers to render and
@@ -1054,6 +1098,11 @@ impl<R: Runtime> ScanJob<R> {
         if let Some(job) = thumbs.filter(|_| !throttle.detached.load(Ordering::Acquire)) {
             self.thumbs.start(&self.app, job);
         }
+        // Search inside books catches up with what the scan found (§5.1); it waits
+        // while look-ups started above run. Not for a closed library (detached).
+        if !throttle.detached.load(Ordering::Acquire) {
+            self.indexing.trigger(&self.app, &self.index_target);
+        }
     }
 }
 
@@ -1138,6 +1187,18 @@ impl AppState {
         };
         drop(old);
         true
+    }
+
+    /// What an indexing pass of opening `session` waits for: `Some(None)` when nothing,
+    /// `None` when the state is busy right now (ask again). Never blocks.
+    pub fn index_hold(&self, session: u64) -> Option<Option<&'static str>> {
+        let guard = try_lock(&self.open)?;
+        Some(
+            guard
+                .as_ref()
+                .filter(|o| o.session == session)
+                .and_then(OpenLibrary::index_hold),
+        )
     }
 
     /// Run `f` on the open library if it is the opening `session` names (S13).

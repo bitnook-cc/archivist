@@ -13,6 +13,11 @@ import type {
   Facet,
   FacetCounts,
   FilingResult,
+  IndexDeleted,
+  IndexEntry,
+  IndexList,
+  IndexOverview,
+  IndexProgress,
   OpenOutcome,
   HistoryEntry,
   Item,
@@ -210,6 +215,18 @@ export const tauriBackend: Backend = {
   readerPageUrl: (book, page, width) => convertFileSrc(`${book.token}/${page}`, PAGE_SCHEME) + (width ? `?w=${Math.round(width)}` : ""),
   readerBookUrl: (book) => convertFileSrc(`${book.token}/book`, PAGE_SCHEME),
   itemSetReading: (uid, reading) => invoke<{ reading: ReadingStatus }>("item_set_reading", { uid, reading }),
+
+  indexOverview: () => invoke<IndexOverview>("index_overview"),
+  indexSetEnabled: (on, deleteIndex) => invoke<IndexOverview>("index_set_enabled", { on, delete: deleteIndex ?? null }),
+  indexDismissPrompt: () => invoke<void>("index_dismiss_prompt"),
+  indexPause: (paused) => invoke<void>("index_pause", { paused }),
+  indexStatus: () => invoke<IndexProgress | null>("index_status"),
+  onIndexProgress: (cb) => listen<IndexProgress>("index://progress", (e) => cb(e.payload)),
+  indexPurgeUnused: () => invoke<number>("index_purge_unused"),
+  indexesList: () => invoke<IndexList>("indexes_list"),
+  indexesDelete: (folder) => invoke<IndexDeleted>("indexes_delete", { folder: folder ?? null }),
+  indexForRoot: (root) => invoke<IndexEntry | null>("index_for_root", { root }),
+  indexDeleteForRoot: (root) => invoke<number>("index_delete_for_root", { root }),
 
   async onMenu(cb) {
     const ids: MenuId[] = ["new-library", "open-library", "close-library", "rescan", "settings", "find", "toggle-inspector"];
