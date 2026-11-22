@@ -7,7 +7,7 @@ import { ReviewScreen } from "../review/ReviewScreen";
 import { SettingsSheet } from "../settings/SettingsSheet";
 import { BrowseView } from "./BrowseView";
 import { CloudConfirm } from "./CloudActions";
-import { Inspector } from "./Inspector";
+import { Inspector, InspectorStrip } from "./Inspector";
 import { LibrarySidebar } from "./LibrarySidebar";
 import { QuickPreview } from "./QuickPreview";
 import { PendingPrompt } from "../organize/PendingPrompt";
@@ -74,8 +74,13 @@ export function LibraryScreen() {
     <>
       {/* Side by side, the Details panel stays put ("Nothing selected" when empty): selecting must not
           make the covers jump or the list columns resize. In narrow windows it floats over the
-          content, so it only comes with a selection. Hiding it is remembered per view mode. */}
-      <SplitView sidebar={<LibrarySidebar />} inspector={isBrowse && inspectorOpen && (wide || selectedUid) ? <Inspector /> : undefined}>
+          content, so it only comes with a selection. Collapsed, it is a thin strip with the button
+          that expands it; collapsing is remembered per view mode. */}
+      <SplitView
+        sidebar={<LibrarySidebar />}
+        inspector={!isBrowse ? undefined : !inspectorOpen ? <InspectorStrip /> : wide || selectedUid ? <Inspector /> : undefined}
+        inspectorCollapsed={isBrowse && !inspectorOpen}
+      >
         {view.kind === "history" ? <HistoryScreen /> : isBrowse ? <BrowseView ref={searchRef} /> : <ReviewScreen />}
       </SplitView>
       <OrganizeSheet />

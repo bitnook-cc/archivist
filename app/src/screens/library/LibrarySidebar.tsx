@@ -1,11 +1,15 @@
-import { ChevronsUpDown, Copy, FileQuestion, FolderX, History, Inbox, Layers, LogOut, RefreshCw, Settings, Sparkles } from "lucide-react";
+import { useQueryClient } from "@tanstack/react-query";
+import { Check, ChevronsUpDown, Copy, FileQuestion, FolderOpen, FolderX, History, Inbox, Layers, Plus, Settings, Sparkles, Unplug } from "lucide-react";
 import { Fragment, useMemo } from "react";
-import { api, type OntologyNode } from "../../api";
-import { useStats, useTree } from "../../api/queries";
+import { type OntologyNode } from "../../api";
+import { keys, useRecent, useStats, useTree } from "../../api/queries";
+import { presetMeta } from "../../lib/presets";
+import { openLibraryAt } from "../../state/openFlow";
+import { handleMenu } from "../../state/useMenuEvents";
 import { levelLabel } from "../../lib/format";
 import { mod, useUI } from "../../state/store";
 import logo from "../../../app-icon.svg";
-import { DropdownMenu, IconButton, Sidebar, SidebarItem, SidebarSection, toast, Truncate } from "../../ui";
+import { DropdownMenu, IconButton, Sidebar, SidebarItem, SidebarSection, Truncate, type MenuEntry } from "../../ui";
 import { UpdateNotice } from "../UpdateNotice";
 import { BrowseBy } from "./BrowseBy";
 
@@ -23,8 +27,15 @@ export function LibrarySidebar() {
   const expanded = useUI((s) => s.expanded);
   const toggleExpanded = useUI((s) => s.toggleExpanded);
   const openSheet = useUI((s) => s.openSheet);
-  const closeLibrary = useUI((s) => s.closeLibrary);
-  const scanning = useUI((s) => s.scan && !["done", "cancelled", "error"].includes(s.scan.phase));
+  const qc = useQueryClient();
+  const recent = useRecent();
+  // This library first if the recent list does not have it (it always should).
+  const recentLibraries = useMemo(() => {
+    const list = recent.data ?? [];
+    return list.some((r) => r.root === library.root)
+      ? list
+      : [{ root: library.root, name: library.name, kind: library.kind, openedAt: "", available: true }, ...list];
+  }, [recent.data, library]);
   const stats = useStats();
   const tree = useTree();
 
@@ -75,13 +86,21 @@ export function LibrarySidebar() {
     );
   };
 
-  async function scan() {
-    try {
-      await api.scanStart();
-    } catch (e) {
-      toast({ tone: "error", title: "Couldn't start a scan", description: String(e) });
-    }
-  }
+  // The library switcher: the recent libraries (this one ticked), then Open and New. Scan,
+  // Settings and Close live elsewhere (the toolbar's refresh button, the File menu).
+  const libraries: MenuEntry[] = recentLibraries.map((r) => {
+    const here = r.root === library.root;
+    const Icon = presetMeta(r.kind).icon;
+    return {
+      label: r.name,
+      icon: here ? <Check size={15} /> : r.available ? <Icon size={15} /> : <Unplug size={15} />,
+      shortcut: r.available ? undefined : "Not connected",
+      disabled: !here && !r.available,
+      onSelect: () => {
+        if (!here) void openLibraryAt(r.root).finally(() => qc.invalidateQueries({ queryKey: keys.recent }));
+      },
+    };
+  });
 
   return (
     <Sidebar
@@ -89,26 +108,18 @@ export function LibrarySidebar() {
         <DropdownMenu
           align="start"
           trigger={
-            <button type="button" className="lib-switch" aria-label={`Library: ${library.name}. Open library menu`}>
+            <button type="button" className="lib-switch" aria-label={`Library: ${library.name}. Switch library`}>
               <img src={logo} alt="" className="lib-switch__logo" width={24} height={24} />
               <Truncate className="lib-switch__name">{library.name}</Truncate>
               <ChevronsUpDown size={14} className="lib-switch__chev" />
             </button>
           }
           items={[
-            { label: "Scan for changes", icon: <RefreshCw size={15} />, onSelect: scan, disabled: !!scanning },
-            { label: "Library settings…", icon: <Settings size={15} />, shortcut: `${mod},`, onSelect: () => openSheet("settings") },
+            { heading: "Libraries" },
+            ...libraries,
             "separator",
-            {
-              label: "Close library",
-              icon: <LogOut size={15} />,
-              onSelect: () => {
-                api
-                  .libraryClose()
-                  .then(closeLibrary)
-                  .catch((e) => toast({ title: "Not right now", description: String(e) }));
-              },
-            },
+            { label: "Open Library…", icon: <FolderOpen size={15} />, shortcut: `${mod}O`, onSelect: () => void handleMenu("open-library") },
+            { label: "New Library…", icon: <Plus size={15} />, shortcut: `${mod}N`, onSelect: () => void handleMenu("new-library") },
           ]}
         />
       }
