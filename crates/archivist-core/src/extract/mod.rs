@@ -433,10 +433,14 @@ pub(crate) fn run(
                 // An "attempting" marker: if parsing kills the process, the file is
                 // skipped (no metadata) next time, until CONTENT_VERSION changes.
                 let marker = extract_marker(root, &blob.hash);
-                let guarded = has_content_extractor(&abs, &blob.media_type);
+                // Evicted to the cloud since the last scan: skip, retry later (C13).
+                let local = crate::cloud::ensure_local(&abs);
+                let guarded = local.is_ok() && has_content_extractor(&abs, &blob.media_type);
                 let attempt = guarded.then(|| crate::attempt::begin(&marker, CONTENT_VERSION));
                 let crashed = matches!(attempt, Some(crate::attempt::Begin::Crashed));
-                let result = if crashed {
+                let result = if let Err(e) = &local {
+                    Err(e.to_string())
+                } else if crashed {
                     Err("skipped: reading this file stopped Archivist last time".to_owned())
                 } else {
                     content_signals(&abs, &blob.media_type)
@@ -444,7 +448,8 @@ pub(crate) fn run(
                 drop(attempt);
                 // A file that cannot even be opened failed for a transient reason
                 // (gone, locked, offline): retry next time instead of caching nothing.
-                let transient = !crashed && result.is_err() && File::open(&abs).is_err();
+                let transient =
+                    !crashed && result.is_err() && crate::cloud::open_local(&abs).is_err();
                 progress.progress(AnalysisProgress {
                     phase: AnalysisPhase::Extracting,
                     done: done.fetch_add(1, Ordering::Relaxed) + 1,

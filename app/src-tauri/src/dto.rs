@@ -53,6 +53,8 @@ pub enum OpenOutcome {
     CatalogDamaged {
         /// The catalog belongs to another library (rather than being damaged).
         wrong_library: bool,
+        /// The catalog is not there at all (deleted, or not synced yet; review C24).
+        missing: bool,
         /// The newest snapshot, if there is one.
         backup: Option<BackupRef>,
     },

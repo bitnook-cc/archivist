@@ -409,7 +409,8 @@ fn create_scan_browse_reopen() {
     assert!(h.call("items_query", json!({ "query": {} })).is_err());
     let recent = h.ok("library_recent", json!({}));
     assert_eq!(recent[0]["name"], "Renamed Comics");
-    assert_eq!(recent[0]["itemCount"], 24);
+    // The three Docs items are excluded by the ignore rule: hidden from counts (C29).
+    assert_eq!(recent[0]["itemCount"], 21);
     assert!(recent[0]["openedAt"].as_str().unwrap().ends_with('Z'));
     assert_eq!(recent[0]["available"], true);
     let sub = root.join("Image").join("Saga");

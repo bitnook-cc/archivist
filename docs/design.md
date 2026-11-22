@@ -117,24 +117,52 @@ Decisions:
   `[backups] keep` (default 5) are kept. `archivist backups` lists them,
   `archivist restore --latest` restores one (also when the catalog no longer opens:
   `Error::CatalogDamaged`; the replaced catalog is moved aside to
-  `backups/replaced-<date>-<time>[-n].sqlite3`, never overwriting an earlier one, not
-  deleted), and a scan
-  afterwards reconciles the files. If the whole `.archivist/` folder is deleted, a new
+  `backups/replaced-<date>-<time>[-n].sqlite3` with its `-wal` or `-journal`, never
+  overwriting an earlier one, not deleted), and a scan
+  afterwards reconciles the files. A failed snapshot (full disk, a sync client holding a
+  file) is a warning on the open (`LibraryWarning::SnapshotFailed`), never a reason not
+  to open; leftover `.tmp` files of interrupted snapshots are removed.
+  **Opening never creates a catalog** (review C24): only `Library::create` does. When
+  `library.toml` is there but the catalog is not (deleted, or a sync client delivered
+  the config first), opening fails with `Error::CatalogMissing`, and the app and CLI
+  offer the newest snapshot exactly as for a damaged one; starting over with an empty
+  catalog is a deliberate choice (`Library::open_new_catalog`, CLI `--new-catalog`).
+  Each catalog has a **lineage** (`meta.lineage`, a random id given when it is created)
+  carried in its snapshots' names (`catalog-<date>-<time>-<counter>-<lineage>.sqlite3`);
+  retention only deletes snapshots of the current lineage, so a new catalog never
+  rotates the old one's snapshots out (snapshots from before lineages count as the
+  lineage of the catalog that existed then, `meta.lineage_legacy`).
+  **Restore takes the same ownership as open** (review C25): the lock, and another
+  machine's fresh stamp refuses unless forced; both are held for the whole replacement.
+  The staged copy is fsynced, a snapshot of another library is refused
+  (`Error::WrongCatalog`), and `restore-pending.json` marks the swap while it runs (the
+  old catalog's log files are moved before its main file): an interrupted restore is
+  finished or undone on the next open (`LibraryWarning::RestoreRecovered`).
+  If the whole `.archivist/` folder is deleted, a new
   scan and analysis recover what the folder structure shows; other decisions (aliases,
   merges, rejections, accepted-but-unfiled items, fields) are lost.
 - **One machine at a time.** The `lock` file is an OS lock and only works on one
   machine: it does not travel through Dropbox, OneDrive or iCloud. So an open library
   also keeps `open-on.json` (a separate file, because sync clients cannot upload an
   exclusively locked file): a stable per-installation machine id (generated once, kept
-  in the per-user settings folder, below), the host name and a heartbeat refreshed about once a
-  minute (the app calls `Library::heartbeat`, or a `StampHandle` from
-  `Library::stamp_handle()`, on a timer; there is no background thread). The handle is
-  `Send + Sync + Clone` and needs no library lock, so the stamp stays fresh while a long
-  scan or filing run holds the `Library`; after the library is closed it does nothing,
-  so it never brings a removed stamp back. It is written atomically and removed on a clean close. On open, a fresh
-  stamp (heartbeat within 10 minutes) of another machine refuses the open
+  in the local, non-roaming data folder: `%LOCALAPPDATA%\Archivist` on Windows, so two
+  computers sharing a roaming profile do not share it), the host name and a heartbeat.
+  A stamp is this machine's only when both the id and the host name match. Every
+  writable session refreshes the stamp on a core background thread every minute (the
+  CLI included, review C27); an app may also call `Library::heartbeat` or a
+  `StampHandle` (`Library::stamp_handle()`, `Send + Sync + Clone`, no library lock
+  needed). Every heartbeat reads the stamp first: when another machine's stamp is there,
+  or ours vanished after a gap longer than the stale time (this machine slept and
+  someone took over and closed meanwhile), the session has lost the library: it never
+  writes the stamp again, and every write operation of `Library` fails with
+  `Error::TakenOver` (`Library::ensure_owner`). After close the handle does nothing,
+  so it never brings a removed stamp back. It is written atomically and removed on a
+  clean close (unless it is another machine's by then). On open (and restore), a fresh
+  stamp of another machine refuses
   (`Error::OpenElsewhere`, naming the host and time) unless the user opens anyway
-  (`OpenOptions { force }`, CLI `--force-open`); a stale stamp is taken over.
+  (`OpenOptions { force }`, CLI `--force-open`); a stale stamp is taken over. Fresh
+  means a heartbeat within 15 minutes (10, plus 5 of tolerated clock difference between
+  machines); a heartbeat from the future is fresh only within the same bound.
   `Library::warnings()` reports a sync-folder or network-share location, conflict
   copies of the catalog left by a sync client (`catalog (conflicted copy …).sqlite3`,
   `catalog-HOST.sqlite3`, `catalog (1).sqlite3`), a taken-over stamp and an unclean last
@@ -142,7 +170,7 @@ Decisions:
   (`TRUNCATE`) on close, so a closed library is one consistent file for the sync client.
 - **The catalog belongs to its library.** `meta.library_id` must equal the `id` in
   `library.toml`; a catalog copied in from another library is refused
-  (`Error::WrongCatalog`).
+  (`Error::WrongCatalog`), checked before it is snapshotted or migrated (review C26).
 - **Nested libraries:** a scan stops at any subfolder containing `.archivist/`.
 - **Ignored paths:** `.archivist/`, dotfiles, OS junk (`Thumbs.db`, `.DS_Store`), plus
   user globs in `library.toml`.
@@ -154,7 +182,16 @@ Decisions:
   (dismissal remembered per library; the `done` scan event carries the count and the
   first 50 paths). The files show as greyed items with a cloud badge until they are
   downloaded. Archivist never downloads on its own: only when the user asks (below,
-  or "Open (downloads it)" in the details panel, through the OS).
+  or "Open (downloads it)" in the details panel, through the OS). The catalog's
+  `present` is only what the last scan saw, and a cloud client may evict a file at any
+  time, so every background reader opens files through one helper,
+  `cloud::open_local` (or checks with `cloud::ensure_local` right before a reader that
+  opens the path itself): it re-checks the placeholder state (Windows attributes, macOS
+  `SF_DATALESS`, an iCloud stub) immediately before the open, without opening the file,
+  and returns an `io::Error` wrapping `cloud::NotLocal` (`cloud::is_not_local`) for a
+  file that is not here (review C13). Scan hashing (and with it filing's verify),
+  extraction, covers and look-up excerpts use it; a refused file is skipped and
+  retried later, never recorded as unreadable.
 - **Download and free up space** (`archivist_core::cloud`, the shell's `cloud.rs`,
   commands `cloud_plan` / `cloud_start` / `cloud_cancel` / `cloud_status`, event
   `cloud://progress`). The user can bring online-only files to this computer and make
@@ -256,13 +293,16 @@ folder owned by the core (`archivist_core::home::dir()`), shared by the app and 
 | macOS    | `~/Library/Application Support/Archivist` |
 | Linux    | `$XDG_CONFIG_HOME/archivist` (usually `~/.config/archivist`) |
 
-It holds `machine-id` (§3, one machine at a time), `provider-approvals.json` (which tag
+It holds `provider-approvals.json` (which tag
 providers this computer allowed, §7.3) and `recent.json` (recently opened libraries:
 `archivist_core::recent::{list, touch, update, remove}`, or a `RecentList` for another
 folder; newest first, at most 10, a folder that is no longer a library is dropped, one
 that cannot be reached is kept with `available: false`). The CLI touches the list
 whenever it opens or creates a library and `archivist recent` lists it (`--forget <dir>`
-removes one). The environment variable `ARCHIVIST_HOME` overrides the folder; the tests
+removes one). `machine-id` (§3, one machine at a time) lives in the local data folder
+instead (`%LOCALAPPDATA%\Archivist`, the platform's local data folder elsewhere; an id
+from the settings folder of older builds is carried over). The environment variable
+`ARCHIVIST_HOME` overrides both folders; the tests
 set it (`home::isolate_for_tests`) so they never touch the real one. Window state and
 webview storage stay with Tauri. API keys are not here: they live in the OS keychain
 (§7.3).
@@ -279,8 +319,8 @@ the version is bumped. A file that cannot be read (gone, locked, offline: an I/O
 from opening or from inside a reader) caches nothing and is retried. Rendering is
 guarded by `<hash>.attempt` (holding `THUMB_VERSION`), written before the reader starts
 and removed when it ends: if the process dies mid-parse (a stack overflow aborts it),
-the next attempt finds the marker and caches "no cover" instead of crashing again,
-until `THUMB_VERSION` changes. Threads of this process working on the same file do not
+the next attempt retries the file alone, and only when that dies too caches "no cover"
+instead of crashing again, until `THUMB_VERSION` changes (review C28, §6.5). Threads of this process working on the same file do not
 take each other's markers for crashes. Files are written via a unique temp name and a replacing rename,
 not synced: the folder is disposable (`Thumbs::clear`, CLI `archivist thumbs --clear`).
 
@@ -458,7 +498,12 @@ Implementation notes (M1), deviations from the sketch below:
     placeholder item is merged into it (`review::join_items`, its uid redirected via
     `item_redirects`); when the existing item is undecided and the placeholder item was
     placed by the user, the placement (leaf, fields, title, status, `assigned_by`)
-    carries over, as do a reading status and tags.
+    carries over, as do a reading status and tags. A whole item is merged only when it
+    consists of that placeholder alone (review C22): when the placeholder stood for an
+    item with other content (a known file that went online-only and came back holding
+    something else), only that location changes owner; the item and its blobs stay, and
+    if its content still lives at another present path the downloaded file is treated
+    as new content, never as that item's.
   - *Known file made online-only again:* keeps its blob and item (stat matches). If its
     stat changed while online-only, the location loses its hash and becomes a
     placeholder of the same item (no second item); the downloaded content joins it.
@@ -466,8 +511,8 @@ Implementation notes (M1), deviations from the sketch below:
     one vanished never-read placeholder (and no other new placeholder) takes over its
     item (`renamed`).
   - *Gone:* a vanished placeholder is marked `missing` like any file (the item shows as
-    missing); one the `[scan]` rules now exclude is dropped, and a placeholder item left
-    with neither content nor a path is deleted.
+    missing); one the `[scan]` rules now exclude is marked excluded like any file (its
+    item is kept, see below).
   - `ScanReport::online_only` counts never-read placeholders seen by the scan (also
     counted in `pending`), `online_only_paths` lists the first 50.
   - Tests simulate online-only files with iCloud stubs (`.Name.pdf.icloud`), which the
@@ -479,10 +524,14 @@ Implementation notes (M1), deviations from the sketch below:
 - A scan whose root cannot be read fails instead of marking everything missing; when
   more than half of the known files (and at least 20) vanish at once, none is marked
   missing and the report sets `suspicious_vanish` (`Library::scan_confirm_missing`
-  marks them after the user confirms). File keys are compared by inode only (device
+  marks them after the user confirms). Both sides of that ratio count the same
+  population: paths that were live (present or online-only) and are still in scope
+  (review C30). File keys are compared by inode only (device
   numbers change on remount). Files are hashed by streaming (no mmap) and discarded
   if their size or mtime changed while reading. A changed file whose old content is
-  still present elsewhere (copy, then edit) becomes a new item instead of superseding;
+  still present elsewhere (copy, then edit) becomes a new item instead of superseding.
+  Content changes at known paths are recorded after every other file of the scan
+  (review C23), so a copy found in the same scan counts whatever the file names;
   a superseding blob takes over the `preferred` flag. Hard links (same file key) are
   not duplicates.
 - A cancelled scan keeps the batches it already committed and skips marking files as
@@ -491,8 +540,14 @@ Implementation notes (M1), deviations from the sketch below:
   (and the same file key where both have one; without keys only when the match is
   unique) is a rename and is not read again. Known paths that the current `[scan]`
   rules no longer include (narrowed extensions, a new ignore glob, a new nested library)
-  are *excluded*, not missing: their rows are dropped (`ScanReport::excluded`) and they
-  do not count towards a mass vanish. Zero-length files are skipped. On macOS, dataless
+  are *excluded*, not missing (review C29): their locations get the state `excluded`
+  (`ScanReport::excluded`), they do not count towards a mass vanish, and their items
+  keep every decision (place, fields, tags, reading state; online-only placeholder
+  items included). An item whose paths are all excluded is hidden from lists and
+  counts (`items_query`, `items_count`, `stats`; it still opens by uid) and loses its
+  pending suggestion; when the rule is removed the files are found again at their
+  rows and the item comes back unchanged. Excluded rows are never taken for the old
+  path of a rename. Zero-length files are skipped. On macOS, dataless
   files (`SF_DATALESS` in `st_flags`: iCloud Drive "optimize storage", Dropbox and
   OneDrive via File Provider) are placeholders like OneDrive's Windows placeholders.
 
@@ -826,10 +881,16 @@ signals (`dir`)
   page content streams before `extract_text`; (2) lopdf runs on a thread with a 64 MB
   stack; (3) "attempting" markers: `.archivist/attempts/<hash>.extract` (holding
   `CONTENT_VERSION`) is written before a file's content is parsed and removed after;
-  a marker left by a process that died makes the next analysis record the file as
-  having no metadata (reported: "reading this file stopped Archivist last time"),
-  retried only when `CONTENT_VERSION` changes. Thumbnails use `<hash>.attempt` the same
-  way (§3).
+  a marker left by a process that died is first only a suspect (review C28: when the
+  process dies for any reason, every worker's current file has a marker): the next
+  attempt runs that file alone, with no other guarded attempt in flight (waiting at
+  most a minute, else it runs alongside again and stays a suspect), and marks it
+  `<version> solo`. Only a file whose solo attempt died too is recorded as having no
+  metadata (reported: "reading this file stopped Archivist last time"), retried only
+  when `CONTENT_VERSION` changes. Thumbnails use `<hash>.attempt` the same way (§3).
+  The CLI wires Ctrl-C to the cancel flag of long operations
+  (`interrupt::cancel_on_ctrl_c`; a second Ctrl-C quits at once), so an interrupted
+  command ends cleanly and leaves no markers.
 - **Levels.** Node levels are the schema levels minus a last level equal to
   `schema.item` (TTRPG `product` is the item title, stored as field `product`). A level
   written `{level?}` in the template is optional; the TTRPG template is now
@@ -1430,7 +1491,8 @@ journal_resume, journal_rollback, history_list, save_config}`.
   one is refused). `Library::save_config` validates templates and globs, keeps id/format, merges
   the values into the existing TOML with `toml_edit` (unchanged values keep their
   formatting; comments and unknown tables such as `[providers]` survive), writes
-  atomically and re-syncs node types.
+  atomically and re-syncs node types. When the existing file cannot be read or parsed
+  (a half-finished hand edit) it returns an error and writes nothing (review C32).
 - **Browser queries (for the app).** `items_query` returns per-row file count, size,
   `added`, `has_duplicates`, `has_missing`, the breadcrumb (assigned path, else the
   suggested one, `path_suggested`), fields and suggestion confidence, computed set-wise
