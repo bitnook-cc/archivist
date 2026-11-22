@@ -367,8 +367,8 @@ not synced: the folder is disposable (`Thumbs::clear`, CLI `archivist thumbs --c
   at most 2048 px a side) and writes a PNG; exit 0 = written, 3 no pages, 4 needs a
   password, 5 PDFium cannot read it, 6 over `--max-bytes`, 7 its own watchdog fired
   (it exits after `--timeout` even if nobody waits), 8 PDFium not loadable, 2 bad
-  arguments (`--version` says `protocol 3`: version 2 added the reader's long-lived
-  `--serve` mode, §9.1, version 3 `--info`, §6.5). Core checks the render cap before
+  arguments (`--version` says `protocol 4`: version 2 added the reader's long-lived
+  `--serve` mode, §9.1, version 3 `--info`, §6.5, version 4 `--text`, below). Core checks the render cap before
   starting it (`thumbs::render::MAX_RENDER_PDF_BYTES`, 4 GiB, `RenderConfig::max_bytes`;
   PDFium reads lazily and runs out of process with a time limit, so 4 GiB is only a
   sanity bound beyond real books and scans). There is no pre-scan of the file: a helper
@@ -918,7 +918,22 @@ signals (`dir`)
     [--max-bytes N] [--timeout S]` prints one JSON line `{"ok":true,"pages":N,"title":…,
     "author":…,"subject":…,"keywords":…,"creator":…,"producer":…,"text":…}`, values
     without control characters and at most 4096 characters, text only when asked for (at
-    most 100 000 characters), with the one-shot exit codes; `thumbs::render::info`). There
+    most 100 000 characters), with the one-shot exit codes; `thumbs::render::info`).
+    `--text` (for the search index, `docs/indexing.md` §3: `--pdfium <lib> --text
+    --input <pdf> [--max-bytes N] [--timeout S]`) streams JSON lines without a limit on
+    the whole book: a header `{"ok":true,"pages":N,"labels":bool}`, one line per page
+    `{"page":n,"label":"195","chars":C,"text":…}` (`n` the physical 0-based index, label
+    left out when there is none, PDFium's text with control characters other than
+    newline and tab removed and nothing else changed, at most 200 000 characters a page,
+    `truncated`/`failed` when cut or unreadable) and an outline line
+    `{"outline":[{"title":…,"depth":d,"page":p},…]}` (at most 10 000 entries, 16
+    levels, 500 characters a title). Same exit codes; its watchdog allows `--timeout`
+    until the document is open and then `timeout × (1 + min(pages, 20 000) / 60)` for
+    the whole run. `thumbs::render::pdf_text` reads it line by line (8 MB a line at
+    most, 8 lines queued), hands each page to a callback (which may stop it) and maps
+    the outcome like `info`: a broken answer (too long, not JSON, pages out of order,
+    exit 0 without the outline) is a crash, ours or its watchdog a timeout; `.slow` and
+    crash marks are left to the index worker. There
     is no PDF parser in the app any more (lopdf, whose `/W` widths, object-stream
     inflation and recursion were unbounded, is only a test dependency).
   - *RAR and 7z*: the archive helper (`extract::unpack`). The app and the CLI host it
