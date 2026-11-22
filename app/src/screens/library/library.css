@@ -1340,6 +1340,7 @@ button.chip:hover {
     padding-left: var(--space-3);
     padding-right: var(--space-3);
   }
+}
 /* The calm line while the text of the books is read (search inside files). */
 .index-line {
   display: flex;
