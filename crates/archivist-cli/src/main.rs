@@ -1,3 +1,4 @@
+mod index;
 mod output;
 
 use anyhow::{Context, Result};
@@ -282,6 +283,69 @@ enum Command {
         /// `run`: ask again instead of using saved answers.
         #[arg(long)]
         refresh: bool,
+        /// Print JSON instead of text.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Search inside books: read the text of the library's PDFs into this computer's
+    /// search index (`index --on` turns indexing on for this library here and runs a
+    /// pass; `--off` turns it off, keeping the index; `--status` shows what is covered).
+    /// Works while the app has the library open.
+    Index {
+        /// Any folder inside the library (defaults to the current directory).
+        dir: Option<PathBuf>,
+        /// Show what the index covers instead.
+        #[arg(long)]
+        status: bool,
+        /// Turn indexing on for this library on this computer, then index.
+        #[arg(long, conflicts_with = "off")]
+        on: bool,
+        /// Turn indexing off for this library on this computer (keeps the index).
+        #[arg(long)]
+        off: bool,
+        /// Print JSON instead of text.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Search inside books: `search [dir] <query>`. Words must all be on one page
+    /// ("grappling" also finds "grapple"), "exact phrase", -word to exclude, a OR b.
+    /// Each hit cites the exact file (full hash) and page.
+    Search {
+        /// Optional library folder, then the query.
+        args: Vec<String>,
+        /// Only books under this place (names separated by `/`, e.g. "D&D/5e").
+        #[arg(long)]
+        place: Option<String>,
+        /// Only books with this tag, `group=name` (repeatable; groups must all match).
+        #[arg(long = "tag")]
+        tags: Vec<String>,
+        /// Only books with a file of this type (PDF, EPUB, …; repeatable).
+        #[arg(long = "type")]
+        types: Vec<String>,
+        /// Only books with this reading status (unmarked, reading, read).
+        #[arg(long)]
+        reading: Option<String>,
+        /// Only items with this status (inbox, proposed, accepted, filed).
+        #[arg(long)]
+        status: Option<String>,
+        /// Only this item (uid): "more in this book".
+        #[arg(long)]
+        item: Option<String>,
+        /// Books to show.
+        #[arg(long, default_value_t = 50)]
+        books: usize,
+        /// Pages shown per book.
+        #[arg(long, default_value_t = 3)]
+        pages: usize,
+        /// Print JSON instead of text.
+        #[arg(long)]
+        json: bool,
+    },
+    /// The stored text of one page: `page [dir] <hash> <page>` (the page index of a
+    /// citation, 0-based; `b3:…#p=12` works too).
+    Page {
+        /// Optional library folder, then the hash (or a unique prefix) and the page.
+        args: Vec<String>,
         /// Print JSON instead of text.
         #[arg(long)]
         json: bool,
@@ -858,6 +922,70 @@ fn main() -> Result<()> {
             refresh,
             json,
         } => providers_command(args, yes, all, refresh, json)?,
+        Command::Index {
+            dir,
+            status,
+            on,
+            off,
+            json,
+        } => {
+            let library = open_read_only(dir)?;
+            index::index_command(
+                &library,
+                &index::IndexArgs {
+                    status,
+                    on,
+                    off,
+                    json,
+                },
+            )?;
+        }
+        Command::Search {
+            args,
+            place,
+            tags,
+            types,
+            reading,
+            status,
+            item,
+            books,
+            pages,
+            json,
+        } => {
+            let (dir, words) = split_dir(args, 1);
+            if words.is_empty() {
+                anyhow::bail!("give a query, e.g. archivist search \"ice dragon\" lair");
+            }
+            let library = open_read_only(dir)?;
+            index::search_command(
+                &library,
+                index::SearchArgs {
+                    query: words.join(" "),
+                    place,
+                    tags,
+                    types,
+                    reading,
+                    status,
+                    item,
+                    books,
+                    pages,
+                    json,
+                },
+            )?;
+        }
+        Command::Page { args, json } => {
+            let (dir, rest) = split_dir(args, 1);
+            let (hash, page) = match rest.as_slice() {
+                [cite] if cite.contains("#p=") => {
+                    let (hash, page) = cite.split_once("#p=").expect("checked");
+                    (hash.to_owned(), page.to_owned())
+                }
+                [hash, page] => (hash.clone(), page.clone()),
+                _ => anyhow::bail!("give a hash and a page index (or a citation b3:…#p=N)"),
+            };
+            let library = open_read_only(dir)?;
+            index::page_command(&library, &hash, &page, json)?;
+        }
         Command::Resume { dir, rollback } => {
             let mut library = open_library(dir)?;
             let pending = library.pending_journals()?;
