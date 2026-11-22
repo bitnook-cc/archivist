@@ -155,7 +155,13 @@ impl Fixture {
             .books
             .iter()
             .flat_map(|b| &b.pages)
-            .map(|p| (p.citation.hash, p.citation.page, p.citation.label.clone()))
+            .map(|p| {
+                (
+                    p.citation.hash,
+                    p.citation.at.page.unwrap(),
+                    p.citation.label.clone(),
+                )
+            })
             .collect()
     }
 
@@ -190,7 +196,7 @@ fn a_phrase_only_in_the_supplement_cites_the_supplement_and_its_page() {
     assert_eq!(book.pages.len(), 1);
     let hit = &book.pages[0];
     assert_eq!(hit.citation.hash, f.supplement);
-    assert_eq!(hit.citation.page, 2);
+    assert_eq!(hit.citation.at.page, Some(2));
     // The fake helper labels pages i, ii, 1, 2, …
     assert_eq!(hit.citation.label.as_deref(), Some("1"));
     assert_eq!(
@@ -208,14 +214,16 @@ fn a_phrase_only_in_the_supplement_cites_the_supplement_and_its_page() {
     // The page's stored text, by citation.
     let library = ReadOnlyLibrary::open(f.root()).unwrap();
     let reader = index::open_for_search(&library).unwrap();
-    let page = index::page(&library, &reader, &f.supplement, 2)
+    let page = index::page(&library, &reader, &f.supplement, index::Locator::page(2))
         .unwrap()
         .unwrap();
     assert!(page.text.contains(PHRASE));
     assert_eq!(page.item_uid, Some(f.uid()));
-    assert!(index::page(&library, &reader, &f.supplement, 9)
-        .unwrap()
-        .is_none());
+    assert!(
+        index::page(&library, &reader, &f.supplement, index::Locator::page(9))
+            .unwrap()
+            .is_none()
+    );
     // A second pass has nothing to do.
     let again = f.pass();
     assert_eq!((again.indexed, again.queued), (0, 0));

@@ -18,7 +18,10 @@
 //! `--text` (the search index): a header, [`PAGES`] page lines (`text page <n>`,
 //! labels `i`, `ii`, `1`, …) and an outline of two chapters (the second with one
 //! section), as JSON lines. By file name:
-//! - the file has lines `%%page <text>`: one page per such line with that text;
+//! - the file has lines `%%page <text>`: one page per such line with that text (`\n`
+//!   in it is a line break);
+//! - the file has lines `%%outline <depth> <page> <title>`: that outline instead of the
+//!   default one;
 //! - contains `nolabels`: pages without labels and no outline;
 //! - contains `many`: 500 pages;
 //! - contains `crash` / `hang`: aborts / sleeps for a minute after the first page;
@@ -317,11 +320,16 @@ fn all_text(input: &std::path::Path, name: &str) {
     let given: Vec<String> = String::from_utf8_lossy(&bytes)
         .lines()
         .filter_map(|l| l.strip_prefix("%%page "))
-        .map(|l| {
-            format!(
-                "{l}
-"
-            )
+        .map(|l| format!("{}\n", l.replace("\\n", "\n")))
+        .collect();
+    let given_outline: Vec<serde_json::Value> = String::from_utf8_lossy(&bytes)
+        .lines()
+        .filter_map(|l| l.strip_prefix("%%outline "))
+        .filter_map(|l| {
+            let mut parts = l.splitn(3, ' ');
+            let depth: u32 = parts.next()?.parse().ok()?;
+            let page: u32 = parts.next()?.parse().ok()?;
+            Some(serde_json::json!({ "title": parts.next()?, "depth": depth, "page": page }))
         })
         .collect();
     let pages: usize = if !given.is_empty() {
@@ -392,7 +400,9 @@ fn all_text(input: &std::path::Path, name: &str) {
     if name.contains("incomplete") {
         return;
     }
-    let outline = if labels {
+    let outline = if !given_outline.is_empty() {
+        serde_json::Value::Array(given_outline)
+    } else if labels {
         serde_json::json!([
             { "title": "Chapter 1", "depth": 0, "page": 0 },
             { "title": "Chapter 2", "depth": 0, "page": 1 },
