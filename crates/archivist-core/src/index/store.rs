@@ -464,6 +464,16 @@ impl TextIndex {
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
         pragmas(&conn)?;
+        // A writer that is creating the database right now has not made its tables yet:
+        // no index so far, for a reader.
+        let ready: bool = conn.query_row(
+            "SELECT count(*) > 0 FROM sqlite_master WHERE type = 'table' AND name = 'docs'",
+            [],
+            |r| r.get(0),
+        )?;
+        if !ready {
+            return Ok(None);
+        }
         Ok(Some(TextIndex {
             conn,
             folder,
