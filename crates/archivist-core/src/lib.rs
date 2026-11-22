@@ -32,6 +32,7 @@ pub mod filing;
 pub mod format;
 pub mod hash;
 pub mod home;
+pub mod index;
 pub mod interrupt;
 pub mod journal;
 pub mod library;
@@ -39,7 +40,9 @@ pub mod lock;
 pub mod ontology;
 pub mod plan;
 pub mod preset;
+pub mod priority;
 pub mod providers;
+pub mod read_only;
 pub mod reader;
 pub mod recent;
 pub mod review;
@@ -54,7 +57,9 @@ pub use analyze::{
 };
 pub use attach::Attachment;
 pub use backup::BackupInfo;
-pub use catalog::{Catalog, ItemCursor, ItemFilter, ItemList, ItemSort, SortKey};
+pub use catalog::{
+    Catalog, ContentFilter, ContentState, ItemCursor, ItemFilter, ItemList, ItemSort, SortKey,
+};
 pub use extract::unpack;
 pub use filing::{FilingProgress, FilingReport, FilingSink};
 pub use hash::ContentHash;
@@ -70,6 +75,7 @@ pub use providers::{
     ProviderEnv, ProviderInfo, ProviderOptions, ProviderPhase, ProviderProgress, ProviderReport,
     ProviderScope, ProviderSink, TagProvider, TagRequest, TagResponse,
 };
+pub use read_only::ReadOnlyLibrary;
 pub use recent::{RecentLibrary, RecentList};
 pub use review::{
     teach_candidates, AssignOptions, Suggestion, SuggestionCursor, SuggestionFilter,
@@ -141,6 +147,25 @@ pub enum Error {
         "unsupported catalog schema version {found} (this version supports up to {supported})"
     )]
     UnsupportedCatalog { found: usize, supported: usize },
+    /// A read-only open ([`ReadOnlyLibrary`]) found a catalog at an older schema
+    /// version: only a writing open migrates it.
+    #[error(
+        "the catalog is from an older version of Archivist (schema {found}, this version uses {supported}); open this library in the app, or with a writing command, first"
+    )]
+    CatalogNeedsUpgrade { found: usize, supported: usize },
+    /// A read-only open ([`ReadOnlyLibrary`]) found an interrupted catalog restore
+    /// ([`backup::RESTORE_MARKER`]): only a writing open finishes or undoes it.
+    #[error(
+        "a catalog restore was interrupted; finish the restore by opening the library in the app (or with a writing command)"
+    )]
+    RestorePending,
+    /// Another process holds this library's search index lock (the app's indexing, or
+    /// `archivist index`): only one writes the index at a time (`docs/indexing.md` §5.5).
+    #[error("this library's search index is being updated elsewhere (the app, or another `archivist index`); try again later")]
+    IndexBusy(std::path::PathBuf),
+    /// This library has no search index on this computer yet.
+    #[error("this library has no search index on this computer yet; turn indexing on (`archivist index --on`)")]
+    NoIndex,
     #[error("invalid ignore pattern {0}")]
     InvalidGlob(String),
     #[error("'{0}' is not a valid hash or hash prefix")]

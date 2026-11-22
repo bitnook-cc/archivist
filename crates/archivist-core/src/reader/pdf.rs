@@ -74,6 +74,151 @@ pub struct RenderedPage {
     pub height: u32,
 }
 
+/// Terms one page search sends at most (the helper refuses more).
+pub const MAX_FIND_TERMS: usize = 16;
+/// Characters of one term at most (the helper refuses longer ones).
+pub const MAX_FIND_TERM_CHARS: usize = 100;
+/// Matches kept from one answer (the helper stops at this many too).
+pub const MAX_FIND_MATCHES: usize = 256;
+/// Rectangles kept per match (a phrase over a few lines has a few).
+pub const MAX_MATCH_RECTS: usize = 16;
+
+/// One place a term was found on a page.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct PageMatch {
+    /// Index into the terms that were sent.
+    pub term: usize,
+    /// `[left, top, right, bottom]` as fractions (0..1) of the page as it is drawn, from
+    /// its top-left corner: they scale with any zoom.
+    pub rects: Vec<[f32; 4]>,
+}
+
+/// The answer of [`PdfBook::find`]: matches in reading order.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize)]
+pub struct PageFind {
+    pub matches: Vec<PageMatch>,
+    /// The helper stopped early (too many matches, or out of its time for the page).
+    pub truncated: bool,
+}
+
+impl PageFind {
+    /// Read the helper's answer, keeping only what is well-formed and within the caps.
+    fn from_answer(header: &serde_json::Value, terms: usize) -> PageFind {
+        let fraction = |v: &serde_json::Value| {
+            v.as_f64()
+                .filter(|f| f.is_finite())
+                .map(|f| f.clamp(0.0, 1.0) as f32)
+        };
+        let matches = header["matches"]
+            .as_array()
+            .map(|list| {
+                list.iter()
+                    .filter_map(|m| {
+                        let term = usize::try_from(m["term"].as_u64()?).ok()?;
+                        if term >= terms {
+                            return None;
+                        }
+                        let rects: Vec<[f32; 4]> = m["rects"]
+                            .as_array()?
+                            .iter()
+                            .filter_map(|r| {
+                                let r = r.as_array().filter(|r| r.len() == 4)?;
+                                Some([
+                                    fraction(&r[0])?,
+                                    fraction(&r[1])?,
+                                    fraction(&r[2])?,
+                                    fraction(&r[3])?,
+                                ])
+                            })
+                            .take(MAX_MATCH_RECTS)
+                            .collect();
+                        (!rects.is_empty()).then_some(PageMatch { term, rects })
+                    })
+                    .take(MAX_FIND_MATCHES)
+                    .collect()
+            })
+            .unwrap_or_default();
+        PageFind {
+            matches,
+            truncated: header["truncated"] == true,
+        }
+    }
+}
+
+/// Bookmarks kept from one answer (the helper sends at most 5,000).
+pub const MAX_OUTLINE_ITEMS: usize = 5_000;
+/// Characters of a bookmark title kept.
+pub const MAX_OUTLINE_TITLE: usize = 500;
+/// Deepest bookmark level kept (0 is the top).
+pub const MAX_OUTLINE_DEPTH: u32 = 16;
+
+/// One bookmark of a PDF's outline, for the reader's contents panel.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct OutlineItem {
+    pub title: String,
+    /// 0 for the top level.
+    pub depth: u32,
+    /// The physical page index it points at (0-based), when it points into this
+    /// document.
+    pub page: Option<usize>,
+}
+
+impl OutlineItem {
+    /// Read the helper's answer, keeping only well-formed entries within the caps.
+    fn from_answer(header: &serde_json::Value, pages: usize) -> Vec<OutlineItem> {
+        header["outline"]
+            .as_array()
+            .map(|list| {
+                list.iter()
+                    .filter_map(|e| {
+                        let title: String = e["title"]
+                            .as_str()?
+                            .chars()
+                            .filter(|c| !c.is_control())
+                            .take(MAX_OUTLINE_TITLE)
+                            .collect();
+                        let title = title.trim().to_owned();
+                        if title.is_empty() {
+                            return None;
+                        }
+                        let depth = u32::try_from(e["depth"].as_u64()?)
+                            .ok()?
+                            .min(MAX_OUTLINE_DEPTH);
+                        let page = e["page"]
+                            .as_u64()
+                            .and_then(|p| usize::try_from(p).ok())
+                            .filter(|p| *p < pages);
+                        Some(OutlineItem { title, depth, page })
+                    })
+                    .take(MAX_OUTLINE_ITEMS)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+}
+
+/// The terms worth searching a page for: trimmed, inner whitespace collapsed, empty and
+/// repeated ones (ignoring case) dropped, each cut to [`MAX_FIND_TERM_CHARS`]
+/// characters, at most [`MAX_FIND_TERMS`] of them.
+pub fn find_terms(terms: &[String]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    terms
+        .iter()
+        .map(|t| {
+            t.split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .chars()
+                .take(MAX_FIND_TERM_CHARS)
+                .collect::<String>()
+                .trim()
+                .to_owned()
+        })
+        .filter(|t| !t.is_empty() && seen.insert(t.to_lowercase()))
+        .take(MAX_FIND_TERMS)
+        .collect()
+}
+
 /// One answer from the helper: a header line and, for a page, its bytes.
 struct Frame {
     header: serde_json::Value,
@@ -335,6 +480,8 @@ pub struct PdfBook {
     state: Mutex<State>,
     /// Pages by (index, width), with their pixel size.
     cache: Mutex<PageCache<(usize, u32), (u32, u32)>>,
+    /// The bookmarks, once read.
+    outline: Mutex<Option<Vec<OutlineItem>>>,
 }
 
 impl std::fmt::Debug for PdfBook {
@@ -379,6 +526,7 @@ impl PdfBook {
                 slow: HashSet::new(),
             }),
             cache: Mutex::new(PageCache::new(CACHE_BYTES)),
+            outline: Mutex::new(None),
         })
     }
 
@@ -419,14 +567,65 @@ impl PdfBook {
                 height: size.1,
             });
         }
+        let request = serde_json::json!({ "op": "render", "page": n, "width": width });
+        let frame = self.ask(Some(n), &request)?;
+        let w = frame.header["width"].as_u64().unwrap_or(0) as u32;
+        let h = frame.header["height"].as_u64().unwrap_or(0) as u32;
+        let bytes = Arc::new(frame.body);
+        self.remember(n, width, bytes.clone(), (w, h));
+        Ok(RenderedPage {
+            bytes,
+            width: w,
+            height: h,
+        })
+    }
+
+    /// Where `terms` occur on page `n` (from 0): PDFium's own text search on that page
+    /// in the helper (design §6.4), case-insensitive. The terms are cleaned and capped
+    /// first ([`find_terms`]); when none is left nothing is asked.
+    pub fn find(&self, n: usize, terms: &[String]) -> Result<PageFind, ReaderError> {
+        if n >= self.info.pages {
+            return Err(ReaderError::OutOfRange(n));
+        }
+        let terms = find_terms(terms);
+        if terms.is_empty() {
+            return Ok(PageFind::default());
+        }
+        let request = serde_json::json!({ "op": "find", "page": n, "terms": terms });
+        let frame = self.ask(Some(n), &request)?;
+        Ok(PageFind::from_answer(&frame.header, terms.len()))
+    }
+
+    /// The document's bookmarks (table of contents) in document order, read by the
+    /// helper (protocol 6) the first time and kept. A helper that does not know the
+    /// request (an older one) answers with an error: no outline.
+    pub fn outline(&self) -> Result<Vec<OutlineItem>, ReaderError> {
+        if let Some(outline) = self
+            .outline
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
+            return Ok(outline);
+        }
+        let frame = self.ask(None, &serde_json::json!({ "op": "outline" }))?;
+        let outline = OutlineItem::from_answer(&frame.header, self.info.pages);
+        *self.outline.lock().unwrap_or_else(|e| e.into_inner()) = Some(outline.clone());
+        Ok(outline)
+    }
+
+    /// Send `request` (about page `n`, when it is about a page) and wait for its answer
+    /// (`ok: true`), starting the helper again when it left: the crash, time-out and
+    /// idle handling every request shares. Only page requests mark a page bad or slow.
+    fn ask(&self, page: Option<usize>, request: &serde_json::Value) -> Result<Frame, ReaderError> {
+        let n = page.unwrap_or(0);
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if state.bad.contains(&n) {
+        if page.is_some() && state.bad.contains(&n) {
             return Err(ReaderError::Crashed(
                 "this page stopped the page renderer before".into(),
             ));
         }
-        let request = serde_json::json!({ "op": "render", "page": n, "width": width });
-        let timeout = if state.slow.contains(&n) {
+        let timeout = if page.is_some() && state.slow.contains(&n) {
             self.config.timeout() * SLOW_FACTOR + GRACE
         } else {
             self.config.timeout() + GRACE
@@ -449,11 +648,12 @@ impl PdfBook {
                 }
             }
             let helper = state.helper.as_mut().expect("started above");
-            let answer = helper.request(&request, timeout);
+            let answer = helper.request(request, timeout);
             // An answer for another page breaks the protocol: treated as a crash.
             let answer = match answer {
                 Ok(frame)
-                    if frame.header["ok"] == true
+                    if page.is_some()
+                        && frame.header["ok"] == true
                         && frame.header["page"].as_u64() != Some(n as u64) =>
                 {
                     helper.kill();
@@ -462,17 +662,7 @@ impl PdfBook {
                 other => other,
             };
             match answer {
-                Ok(frame) if frame.header["ok"] == true => {
-                    let w = frame.header["width"].as_u64().unwrap_or(0) as u32;
-                    let h = frame.header["height"].as_u64().unwrap_or(0) as u32;
-                    let bytes = Arc::new(frame.body);
-                    self.remember(n, width, bytes.clone(), (w, h));
-                    return Ok(RenderedPage {
-                        bytes,
-                        width: w,
-                        height: h,
-                    });
-                }
+                Ok(frame) if frame.header["ok"] == true => return Ok(frame),
                 Ok(frame) => {
                     let message = frame.header["message"].as_str().unwrap_or("").to_owned();
                     return Err(match frame.header["error"].as_str() {
@@ -496,7 +686,9 @@ impl PdfBook {
                     let helper = state.helper.take().expect("present");
                     let why = helper.why("the page took too long to draw; try again");
                     drop(helper);
-                    state.slow.insert(n);
+                    if page.is_some() {
+                        state.slow.insert(n);
+                    }
                     tracing::info!(page = n, %why, "PDF page not drawn in time");
                     return Err(ReaderError::Io(std::io::Error::new(
                         std::io::ErrorKind::TimedOut,
@@ -511,7 +703,9 @@ impl PdfBook {
                     };
                     drop(helper);
                     state.crashes += 1;
-                    state.bad.insert(n);
+                    if page.is_some() {
+                        state.bad.insert(n);
+                    }
                     tracing::warn!(page = n, %why, "PDF page not drawn");
                     return Err(ReaderError::Crashed(why));
                 }

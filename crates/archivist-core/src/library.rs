@@ -11,6 +11,7 @@ use crate::{
     plan::{self, Plan, PlanScope},
     preset::Preset,
     providers::{ProviderEnv, ProviderReport, ProviderScope, ProviderSink},
+    read_only::ReadOnlyLibrary,
     review::AssignOptions,
     scan::{self, ProgressSink, ScanReport},
     stamp::{self, StampGuard, StampHandle},
@@ -187,6 +188,18 @@ pub fn is_sync_folder(root: &Path) -> bool {
     })
 }
 
+/// Why a library at `root` needs care, if it does (see [`Library::location_warning`]).
+pub(crate) fn location_warning(root: &Path) -> Option<LocationWarning> {
+    let root = std::path::absolute(root).unwrap_or_else(|_| root.to_owned());
+    if crate::catalog::is_network_path(&root) {
+        Some(LocationWarning::NetworkShare)
+    } else if is_sync_folder(&root) {
+        Some(LocationWarning::SyncFolder)
+    } else {
+        None
+    }
+}
+
 /// Folder hierarchy and naming rules (design §5).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Schema {
@@ -278,7 +291,7 @@ impl Drop for Library {
 pub(crate) const META_LIBRARY_ID: &str = "library_id";
 
 /// Read and parse `library.toml` of the library at `root`.
-fn read_config(root: &Path) -> Result<LibraryConfig> {
+pub(crate) fn read_config(root: &Path) -> Result<LibraryConfig> {
     let path = root.join(META_DIR).join(CONFIG_FILE);
     let text = match fs::read_to_string(&path) {
         Ok(text) => text,
@@ -408,6 +421,13 @@ impl Library {
     /// stamp).
     pub fn open_with(root: impl AsRef<Path>, options: OpenOptions) -> Result<Library> {
         Self::open_inner(root.as_ref(), options, MissingCatalog::Refuse)
+    }
+
+    /// Open the library at `root` for reading only, without the library lock or a
+    /// machine stamp, so it works while the app (or another command) has the library
+    /// open. See [`ReadOnlyLibrary::open`].
+    pub fn open_read_only(root: impl AsRef<Path>) -> Result<ReadOnlyLibrary> {
+        ReadOnlyLibrary::open(root)
     }
 
     /// Open the library at `root`, starting a new, empty catalog if it has none: what
@@ -703,14 +723,7 @@ impl Library {
     /// Why this library's location needs care, if it does: a sync folder (open it
     /// from one machine at a time; conflict copies possible) or a network share (no WAL; slower, less safe).
     pub fn location_warning(&self) -> Option<LocationWarning> {
-        let root = std::path::absolute(&self.root).unwrap_or_else(|_| self.root.clone());
-        if crate::catalog::is_network_path(&root) {
-            Some(LocationWarning::NetworkShare)
-        } else if is_sync_folder(&root) {
-            Some(LocationWarning::SyncFolder)
-        } else {
-            None
-        }
+        location_warning(&self.root)
     }
 
     /// Build a filing plan (see [`crate::plan`]).

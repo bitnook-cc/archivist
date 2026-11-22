@@ -3,7 +3,7 @@ import { forwardRef, useCallback, useMemo } from "react";
 import { api, type ItemSummary } from "../../api";
 import { useStats, useTree } from "../../api/queries";
 import { plural } from "../../lib/format";
-import { mod, useBusy, useUI, type View } from "../../state/store";
+import { mod, useBusy, useUI, type SearchScope, type View } from "../../state/store";
 import { Button, EmptyState, IconButton, Loading, SearchField, Segmented, toast, Tooltip, Truncate, Toolbar } from "../../ui";
 import { ItemGrid } from "./ItemGrid";
 import { ItemTable } from "./ItemTable";
@@ -13,6 +13,7 @@ import { AskLookupsButton } from "./AskLookups";
 import { LookupHint } from "./LookupBanner";
 import { useItemList } from "./useItemList";
 import { canRead, useReader } from "../../state/reader";
+import { focusFirstHit, InsideResults } from "./InsideResults";
 
 const LIST_TITLES: Record<string, string> = {
   all: "All items",
@@ -37,6 +38,10 @@ export const BrowseView = forwardRef<HTMLInputElement>(function BrowseView(_prop
   const toggleInspector = useUI((s) => s.toggleInspector);
   const search = useUI((s) => s.search);
   const setSearch = useUI((s) => s.setSearch);
+  const scope = useUI((s) => s.searchScope);
+  const setScope = useUI((s) => s.setSearchScope);
+  const searchInside = useUI((s) => s.searchInside);
+  const inside = scope === "inside";
   const openSheet = useUI((s) => s.openSheet);
   const go = useUI((s) => s.go);
   const scan = useUI((s) => s.scan);
@@ -66,7 +71,7 @@ export const BrowseView = forwardRef<HTMLInputElement>(function BrowseView(_prop
   const scanNotice = useUI((s) => s.scanNotice);
   const lookup = useUI((s) => s.lookup);
   const lookupDone = useUI((s) => s.lookupDone);
-  const nudge = (stats.data?.review ?? 0) > 0 && !busy && view.kind === "list" && view.list === "all" && !search;
+  const nudge = (stats.data?.review ?? 0) > 0 && !busy && view.kind === "list" && view.list === "all" && !search && !inside;
   const ready = (stats.data?.toOrganize ?? 0) + (stats.data?.accepted ?? 0);
   const label = `${title}, ${plural(list.total, "item")}`;
 
@@ -107,25 +112,51 @@ export const BrowseView = forwardRef<HTMLInputElement>(function BrowseView(_prop
       <Toolbar>
         <div className="toolbar__title">
           <Truncate as="h1">{title}</Truncate>
-          {!list.isLoading && <span className="toolbar__count">{plural(list.total, "item")}</span>}
+          {!list.isLoading && !inside && <span className="toolbar__count">{plural(list.total, "item")}</span>}
         </div>
         <SearchField
           ref={searchRef}
           className="toolbar__search"
           value={search}
-          onChange={setSearch}
-          placeholder={view.kind === "list" && view.list === "all" ? "Search library" : `Search ${title}`}
+          onChange={(v) => {
+            setSearch(v);
+            if (inside && !v.trim()) searchInside("");
+          }}
+          onKeyDown={(e) => {
+            // Inside books: Enter searches, Down moves into the results.
+            if (!inside) return;
+            if (e.key === "Enter") {
+              e.preventDefault();
+              searchInside(search);
+            } else if (e.key === "ArrowDown") {
+              e.preventDefault();
+              focusFirstHit();
+            }
+          }}
+          placeholder={inside ? "Search inside books" : view.kind === "list" && view.list === "all" ? "Search library" : `Search ${title}`}
           shortcut={`${mod}F`}
         />
-        <Segmented
-          label="View as"
-          value={viewMode}
-          onChange={setViewMode}
+        <Segmented<SearchScope>
+          label="Search in"
+          size="sm"
+          value={scope}
+          onChange={setScope}
           options={[
-            { value: "grid", label: "Grid", icon: <LayoutGrid size={15} />, iconOnly: true },
-            { value: "list", label: "List", icon: <List size={15} />, iconOnly: true },
+            { value: "titles", label: "Titles" },
+            { value: "inside", label: "Inside books" },
           ]}
         />
+        {!inside && (
+          <Segmented
+            label="View as"
+            value={viewMode}
+            onChange={setViewMode}
+            options={[
+              { value: "grid", label: "Grid", icon: <LayoutGrid size={15} />, iconOnly: true },
+              { value: "list", label: "List", icon: <List size={15} />, iconOnly: true },
+            ]}
+          />
+        )}
         <IconButton label={inspectorOpen ? "Hide details" : "Show details"} icon={<PanelRight size={17} />} active={inspectorOpen} onClick={() => toggleInspector()} shortcut={`${mod}I`} />
         {/* History and Settings live in the sidebar; only the one action that belongs here stays. */}
         <IconButton
@@ -189,7 +220,7 @@ export const BrowseView = forwardRef<HTMLInputElement>(function BrowseView(_prop
       )}
       {/* The look-up hint waits until no other bar is showing (the scan banner wins). */}
       {!nudge && !scan && !scanNotice && !lookup && !lookupDone?.result && <LookupHint />}
-      <div className="browse__body">{body}</div>
+      <div className="browse__body">{inside ? <InsideResults /> : body}</div>
     </>
   );
 });

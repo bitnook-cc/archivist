@@ -654,3 +654,45 @@
 .tag-groups__add .field {
   flex: 1;
 }
+
+/* Settings › Search inside files */
+.search-pane__estimate {
+  margin: 0 0 var(--space-2);
+  color: var(--text-2);
+}
+.search-pane__estimate strong {
+  color: var(--text);
+  font-weight: var(--weight-semibold);
+}
+.search-pane__status {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  font-variant-numeric: tabular-nums;
+  max-width: 420px;
+}
+.search-pane__notes {
+  margin: var(--space-2) 0 0;
+  padding: 0;
+  list-style: none;
+  color: var(--text-2);
+  font-size: var(--text-sm);
+}
+.search-pane__notes li + li {
+  margin-top: var(--space-1);
+}
+.search-pane__actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  margin-top: var(--space-3);
+}
+.search-pane__index-text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+.search-pane__index-meta {
+  font-size: var(--text-sm);
+}

@@ -261,6 +261,155 @@ pub struct ReaderBook {
     pub rtl: bool,
     /// The file being read, library-relative (for "Open in your app").
     pub path: String,
+    /// Opened from a search hit or a citation (`reader_open_content`): looking something
+    /// up is not reading, so neither the reading status nor the saved position changes
+    /// (indexing design §6.4); `reader_progress` leaves them alone.
+    pub lookup: bool,
+}
+
+/// `reader_open_content`: where to open a file of a content hash. A physical page index
+/// (PDF, comic) or an EPUB spine item and character offset into that spine document's
+/// text content (indexing design §6.3).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContentAt {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spine: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset: Option<u64>,
+}
+
+/// `reader_open_content`: the book, opened at `at`, or the online-only item to offer to
+/// download.
+#[derive(Debug, Clone, Serialize)]
+#[serde(
+    tag = "state",
+    rename_all = "kebab-case",
+    rename_all_fields = "camelCase"
+)]
+pub enum ReaderContent {
+    Open {
+        book: Box<ReaderBook>,
+        /// Where to show it (a page clamped to the book's pages).
+        at: ContentAt,
+        /// The content was replaced: this is the newest version that is here.
+        newer_version: bool,
+    },
+    OnlineOnly {
+        uid: String,
+        title: String,
+    },
+}
+
+/// `search_inside`: what to search for and where (the library browser's view and tag
+/// filters, a reading status, or one item for "more in this book").
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct InsideQuery {
+    pub text: String,
+    pub list: Option<String>,
+    pub node_id: Option<i64>,
+    /// `t:<node id>`, `d:<decade>` or `f:<file type>`, as in [`ItemQuery::tags`].
+    pub tags: Vec<String>,
+    /// `unmarked`, `reading` or `read`.
+    pub reading: Option<String>,
+    /// Only this item: "more in this book".
+    pub item_uid: Option<String>,
+    /// Books to return (default 50) and pages per book (default 3).
+    pub books: Option<usize>,
+    pub pages_per_book: Option<usize>,
+}
+
+/// `search_inside`: search inside files is off on this computer, or what was found.
+#[derive(Debug, Clone, Serialize)]
+#[serde(
+    tag = "state",
+    rename_all = "kebab-case",
+    rename_all_fields = "camelCase"
+)]
+pub enum InsideResults {
+    /// Turned off for this library on this computer (Settings turns it on).
+    Off,
+    Results {
+        /// The query as understood (with corrections applied).
+        query: String,
+        books: Vec<InsideBook>,
+        more_books: bool,
+        /// Misspelled words searched as close spellings instead.
+        corrections: Vec<InsideCorrection>,
+        /// Files the filters allowed.
+        searched: usize,
+        /// Still reading the text of some files: the results are partial.
+        indexing: Option<InsideIndexing>,
+    },
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InsideCorrection {
+    pub from: String,
+    pub to: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InsideIndexing {
+    /// Files with text so far, of those that will have it.
+    pub indexed: u64,
+    pub eligible: u64,
+}
+
+/// One book (item) with its best matching pages.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InsideBook {
+    pub item_uid: String,
+    pub title: String,
+    /// Place in the hierarchy, outermost first.
+    pub place: Vec<String>,
+    /// Every page shown is in a file that is online-only.
+    pub online_only: bool,
+    pub matched_pages: usize,
+    /// More pages matched than are shown: "more in this book".
+    pub more_pages: bool,
+    pub pages: Vec<InsidePage>,
+}
+
+/// A page reference that stays valid: the full content hash and the physical page.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InsideCitation {
+    pub hash: String,
+    /// 0-based physical page index (PDF); `None` for an EPUB or text section.
+    pub page: Option<u32>,
+    /// Printed page label ("195"), when the PDF has one.
+    pub label: Option<String>,
+    /// Machine form `b3:<hash>#p=<page>`.
+    pub cite: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InsidePage {
+    pub citation: InsideCitation,
+    /// Where `reader_open_content` opens it.
+    pub at: ContentAt,
+    /// Outline path ("Chapter 9: Combat › Grappling").
+    pub heading: Option<String>,
+    pub snippet: String,
+    /// `[start, end)` character offsets of matched words in `snippet`.
+    pub highlights: Vec<[usize; 2]>,
+    /// Matched words on the page.
+    pub matches: usize,
+    /// A present file of this content (library-relative).
+    pub path: Option<String>,
+    /// "PDF", "EPUB".
+    pub file_type: Option<String>,
+    pub online_only: bool,
+    /// Places this same content is at (duplicates show once).
+    pub copies: u32,
 }
 
 /// The reading status after a change.

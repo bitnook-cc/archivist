@@ -430,3 +430,75 @@
   gap: var(--space-2);
   margin-top: var(--space-2);
 }
+
+/* ---- A search hit: its matches on the page, and the find bar --------------------------- */
+
+.reader__page-wrap {
+  position: relative;
+  flex: none;
+}
+
+.reader__hits {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+
+.reader__hit {
+  position: absolute;
+  border-radius: 2px;
+  background: rgba(255, 196, 0, 0.38);
+  mix-blend-mode: multiply;
+}
+
+.reader__hit.is-current {
+  background: rgba(255, 140, 0, 0.5);
+  box-shadow: 0 0 0 2px rgba(230, 110, 0, 0.85);
+}
+
+.reader__find {
+  position: absolute;
+  top: 56px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 4;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  width: max-content;
+  max-width: min(560px, calc(100% - 32px));
+  padding: var(--space-2) 40px var(--space-2) var(--space-3);
+  border: 1px solid var(--reader-bar-border);
+  border-radius: var(--radius-md);
+  background: var(--reader-bar);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  box-shadow: var(--reader-shadow);
+  font-size: var(--text-sm);
+}
+
+.reader__find-row,
+.reader__find-note {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  margin: 0;
+}
+
+.reader__find-count {
+  font-variant-numeric: tabular-nums;
+}
+
+.reader__find-snippet {
+  margin: 0;
+  padding-left: var(--space-2);
+  border-left: 2px solid var(--reader-bar-border);
+  color: var(--text-2);
+  font-style: italic;
+}
+
+.reader__find-close {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+}

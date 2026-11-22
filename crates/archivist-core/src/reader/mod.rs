@@ -12,7 +12,7 @@ pub mod comic;
 pub mod pdf;
 
 pub use comic::ComicBook;
-pub use pdf::{PdfBook, PdfInfo, RenderedPage};
+pub use pdf::{OutlineItem, PageFind, PageMatch, PdfBook, PdfInfo, RenderedPage};
 
 use std::path::Path;
 

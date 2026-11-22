@@ -61,6 +61,7 @@ This keeps the core testable without a window and leaves the door open for nativ
 | `home`      | the per-user settings folder (§3, Per-user settings) |
 | `cloud`     | download online-only files and free up space (pin/unpin, iCloud), free disk space (§3) |
 | `recent`    | recently opened libraries, shared by the app and the CLI (§3) |
+| `index`     | search inside books: text store, FTS5 engine, worker, search (§6.6) |
 
 ### Key crates
 
@@ -172,7 +173,8 @@ Decisions:
   `Library::warnings()` reports a sync-folder or network-share location, conflict
   copies of the catalog left by a sync client (`catalog (conflicted copy …).sqlite3`,
   `catalog-HOST.sqlite3`, `catalog (1).sqlite3`), a taken-over stamp and an unclean last
-  close; `archivist info` prints them. In a sync folder the WAL is checkpointed
+  close. `archivist info` reads without opening for writing (below), so it prints those
+  that do not depend on opening: the location and conflict copies. In a sync folder the WAL is checkpointed
   (`TRUNCATE`) on close, so a closed library is one consistent file for the sync client.
 - **Acceptance rule: every catalog writer takes the same ownership** (review D6.2). Open,
   restore, every long CLI job (scan, analyze, organize, look-ups, resume) and the
@@ -187,6 +189,26 @@ Decisions:
 - **The catalog belongs to its library.** `meta.library_id` must equal the `id` in
   `library.toml`; a catalog copied in from another library is refused
   (`Error::WrongCatalog`), checked before it is snapshotted or migrated (review C26).
+- **Reading while the library is open** (indexing §5.5). `ReadOnlyLibrary`
+  (`Library::open_read_only`) reads `library.toml` and opens the catalog with
+  `Catalog::open_readonly`, and nothing else: no lock, no machine stamp, no snapshot,
+  no migration, no journal or restore recovery, and it never creates a catalog. So any
+  number of readers work next to the one writer, in any process (WAL: each query sees
+  what was committed before it; on a network share the rollback journal makes a query
+  wait while a write commits). It is a separate type so it cannot write by
+  construction: no `&mut` methods, the `Catalog` is not handed out, only read queries
+  (items by filter, items and locations by content hash, stats, duplicates, tree,
+  suggestions, history), and the SQLite connection itself is read-only. It refuses
+  what only a writing open may fix: a missing catalog (`Error::CatalogMissing`), an
+  interrupted restore (`Error::RestorePending`, "finish the restore by opening the
+  library in the app"), a catalog at an older schema (`Error::CatalogNeedsUpgrade`,
+  "open this library in the app, or with a writing command, first"; a newer one is
+  `Error::UnsupportedCatalog`), and another library's catalog (`Error::WrongCatalog`).
+  The CLI's `info`, `ls`, `stats`, `dups`, `tree`, `suggestions`, `history`, `search`,
+  `page` and `index` (the index worker, §6.6) use it; when the library is free, a refusal that a
+  writing open fixes (older schema, interrupted restore, `--new-catalog`) is fixed by
+  opening for writing once first, as these commands always did. Every other command
+  keeps the lock.
 - **Nested libraries:** a scan stops at any subfolder containing `.archivist/`.
 - **Ignored paths:** `.archivist/`, dotfiles, OS junk (`Thumbs.db`, `.DS_Store`), plus
   user globs in `library.toml`.
@@ -367,8 +389,10 @@ not synced: the folder is disposable (`Thumbs::clear`, CLI `archivist thumbs --c
   at most 2048 px a side) and writes a PNG; exit 0 = written, 3 no pages, 4 needs a
   password, 5 PDFium cannot read it, 6 over `--max-bytes`, 7 its own watchdog fired
   (it exits after `--timeout` even if nobody waits), 8 PDFium not loadable, 2 bad
-  arguments (`--version` says `protocol 3`: version 2 added the reader's long-lived
-  `--serve` mode, §9.1, version 3 `--info`, §6.5). Core checks the render cap before
+  arguments (`--version` says `protocol 6`: version 2 added the reader's long-lived
+  `--serve` mode, §9.1, version 3 `--info`, §6.5, version 4 `--text`, below, version 5
+  the `--serve` request `find`, version 6 the `--serve` request `outline`, §9.1). Core
+  checks the render cap before
   starting it (`thumbs::render::MAX_RENDER_PDF_BYTES`, 4 GiB, `RenderConfig::max_bytes`;
   PDFium reads lazily and runs out of process with a time limit, so 4 GiB is only a
   sanity bound beyond real books and scans). There is no pre-scan of the file: a helper
@@ -918,7 +942,22 @@ signals (`dir`)
     [--max-bytes N] [--timeout S]` prints one JSON line `{"ok":true,"pages":N,"title":…,
     "author":…,"subject":…,"keywords":…,"creator":…,"producer":…,"text":…}`, values
     without control characters and at most 4096 characters, text only when asked for (at
-    most 100 000 characters), with the one-shot exit codes; `thumbs::render::info`). There
+    most 100 000 characters), with the one-shot exit codes; `thumbs::render::info`).
+    `--text` (for the search index, `docs/indexing.md` §3: `--pdfium <lib> --text
+    --input <pdf> [--max-bytes N] [--timeout S]`) streams JSON lines without a limit on
+    the whole book: a header `{"ok":true,"pages":N,"labels":bool}`, one line per page
+    `{"page":n,"label":"195","chars":C,"text":…}` (`n` the physical 0-based index, label
+    left out when there is none, PDFium's text with control characters other than
+    newline and tab removed and nothing else changed, at most 200 000 characters a page,
+    `truncated`/`failed` when cut or unreadable) and an outline line
+    `{"outline":[{"title":…,"depth":d,"page":p},…]}` (at most 10 000 entries, 16
+    levels, 500 characters a title). Same exit codes; its watchdog allows `--timeout`
+    until the document is open and then `timeout × (1 + min(pages, 20 000) / 60)` for
+    the whole run. `thumbs::render::pdf_text` reads it line by line (8 MB a line at
+    most, 8 lines queued), hands each page to a callback (which may stop it) and maps
+    the outcome like `info`: a broken answer (too long, not JSON, pages out of order,
+    exit 0 without the outline) is a crash, ours or its watchdog a timeout; `.slow` and
+    crash marks are left to the index worker. There
     is no PDF parser in the app any more (lopdf, whose `/W` widths, object-stream
     inflation and recursion were unbounded, is only a test dependency).
   - *RAR and 7z*: the archive helper (`extract::unpack`). The app and the CLI host it
@@ -1112,6 +1151,198 @@ signals (`dir`)
   (29/29, 43/43) with all ambiguous items below 0.8; 20k items analyze in ~3.5 s
   (release, synthetic files).
 
+
+### 6.6 Search inside books (phase 1a, 1b)
+
+Module `index` in `archivist-core`; the full plan is `docs/indexing.md` (kept outside
+the repository). Phase 1a built the core and the CLI; phase 1b adds the per-computer
+switch with its estimate and one-time prompt, cleaning up indexes, the app's
+background scheduling (below) and "Inside books" search (below and §9).
+
+- **Content only, keyed by hash.** The index stores what is a property of a file's
+  bytes: the cleaned text of every PDF page and of every section of an EPUB or
+  plain-text / HTML file (zstd-compressed), page labels, outline headings, the outline.
+  Place, tags, title, file type and reading status are never copied: a search resolves
+  its filters in the catalog first (`Catalog::content_states(Some(&ContentFilter))`:
+  the browser's `ItemFilter` SQL plus reading status and items) to a set of content
+  hashes, then searches only those. Renames, re-tags and hierarchy edits need no index
+  change.
+- **Where.** Per library on this computer, never roaming and never in the library:
+  `home::index_dir()` (`%LOCALAPPDATA%\Archivist\indexes`, macOS
+  `~/Library/Caches/Archivist/indexes`, `$XDG_CACHE_HOME/archivist/indexes`;
+  `<ARCHIVIST_HOME>/indexes` in tests), folder `<library id>`. `owner.json` records the
+  root: a moved library keeps its index, a copy (both roots hold the id) gets
+  `<id>~<8 hex of its root>`. `indexing.json` next to `indexes/` is the per-computer
+  switch (library id + root; off by default). `write.lock` is the index lock: one
+  writer at a time (`Error::IndexBusy`), any number of readers.
+- **Store** (`text.sqlite3`, `index::store`): `meta` (library id, schema,
+  `INDEX_VERSION`), `docs` (one row per hash: its current generation, kind,
+  `TEXT_VERSION`, units, characters, language, OCR count), `gens` (last generation per
+  hash, never reused), `units` (per page or section: number, label, outline heading,
+  characters, compressed cleaned text, its running heads, `quality` ok / poor,
+  `needs_ocr`, and for a section its spine index and `char_from` / `char_to`),
+  `outline`, `outcomes` (declined or crashed per `TEXT_VERSION`), `queue`
+  (priority, reason, `not_before`, a `slow` mark for 4 × the time limit), `orphans`.
+  Writing a generation is **one transaction** with the engine's rows: the old
+  generation's rows go and the new ones arrive together, so search never sees half a
+  book and a crash before the commit leaves the old generation searchable.
+- **Engine** (`index::engine::SearchEngine`, decided in `docs/indexing.md` §10 Q7):
+  add the units of a generation inside the caller's transaction, remove a hash, search
+  a parsed query with an optional hash filter (ranked `(hash, gen, page)` hits, never row
+  ids), size, rebuild from stored text, maintain. A unit is added with its searchable
+  text (running heads left out), its outline heading and a weight. `index::fts::Fts5Engine`:
+  two contentless FTS5 tables (`unicode61 remove_diacritics 2`, and with `porter` for
+  English stemming), each with a `body` and a `heading` column (a word may match
+  either; BM25 weighs the heading 2 ×), row id `docs.id << 20 | page`; BM25 of the
+  stemmed table plus 1.5 × that of the exact one when the page matches exactly too,
+  multiplied by the unit's weight from `fts_weight` (0.25 for a poor page) (both matched in full and
+  joined: `tools/index-bench/RESULTS.md`); phrases checked on the exact table; typo
+  fallback through a vocabulary with a trigram index (rebuilt after a pass), used only
+  for a word that matches nothing. A conformance suite (`index::conformance`) runs
+  against the trait. `INDEX_VERSION` changes rebuild the engine from stored text.
+- **Query** (`index::query`): words (all on one page, stemmed), `"phrases"` (exact),
+  `-word` / `-"phrase"`, `a OR b`; parsed into Archivist's own tree, every token
+  quoted when compiled, so no user text reaches FTS5's parser.
+- **Clean-up** (`index::clean`, `TEXT_VERSION` 2), per PDF, in this order. NFKC, soft
+  hyphens, zero-width and control characters removed. *Storefront watermarks*: a line
+  among the 3 first or last non-empty lines of a page that repeats (digits replaced, case
+  and spacing ignored) at the edge of more than half the pages (at least 2) and holds an
+  e-mail address, an order / transaction / invoice number or "licensed to" / "prepared
+  for" / "purchased by" is removed everywhere in the document; only the count is kept
+  (`docs.watermark_lines`). *Hyphenation*: a line ending in `<letter>-` followed by a
+  lowercase letter is joined unless the hyphenated form is more common in the same book.
+  *Running heads*: a line among the 2 first or last non-empty lines that repeats (digits
+  replaced) at the edge of more than half the pages, or of more than half of the even or
+  of the odd pages (at least 3 of them), in a document of at least 4 pages, stays in the
+  stored text but is left out of the engine and of snippets (page numbers are caught by
+  this too). *Quality*: with at least 50 non-space characters, a page is poor when over
+  5 % are private-use or U+FFFD characters, under 60 % are letters or digits, or under
+  half of its tokens look like words or numbers; poor pages are `quality = 'poor'`,
+  `needs_ocr` and weighted 0.25. Pages under 100 characters are `needs_ocr`. Reading
+  order stays PDFium's. EPUB and text sections get NFKC, collapsed whitespace and the
+  quality score.
+- **EPUB and text sections** (`index::sections`): read in this process. An EPUB's spine
+  documents (an HTML or text file is spine 0) are cut at block boundaries into sections
+  of at most 8,000 characters (an `h1` / `h2` starts a new one; a longer block is cut at
+  whitespace); each records its spine index and `[char_from, char_to)` in UTF-16 units of
+  that spine document's text content (text and CDATA under `<body>` in document order,
+  without `script`, `style` and what the reader's sanitiser drops with its content), the
+  text the reader's `textNodes` and foliate's search walk. `h1`–`h3` give the heading
+  path and the outline. Limits: the reader's 200 MB per EPUB, the ZIP directory limits,
+  10,000 spine items, 32 MB per spine document; spine documents listed in
+  `META-INF/encryption.xml` decline the book (DRM).
+- **Worker** (`index::Worker`, on `ReadOnlyLibrary` + the index lock; never writes the
+  catalog). Reconcile: a hash is live with a `present` or `pending` location; indexed
+  hashes that are not (missing, excluded, superseded, no item) are orphaned — not
+  searchable, purged after 30 days (`ORPHAN_RETENTION`); PDFs, EPUBs and plain-text /
+  HTML files (`index::text_kind`) with a present location and no text at this
+  `TEXT_VERSION` (nor an outcome) are queued: books whose reader position was saved in the
+  last 90 days first (`ContentState::read_at`, from `reading_progress`), most recent
+  first, then small files first. Verified
+  read (D6.3): a present location whose size, mtime and file key match the catalog,
+  `cloud::ensure_local` before the helper (an online-only file is skipped, stays queued,
+  never downloaded), `thumbs::render::pdf_text`, then the same stat and a BLAKE3
+  re-hash that must equal the queued hash; a mismatch stores nothing and sets
+  `not_before`. Helper outcomes: declined → `outcomes`; crashed → `outcomes` until
+  `TEXT_VERSION` changes; timed out → stays queued with 4 × the limit; unavailable or no
+  renderer → PDFs stay queued (EPUBs and text files are still read). EPUBs and text
+  files: `cloud::open_local` (never downloads), inside an attempting marker
+  `<index folder>/attempts/<hash>.attempt` (a file that stops the process while read
+  alone is recorded `crashed`), with their memory from `extract::BUDGET`; unparseable →
+  `declined`, an I/O error → stays queued. Cancel is checked between documents, pages and
+  spine documents.
+- **Search** (`index::search`): the limit counts books (default 50 books × 3 pages;
+  200 pages fetched, doubling while books are missing), hits grouped by item, the same
+  content at several paths is one hash; each page carries a snippet (~300 characters of
+  the searched text around the matches, with highlight ranges), its heading, a present
+  path of that exact file, a citation (`b3:<full hash>#p=<physical page>`, label
+  alongside, or for an EPUB / text section `b3:<full hash>#spine=<s>&char=<offset of the
+  section's start>`, serialized with the reader's `{page}` / `{spine, offset}`), the
+  number of matched words on the page, the media type and how many locations share the
+  content; each book carries its assigned place. `index::page` returns a cited page's,
+  or the section holding a cited offset's, stored text; `index::parse_citation` reads
+  both forms.
+
+- **Managing indexes** (`index::manage`). *Estimate*: PDFs and EPUBs with a present
+  location; pages from the PDF info page count (`Catalog::page_counts`, the `pdfinfo`
+  `page_count` signal), else the file size (300 KB a page for a PDF, 3 KB for an EPUB, at most 1,500 pages a file);
+  times 4,400 bytes a page (the FTS5 measurement, 4.26 KB, plus row overhead) and 6,000
+  pages a minute (the smoke test read about 14,500 a minute in the foreground; the app
+  reads at low priority on slower computers too). Once this computer's index of the library
+  holds 200 pages, its own bytes per page replace the default; `manage::record_speed`
+  (after each pass, app and CLI) does the same for pages a minute (`meta`
+  `measured_pages` / `measured_millis`). *One-time prompt*: TTRPG and Books libraries with
+  any PDF or EPUB here, other libraries with at least 20 such files or 2,000 estimated
+  pages, never Comics; shown while indexing is off and the prompt was never answered
+  (`Switch::prompt_dismissed` in `indexing.json`; turning on also sets it). *Every index on
+  this computer* (`manage::Indexes`): folder, library id and root from `owner.json`, the
+  library's name (its `library.toml`, else the recent list), size, last opened
+  (`opened.json` in the folder, written by `manage::touch` when the app opens the library or
+  the CLI uses the index; else the newest file's time). Deleting one or all takes the index
+  lock first (in use: `Error::IndexBusy`), deletes the database before the rest (so a
+  reader holding it on Windows leaves a whole index), and turns indexing off for that
+  library; `manage::turn_off(…, delete)` is "Turn off" with Keep or Delete. *90-day rule*:
+  `Indexes::delete_unused` deletes indexes whose library was not opened for 90 days (the
+  switch stays, so an index comes back when the library is opened again); the app runs it
+  at start-up. *Delete unused text now*: `manage::purge_unused` purges every stored hash
+  without a live location at once (inside an index the worker already records orphans,
+  takes them back when a location returns, and purges them after 30 days). Readers treat
+  a database whose tables do not exist yet as no index (a writer is creating it).
+- **In the app** (`app/src-tauri/src/indexing.rs`). The shell only schedules the worker:
+  one `IndexTask` per library opening, a pass on its own thread at background priority
+  (`archivist_core::priority`: Windows background mode for the thread, and helpers it
+  starts get below-normal priority, `nice` 10 on Unix), with its own `ReadOnlyLibrary` and
+  the index lock; it never holds the library or the state mutex while it works. Triggers:
+  the end of every scan (which follows each opening), turning the switch on, an opening
+  whose first scan is held back, after "Delete unused text now"; a trigger during a pass
+  asks for one more pass. There is no resume-from-sleep hook; the next scan catches up.
+  Pausing happens in the worker's progress callback, between books: the user's Pause, and
+  while a scan, Organize or look-up runs (checked with a `try_lock` of the state, never
+  blocking). Another process holding the index lock: the pass waits and tries again every
+  30 s (`phase: "waiting"`). Dropping the `OpenLibrary` (switching, closing, a takeover,
+  `app_prepare_update`) detaches its events and stops and joins the pass. Events
+  `index://progress` carry the session; pages are counted from the queue the reconcile left
+  (`manage::coverage`). Without a renderer PDFs stay queued and the pane says so.
+  Settings › Search inside files shows the estimate, Turn on / Turn off (Keep or Delete,
+  with the size), pages read, files waiting online, books that look scanned, the space all
+  indexes take with Delete (one or all) and "Delete unused text now"; the library shows
+  "Reading the text of your books… 1,240 of 14,800 pages" with Pause (hidden while a scan,
+  Organize or look-up shows its own progress) and, after a scan, the one-time prompt.
+  Forgetting a library from Recent offers to delete its index (`index_for_root`, only for
+  roots on the recent list). The Windows uninstaller deletes the indexes
+  (`docs/RELEASING.md`).
+- **CLI.** `archivist index [dir] [--on|--off [--delete]] [--status] [--estimate]
+  [--purge-unused] [--json]` (a pass with progress; refuses while indexing is off on this
+  computer), `archivist index --list | --delete-all | --delete-old` (every index on this
+  computer, no library needed), `archivist search [dir]
+  <query> [--place D&D/5e] [--tag group=name] [--type PDF] [--reading read] [--status …]
+  [--item <uid>] [--books N] [--pages N] [--json]`, `archivist page [dir] <hash> <page>`
+  or `<citation>` `[--json]`. All three use the read-only handle, so they work while
+  the app has the library open. `search --json` gives what the app's "Inside books"
+  gets, plus an `indexing` note (`{indexed, eligible}`) while files still wait for
+  their text.
+- **App** (`search_inside`, `app/src-tauri/src/search.rs`): reads the root under the
+  state lock, then opens the library and the index read-only and searches outside it.
+  Filters are the browser's view (smart list, place with what is under it), its tag
+  filters (incl. `f:<type>`) and a reading status, never the title search; "more in this
+  book" is the same query with one item. It answers `off` while search inside files is
+  off on this computer, and results with an `indexing` note while files are still being
+  read (files with no readable text count as done).
+- **Tests.** The conformance suite and interrupted-write cases with simulated crashes
+  before, inside and after the document transaction (unit tests); the phase 1a
+  acceptance list with the fake helper (`tests/index.rs`: supplement citation, rename
+  and move, catalog edits through a writing `Library`, replacement between scan and
+  indexing and between queueing and running, eviction to the cloud, orphans and purge,
+  latency on 4,000 pages); real PDFs through PDFium in `archivist-render/tests` (also the
+  clean-up rules on real PDF text); the CLI while a writing `Library` holds the library.
+  **Evaluation set** (`tests/index_eval.rs`, run by `cargo test`): a licence-clean
+  corpus built in the test — a rulebook through the fake helper with a running head,
+  page numbers, a storefront watermark, split words, a ligature and a garbage page; an
+  EPUB built in memory; a plain-text file — with known query → page / section answers
+  (recall@3 must be 1), watermarks never shown, running heads not hits, EPUB citations
+  whose range holds the words; plus recently opened books first, a crashing EPUB
+  recorded once and a damaged EPUB declined. Each clean-up rule also has unit tests with
+  negatives (`index::clean`).
 
 ## 7. Tag providers
 
@@ -1686,8 +1917,9 @@ journal_resume, journal_rollback, history_list, save_config}`.
   has `items.sort_title`, `locations.disk_path`, `item_redirects` (uids of items joined
   into others resolve to the survivor) and a partial unique index on top-level node
   names.
-  `Catalog::open_readonly` opens a query connection without migrations; catalogs on
-  UNC paths use the rollback journal instead of WAL (`Library::location_warning`).
+  `Catalog::open_readonly` opens a query connection without migrations (also behind
+  `ReadOnlyLibrary`, §3); catalogs on UNC paths use the rollback journal instead of WAL
+  (`Library::location_warning`, `ReadOnlyLibrary::location_warning`).
 - **Unsafe code:** the workspace lint is `deny` (was `forbid`) so the two FFI calls in
   `filing/fsops.rs` can be allowed locally.
 
@@ -1747,7 +1979,8 @@ ticked files and their folders.
 Tauri commands the main screen calls (first page, next page under another sort, the
 missing list, sidebar counts) are tested through the IPC layer on a library of
 thousands of items against a time budget (`a_large_library_answers_quickly` in
-`app/src-tauri/tests/ipc.rs`: 4,000 items, 1.5 s per call in a debug build). Queries
+`app/src-tauri/tests/ipc.rs`: 4,000 items, 1.5 s per call in a debug build; search inside
+books, with part of the files indexed by the fake PDF helper, 2.5 s). Queries
 run outside the app's state lock, so a slow one never blocks cancel or writes. A command
 that lists or counts gets a case there.
 
@@ -1767,6 +2000,21 @@ each once ("CBZ · PDF"; the grid and list show two, then "+1"); extras and supp
 derived like Decade (`f:PDF` filter keys; SQL function `archivist_format(media_type, path)`
 registered on every catalog connection, the same Rust rule): shown only when the current
 list has two types or more (or one is chosen), not in Settings › Tags, never a folder level.
+
+**Search inside books** (indexing design §2.2). The search box has a scope switch,
+**Titles | Inside books** (remembered). Titles filters the list as you type, as before.
+Inside books searches on Enter, within the view and tag filters on screen, and shows
+pages grouped by book instead of the grid: the title, the place ("D&D › 5e › Core
+Rules"), and per page "p. 195" (the printed page number) or "page 197", "3 matches", the
+heading, and the snippet with the matched words in bold; the file name when one book
+matched in several files, "online-only", and "also in N other places" for duplicates. A
+reading-status menu narrows it further. "More in this book" lists that book's other
+matching pages in place. Notes say "Searched for “grapple” instead of “grappel”." and
+"Still reading the text of your books (240 of 312 files). Some pages can’t be found yet."
+When search inside files is off the screen says so with **Open Settings** (the
+`search` section). Down in the search box moves into the results, Up / Down / Home / End
+move between hits, Enter opens one in the reader at that file and page. The list and the
+"Browse by" counts are not filtered by the typed words while Inside books is on.
 
 Platform polish: one instance per user (`tauri-plugin-single-instance`: launching Archivist again unminimizes and focuses the open window and exits), native menus and shortcuts, drag files in from Finder/Explorer,
 "Reveal in Finder/Explorer", open in default app, Quick Look (macOS) on space.
@@ -1847,10 +2095,26 @@ pass (`extract::archive::read_run`, still capped at 256 MB skipped) and keeps th
 paging forward re-reads the archive once per run, not once per page.
 
 **PDF pages** (`reader::PdfBook`): one long-lived `archivist-render --serve` helper per
-open PDF (protocol 3, `crates/archivist-render/src/serve.rs`): it loads PDFium and the
+open PDF (protocol 6, `crates/archivist-render/src/serve.rs`): it loads PDFium and the
 document once and answers line-delimited JSON on stdin — `{"op":"render","page":i,
 "width":w}` → a header line `{"ok":true,"width":W,"height":H,"len":L}` and `L` bytes of
-JPEG (quality 88) on stdout; `{"op":"count"}`; `{"op":"quit"}` / end of stdin.
+JPEG (quality 88) on stdout; `{"op":"find","page":i,"terms":[…]}` (protocol 5) → the
+terms' places on that page by PDFium's own text search (`FPDFText_FindStart` /
+`FindNext`, case-insensitive, whole words when a term is made of words, anywhere as a
+fallback for a term of four or more characters):
+`{"ok":true,"page":i,"matches":[{"term":k,"rects":[[l,t,r,b],…]}],"truncated":false}`,
+matches in reading order, rectangles as fractions of the page as drawn (corners mapped
+with `FPDF_PageToDevice` on the render's own configuration, so rotation and crop box are
+applied). At most 16 terms of 100 characters (more is a bad request; `PdfBook::find`
+cleans and caps them first), 256 matches, 16 rectangles a match and 3 s of searching a
+page (then `truncated`), under the same per-request watchdog and crash handling as a
+page; `{"op":"outline"}` (protocol 6) → `{"ok":true,"outline":[{"title":…,"depth":d,
+"page":p},…],"truncated":false}`, the bookmarks as `--text` reads them, at most 5,000
+entries and 150,000 title characters (`PdfBook::outline` asks once and keeps the
+answer; the reader's **Contents** panel for PDFs, through `reader_outline(token)`,
+nested by depth, the entry of the page on screen marked; no button without bookmarks,
+or with an older helper); `{"op":"count"}`; `{"op":"quit"}` / end of stdin.
+
 Out-of-range pages and bad requests get `{"ok":false,"error":…}` and the helper carries
 on. Before it starts: the render cap (4 GiB, §3 "Rendering"; no PDF is parsed in the app, §6.5);
 over it, `ReaderError::TooLarge` and "This PDF is too large to show here. Open it in your
@@ -1878,6 +2142,43 @@ crash: it fails with a timed-out I/O error ("try again"), the helper is restarte
 the page is drawn on the next request with the longer limit; timeouts never disable
 the document. An idle exit restarts quietly.
 Drawn pages are kept in a 64 MB LRU per (page, width).
+
+**Opening a search hit or a citation** (indexing design §6.4). `reader_open_content(hash,
+at)` opens a present file *of that content* — a hit in a map supplement opens the
+supplement, not the item's preferred file as `reader_open` does — through the same choice
+of location (`reader::pick`), checks, token and errors, and it checks the library session
+(S13). `at` is a physical page index (PDF, comic) or, for an EPUB, a spine index and a
+character offset into that spine document's text content (text nodes under `<body>` in
+document order, script and style left out: what foliate's search walks). A hash with no
+file here follows `blobs.supersedes` forward (`Catalog::newer_versions`, newest first, at
+most 64) to the newest version that is here and opens the same page index (clamped); the
+reader then says "Opened the newer version of this file; the page may have moved."
+Online-only content answers `online-only` and the reader offers the usual download
+confirmation (never a silent download); otherwise "That file is missing…". The reader
+then finds the hit's words again **in that page's own text**: a PDF page with the
+helper's `find` (`reader_find`), drawn as marks placed in fractions of the page so they
+follow zoom and layout; an EPUB section with foliate's search matcher over the rendered
+section, drawn with its overlayer, the first match at or after the hit's offset being the
+current one (they are found again whenever the section's document is loaded anew); a
+fixed-layout EPUB page, which has no overlayer, gets its matches painted with CSS Custom
+Highlights inside the page's frame where the engine has them (else the snippet shows).
+Up / Down (and Enter / Shift+Enter) step between the matches on that page,
+Left / Right still turn pages, and a small bar says "2 of 5". When nothing is found
+(normalisation differences, a comic) the page still opens and the bar shows the hit's
+snippet. A hit from "Inside books" also fetches the file's other matching pages (the
+same search, that book only): Up / Down go on past the page's last match to the next
+matching page and back to the previous one's last match, and the bar says "Page 2 of 6
+with matches" with buttons to move between them. In an EPUB the moves go between the
+chapters (spine documents) with matches, since a chapter's marks cover all of its
+matching sections: "Chapter 2 of 4 with matches". The pure helpers are in
+`app/src/screens/reader/find.ts`; development builds also offer `archivist.sampleHits()` /
+`archivist.openHit()` in the console (`app/src/dev/hits.ts`).
+
+**Opening a hit is a look-up, not reading** (decided by the owner, indexing design §6.4).
+A book opened by `reader_open_content` is marked `lookup`: opening it does not mark an
+unmarked item "Reading", and `reader_progress` for it saves no position and no status
+(reaching its last page does not mark it read); the reader sends none. Only opening the
+book normally (from the library or Details) records reading.
 
 **EPUB sandboxing.** The EPUB file is fetched whole through its token and unpacked by
 foliate-js in the webview (zip.js without workers); its chapters render in iframes from
@@ -1920,7 +2221,8 @@ scheme as `<img>` and `fetch`; results are printed as `[reader smoke] …`
 
 **Not yet.** In a solid RAR / 7z, pages after the first 256 MB of the archive cannot be
 shown, and each run of pages decodes the archive from its start again (one helper
-process per run). No search inside books, no bookmarks or highlights, no fixed-layout tuning
+process per run). No bookmarks or highlights of the user's own, no fixed-layout tuning
+
 for comics made as EPUB, no reading of PDFs without the renderer (they open in the
 PDF app), no per-book zoom memory, and no touch gestures beyond the mouse equivalents.
 
@@ -1981,7 +2283,7 @@ PDF app), no per-book zoom memory, and no touch gestures beyond the mouse equiva
 - **Library sessions**: every opening of a library has a session number
   (`LibraryInfo.session`). The webview names it in every call and the changing commands
   refuse another one, so an action meant for a library that was replaced meanwhile never
-  lands on the new one; scan, plan and cloud events carry it. A replaced or closed
+  lands on the new one; scan, plan, cloud and index events carry it. A replaced or closed
   library's events stop at once, and the old screen takes no input while another library
   opens. Queries use their own connection behind their own lock, so lists and counts never
   hold the app state while a cancel or a write waits.

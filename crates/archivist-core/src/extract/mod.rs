@@ -244,7 +244,12 @@ pub(crate) const MAX_ZIP_DIRECTORY: u64 = 32 * 1024 * 1024;
 /// [`MAX_ZIP_ENTRIES`] entries or is larger than [`MAX_ZIP_DIRECTORY`] before the zip
 /// crate reads it.
 pub(crate) fn open_zip(path: &Path) -> Result<zip::ZipArchive<File>, ReadError> {
-    let mut file = File::open(path)?;
+    open_zip_file(File::open(path)?)
+}
+
+/// [`open_zip`] for a file that is already open (opened with
+/// [`crate::cloud::open_local`], say).
+pub(crate) fn open_zip_file(mut file: File) -> Result<zip::ZipArchive<File>, ReadError> {
     let (entries, size) = zip_directory_size(&mut file)?;
     if entries > MAX_ZIP_ENTRIES {
         return Err(ReadError::Bad(format!(

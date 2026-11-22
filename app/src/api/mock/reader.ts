@@ -67,6 +67,43 @@ export function demoPdfPage(title: string, n: number): string {
   </svg>`);
 }
 
+/** The text lines (grey bars) of a demo PDF page: `[x, y, width]` in points. */
+function demoLines(n: number): [number, number, number][] {
+  const lines: [number, number, number][] = [];
+  let y = n === 0 ? 300 : 120;
+  for (let i = 0; y < 760; i++, y += 16) {
+    if (i % 9 === 8) {
+      y += 10;
+      continue;
+    }
+    lines.push([90, y, 380 + ((n * 13 + i * 29) % 90)]);
+  }
+  return lines;
+}
+
+/**
+ * `reader_find` on a demo PDF page: each term is "found" on one to three of the page's lines (where
+ * depends on the term and the page), as the helper would answer. A term containing "xyz" is found
+ * nowhere, to show the snippet banner.
+ */
+export function demoPdfFind(title: string, page: number, terms: string[]) {
+  void title;
+  const lines = demoLines(page);
+  const matches: { term: number; rects: [number, number, number, number][] }[] = [];
+  terms.forEach((term, t) => {
+    if (!term.trim() || /xyz/i.test(term)) return;
+    const h = hue(`${term}:${page}`) + 7;
+    for (let k = 0; k < 1 + (h % 3); k++) {
+      const [x0, y, w] = lines[(h + k * 7) % lines.length];
+      const width = Math.min(w - 10, 30 + term.length * 6);
+      const x = x0 + ((h * (k + 1) * 37) % Math.max(1, w - width));
+      matches.push({ term: t, rects: [[x / 595, (y - 3) / 842, (x + width) / 595, (y + 10) / 842]] });
+    }
+  });
+  matches.sort((a, b) => a.rects[0][1] - b.rects[0][1] || a.rects[0][0] - b.rects[0][0]);
+  return { matches, truncated: false };
+}
+
 // ---- A tiny EPUB, built as a ZIP of stored entries ------------------------------------------
 
 const crcTable = (() => {
@@ -86,6 +123,21 @@ function crc32(bytes: Uint8Array) {
 }
 
 /** A ZIP of stored (uncompressed) files, in order. */
+/**
+ * `reader_outline` of a demo PDF: the title page, then "Chapter k" where each chapter's heading is
+ * drawn (pages 1, 4, 7, …), each with a section on its second page, and one bookmark pointing nowhere.
+ */
+export function demoPdfOutline(pages: number): { title: string; depth: number; page: number | null }[] {
+  const out: { title: string; depth: number; page: number | null }[] = [{ title: "Title page", depth: 0, page: 0 }];
+  for (let n = 1; n < pages; n += 3) {
+    const k = Math.ceil(n / 3);
+    out.push({ title: `Chapter ${k}`, depth: 0, page: n });
+    if (n + 1 < pages) out.push({ title: `Rules of chapter ${k}`, depth: 1, page: n + 1 });
+  }
+  out.push({ title: "Online resources", depth: 0, page: null });
+  return out;
+}
+
 export function storedZip(files: [string, string][]): Uint8Array {
   const enc = new TextEncoder();
   const parts: Uint8Array[] = [];

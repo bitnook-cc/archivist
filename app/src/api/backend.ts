@@ -24,7 +24,18 @@ import type {
   PlanProgress,
   PresetInfo,
   Proposals,
+  ContentAt,
+  IndexDeleted,
+  IndexEntry,
+  IndexList,
+  IndexOverview,
+  IndexProgress,
+  OutlineItem,
+  PageFind,
   ReaderBook,
+  ReaderContent,
+  InsideQuery,
+  InsideResults,
   ReaderPosition,
   ReadingStatus,
   RecentLibrary,
@@ -201,7 +212,23 @@ export interface Backend {
 
   /** Open an item in the reader (marks an unmarked item "Reading"). Rejects with a plain sentence when it can't be shown. */
   readerOpen(uid: string): Promise<ReaderBook>;
+  /**
+   * Open a file *of content `hash`* (a search hit or a citation) at `at`: not the item's preferred
+   * file. A replaced file opens its newest version (`newerVersion`); online-only content answers
+   * `online-only` so the reader can offer the download. Rejects with a plain sentence otherwise.
+   */
+  readerOpenContent(hash: string, at: ContentAt): Promise<ReaderContent>;
+  /**
+   * Search inside the books (the "Inside books" scope): pages grouped by book, best first. Resolves to
+   * `off` when search inside files is off for this library on this computer.
+   */
+  searchInside(query: InsideQuery): Promise<InsideResults>;
+  /** Where `terms` are on page `page` of an open PDF (no matches for other books). */
+  readerFind(token: string, page: number, terms: string[]): Promise<PageFind>;
+  /** The bookmarks of an open PDF, for the contents panel (empty for other books, or when there are none). */
+  readerOutline(token: string): Promise<OutlineItem[]>;
   /** Close a book: its page URLs stop working. */
+
   readerClose(token: string): Promise<void>;
   /** Remember where the reader is; reaching the end marks the item "Read" (never taken back automatically). */
   readerProgress(token: string, position: ReaderPosition): Promise<{ reading: ReadingStatus }>;
@@ -213,6 +240,28 @@ export interface Backend {
   readerBookUrl(book: ReaderBook): string;
   /** Set an item's reading status (Details). */
   itemSetReading(uid: string, reading: ReadingStatus): Promise<{ reading: ReadingStatus }>;
+
+  /** Search inside files for the open library on this computer: estimate, status, the one-time prompt. */
+  indexOverview(): Promise<IndexOverview>;
+  /** Turn reading the text on (starts in the background) or off; off with `deleteIndex` also deletes the index. */
+  indexSetEnabled(on: boolean, deleteIndex?: boolean): Promise<IndexOverview>;
+  /** "Not now": the one-time prompt doesn't come back for this library on this computer. */
+  indexDismissPrompt(): Promise<void>;
+  /** Pause or resume reading the text (it stops between books). */
+  indexPause(paused: boolean): Promise<void>;
+  /** The running pass's latest progress, or null. */
+  indexStatus(): Promise<IndexProgress | null>;
+  onIndexProgress(cb: (p: IndexProgress) => void): Promise<Unlisten>;
+  /** "Delete unused text now": the text of files no longer in the library goes at once. Resolves to the number of files. */
+  indexPurgeUnused(): Promise<number>;
+  /** Every search index on this computer, with the space they take. */
+  indexesList(): Promise<IndexList>;
+  /** Delete one search index (by folder) or all of them; indexing is turned off for their libraries. */
+  indexesDelete(folder?: string): Promise<IndexDeleted>;
+  /** The search index of a library on the recent list, if this computer has one. */
+  indexForRoot(root: string): Promise<IndexEntry | null>;
+  /** Delete the search index of a library on the recent list (before it is forgotten). Resolves to the bytes freed. */
+  indexDeleteForRoot(root: string): Promise<number>;
 
   /** Native menu items (`menu://<id>` events), e.g. "new-library", "settings". */
   onMenu(cb: (id: MenuId) => void): Promise<Unlisten>;

@@ -1,6 +1,6 @@
 import type { FoliateView, RelocateDetail, TocItem } from "foliate-js/view.js";
 import { BookOpen, ChevronLeft, ChevronRight, List, Minus, Plus } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, type ReaderBook, type ReaderPosition } from "../../api";
 
 import { IconButton, Segmented, Spinner } from "../../ui";
@@ -8,6 +8,12 @@ import { BottomBar, keyForControl, OptionRow, OptionsPanel, TopBar, useChrome } 
 import { clickZone } from "./nav";
 import { epubPrefs, FONT_SIZES, saveEpubPrefs, type EpubPrefs, type EpubTheme } from "./prefs";
 import { frameSandbox, transformResource } from "./sanitize";
+import { collectMatches, firstMatchFrom, hitChapters, matchKey, offsetOf, rangeAtOffset, stepMatch, type Hit, type HitPage } from "./find";
+import { FindBar, type FindStatus } from "./FindBar";
+
+/** Colours of a hit's matches in the book (the current one stronger). */
+const HIT = "rgba(255, 196, 0, 0.9)";
+const HIT_CURRENT = "rgba(255, 120, 0, 1)";
 
 const THEMES: Record<EpubTheme, { fg: string; bg: string; link: string }> = {
   light: { fg: "#1d1d1f", bg: "#ffffff", link: "#3452c4" },
@@ -16,6 +22,58 @@ const THEMES: Record<EpubTheme, { fg: string; bg: string; link: string }> = {
 };
 
 const prefersDark = () => typeof window !== "undefined" && !!window.matchMedia?.("(prefers-color-scheme: dark)").matches;
+
+/** Names of the CSS highlights a fixed-layout page's matches are painted with. */
+const HL = "archivist-hit";
+const HL_CURRENT = "archivist-hit-current";
+
+type HighlightWindow = Window & {
+  Highlight?: new (...ranges: Range[]) => unknown;
+  CSS?: { highlights?: Map<string, unknown> };
+  CSSStyleSheet?: typeof CSSStyleSheet;
+};
+
+/**
+ * Fixed-layout pages have no overlayer in foliate: their matches are painted with the CSS Custom
+ * Highlight API inside each page's frame instead (nothing in the page is changed). Returns false
+ * where the engine lacks it (the find bar then shows the snippet).
+ */
+function paintHighlights(docs: Document[], ranges: Range[], current: number): boolean {
+  let painted = false;
+  for (const doc of docs) {
+    try {
+      const win = doc.defaultView as HighlightWindow | null;
+      const registry = win?.CSS?.highlights;
+      if (!win?.Highlight || !registry) continue;
+      const mine = ranges.map((r, i) => [r, i] as const).filter(([r]) => r.startContainer.ownerDocument === doc);
+      registry.set(HL, new win.Highlight(...mine.filter(([, i]) => i !== current).map(([r]) => r)));
+      registry.set(HL_CURRENT, new win.Highlight(...mine.filter(([, i]) => i === current).map(([r]) => r)));
+      const marked = doc as Document & { __archivistHits?: boolean };
+      if (!marked.__archivistHits && win.CSSStyleSheet) {
+        const sheet = new win.CSSStyleSheet();
+        sheet.replaceSync(`::highlight(${HL}) { background-color: ${HIT}; } ::highlight(${HL_CURRENT}) { background-color: ${HIT_CURRENT}; }`);
+        doc.adoptedStyleSheets = [...doc.adoptedStyleSheets, sheet];
+        marked.__archivistHits = true;
+      }
+      painted = true;
+    } catch {
+      // A frame we can't reach: nothing painted there.
+    }
+  }
+  return painted;
+}
+
+function clearHighlights(docs: Document[]) {
+  for (const doc of docs) {
+    try {
+      const registry = (doc.defaultView as HighlightWindow | null)?.CSS?.highlights;
+      registry?.delete(HL);
+      registry?.delete(HL_CURRENT);
+    } catch {
+      // Gone already.
+    }
+  }
+}
 
 /** The book's look: the chosen theme and text size over the book's own styles. */
 function bookCss(prefs: EpubPrefs) {
@@ -34,7 +92,7 @@ function bookCss(prefs: EpubPrefs) {
 
 type State = { state: "loading" } | { state: "ready" } | { state: "error"; message: string };
 
-export function EpubReader({ book, onProgress, onClose }: { book: ReaderBook; onProgress: (p: ReaderPosition) => void; onClose: () => void }) {
+export function EpubReader({ book, hit, onProgress, onClose }: { book: ReaderBook; hit?: Hit; onProgress: (p: ReaderPosition) => void; onClose: () => void }) {
   const hostRef = useRef<HTMLDivElement>(null);
   const viewRef = useRef<FoliateView | null>(null);
   const [state, setState] = useState<State>({ state: "loading" });
@@ -55,6 +113,154 @@ export function EpubReader({ book, onProgress, onClose }: { book: ReaderBook; on
   const chromeRef = useRef(chrome);
   chromeRef.current = chrome;
 
+  // A search hit: open at its spine item and offset, and mark its words in that chapter (spine
+  // document). From "Inside books" the book's other matching places follow (`hit.pages`): the
+  // reader moves between the chapters that have them.
+  const initialAt = useMemo(() => (hit && "spine" in hit.at ? hit.at : null), [hit]);
+  const [active, setActive] = useState<HitPage | null>(() => (hit && initialAt ? { at: initialAt, highlight: hit.highlight, snippet: hit.snippet } : null));
+  const activeRef = useRef(active);
+  activeRef.current = active;
+  const hitAt = active && "spine" in active.at ? active.at : null;
+  const terms = active?.highlight ?? [];
+  const searched = !!hitAt && (terms.length > 0 || !!active?.snippet);
+  const [find, setFind] = useState<{ status: FindStatus; count: number; current: number }>({ status: terms.length ? "searching" : "done", count: 0, current: 0 });
+  const [findOpen, setFindOpen] = useState(() => !!initialAt && (searched || !!hit?.newerVersion));
+  const [section, setSection] = useState<number | null>(null);
+  const sectionRef = useRef(section);
+  sectionRef.current = section;
+  // The ranges marked in the active chapter (they live as long as that chapter's document).
+  const marks = useRef<{ spine: number; ranges: Range[]; current: number; fixed: boolean }>({ spine: -1, ranges: [], current: 0, fixed: false });
+  const marked = useRef(false);
+  const chapters = useMemo(() => hitChapters(hit?.pages), [hit?.pages]);
+  const showMatches = findOpen && !!hitAt && section === hitAt.spine && find.count > 0;
+  const findRef = useRef<{ active: boolean; step: (dir: 1 | -1) => void }>({ active: showMatches, step: () => undefined });
+
+  /** The documents of chapter `spine` on screen: a reflowable book's section, or a fixed-layout spread's pages. */
+  const docsOf = useCallback((spine: number): { docs: Document[]; fixed: boolean; overlayer?: { add: (...a: never[]) => void; remove: (key: string) => void } } => {
+    const view = viewRef.current;
+    if (!view) return { docs: [], fixed: false };
+    const fixed = typeof view.renderer.setStyles !== "function";
+    const contents = view.renderer.getContents();
+    if (fixed) return { docs: contents.map((c) => c.doc).filter(Boolean), fixed };
+    const found = contents.find((c) => c.index === spine);
+    return found ? { docs: [found.doc], fixed, overlayer: found.overlayer as never } : { docs: [], fixed };
+  }, []);
+
+  /** Take the marks off (the chapter may be gone already). */
+  const clearMarks = useCallback(() => {
+    const { spine, ranges, fixed } = marks.current;
+    const { docs, overlayer } = docsOf(spine);
+    if (fixed) clearHighlights(docs);
+    else ranges.forEach((_, i) => overlayer?.remove(`hit-${i}`));
+    marks.current = { spine: -1, ranges: [], current: 0, fixed: false };
+  }, [docsOf]);
+
+  /** Draw the marks (the current one stronger) and, when asked, go to the current one. */
+  const drawMarks = useCallback(
+    async (go: boolean) => {
+      const view = viewRef.current;
+      const { spine, ranges, current, fixed } = marks.current;
+      if (!view || spine < 0) return;
+      const { docs, overlayer } = docsOf(spine);
+      if (fixed) {
+        paintHighlights(docs, ranges, current);
+        return;
+      }
+      if (!overlayer) return;
+      const { Overlayer } = await import("foliate-js/overlayer.js");
+      ranges.forEach((range, i) => (overlayer as unknown as { add: (k: string, r: Range, d: unknown, o: object) => void }).add(`hit-${i}`, range, Overlayer.highlight, { color: i === current ? HIT_CURRENT : HIT }));
+      if (go && ranges[current]) await view.renderer.goTo({ index: spine, anchor: ranges[current] });
+    },
+    [docsOf],
+  );
+
+  /**
+   * Find the active place's words in its chapter's document (again after the chapter was loaded
+   * anew) and mark them. `go`: show the first match at or after the place (the last one with
+   * `fromEnd`); otherwise keep the current one.
+   */
+  const markHits = useCallback(
+    async (go: boolean, fromEnd = false) => {
+      const place = activeRef.current;
+      if (!viewRef.current || !place || !("spine" in place.at)) return;
+      const at = place.at;
+      const { docs, fixed } = docsOf(at.spine);
+      if (!docs.length || !place.highlight.length) {
+        setFind({ status: "done", count: 0, current: 0 });
+        return;
+      }
+      const [{ searchMatcher }, { textWalker }] = await Promise.all([import("foliate-js/search.js"), import("foliate-js/text-walker.js")]);
+      const ranges = docs.flatMap((doc) => {
+        const lang = doc.documentElement?.lang || "en";
+        return collectMatches(place.highlight, (term, whole) =>
+          Array.from(searchMatcher(textWalker, { defaultLocale: lang, matchCase: false, matchDiacritics: false, matchWholeWords: whole })(doc, term), (m) => m.range),
+        );
+      });
+      if (activeRef.current !== place) return; // moved on meanwhile
+      let keep: number;
+      if (!go) keep = Math.min(marks.current.current, Math.max(0, ranges.length - 1));
+      else if (fromEnd) keep = Math.max(0, ranges.length - 1);
+      else if (fixed) keep = 0;
+      else keep = firstMatchFrom(ranges.map((r) => offsetOf(docs[0], r.startContainer, r.startOffset)), at.offset);
+      // A fixed-layout engine without CSS highlights can't show them: the snippet shows instead.
+      const shown = !fixed || ranges.length === 0 || paintHighlights(docs, [], -1);
+      marks.current = { spine: at.spine, ranges: shown ? ranges : [], current: keep, fixed };
+      setFind({ status: "done", count: shown ? ranges.length : 0, current: keep });
+      await drawMarks(go);
+    },
+    [docsOf, drawMarks],
+  );
+
+  const stepFind = useCallback(
+    (dir: 1 | -1) => {
+      const m = marks.current;
+      if (!m.ranges.length) return;
+      marks.current = { ...m, current: stepMatch(m.current, m.ranges.length, dir) };
+      setFind((f) => ({ ...f, current: marks.current.current }));
+      void drawMarks(true);
+    },
+    [drawMarks],
+  );
+
+  /** Go to the book's next (or previous) chapter with matches from the one on screen; false at the end. */
+  const stepChapter = useCallback(
+    (dir: 1 | -1, fromEnd = false) => {
+      const view = viewRef.current;
+      const here = sectionRef.current ?? (activeRef.current && "spine" in activeRef.current.at ? activeRef.current.at.spine : -1);
+      const target = dir > 0 ? chapters.find((c) => c.spine > here) : [...chapters].reverse().find((c) => c.spine < here);
+      if (!view || !target || !("spine" in target.page.at)) return false;
+      const { spine, offset } = target.page.at;
+      clearMarks();
+      activeRef.current = target.page;
+      setActive(target.page);
+      setFind({ status: target.page.highlight.length ? "searching" : "done", count: 0, current: 0 });
+      setFindOpen(true);
+      void view.renderer
+        .goTo({ index: spine, anchor: (doc: Document) => rangeAtOffset(doc, offset) ?? 0 })
+        .then(() => markHits(true, fromEnd))
+        .catch(() => setFind({ status: "failed", count: 0, current: 0 }));
+      return true;
+    },
+    [chapters, clearMarks, markHits],
+  );
+
+  /** Up / Down through the chapter's matches, then on to the next chapter with matches. */
+  const stepThrough = useCallback(
+    (dir: 1 | -1) => {
+      const { current, ranges } = marks.current;
+      const inside = showMatches && (dir > 0 ? current < ranges.length - 1 : current > 0);
+      if (inside || (!stepChapter(dir, dir < 0) && showMatches)) stepFind(dir);
+    },
+    [showMatches, stepChapter, stepFind],
+  );
+  findRef.current = { active: showMatches || (findOpen && chapters.length > 1), step: stepThrough };
+
+  const closeFind = useCallback(() => {
+    setFindOpen(false);
+    clearMarks();
+    setFind((f) => ({ ...f, count: 0 }));
+  }, [clearMarks]);
+
   const next = useCallback(() => viewRef.current?.next(), []);
   const prev = useCallback(() => viewRef.current?.prev(), []);
   const left = useCallback(() => viewRef.current?.goLeft(), []);
@@ -64,6 +270,13 @@ export function EpubReader({ book, onProgress, onClose }: { book: ReaderBook; on
   const onKey = useCallback(
     (e: KeyboardEvent) => {
       if (e.altKey || e.ctrlKey || e.metaKey) return;
+      // In the hit's section, Up / Down (and Enter) move between its matches; Left / Right turn pages.
+      const dir = findRef.current.active ? matchKey(e) : null;
+      if (dir) {
+        e.preventDefault();
+        findRef.current.step(dir);
+        return;
+      }
       switch (e.key) {
         case "ArrowLeft":
           left();
@@ -172,6 +385,7 @@ export function EpubReader({ book, onProgress, onClose }: { book: ReaderBook; on
         const atEnd = !!view.renderer?.atEnd && !!d.section && d.section.current >= d.section.total - 1;
         const finished = d.fraction >= 0.999 || atEnd;
         setWhere({ fraction: d.fraction, chapter: d.tocItem?.label?.trim(), href: d.tocItem?.href });
+        if (!cancelled) setSection(d.section?.current ?? null);
         if (d.cfi) progressRef.current({ position: d.cfi, fraction: finished ? 1 : d.fraction, finished });
       });
       await view.open(bookObj);
@@ -187,8 +401,26 @@ export function EpubReader({ book, onProgress, onClose }: { book: ReaderBook; on
         view.renderer.setStyles(bookCss(prefsRef.current));
       }
       setToc(bookObj.toc ?? []);
-      await view.init({ lastLocation: book.position?.startsWith("epubcfi(") ? book.position : null, showTextStart: !book.position });
+      // A search hit opens at its spine item, at the character offset in that document's text.
+      const atHit = initialAt && initialAt.spine >= 0 && initialAt.spine < (bookObj.sections?.length ?? 0) ? initialAt : null;
+      marked.current = false;
+      if (atHit) {
+        // Coming back to the active chapter loads its document anew: its words are found again.
+        view.addEventListener("create-overlay", (e) => {
+          const place = activeRef.current;
+          if (marked.current && place && "spine" in place.at && (e as CustomEvent<{ index: number }>).detail.index === place.at.spine) setTimeout(() => void markHits(false), 0);
+        });
+        await view.renderer.goTo({ index: atHit.spine, anchor: (doc) => rangeAtOffset(doc, atHit.offset) ?? 0 });
+      } else {
+        await view.init({ lastLocation: book.position?.startsWith("epubcfi(") ? book.position : null, showTextStart: !book.position });
+      }
       if (!cancelled) setState({ state: "ready" });
+      if (atHit && !cancelled) {
+        await markHits(true);
+        marked.current = true;
+      } else if (initialAt && !cancelled) {
+        setFind({ status: "done", count: 0, current: 0 });
+      }
     })().catch((e) => {
       if (!cancelled) setState({ state: "error", message: String(e).replace(/^Error: /, "") });
     });
@@ -199,7 +431,7 @@ export function EpubReader({ book, onProgress, onClose }: { book: ReaderBook; on
       viewRef.current = null;
       opened?.destroy?.();
     };
-  }, [book, onKey, next, prev, left, right]);
+  }, [book, onKey, next, prev, left, right, initialAt, markHits]);
 
   // Theme and text size.
   useEffect(() => {
@@ -296,6 +528,27 @@ export function EpubReader({ book, onProgress, onClose }: { book: ReaderBook; on
         </nav>
       )}
       <div ref={hostRef} className="reader__epub-host" aria-label={`${book.title}, ${percent}`} />
+      {findOpen && hitAt && state.state === "ready" && (hit?.newerVersion || section === hitAt.spine || chapters.length > 1) && (
+        <FindBar
+          status={find.status}
+          count={section === hitAt.spine ? find.count : 0}
+          current={find.current}
+          snippet={active?.snippet}
+          newerVersion={hit?.newerVersion}
+          searched={searched && section === hitAt.spine}
+          onStep={stepFind}
+          onClose={closeFind}
+          pages={{
+            index: chapters.findIndex((c) => c.spine === section),
+            count: chapters.length,
+            hasPrev: chapters.some((c) => section != null && c.spine < section),
+            hasNext: chapters.some((c) => section == null || c.spine > section),
+            onStep: (dir) => void stepChapter(dir),
+            unit: "chapter",
+          }}
+        />
+      )}
+
       {state.state === "loading" && (
         <div className="reader__epub-wait" role="status">
           <Spinner size={20} /> Opening the book…

@@ -207,6 +207,135 @@ export interface ReaderBook {
   rtl: boolean;
   /** The file being read, library-relative (for "Open in your app"). */
   path: string;
+  /**
+   * Opened from a search hit or a citation: looking something up is not reading, so the reading
+   * status and the saved position stay as they are (the shell ignores progress for it).
+   */
+  lookup: boolean;
+}
+
+/**
+ * Where `reader_open_content` opens a file: a physical page index (PDF, comic), or an EPUB spine
+ * item and a character offset into that spine document's text content (text nodes under `<body>`
+ * in document order, script and style left out).
+ */
+export type ContentAt = { page: number } | { spine: number; offset: number };
+
+/** `reader_open_content`: the book opened at `at`, or why it can't be opened right away. */
+export type ReaderContent =
+  | {
+      state: "open";
+      book: ReaderBook;
+      /** Where to show it (a page is clamped to the book's pages). */
+      at: ContentAt;
+      /** The content was replaced at its path: this is the newest version that is here, and the page may have moved. */
+      newerVersion: boolean;
+    }
+  /** Online-only: offer the usual download (with consent), never download silently. */
+  | { state: "online-only"; uid: string; title: string };
+
+/** `search_inside`: what to search for inside the books, and where (the browser's view and tag filters). */
+export interface InsideQuery {
+  text: string;
+  list?: SmartList;
+  nodeId?: number;
+  /** As `ItemQuery.tags`: `t:<tag id>`, `d:<decade>`, `f:<file type>`. */
+  tags?: string[];
+  reading?: ReadingStatus;
+  /** Only this item: "more in this book". */
+  itemUid?: string;
+  /** Books (default 50) and pages per book (default 3). */
+  books?: number;
+  pagesPerBook?: number;
+}
+
+/** A page reference that stays valid: the full content hash and the physical page index. */
+export interface InsideCitation {
+  hash: string;
+  /** 0-based physical page index (PDF); null for an EPUB or text section (see `at`). */
+  page: number | null;
+  /** The printed page number ("195", "iv"), when the PDF has one. */
+  label: string | null;
+  /** Machine form `b3:<hash>#p=<page>`. */
+  cite: string;
+}
+
+/** One matching page. */
+export interface InsidePage {
+  citation: InsideCitation;
+  /** Where the reader opens it (`readerOpenContent`). */
+  at: ContentAt;
+  /** Outline path of the page ("Chapter 9: Combat › Grappling"). */
+  heading: string | null;
+  /** About 300 characters around the matches. */
+  snippet: string;
+  /** [start, end) character offsets of the matched words in `snippet`. */
+  highlights: [number, number][];
+  /** Matched words on the whole page. */
+  matches: number;
+  /** A file of this content that is here (library-relative), if any. */
+  path: string | null;
+  /** "PDF", "EPUB". */
+  fileType: string | null;
+  /** No file of this content is on this computer: opening offers the download. */
+  onlineOnly: boolean;
+  /** Places this same content is at (duplicates show once). */
+  copies: number;
+}
+
+/** One book (item) with its best pages. */
+export interface InsideBook {
+  itemUid: string;
+  title: string;
+  /** Place in the hierarchy, outermost first. */
+  place: string[];
+  onlineOnly: boolean;
+  matchedPages: number;
+  /** More pages matched than are shown: "more in this book". */
+  morePages: boolean;
+  pages: InsidePage[];
+}
+
+/** `search_inside`: search inside files is off on this computer, or what was found. */
+export type InsideResults =
+  | { state: "off" }
+  | {
+      state: "results";
+      /** The query as understood (corrections applied). */
+      query: string;
+      books: InsideBook[];
+      moreBooks: boolean;
+      /** Misspelled words searched as close spellings instead. */
+      corrections: { from: string; to: string }[];
+      /** Files the filters allowed. */
+      searched: number;
+      /** Still reading the text of some files: the results are partial. */
+      indexing: { indexed: number; eligible: number } | null;
+    };
+
+/** One place a term was found on a PDF page. */
+export interface PageMatch {
+  /** Index into the terms that were searched for. */
+  term: number;
+  /** [left, top, right, bottom] as fractions (0..1) of the page as drawn, from its top-left corner. */
+  rects: [number, number, number, number][];
+}
+
+/** `reader_outline`: one bookmark of an open PDF (its table of contents), in document order. */
+export interface OutlineItem {
+  title: string;
+  /** 0 for the top level. */
+  depth: number;
+  /** The physical page it points at (0-based), or null when it points nowhere in this file. */
+  page: number | null;
+}
+
+/** `reader_find`: matches on one page, in reading order. */
+
+export interface PageFind {
+  matches: PageMatch[];
+  /** The search stopped early (too many matches, or out of time on the page). */
+  truncated: boolean;
 }
 
 /** `reader_progress`: where the reader is. */
@@ -686,4 +815,94 @@ export interface LookupProgress {
   automatic: boolean;
   result?: LookupResult;
   error?: string;
+}
+
+// ---- Search inside files (docs/indexing.md §2.1, §4.6) ----------------------------------------
+
+/** Payload of `index://progress`: the background reading of the books' text. */
+export interface IndexProgress {
+  /** The library opening it belongs to (S13). */
+  session?: number | null;
+  /** `checking`: comparing with the library; `waiting`: another Archivist is indexing this library. */
+  phase: "checking" | "reading" | "paused" | "waiting" | "done" | "error";
+  /** Pages with text, and that plus the estimated pages still to read ("1,240 of 14,800 pages"). */
+  pagesDone: number;
+  pagesTotal: number;
+  /** Files read in this pass, and to read. */
+  filesDone: number;
+  filesTotal: number;
+  /** The user paused it. */
+  paused: boolean;
+  /** What it waits for in the app. */
+  heldBy: "scan" | "organize" | "lookups" | null;
+  /** `done`: files still waiting (online-only, changed since the scan, no PDF helper). */
+  waiting: number;
+  /** `done`: the PDF helper is missing, so PDFs wait. */
+  noRenderer: boolean;
+  error: string | null;
+}
+
+/** What indexing a library would take. */
+export interface IndexEstimate {
+  files: number;
+  pages: number;
+  bytes: number;
+  minutes: number;
+  /** The figures per page were measured on this computer. */
+  measured: boolean;
+}
+
+/** Settings › Search inside files, for the open library on this computer. */
+export interface IndexOverview {
+  enabled: boolean;
+  /** The one-time "Also make the text of your books searchable?" prompt is due. */
+  prompt: boolean;
+  promptDismissed: boolean;
+  /** This computer has an index of this library (also while indexing is off: kept). */
+  exists: boolean;
+  /** This library is a copy of the one at this folder; it has its own index. */
+  copyOf: string | null;
+  estimate: IndexEstimate;
+  pagesDone: number;
+  pagesTotal: number;
+  filesWaiting: number;
+  /** PDFs and eBooks only online, waiting until they are on this computer. */
+  onlineOnlyWaiting: number;
+  /** Books that look scanned (their text can't be searched yet). */
+  looksScanned: number;
+  /** Space this library's index takes. */
+  bytes: number;
+  /** Space all search indexes on this computer take. */
+  totalBytes: number;
+  noRenderer: boolean;
+  paused: boolean;
+  /** The running pass, if any. */
+  progress: IndexProgress | null;
+}
+
+/** One search index on this computer. */
+export interface IndexEntry {
+  /** Its folder name (what `indexesDelete` takes). */
+  folder: string;
+  name: string | null;
+  root: string | null;
+  /** The library's folder is still there. */
+  rootExists: boolean;
+  enabled: boolean;
+  bytes: number;
+  lastOpened: string | null;
+  /** It belongs to the open library. */
+  current: boolean;
+}
+
+export interface IndexList {
+  totalBytes: number;
+  indexes: IndexEntry[];
+}
+
+export interface IndexDeleted {
+  deleted: number;
+  bytes: number;
+  /** Indexes in use right now, left alone. */
+  busy: number;
 }

@@ -690,3 +690,693 @@ fn analysis_reads_pdf_details_through_the_helper() {
     assert_eq!(get("title").as_deref(), Some("Player's Handbook"));
     assert_eq!(get("page_count").as_deref(), Some("1"));
 }
+
+/// [`text_pdf_pages`] with page labels `i`, `ii`, then `195`, `196`, … and an outline:
+/// "Chapter 1" → page 0 (with "Section 1.1" → page 1 under it, through a GoTo action),
+/// "Chapter 2" → page 2. With `looping`, Chapter 2's `/Next` points back at Chapter 1.
+fn labelled_pdf(pages: usize, looping: bool) -> Vec<u8> {
+    let mut doc = Document::load_mem(&text_pdf_pages(pages)).unwrap();
+    let ids: Vec<_> = doc.get_pages().values().copied().collect();
+    let outlines = doc.new_object_id();
+    let (ch1, sec, ch2) = (
+        doc.new_object_id(),
+        doc.new_object_id(),
+        doc.new_object_id(),
+    );
+    let fit = |page: lopdf::ObjectId| Object::Array(vec![page.into(), "Fit".into()]);
+    doc.objects.insert(
+        outlines,
+        Object::Dictionary(dictionary! {
+            "Type" => "Outlines", "First" => ch1, "Last" => ch2, "Count" => 3,
+        }),
+    );
+    doc.objects.insert(
+        ch1,
+        Object::Dictionary(dictionary! {
+            "Title" => Object::string_literal("Chapter 1"), "Parent" => outlines,
+            "Next" => ch2, "First" => sec, "Last" => sec, "Count" => 1,
+            "Dest" => fit(ids[0]),
+        }),
+    );
+    doc.objects.insert(
+        sec,
+        Object::Dictionary(dictionary! {
+            "Title" => Object::string_literal("Section 1.1"), "Parent" => ch1,
+            "A" => dictionary! { "S" => "GoTo", "D" => fit(ids[1]) },
+        }),
+    );
+    let mut chapter2 = dictionary! {
+        "Title" => Object::string_literal("Chapter 2"), "Parent" => outlines,
+        "Prev" => ch1, "Dest" => fit(ids[2]),
+    };
+    if looping {
+        chapter2.set("Next", ch1);
+    }
+    doc.objects.insert(ch2, Object::Dictionary(chapter2));
+    let root = doc.trailer.get(b"Root").unwrap().as_reference().unwrap();
+    let catalog = doc.get_object_mut(root).unwrap().as_dict_mut().unwrap();
+    catalog.set("Outlines", outlines);
+    catalog.set(
+        "PageLabels",
+        dictionary! { "Nums" => vec![
+            0.into(), dictionary! { "S" => "r" }.into(),
+            2.into(), dictionary! { "S" => "D", "St" => 195 }.into(),
+        ] },
+    );
+    let mut out = Vec::new();
+    doc.save_to(&mut out).unwrap();
+    out
+}
+
+fn text_mode(lib: &std::path::Path, input: &std::path::Path) -> std::process::Output {
+    Command::new(HELPER)
+        .arg("--pdfium")
+        .arg(lib)
+        .arg("--text")
+        .arg("--input")
+        .arg(input)
+        .args(["--timeout", "15"])
+        .output()
+        .unwrap()
+}
+
+fn json_lines(out: &std::process::Output) -> Vec<serde_json::Value> {
+    String::from_utf8(out.stdout.clone())
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
+#[test]
+fn text_mode_streams_pages_labels_and_the_outline() {
+    let Some(lib) = pdfium() else {
+        eprintln!("ARCHIVIST_PDFIUM not set: skipped");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("book.pdf");
+    fs::write(&input, labelled_pdf(4, false)).unwrap();
+    let out = text_mode(&lib, &input);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let lines = json_lines(&out);
+    assert_eq!(lines.len(), 1 + 4 + 1, "{lines:?}");
+    assert_eq!(lines[0]["pages"], 4);
+    assert_eq!(lines[0]["labels"], true);
+    let labels: Vec<_> = lines[1..5].iter().map(|l| l["label"].clone()).collect();
+    assert_eq!(labels, ["i", "ii", "195", "196"]);
+    for (n, line) in lines[1..5].iter().enumerate() {
+        assert_eq!(line["page"], n);
+        let text = line["text"].as_str().unwrap();
+        assert_eq!(text.trim(), (n + 1).to_string(), "{line}");
+        assert_eq!(line["chars"], text.chars().count());
+        assert!(text
+            .chars()
+            .all(|c| !c.is_control() || c == '\n' || c == '\t'));
+    }
+    let outline = &lines[5]["outline"];
+    assert_eq!(
+        outline,
+        &serde_json::json!([
+            { "title": "Chapter 1", "depth": 0, "page": 0 },
+            { "title": "Section 1.1", "depth": 1, "page": 1 },
+            { "title": "Chapter 2", "depth": 0, "page": 2 },
+        ])
+    );
+
+    // Without labels or bookmarks: no label fields, an empty outline.
+    let plain = dir.path().join("plain.pdf");
+    fs::write(&plain, text_pdf_pages(2)).unwrap();
+    let out = text_mode(&lib, &plain);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let lines = json_lines(&out);
+    assert_eq!(lines[0]["labels"], false);
+    assert!(lines[1].get("label").is_none(), "{}", lines[1]);
+    assert_eq!(lines[3]["outline"], serde_json::json!([]));
+
+    // Through core: the same, with the pages to the callback.
+    let config = RenderConfig::new(HELPER, &lib);
+    let mut pages = Vec::new();
+    let outcome = archivist_core::thumbs::render::pdf_text(
+        &config,
+        &input,
+        std::time::Duration::from_secs(15),
+        |page| {
+            pages.push(page);
+            std::ops::ControlFlow::Continue(())
+        },
+    );
+    let archivist_core::thumbs::render::TextOutcome::Done(text) = outcome else {
+        panic!("{outcome:?}")
+    };
+    assert_eq!(text.header.pages, 4);
+    assert_eq!(text.outline.len(), 3);
+    assert_eq!(pages[2].label.as_deref(), Some("195"));
+}
+
+#[test]
+fn the_reader_gets_the_outline_from_the_serve_helper() {
+    let Some(lib) = pdfium() else {
+        eprintln!("ARCHIVIST_PDFIUM not set: skipped");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("book.pdf");
+    fs::write(&input, labelled_pdf(4, false)).unwrap();
+    let config = RenderConfig::new(HELPER, &lib);
+    let book =
+        archivist_core::reader::PdfBook::open(&config, &input, std::time::Duration::from_secs(60))
+            .unwrap();
+    let outline: Vec<(String, u32, Option<usize>)> = book
+        .outline()
+        .unwrap()
+        .into_iter()
+        .map(|i| (i.title, i.depth, i.page))
+        .collect();
+    assert_eq!(
+        outline,
+        [
+            ("Chapter 1".to_owned(), 0, Some(0)),
+            ("Section 1.1".to_owned(), 1, Some(1)),
+            ("Chapter 2".to_owned(), 0, Some(2)),
+        ]
+    );
+    // A looping bookmark list stays bounded; a document without one has none.
+    let looping = dir.path().join("loop.pdf");
+    fs::write(&looping, labelled_pdf(3, true)).unwrap();
+    let book = archivist_core::reader::PdfBook::open(
+        &config,
+        &looping,
+        std::time::Duration::from_secs(60),
+    )
+    .unwrap();
+    let outline = book.outline().unwrap();
+    assert!(!outline.is_empty() && outline.len() <= 5_000);
+    let plain = dir.path().join("plain.pdf");
+    fs::write(&plain, text_pdf_pages(2)).unwrap();
+    let book =
+        archivist_core::reader::PdfBook::open(&config, &plain, std::time::Duration::from_secs(60))
+            .unwrap();
+    assert!(book.outline().unwrap().is_empty());
+}
+
+#[test]
+fn text_mode_survives_hostile_pdfs() {
+    let Some(lib) = pdfium() else {
+        eprintln!("ARCHIVIST_PDFIUM not set: skipped");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    // A bookmark list that loops: bounded by the outline caps (or PDFium's own guard).
+    let looping = dir.path().join("loop.pdf");
+    fs::write(&looping, labelled_pdf(3, true)).unwrap();
+    let out = text_mode(&lib, &looping);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let lines = json_lines(&out);
+    let outline = lines.last().unwrap()["outline"].as_array().unwrap();
+    assert!(!outline.is_empty() && outline.len() <= 10_000);
+
+    // Not a PDF: declined (5); the parser bombs of `--info` answer or decline.
+    let junk = dir.path().join("junk.pdf");
+    fs::write(&junk, b"%PDF-1.4 nothing here").unwrap();
+    assert_eq!(text_mode(&lib, &junk).status.code(), Some(5));
+    let mut nested = b"%PDF-1.4\n1 0 obj\n".to_vec();
+    nested.extend(std::iter::repeat_n(b'[', 100_000));
+    nested.extend(std::iter::repeat_n(b']', 100_000));
+    nested.extend(b"\nendobj\ntrailer\n<< /Root 1 0 R >>\n%%EOF\n");
+    let path = dir.path().join("nested.pdf");
+    fs::write(&path, nested).unwrap();
+    let out = text_mode(&lib, &path);
+    assert!(matches!(out.status.code(), Some(0 | 5)), "{:?}", out.status);
+}
+
+/// Two A4 pages of text for page searches: page 0 a heading; page 1 two lines, the
+/// first near the top of the page, with "grapple" in several cases and forms. With
+/// `rotate`, page 1 is shown turned by 90°.
+fn search_pdf(rotate: bool) -> Vec<u8> {
+    let mut doc = Document::with_version("1.5");
+    let pages_id = doc.new_object_id();
+    let font = doc.add_object(dictionary! {
+        "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica",
+    });
+    let texts = [
+        "BT /F1 36 Tf 72 700 Td (Combat) Tj ET",
+        "BT /F1 24 Tf 72 760 Td (A grapple is a special attack.) Tj \
+         0 -40 Td (Grappled creatures; GRAPPLE again.) Tj ET",
+    ];
+    let kids: Vec<Object> = texts
+        .iter()
+        .enumerate()
+        .map(|(n, text)| {
+            let content = doc.add_object(Stream::new(dictionary! {}, text.as_bytes().to_vec()));
+            let mut page = dictionary! {
+                "Type" => "Page",
+                "Parent" => pages_id,
+                "Contents" => content,
+                "Resources" => dictionary! { "Font" => dictionary! { "F1" => font } },
+                "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+            };
+            if rotate && n == 1 {
+                page.set("Rotate", 90);
+            }
+            doc.add_object(page).into()
+        })
+        .collect();
+    doc.objects.insert(
+        pages_id,
+        Object::Dictionary(dictionary! { "Type" => "Pages", "Kids" => kids, "Count" => 2 }),
+    );
+    let catalog = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+    doc.trailer.set("Root", catalog);
+    let mut out = Vec::new();
+    doc.save_to(&mut out).unwrap();
+    out
+}
+
+/// A `--serve` helper on a PDF: `ask` sends a request line and returns the answer.
+struct Served {
+    child: std::process::Child,
+    stdin: std::process::ChildStdin,
+    out: std::io::BufReader<std::process::ChildStdout>,
+}
+
+impl Served {
+    fn start(lib: &std::path::Path, input: &std::path::Path) -> (Served, serde_json::Value) {
+        use std::io::BufRead;
+        let mut child = Command::new(HELPER)
+            .arg("--pdfium")
+            .arg(lib)
+            .arg("--serve")
+            .arg("--input")
+            .arg(input)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stdin = child.stdin.take().unwrap();
+        let mut out = std::io::BufReader::new(child.stdout.take().unwrap());
+        let mut line = String::new();
+        out.read_line(&mut line).unwrap();
+        let hello = serde_json::from_str(&line).unwrap();
+        (Served { child, stdin, out }, hello)
+    }
+
+    fn ask(&mut self, request: &str) -> serde_json::Value {
+        use std::io::{BufRead, Write};
+        writeln!(self.stdin, "{request}").unwrap();
+        self.stdin.flush().unwrap();
+        let mut line = String::new();
+        self.out.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap()
+    }
+
+    fn quit(mut self) -> Option<i32> {
+        use std::io::Write;
+        writeln!(self.stdin, r#"{{"op":"quit"}}"#).unwrap();
+        self.child.wait().unwrap().code()
+    }
+}
+
+fn first_rect(m: &serde_json::Value) -> Vec<f64> {
+    m["rects"][0]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_f64().unwrap())
+        .collect()
+}
+
+#[test]
+fn serve_mode_finds_words_on_one_page() {
+    let Some(lib) = pdfium() else {
+        eprintln!("ARCHIVIST_PDFIUM not set: skipped");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("search.pdf");
+    fs::write(&input, search_pdf(false)).unwrap();
+    let (mut served, hello) = Served::start(&lib, &input);
+    assert_eq!(hello["protocol"], 6);
+
+    // Whole words, any case, in reading order: "grapple" and "GRAPPLE", not "Grappled".
+    let found = served.ask(r#"{"op":"find","page":1,"terms":["grapple"]}"#);
+    assert_eq!(found["ok"], true, "{found}");
+    assert_eq!(found["page"], 1);
+    assert_eq!(found["truncated"], false);
+    let matches = found["matches"].as_array().unwrap();
+    assert_eq!(matches.len(), 2, "{found}");
+    let (first, second) = (first_rect(&matches[0]), first_rect(&matches[1]));
+    for r in [&first, &second] {
+        assert!(r.iter().all(|v| (0.0..=1.0).contains(v)), "{r:?}");
+        assert!(r[2] > r[0] && r[3] > r[1], "{r:?}");
+    }
+    // The first line is near the top (y = 760 of 842 points), past "A " at x = 72.
+    assert!(first[1] > 0.05 && first[3] < 0.15, "{first:?}");
+    assert!(first[0] > 72.0 / 595.0, "{first:?}");
+    assert!(second[1] > first[3], "the second line is lower: {second:?}");
+    // A phrase; several terms are told apart by index.
+    let found = served.ask(r#"{"op":"find","page":1,"terms":["nothing here","special attack"]}"#);
+    let matches = found["matches"].as_array().unwrap();
+    assert_eq!(matches.len(), 1, "{found}");
+    assert_eq!(matches[0]["term"], 1);
+    // A part of a word (four or more characters) is found when no whole word is.
+    let found = served.ask(r#"{"op":"find","page":1,"terms":["rapp"]}"#);
+    assert_eq!(found["matches"].as_array().unwrap().len(), 3, "{found}");
+    // Another page has its own text.
+    let found = served.ask(r#"{"op":"find","page":0,"terms":["grapple","combat"]}"#);
+    let matches = found["matches"].as_array().unwrap();
+    assert_eq!(matches.len(), 1, "{found}");
+    assert_eq!(matches[0]["term"], 1);
+    assert_eq!(served.quit(), Some(0));
+}
+
+#[test]
+fn serve_mode_find_is_bounded() {
+    let Some(lib) = pdfium() else {
+        eprintln!("ARCHIVIST_PDFIUM not set: skipped");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("search.pdf");
+    fs::write(&input, search_pdf(false)).unwrap();
+    let (mut served, _) = Served::start(&lib, &input);
+    let refused = |answer: serde_json::Value, code: &str| {
+        assert_eq!(answer["ok"], false, "{answer}");
+        assert_eq!(answer["error"], code, "{answer}");
+    };
+    // Too many terms, a term too long, none, only blanks, no page: refused.
+    let many: Vec<String> = (0..17).map(|i| format!("w{i}")).collect();
+    let request = serde_json::json!({ "op": "find", "page": 1, "terms": many });
+    refused(served.ask(&request.to_string()), "bad-request");
+    let request = serde_json::json!({ "op": "find", "page": 1, "terms": ["x".repeat(101)] });
+    refused(served.ask(&request.to_string()), "bad-request");
+    refused(served.ask(r#"{"op":"find","page":1}"#), "bad-request");
+    refused(
+        served.ask(r#"{"op":"find","page":1,"terms":["  "]}"#),
+        "bad-request",
+    );
+    refused(served.ask(r#"{"op":"find","terms":["a"]}"#), "bad-request");
+    refused(
+        served.ask(r#"{"op":"find","page":2,"terms":["a"]}"#),
+        "out-of-range",
+    );
+    // At the limits it answers; a word that isn't there finds nothing.
+    let at_cap: Vec<String> = (0..16).map(|i| format!("w{i}")).collect();
+    let request = serde_json::json!({ "op": "find", "page": 1, "terms": at_cap });
+    assert_eq!(served.ask(&request.to_string())["ok"], true);
+    let request = serde_json::json!({ "op": "find", "page": 1, "terms": ["y".repeat(100)] });
+    let answer = served.ask(&request.to_string());
+    assert_eq!(answer["matches"], serde_json::json!([]), "{answer}");
+    // Every "a" on the page is fewer than the match cap: the answer is complete.
+    let answer = served.ask(r#"{"op":"find","page":1,"terms":["a"]}"#);
+    assert_eq!(answer["truncated"], false, "{answer}");
+    // Still serving after all that.
+    assert_eq!(served.ask(r#"{"op":"count"}"#)["pages"], 2);
+    assert_eq!(served.quit(), Some(0));
+}
+
+#[test]
+fn found_words_are_placed_on_the_page_as_drawn() {
+    let Some(lib) = pdfium() else {
+        eprintln!("ARCHIVIST_PDFIUM not set: skipped");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("turned.pdf");
+    fs::write(&input, search_pdf(true)).unwrap();
+    let (mut served, hello) = Served::start(&lib, &input);
+    // The turned page is drawn landscape.
+    assert_eq!(hello["sizes"][1], serde_json::json!([842.0, 595.0]));
+    let found = served.ask(r#"{"op":"find","page":1,"terms":["grapple"]}"#);
+    let matches = found["matches"].as_array().unwrap();
+    assert_eq!(matches.len(), 2, "{found}");
+    let r = first_rect(&matches[0]);
+    // Turned clockwise, the top of the page is on the right: the word is a tall,
+    // narrow box near the right edge.
+    assert!(r[3] - r[1] > r[2] - r[0], "{r:?}");
+    assert!(r[0] > 0.8, "{r:?}");
+    assert_eq!(served.quit(), Some(0));
+}
+
+#[test]
+fn the_reader_finds_words_through_the_serve_mode() {
+    use archivist_core::reader::PdfBook;
+    let Some(lib) = pdfium() else {
+        eprintln!("ARCHIVIST_PDFIUM not set: skipped");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("search.pdf");
+    fs::write(&path, search_pdf(false)).unwrap();
+    let book = PdfBook::open(
+        &RenderConfig::new(HELPER, lib),
+        &path,
+        std::time::Duration::from_secs(60),
+    )
+    .unwrap();
+    // Terms are cleaned and capped before they are sent: repeats, blanks and the ones
+    // past the caps are dropped or cut, so the helper never refuses them.
+    let mut terms: Vec<String> = vec!["  grapple ".into(), "GRAPPLE".into(), "".into()];
+    terms.extend((0..30).map(|i| format!("filler{i}")));
+    terms.push("x".repeat(500));
+    let found = book.find(1, &terms).unwrap();
+    assert_eq!(found.matches.len(), 2, "{found:?}");
+    assert!(found.matches.iter().all(|m| m.term == 0));
+    assert!(!found.truncated);
+    assert!(book.find(1, &[]).unwrap().matches.is_empty());
+    assert!(book.find(5, &["a".into()]).is_err());
+    // Pages are still drawn by the same helper.
+    assert!(book.page(1, 400).is_ok());
+}
+
+/// A PDF with one line of Helvetica text per page.
+fn pdf_with_pages(pages: &[&str]) -> Vec<u8> {
+    let mut doc = Document::with_version("1.5");
+    let pages_id = doc.new_object_id();
+    let font = doc.add_object(dictionary! {
+        "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica",
+    });
+    let kids: Vec<Object> = pages
+        .iter()
+        .map(|text| {
+            let content = doc.add_object(Stream::new(
+                dictionary! {},
+                format!("BT /F1 12 Tf 50 700 Td ({text}) Tj ET").into_bytes(),
+            ));
+            doc.add_object(dictionary! {
+                "Type" => "Page",
+                "Parent" => pages_id,
+                "Contents" => content,
+                "Resources" => dictionary! { "Font" => dictionary! { "F1" => font } },
+                "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+            })
+            .into()
+        })
+        .collect();
+    doc.objects.insert(
+        pages_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Pages", "Kids" => kids, "Count" => pages.len() as i64,
+        }),
+    );
+    let catalog = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+    doc.trailer.set("Root", catalog);
+    let mut out = Vec::new();
+    doc.save_to(&mut out).unwrap();
+    out
+}
+
+/// A PDF whose pages have these lines of Helvetica text, top to bottom.
+fn pdf_with_lines(pages: &[Vec<String>]) -> Vec<u8> {
+    let mut doc = Document::with_version("1.5");
+    let pages_id = doc.new_object_id();
+    let font = doc.add_object(dictionary! {
+        "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica",
+    });
+    let kids: Vec<Object> = pages
+        .iter()
+        .map(|lines| {
+            let mut ops = String::from("BT /F1 11 Tf 50 800 Td 14 TL ");
+            for line in lines {
+                ops += &format!("({line}) Tj T* ");
+            }
+            ops += "ET";
+            let content = doc.add_object(Stream::new(dictionary! {}, ops.into_bytes()));
+            doc.add_object(dictionary! {
+                "Type" => "Page",
+                "Parent" => pages_id,
+                "Contents" => content,
+                "Resources" => dictionary! { "Font" => dictionary! { "F1" => font } },
+                "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+            })
+            .into()
+        })
+        .collect();
+    doc.objects.insert(
+        pages_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Pages", "Kids" => kids, "Count" => pages.len() as i64,
+        }),
+    );
+    let catalog = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+    doc.trailer.set("Root", catalog);
+    let mut out = Vec::new();
+    doc.save_to(&mut out).unwrap();
+    out
+}
+
+/// The clean-up rules on text as PDFium really gives it (`docs/indexing.md` §3.1): a
+/// running head and page numbers on every page, a storefront watermark at the foot of
+/// every page, a word split at a line end.
+#[test]
+fn clean_up_rules_on_real_pdf_text() {
+    use archivist_core::{
+        index::{self, Locator, SearchOptions, TextIndex, Worker},
+        Library, NoProgress, ReadOnlyLibrary,
+    };
+    use std::sync::atomic::AtomicBool;
+    let Some(lib) = pdfium() else {
+        eprintln!("ARCHIVIST_PDFIUM not set: skipped");
+        return;
+    };
+    archivist_core::home::isolate_for_tests();
+    let dir = tempfile::tempdir().unwrap();
+    let prose = [
+        "Travel across the northern wastes takes many days.",
+        "Merchants in the river towns trade salt for furs.",
+        "Each camp needs a watch through the long night.",
+        "Storms come down from the mountains without warning.",
+        "The old roads are marked by cairns of grey stone.",
+        "Wolves follow the herds when the snow is deep.",
+    ];
+    let pages: Vec<Vec<String>> = (0..6)
+        .map(|n| {
+            let mut lines = vec!["Atlas of the Frozen Reach".to_owned()];
+            lines.push(prose[n].to_owned());
+            if n == 3 {
+                lines.push("Instead of an attack you can try to grap-".to_owned());
+                lines.push("ple a creature of your size.".to_owned());
+            }
+            lines.push(prose[(n + 2) % 6].to_owned());
+            lines.push("Licensed to Jane Doe, Order 4417215".to_owned());
+            lines.push((n + 1).to_string());
+            lines
+        })
+        .collect();
+    fs::write(dir.path().join("Atlas.pdf"), pdf_with_lines(&pages)).unwrap();
+    let mut library = Library::create(dir.path(), "T", "ttrpg").unwrap();
+    library.scan(&NoProgress, &AtomicBool::new(false)).unwrap();
+    let reader = ReadOnlyLibrary::open(dir.path()).unwrap();
+    let config = RenderConfig::new(HELPER, &lib);
+    {
+        let mut writer = TextIndex::open_writer(&reader).unwrap();
+        let report = Worker::new(&reader, &mut writer, Some(&config))
+            .run(&NoProgress, &AtomicBool::new(false))
+            .unwrap();
+        assert_eq!(report.indexed, 1, "{report:?}");
+    }
+    let index = index::open_for_search(&reader).unwrap();
+    let find = |q: &str| {
+        index::search(&reader, &index, q, &SearchOptions::default())
+            .unwrap()
+            .books
+            .into_iter()
+            .flat_map(|b| b.pages)
+            .map(|p| (p.citation.at.page.unwrap(), p.snippet))
+            .collect::<Vec<_>>()
+    };
+    let grapple = find("grapple");
+    assert_eq!(grapple.len(), 1, "{grapple:?}");
+    assert_eq!(grapple[0].0, 3);
+    assert!(find("jane").is_empty() && find("4417215").is_empty());
+    assert!(find("atlas").is_empty(), "the running head is not searched");
+    let hash = library
+        .catalog()
+        .location_get("Atlas.pdf")
+        .unwrap()
+        .unwrap()
+        .hash
+        .unwrap();
+    let page = index::page(&reader, &index, &hash, Locator::page(2))
+        .unwrap()
+        .unwrap();
+    assert!(
+        page.text.contains("Atlas of the Frozen Reach"),
+        "{}",
+        page.text
+    );
+    assert!(!page.text.contains("Jane"), "{}", page.text);
+}
+
+/// Search inside books end to end with real PDFs and PDFium (`docs/indexing.md` §9,
+/// phase 1a): a phrase only in the supplement cites the supplement's hash and page;
+/// replacing the supplement replaces its text.
+#[test]
+fn search_inside_books_with_real_pdfs() {
+    use archivist_core::{
+        index::{self, SearchOptions, TextIndex, Worker},
+        Library, NoProgress, ReadOnlyLibrary,
+    };
+    use std::sync::atomic::AtomicBool;
+    let Some(lib) = pdfium() else {
+        eprintln!("ARCHIVIST_PDFIUM not set: skipped");
+        return;
+    };
+    archivist_core::home::isolate_for_tests();
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir_all(dir.path().join("Rulebook")).unwrap();
+    let rulebook = pdf_with_pages(&["Contents", "You can grapple a creature.", "Ice dragon lair"]);
+    let supplement = pdf_with_pages(&["Maps", "Region", "The frost giant citadel stands here."]);
+    const SUPPLEMENT: &str = "Rulebook/Rulebook - Supplement.pdf";
+    fs::write(dir.path().join("Rulebook/Rulebook.pdf"), &rulebook).unwrap();
+    fs::write(dir.path().join(SUPPLEMENT), &supplement).unwrap();
+    let mut library = Library::create(dir.path(), "T", "ttrpg").unwrap();
+    library.scan(&NoProgress, &AtomicBool::new(false)).unwrap();
+    let hash_of = |library: &Library| {
+        library
+            .catalog()
+            .location_get(SUPPLEMENT)
+            .unwrap()
+            .unwrap()
+            .hash
+            .unwrap()
+    };
+    let config = RenderConfig::new(HELPER, &lib);
+    let pass = || {
+        let reader = ReadOnlyLibrary::open(dir.path()).unwrap();
+        let mut writer = TextIndex::open_writer(&reader).unwrap();
+        let report = Worker::new(&reader, &mut writer, Some(&config))
+            .run(&NoProgress, &AtomicBool::new(false))
+            .unwrap();
+        report
+    };
+    let find = |q: &str| {
+        let reader = ReadOnlyLibrary::open(dir.path()).unwrap();
+        let index = index::open_for_search(&reader).unwrap();
+        index::search(&reader, &index, q, &SearchOptions::default())
+            .unwrap()
+            .books
+            .into_iter()
+            .flat_map(|b| b.pages)
+            .map(|p| (p.citation.hash, p.citation.at.page.unwrap()))
+            .collect::<Vec<_>>()
+    };
+    let report = pass();
+    assert_eq!((report.indexed, report.pages), (2, 6), "{report:?}");
+    assert_eq!(
+        find("\"frost giant citadel\""),
+        vec![(hash_of(&library), 2)]
+    );
+    assert_eq!(find("grappling").len(), 1);
+
+    fs::write(
+        dir.path().join(SUPPLEMENT),
+        pdf_with_pages(&["Maps", "The obsidian gate opens."]),
+    )
+    .unwrap();
+    library.scan(&NoProgress, &AtomicBool::new(false)).unwrap();
+    let report = pass();
+    assert_eq!(report.indexed, 1, "{report:?}");
+    assert!(find("citadel").is_empty());
+    assert_eq!(find("obsidian gate"), vec![(hash_of(&library), 1)]);
+}
