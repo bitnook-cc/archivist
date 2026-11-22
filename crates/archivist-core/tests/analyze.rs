@@ -1352,6 +1352,8 @@ fn unreadable_files_are_extracted_again_later() {
     let report = library.analyze(&NoProgress, &cancel).unwrap();
     assert!(!report.extract.errors.is_empty());
     write(dir.path(), "In/saga.cbz", &bytes);
+    // Written again it has a new time: only content a scan has seen is read (C21).
+    library.scan(&NoProgress, &cancel).unwrap();
     library.analyze(&NoProgress, &cancel).unwrap();
     let uid = uid_of(&library, "In/saga.cbz");
     let detail = library.catalog().item_get(&uid).unwrap().unwrap();

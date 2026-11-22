@@ -242,9 +242,7 @@ fn target_of(
 ) -> Option<(Key, f64)> {
     let text = match &cand.value {
         CandValue::Known(Target::Node(n)) if vocab.nodes[*n].parent == parent => {
-            let node = &vocab.nodes[*n];
-            if node.db.is_none() && vocab.is_rejected(level, parent, &vocab.key(level, &node.name))
-            {
+            if vocab.node_rejected(*n) {
                 return None; // a rejected seed name
             }
             return Some((Key::Node(*n), 1.0));
@@ -256,6 +254,8 @@ fn target_of(
         Match::Node(n, q) => Some((Key::Node(n), q)),
         Match::Template(t, q) => Some((Key::Template(t), q)),
         Match::Rejected => None,
+        // A name without a matching key could never be matched again (review C17).
+        Match::None if vocab.key(level, &text).is_empty() => None,
         Match::None => Some((Key::New(text), 1.0)),
     }
 }
@@ -297,7 +297,10 @@ pub(crate) fn resolve(vocab: &mut Vocab, ev: &Evidence) -> Outcome {
             } else if cand.level > level {
                 // A known deeper node implies its ancestors ("PF2e" → Pathfinder).
                 if let CandValue::Known(Target::Node(n)) = cand.value {
-                    if let Some(ancestor) = vocab.ancestor_at(n, level) {
+                    if let Some(ancestor) = vocab
+                        .ancestor_at(n, level)
+                        .filter(|&a| !vocab.node_rejected(a))
+                    {
                         // Under a node analysis only proposed, the ancestor is a
                         // previous guess (perhaps this item's own look-up answer): it
                         // fills a level nothing names, but never adds to evidence the
@@ -395,19 +398,11 @@ pub(crate) fn resolve(vocab: &mut Vocab, ev: &Evidence) -> Outcome {
             Key::Template(t) => vocab.instantiate(*t, parent),
             Key::New(name) => vocab.add_node(level, parent, name, Status::Proposed),
         };
-        if vocab.nodes[node].db.is_none() {
-            // Only raw values found for this level name the node; an inferred or
-            // implied candidate carries a deeper level's text ("Daredevil" for Marvel),
-            // which must not become an alias (review C2: it changed the next run).
-            for (raw, source, _, matched) in &option.cands {
-                if *matched || source == "inferred" {
-                    continue;
-                }
-                if vocab.key(level, raw) != vocab.key(level, &vocab.nodes[node].name.clone()) {
-                    vocab.add_alias(node, raw);
-                }
-            }
-        }
+        // No alias is recorded from what matched here: a value whose key differs from
+        // the node's only ever matched it fuzzily (a typo, a plural, a fuzzy merge of
+        // two new values), and an alias would turn that into an exact match in the
+        // next round or run, past the fuzzy cap (review C19). Inferred and implied
+        // candidates carry a deeper level's text anyway (review C2).
         let type_id = vocab.levels[level].type_id.clone();
         for (value, source, confidence, matched) in &option.cands {
             reasons.push(Reason {
@@ -532,7 +527,10 @@ fn spot_children(
         .collect();
     for &child in &vocab.nodes[parent].children {
         let node = &vocab.nodes[child];
-        if node.level != level || !(node.seeded || node.status == Status::Confirmed) {
+        if node.level != level
+            || !(node.seeded || node.status == Status::Confirmed)
+            || vocab.node_rejected(child)
+        {
             continue;
         }
         let mut best: Option<(f64, &str, &str)> = None;
@@ -600,7 +598,7 @@ fn infer_from_below(
             .find_anywhere(below, &cand.raw)
             .iter()
             .filter_map(|&n| Some((vocab.ancestor_at(n, level)?, n)))
-            .filter(|&(a, _)| vocab.nodes[a].parent == parent)
+            .filter(|&(a, _)| vocab.nodes[a].parent == parent && !vocab.node_rejected(a))
             .map(|(a, n)| (a, link_vouched(vocab, n, a)))
             .collect();
         // One entry per ancestor, a vouched link first.

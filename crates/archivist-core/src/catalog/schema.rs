@@ -4,7 +4,21 @@
 //! Never edit a released migration: append a new one instead.
 
 /// All migrations, oldest first. `MIGRATIONS.len()` is the current schema version.
-pub const MIGRATIONS: &[&str] = &[V1, V2, V3, V4, V5];
+pub const MIGRATIONS: &[&str] = &[V1, V2, V3, V4, V5, V_ANALYSIS];
+
+/// Analysis fixes of the second review (renumbered when merged).
+///
+/// - `node_rejections` follow their parent (review C31): a rejection under a node is
+///   deleted with the node, so it cannot attach to a later node that reuses the id;
+///   rejections already orphaned are dropped. (`parent_id` 0 means the top level, so
+///   this is a trigger rather than a foreign key.)
+const V_ANALYSIS: &str = r#"
+DELETE FROM node_rejections
+ WHERE parent_id <> 0 AND parent_id NOT IN (SELECT id FROM nodes);
+CREATE TRIGGER nodes_delete_rejections AFTER DELETE ON nodes BEGIN
+  DELETE FROM node_rejections WHERE parent_id = OLD.id;
+END;
+"#;
 
 /// v5: the in-app reader (design §9.1). `reading_progress` is where the reader left
 /// off in an item: `position` is a page index (comics, images, PDFs) or an EPUB CFI,

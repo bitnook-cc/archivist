@@ -578,69 +578,7 @@ impl Catalog {
         options: &AssignOptions,
     ) -> Result<()> {
         let tx = self.conn_mut().transaction()?;
-        let id = item_id(&tx, uid)?;
-        let path = match leaf {
-            Some(leaf) => {
-                let path = ontology::node_path(&tx, leaf)?;
-                if path.is_empty() {
-                    return Err(Error::NodeNotFound(leaf));
-                }
-                path
-            }
-            None => Vec::new(),
-        };
-        if !options.teach.is_empty() {
-            let reasons: Vec<Reason> = tx
-                .query_row(
-                    "SELECT reasons FROM suggestions WHERE item_id = ?1",
-                    [id],
-                    |r| r.get::<_, String>(0),
-                )
-                .optional()?
-                .and_then(|text| serde_json::from_str(&text).ok())
-                .unwrap_or_default();
-            let candidates = candidates_from(&reasons);
-            for value in &options.teach {
-                let wanted = normalize_name(value);
-                let Some(candidate) = candidates
-                    .iter()
-                    .find(|c| normalize_name(&c.value) == wanted)
-                else {
-                    return Err(Error::Conflict(format!(
-                        "'{value}' is not a value analysis found for this item"
-                    )));
-                };
-                let Some(node) = path.iter().find(|n| n.type_id == candidate.level) else {
-                    return Err(Error::Conflict(format!(
-                        "'{value}' is a {} and the chosen place has none",
-                        candidate.level
-                    )));
-                };
-                if wanted.is_empty() {
-                    continue;
-                }
-                let parent: Option<i64> = tx.query_row(
-                    "SELECT parent_id FROM nodes WHERE id = ?1",
-                    [node.id],
-                    |r| r.get(0),
-                )?;
-                // Never re-route a confirmed node's name.
-                let taken = ontology::find_sibling(&tx, &node.type_id, parent, value)?;
-                let taken_by_confirmed = match taken {
-                    Some(other) if other != node.id => {
-                        tx.query_row("SELECT status FROM nodes WHERE id = ?1", [other], |r| {
-                            r.get::<_, String>(0)
-                        })? == ontology::CONFIRMED
-                    }
-                    _ => false,
-                };
-                if !taken_by_confirmed {
-                    ontology::add_alias(&tx, node.id, &wanted)?;
-                }
-            }
-        }
-        assign_user(&tx, id, &path, leaf, fields)?;
-        ontology::bump_rev(&tx)?;
+        assign_with(&tx, uid, leaf, fields, options)?;
         tx.commit()?;
         Ok(())
     }
@@ -767,4 +705,78 @@ impl Catalog {
         tx.commit()?;
         Ok(uids)
     }
+}
+
+/// [`Catalog::item_assign_with`] inside the caller's transaction (no commit).
+pub(crate) fn assign_with(
+    tx: &Connection,
+    uid: &str,
+    leaf: Option<i64>,
+    fields: &Map<String, Value>,
+    options: &AssignOptions,
+) -> Result<()> {
+    let id = item_id(tx, uid)?;
+    let path = match leaf {
+        Some(leaf) => {
+            let path = ontology::node_path(tx, leaf)?;
+            if path.is_empty() {
+                return Err(Error::NodeNotFound(leaf));
+            }
+            path
+        }
+        None => Vec::new(),
+    };
+    if !options.teach.is_empty() {
+        let reasons: Vec<Reason> = tx
+            .query_row(
+                "SELECT reasons FROM suggestions WHERE item_id = ?1",
+                [id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_default();
+        let candidates = candidates_from(&reasons);
+        for value in &options.teach {
+            let wanted = normalize_name(value);
+            let Some(candidate) = candidates
+                .iter()
+                .find(|c| normalize_name(&c.value) == wanted)
+            else {
+                return Err(Error::Conflict(format!(
+                    "'{value}' is not a value analysis found for this item"
+                )));
+            };
+            let Some(node) = path.iter().find(|n| n.type_id == candidate.level) else {
+                return Err(Error::Conflict(format!(
+                    "'{value}' is a {} and the chosen place has none",
+                    candidate.level
+                )));
+            };
+            if wanted.is_empty() {
+                continue;
+            }
+            let parent: Option<i64> = tx.query_row(
+                "SELECT parent_id FROM nodes WHERE id = ?1",
+                [node.id],
+                |r| r.get(0),
+            )?;
+            // Never re-route a confirmed node's name.
+            let taken = ontology::find_sibling(tx, &node.type_id, parent, value)?;
+            let taken_by_confirmed = match taken {
+                Some(other) if other != node.id => {
+                    tx.query_row("SELECT status FROM nodes WHERE id = ?1", [other], |r| {
+                        r.get::<_, String>(0)
+                    })? == ontology::CONFIRMED
+                }
+                _ => false,
+            };
+            if !taken_by_confirmed {
+                ontology::add_alias(tx, node.id, &wanted)?;
+            }
+        }
+    }
+    assign_user(tx, id, &path, leaf, fields)?;
+    ontology::bump_rev(tx)?;
+    Ok(())
 }

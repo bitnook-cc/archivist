@@ -140,8 +140,14 @@ pub fn similarity(a: &str, b: &str) -> f64 {
             0.0
         }
     };
-    word_score(&words_a, &words_b).max(word_score(&sorted(&words_a), &sorted(&words_b)))
+    // Reordered words are similar, not equal ("Batman Superman" / "Superman Batman"):
+    // they stay a fuzzy match (review C19).
+    let reordered = word_score(&sorted(&words_a), &sorted(&words_b)).min(REORDERED);
+    word_score(&words_a, &words_b).max(reordered)
 }
+
+/// Highest similarity of two names that only differ in word order.
+const REORDERED: f64 = 0.95;
 
 /// Least similarity of two differing words for a fuzzy name match (one typo in a word
 /// of five or more letters).
@@ -165,6 +171,8 @@ mod tests {
         assert_eq!(similarity(&n("Saga Deluxe"), &n("Saga")), 0.0);
         assert!(similarity(&n("Daredevl"), &n("Daredevil")) >= 0.88);
         assert!(similarity(&n("Handbook Players"), &n("Players Handbook")) >= 0.88);
+        // Similar, not the same name (review C19).
+        assert!(similarity(&n("Superman Batman"), &n("Batman Superman")) < 1.0);
         assert!(similarity(&n("Spiderman"), &n("Spider-Man")) >= 0.88);
     }
 
@@ -232,7 +240,11 @@ mod tests {
     #[test]
     fn similarity_tolerates_typos_and_order() {
         assert!(similarity("dungeons and dragons", "dungeon and dragons") > 0.9);
-        assert!(similarity("dragons and dungeons", "dungeons and dragons") > 0.99);
+        // Reordered words: similar, not equal (review C19).
+        assert_eq!(
+            similarity("dragons and dungeons", "dungeons and dragons"),
+            REORDERED
+        );
         assert!(similarity("spider man", "spider woman") < 0.88);
         assert!(similarity("avengers", "new avengers") < 0.88);
         assert_eq!(similarity("saga", "sage"), 0.0);

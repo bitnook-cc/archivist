@@ -330,6 +330,9 @@ pub struct ExtractReport {
     pub paths: usize,
     /// `(path, message)` of files an extractor failed on (not fatal).
     pub errors: Vec<(String, String)>,
+    /// Files that changed since the last scan and were therefore not read (also
+    /// listed in `errors`): scan again (review C21).
+    pub changed: usize,
     pub cancelled: bool,
 }
 
@@ -341,7 +344,22 @@ struct Pending {
     content_ver: Option<i64>,
     path_key: Option<String>,
     disk_path: Option<String>,
+    /// Size and modification time (ns) the last scan recorded for `path`.
+    seen_size: i64,
+    seen_mtime: i64,
 }
+
+/// Whether the file at `abs` still has the size and modification time the scan
+/// recorded, i.e. is (as far as can be told without hashing) the content whose hash
+/// the catalog has for it. `None` when it cannot be inspected at all.
+fn unchanged_since_scan(abs: &Path, size: i64, mtime: i64) -> Option<bool> {
+    let meta = std::fs::metadata(abs).ok()?;
+    let len = i64::try_from(meta.len()).unwrap_or(i64::MAX);
+    Some(len == size && crate::scan::walk::mtime_nanos(&meta) == mtime)
+}
+
+/// What [`run`] reports for a file that changed since the last scan.
+pub(crate) const CHANGED_SINCE_SCAN: &str = "changed since the last scan: scan again";
 
 fn path_key(path: &str) -> String {
     format!("{PATH_VERSION}:{path}")
@@ -358,7 +376,7 @@ pub(crate) fn run(
     let pending: Vec<Pending> = {
         let mut stmt = catalog.conn().prepare(
             "SELECT b.hash, b.media_type, min(l.path), e.content_ver, e.path_key,
-                    l.disk_path, b.size
+                    l.disk_path, b.size, l.size, l.mtime
              FROM blobs b
              JOIN locations l ON l.hash = b.hash AND l.state = 'present'
              LEFT JOIN extract_state e ON e.hash = b.hash
@@ -373,6 +391,8 @@ pub(crate) fn run(
                 content_ver: r.get(3)?,
                 path_key: r.get(4)?,
                 disk_path: r.get(5)?,
+                seen_size: r.get(7)?,
+                seen_mtime: r.get(8)?,
             })
         })?;
         rows.collect::<rusqlite::Result<_>>()?
@@ -430,6 +450,13 @@ pub(crate) fn run(
                 if cancel.load(Ordering::Relaxed) {
                     return None;
                 }
+                // Details belong to the content the scan hashed (review C21): a file
+                // replaced since then is not read, and one replaced while it is read is
+                // not kept. Its hash stays unextracted until a scan has seen it again.
+                let unchanged = || unchanged_since_scan(&abs, blob.seen_size, blob.seen_mtime);
+                if unchanged() == Some(false) {
+                    return Some((*blob, Err(CHANGED_SINCE_SCAN.to_owned()), Fate::Changed));
+                }
                 // An "attempting" marker: if parsing kills the process, the file is
                 // skipped (no metadata) next time, until CONTENT_VERSION changes.
                 let marker = extract_marker(root, &blob.hash);
@@ -451,14 +478,31 @@ pub(crate) fn run(
                     total,
                     current_path: Some(blob.path.clone()),
                 });
-                Some((*blob, result, transient, crashed))
+                let fate = if crashed {
+                    Fate::Crashed
+                } else if !transient && unchanged() == Some(false) {
+                    return Some((*blob, Err(CHANGED_SINCE_SCAN.to_owned()), Fate::Changed));
+                } else if transient {
+                    Fate::Transient
+                } else {
+                    Fate::Read
+                };
+                Some((*blob, result, fate))
             })
             .collect();
         let tx = catalog.conn_mut().transaction()?;
-        for (blob, result, transient, _) in &results {
-            let (blob, transient) = (*blob, *transient);
+        for (blob, result, fate) in &results {
+            let blob = *blob;
             let result = result.clone();
-            if transient {
+            if *fate == Fate::Changed {
+                tracing::debug!(path = %blob.path, "changed since the last scan; not read");
+                report
+                    .errors
+                    .push((blob.path.clone(), CHANGED_SINCE_SCAN.to_owned()));
+                report.changed += 1;
+                continue;
+            }
+            if *fate == Fate::Transient {
                 let message = result.err().unwrap_or_default();
                 tracing::debug!(path = %blob.path, %message, "extraction will be retried");
                 report.errors.push((blob.path.clone(), message));
@@ -486,8 +530,8 @@ pub(crate) fn run(
         }
         tx.commit()?;
         // The skip is recorded (content_ver is current): the crash markers can go.
-        for (blob, _, _, crashed) in &results {
-            if *crashed {
+        for (blob, _, fate) in &results {
+            if *fate == Fate::Crashed {
                 crate::attempt::clear(&extract_marker(root, &blob.hash));
             }
         }
@@ -496,6 +540,18 @@ pub(crate) fn run(
         report.cancelled = true;
     }
     Ok(report)
+}
+
+/// How reading one file went, besides its result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fate {
+    Read,
+    /// It could not be opened (gone, locked, offline): retried next time.
+    Transient,
+    /// Skipped because it stopped Archivist last time.
+    Crashed,
+    /// It is not (or no longer) the content the scan hashed (review C21).
+    Changed,
 }
 
 /// Limits the bytes of files being loaded at once (see [`PDF_BUDGET_BYTES`]).

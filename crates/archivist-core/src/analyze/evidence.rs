@@ -191,6 +191,11 @@ impl Builder<'_> {
         if raw.is_empty() || conf <= 0.0 {
             return;
         }
+        // A value with no letters or digits (`?`, `!!!`) names nothing: it would match
+        // no node and could never be found again (review C17).
+        if value == CandValue::Text && self.vocab.key(level, raw).is_empty() {
+            return;
+        }
         self.cands.push(Cand {
             level,
             value,
