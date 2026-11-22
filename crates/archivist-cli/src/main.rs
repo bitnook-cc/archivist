@@ -386,6 +386,19 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Delete the library: its `.archivist` folder (catalog, tags and places, reading
+    /// progress, Organize history, backups, covers) and its search index on this
+    /// computer. Your files and folders stay exactly where they are.
+    DeleteLibrary {
+        /// Any folder inside the library (defaults to the current directory).
+        dir: Option<PathBuf>,
+        /// Do not ask for confirmation (needed when not run from a terminal).
+        #[arg(long, short)]
+        yes: bool,
+        /// Print the report as JSON instead of text.
+        #[arg(long)]
+        json: bool,
+    },
     /// Finish (or with --rollback, reverse) interrupted plans.
     Resume {
         /// Any folder inside the library (defaults to the current directory).
@@ -627,6 +640,44 @@ fn run() -> Result<()> {
                 println!("Backups:  {}", backup::list(library.root())?.len());
                 for warning in &warnings {
                     println!("Warning:  {warning}");
+                }
+            }
+        }
+        Command::DeleteLibrary { dir, yes, json } => {
+            let library = open_library(dir)?;
+            library.check_delete()?;
+            if !yes {
+                use std::io::IsTerminal;
+                if !std::io::stdin().is_terminal() {
+                    anyhow::bail!(
+                        "not deleting without confirmation: run it in a terminal, or pass --yes"
+                    );
+                }
+                println!(
+                    "Archivist forgets the library '{}' in {}: its catalog, tags and places,                      reading progress, Organize history, backups, covers and search index.                      Your files and folders stay exactly where they are.",
+                    library.config().name,
+                    library.root().display()
+                );
+                if !confirm("Delete the library?")? {
+                    println!("Nothing was deleted.");
+                    return Ok(());
+                }
+            }
+            let report = library.delete()?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!(
+                    "Deleted the library '{}' ({} of library data, {} of search index).                      Your files are untouched.",
+                    report.name,
+                    output::human_bytes(report.meta_bytes),
+                    output::human_bytes(report.index_bytes)
+                );
+                if let Some(left) = &report.leftover {
+                    println!(
+                        "Some of it could not be removed (a program is using it);                          you can delete {} yourself.",
+                        left.display()
+                    );
                 }
             }
         }
