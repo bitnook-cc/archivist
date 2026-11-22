@@ -35,6 +35,8 @@ import type {
   FileEntry,
   ReaderBook,
   ReadingStatus,
+  CoverChoice,
+  ItemCover,
   RecentLibrary,
   ScanProgress,
   ThumbReady,
@@ -164,6 +166,33 @@ const coverable = (it: MItem) => !it.onlineOnly && hasCover(it.uid);
 function artFor(lib: MLibrary, it: MItem) {
   const series = it.fields.series ?? ancestors(lib, it.leaf ?? it.proposal?.leaf ?? null).pop()?.name ?? it.title;
   return coverArt(it.title, series, lib.kind);
+}
+
+// Online covers (Open Library, by ISBN): only for files without a cover of their own, fetched
+// during a look-up run; the user can switch per item.
+/** uid → online cover URL. */
+let onlineCovers = new Map<string, string>();
+/** uid → the user's choice (absent: auto). */
+let coverChoices = new Map<string, CoverChoice>();
+
+function onlineArtFor(lib: MLibrary, it: MItem) {
+  // A different printing than the file would have: another hue, same title.
+  return coverArt(it.title, `${it.title} (edition)`, lib.kind);
+}
+
+/** The cover an item shows, like `Thumbs::cover` in the core. */
+function shownCover(it: MItem): { url: string; kind: "file" | "online" } | null {
+  const file = covers.get(it.uid);
+  const online = onlineCovers.get(it.uid);
+  const choice = coverChoices.get(it.uid) ?? "auto";
+  const f = file ? { url: file, kind: "file" as const } : null;
+  const o = online ? { url: online, kind: "online" as const } : null;
+  return choice === "file" ? f : choice === "online" ? (o ?? f) : (f ?? o);
+}
+
+function coverStatus(it: MItem): ItemCover | null {
+  if (it.onlineOnly || it.missing) return null;
+  return { file: covers.has(it.uid), online: onlineCovers.has(it.uid), choice: coverChoices.get(it.uid) ?? "auto", shown: shownCover(it)?.kind ?? null };
 }
 
 function stopThumbs() {
@@ -364,7 +393,7 @@ function startLookups(scope: LookupScope, automatic: boolean) {
   let step = 0;
   const per = Math.max(1, Math.ceil(total / 30));
   const ticks = ready.length * Math.ceil(total / per);
-  const result: LookupResult = { items: total, answered: 0, touched: 0, failed: 0, reused: 0, asked: 0, askedLookups: ready.map((l) => l.name),
+  const result: LookupResult = { items: total, answered: 0, touched: 0, failed: 0, reused: 0, asked: 0, covers: 0, askedLookups: ready.map((l) => l.name),
     notAllowed: named(lookups).filter((l) => l.enabled && l.status !== "allowed").map((l) => l.name),
     missingCredential: named(lookups)
       .filter((l) => l.enabled && l.status === "allowed" && !l.ready)
@@ -392,6 +421,11 @@ function startLookups(scope: LookupScope, automatic: boolean) {
           result.failed++;
           result.failures.push({ lookup: lookup.name, path: it.files[0]?.path ?? it.title, message: "No answer within 120 seconds" });
           continue;
+        }
+        // Open Library: books without a cover of their own get one (by the ISBN's cover id).
+        if (lookup.kind === "openlibrary" && !hasCover(it.uid) && !onlineCovers.has(it.uid) && r.chance(0.7)) {
+          onlineCovers.set(it.uid, onlineArtFor(s.lib, it));
+          result.covers++;
         }
         // Asked before: the answer comes from the cache and changes nothing.
         if (it.signals.some((x) => x.source === `provider:${lookup.id}`)) {
@@ -437,6 +471,11 @@ function openSession(info: LibraryInfo, lib: MLibrary) {
   stopThumbs();
   // An existing library has most covers cached already.
   covers = new Map(lib.items.filter((it, i) => i % 5 !== 0 && coverable(it)).map((it) => [it.uid, artFor(lib, it)]));
+  // Books without a cover of their own that Open Library was asked about before have an online one.
+  onlineCovers = new Map(
+    lib.items.filter((it, i) => info.kind !== "comics" && !it.onlineOnly && !hasCover(it.uid) && i % 2 === 0).map((it) => [it.uid, onlineArtFor(lib, it)]),
+  );
+  coverChoices = new Map();
   session = {
     info,
     lib,
@@ -541,8 +580,8 @@ function summary(lib: MLibrary, it: MItem): ItemSummary {
     status: it.status,
     path: ancestors(lib, it.leaf),
     fields: it.fields,
-    thumb: covers.get(it.uid) ?? null,
-    thumbLarge: covers.get(it.uid) ?? null,
+    thumb: shownCover(it)?.url ?? null,
+    thumbLarge: shownCover(it)?.url ?? null,
     fileCount: it.files.length,
     size: it.files.reduce((a, f) => a + f.size, 0),
     duplicate: it.duplicate,
@@ -1059,6 +1098,7 @@ export const mockBackend: Backend = {
         .map(({ t, n }) => ({ id: n!.id, facet: n!.type, name: n!.name, source: t.source })),
       details: { ...(it.details ?? {}) },
       cloud: itemCloud(need(), it),
+      cover: coverStatus(it),
     };
     if (it.status === "proposed" && it.proposal) item.path = ancestors(lib, it.proposal.leaf);
     return item;
@@ -1803,6 +1843,13 @@ export const mockBackend: Backend = {
       it.position = undefined;
     }
     return { reading };
+  },
+  async itemSetCover(uid, choice) {
+    await delay(60);
+    const it = need().lib.items.find((i) => i.uid === uid);
+    if (!it) throw new Error("This item no longer exists. Try refreshing.");
+    if (choice === "auto") coverChoices.delete(uid);
+    else coverChoices.set(uid, choice);
   },
   async revealPath(path) {
     console.info("[mock] reveal", path);

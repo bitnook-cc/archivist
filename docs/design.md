@@ -437,6 +437,37 @@ not synced: the folder is disposable (`Thumbs::clear`, CLI `archivist thumbs --c
   The app finds the helper next to its executable (the sidecar) and PDFium among its
   bundle files (§10) and sets it on every library it opens; either missing means PDFs
   get no cover, details or text excerpt, never an error.
+- **Online covers.** A book whose file has no readable cover (its `<hash>.none` marker:
+  an EPUB without a cover image, a PDF the renderer could not draw or no renderer) can
+  get one from Open Library, and only from there, only by ISBN (no title or author
+  matching, which finds the wrong editions; a book without an ISBN keeps its generated
+  cover), and only during a look-up run the user started or allowed to run after scans
+  (§7.3), never otherwise in the background. It is part of the Open Library look-up the
+  user already approved and sends nothing more than the ISBN; its consent text says
+  covers are downloaded. The books answer carries the edition's first cover id
+  (`details.covers`), cached with the answer (`TagResponse.cover`, not a signal); after
+  the provider has run, each answered file whose own cover is not known yet is rendered
+  first, and only a "no cover" result downloads `https://covers.openlibrary.org/b/id/<id>-L.jpg?default=false`
+  (§7.2). The download is checked (at most 5 MB, `MAX_ONLINE_COVER_BYTES`; an `image/*`
+  content type; JPEG, PNG, GIF or WebP by its magic bytes), decoded under the same pixel
+  limits and byte budget as archive images and re-encoded to the usual two sizes as
+  `<hash>-online-256.jpg` / `-512.jpg` (`Thumbs::store_online`); the raw download is
+  never stored or served. Keyed by content hash like every cover, so moves, renames and
+  duplicates share it, and disposable like the rest of the folder: after a clear, the
+  next look-up run fetches it again from the cached cover id without asking the books
+  API. A cached online cover is not downloaded again unless the run refreshes
+  (`--refresh`). Which cover an item shows is the item's `CoverChoice`, kept in the
+  catalog (`items.cover`, migration 7: `NULL` = auto, `file`, `online`): auto shows the
+  file's own cover, else the online one (the file's own always wins by default, e.g.
+  once a renderer draws a PDF that had none); `file` never shows the online one (the
+  generated cover when the file has none, for a wrong edition); `online` prefers the
+  online one. `Thumbs::cover(hash, size, choice)` picks it (lookups only),
+  `Thumbs::status` / `Library::cover_status(uid)` say what exists and what is shown,
+  `Library::set_cover_choice(uid, choice)` (or `Catalog::item_set_cover_choice`) sets
+  it. The app's item rows carry the chosen cover; Details offers "Use online cover" /
+  "Use the file's cover" whenever an online cover exists. CLI: `archivist cover [dir]
+  <uid> [auto|file|online]` shows or sets it; `archivist providers run` fetches covers
+  and reports them per provider.
 
 ## 4. Data model
 
@@ -1427,7 +1458,7 @@ built-in evidence (a file name, a folder) still adds up.
 |------|-------------|--------|
 | **command** | `command = [argv…]`, no shell, in a fresh empty folder outside the library (relative arguments naming library files or folders are passed absolute; `ARCHIVIST_LIBRARY` names the library; `PYTHONDONTWRITEBYTECODE=1`, `NODE_PATH` unset; `PYTHONSAFEPATH=1` only for a script at the top of the library, so a script in a folder of its own, all of which is approved, can import its siblings). **The program** (review P2): a bare name (`python`) is the system's `PATH` search; a path inside the library is resolved by Archivist to the exact file that runs, Windows' rule included (`tools/tag` → `tools\tag.exe` when that exists; `run.bat` → `run.bat.exe` if there is one), must exist, is part of the approval hash, and is passed as a full path so the system adds nothing; an absolute path elsewhere must exist when it runs; a relative path climbing out of the library is invalid. Optional `files = [...]`: more library files or folders it loads (part of the approval, see §7.3). `TagRequest` JSON on stdin, `TagResponse` JSON on stdout. Timeout (default 60 s, at most 600 s, then the command and everything it started are killed: a Windows Job Object with kill-on-close that the process joins before it runs (created suspended, assigned, resumed), a Unix process group; leftovers are also killed when the command exits, and cancelling a run stops a running command at once), stdout ≤ 4 MiB, a non-zero exit is an error with an excerpt of stderr. No console window on Windows. | done |
 | **llm** | OpenAI-compatible `POST {endpoint}/chat/completions` (`endpoint` usually ends in `/v1`), `model`, temperature 0, `response_format: json_object` (dropped automatically when the server answers 400; `json_mode = false` turns it off). System prompt: a built-in one per library type (comics, ttrpg, books, generic) or `prompt = "…"` (`{type}`, `{levels}` expand); the user message is the `TagRequest` JSON. The answer's JSON object is taken out of code fences/chatter and validated; an invalid one is retried once with the validation error, then reported. Default timeout 120 s, concurrency 1. | done |
-| **openlibrary** (built-in, books) | ISBN (10/13) from the signals → `GET {endpoint}/api/books?bibkeys=ISBN:…&format=json&jscmd=details` (default endpoint `https://openlibrary.org`, injectable for tests) → author, series (+ index), title, year, publisher. No key; files without an ISBN make no request. Can be enabled by id alone (`enabled = ["openlibrary"]`). | done |
+| **openlibrary** (built-in, books) | ISBN (10/13) from the signals → `GET {endpoint}/api/books?bibkeys=ISBN:…&format=json&jscmd=details` (default endpoint `https://openlibrary.org`, injectable for tests) → author, series (+ index), title, year, publisher, and the edition's first cover id (`details.covers`; `-1` means none). No key; files without an ISBN make no request. Can be enabled by id alone (`enabled = ["openlibrary"]`). **Covers** (§3, Thumbnails: only for files without a cover of their own): `GET https://covers.openlibrary.org/b/id/<id>-L.jpg?default=false` — by id, because Open Library rate-limits cover requests by ISBN (about 100 per 5 minutes per IP) but not by id; `default=false` makes a missing cover a 404 instead of a placeholder image. That host answers with a redirect to the Internet Archive (`archive.org/download/…`, then `ia<n>.us.archive.org/view_archive.php?…`), so the provider follows up to 4 redirects itself, each only over HTTPS to exactly `covers.openlibrary.org`, `archive.org` or a `*.archive.org` host without a port; anything else fails that cover with a plain error. The provider's own agent still follows no redirects, and the books API origin check is unchanged. With another endpoint (a mirror, the tests' mock) covers come from `<endpoint>/b/id/…` and may redirect only within its own origin. Cover downloads are spaced by a limiter (250 ms apart, at most 100 a minute; none for endpoints on this machine), a `429` holds it for `Retry-After`. Provider version `ol2-…` (answers cached before lack the cover id and are asked once more). | done |
 | **metron** (built-in, comics) | Login (§7.3). `GET {endpoint}/api/series/?name=<series>` (≤ 3 pages, `next` followed only on the same origin) → `GET /api/issue/?series_id=<id>&number=<n>` → `GET /api/issue/<id>/` (title, credits, arcs, characters, teams, universes, imprint, series genres). Default endpoint `https://metron.cloud`. | done (mock-tested; not run against the live service) |
 | **comicvine** (built-in, comics) | API key (§7.3), sent as `api_key=` with `format=json` and a `field_list`: `GET {endpoint}/api/volumes/?filter=name:<series>` → `GET /api/issues/?filter=volume:<id>,issue_number:<n>` → `GET /api/issue/4000-<id>/` (tags; `details = false` leaves it out); publisher and series start year from the volume. Default endpoint `https://comicvine.gamespot.com`. | done (mock-tested; not run against the live service) |
 | Google Books | needs a key | TODO |
@@ -1675,7 +1706,11 @@ Tests (`crates/archivist-core/tests/providers.rs`, with a fake command provider 
 enabled-only provider does not run; approval is per library; a changed config needs a
 new approval; failures, garbage and timeouts are counted; command providers get the
 absolute path, HTTP providers the relative one; the LLM retry path; a key is not sent
-to a different endpoint; Open Library against a mock; a cache hit avoids a second call;
+to a different endpoint; Open Library against a mock; Open Library covers against a mock
+(only the EPUB without a cover gets one, by id, through a same-origin redirect, re-encoded
+into `-online-*.jpg`; a second run asks nothing; after clearing the thumbnails only the
+cover is fetched again; a redirect to another host and a non-image are refused and
+reported); a cache hit avoids a second call;
 provider tags end up as reviewable suggestions, capped unless they name confirmed nodes.
 Live ComicVine answers (cached in a real library) replayed through the fake (which can
 answer per file name): `Fishflies/` → `Image › Fishflies` below 0.8 with no folder

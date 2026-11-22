@@ -1,35 +1,204 @@
 //! The built-in Open Library provider (books): the ISBN from a file's signals is looked
 //! up with `GET /api/books?bibkeys=ISBN:<isbn>&format=json&jscmd=details` (no key, no
-//! redirect) and gives author, title, series and year. Files without an ISBN are
-//! answered with no tags and no request.
+//! redirect) and gives author, title, series and year, and the edition's first cover id
+//! (`details.covers`). Files without an ISBN are answered with no tags and no request.
+//!
+//! **Covers** ([`TagProvider::cover`]): for a book whose file has no cover of its own,
+//! the run downloads `GET https://covers.openlibrary.org/b/id/<cover id>-L.jpg?default=false`
+//! (by id: Open Library rate-limits cover look-ups by ISBN, not by id; `default=false`
+//! answers 404 instead of a placeholder). That host redirects to the Internet Archive's
+//! storage (`archive.org`, then `ia<n>.us.archive.org`), so up to [`MAX_REDIRECTS`]
+//! redirects are followed by hand, each checked: only HTTPS to exactly
+//! `covers.openlibrary.org`, `archive.org` or a `*.archive.org` host. Another endpoint
+//! (a mirror, a test server) serves covers itself at `<endpoint>/b/id/…` and may
+//! redirect only within its own origin. Downloads are at most
+//! [`MAX_ONLINE_COVER_BYTES`], must say they are images, and are spaced out by a rate
+//! limiter.
 
-use super::{config::Parsed, http, secrets, Tag, TagProvider, TagRequest, TagResponse, Wants};
-use crate::{Error, Result};
+use super::{
+    config::Parsed,
+    http,
+    limit::{self, RateLimiter, Window},
+    secrets, Tag, TagProvider, TagRequest, TagResponse, Wants,
+};
+use crate::{thumbs::MAX_ONLINE_COVER_BYTES, Error, Result};
 use serde_json::Value;
 use std::time::Duration;
 
-/// What the consent text says Open Library receives (review P7).
-pub(crate) const SENDS: &str = "the ISBN of books that have one";
+/// What the consent text says Open Library receives (review P7); covers are part of
+/// the same look-up and send nothing more.
+pub(crate) const SENDS: &str = "the ISBN of books that have one (for books without a cover of their own, the cover image is downloaded from Open Library)";
+
+/// The public service, whose covers live on [`COVERS_ORIGIN`].
+const PUBLIC_ORIGIN: &str = "https://openlibrary.org";
+const COVERS_ORIGIN: &str = "https://covers.openlibrary.org";
+/// Redirects followed for one cover (covers → archive.org → its storage host).
+pub(crate) const MAX_REDIRECTS: usize = 4;
+
+/// Where covers may come from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CoverHosts {
+    /// The public service: `covers.openlibrary.org` and the Internet Archive.
+    Public,
+    /// Another endpoint: its own origin only.
+    Same(String),
+}
+
+impl CoverHosts {
+    fn allows(&self, url: &str) -> bool {
+        let Ok(origin) = secrets::origin(url) else {
+            return false;
+        };
+        match self {
+            CoverHosts::Public => {
+                origin == COVERS_ORIGIN
+                    || origin == "https://archive.org"
+                    || origin
+                        .strip_prefix("https://")
+                        .is_some_and(|host| host.ends_with(".archive.org") && !host.contains(':'))
+            }
+            CoverHosts::Same(own) => origin == *own,
+        }
+    }
+}
 
 pub(crate) struct OpenLibrary {
     id: String,
     version: String,
     base: String,
     agent: ureq::Agent,
+    /// Where cover downloads start (`https://covers.openlibrary.org`, or the endpoint).
+    covers_base: String,
+    cover_hosts: CoverHosts,
+    cover_agent: ureq::Agent,
+    cover_limit: RateLimiter,
 }
 
 impl OpenLibrary {
     pub fn new(id: &str, version: String, parsed: &Parsed) -> Result<OpenLibrary> {
         let endpoint = parsed.endpoint().unwrap_or_default();
         let origin = secrets::origin(&endpoint)?;
+        let base = endpoint.trim().trim_end_matches('/').to_owned();
+        let timeout = Duration::from_secs(parsed.timeout_secs());
+        let (covers_base, cover_hosts) = if origin == PUBLIC_ORIGIN {
+            (COVERS_ORIGIN.to_owned(), CoverHosts::Public)
+        } else {
+            (base.clone(), CoverHosts::Same(origin.clone()))
+        };
+        let cover_limit = if secrets::is_loopback(&origin) {
+            RateLimiter::unlimited()
+        } else {
+            // Covers by id are not rate-limited by Open Library; be gentle anyway.
+            RateLimiter::new(
+                vec![Window {
+                    limit: 100,
+                    per: Duration::from_secs(60),
+                }],
+                Duration::from_millis(250),
+                Duration::from_secs(120),
+            )
+        };
         Ok(OpenLibrary {
             id: id.to_owned(),
             // The built-in code is part of the version: bump it when parsing changes.
-            version: format!("ol1-{version}"),
-            base: endpoint.trim().trim_end_matches('/').to_owned(),
-            agent: http::agent(&origin, Duration::from_secs(parsed.timeout_secs())),
+            // 2: answers carry the cover id.
+            version: format!("ol2-{version}"),
+            agent: http::agent(&origin, timeout),
+            cover_agent: http::agent(&secrets::origin(&covers_base)?, timeout),
+            base,
+            covers_base,
+            cover_hosts,
+            cover_limit,
         })
     }
+
+    /// Download one image, following allowed redirects. `Ok(None)`: none (404).
+    fn download(&self, start: &str) -> Result<Option<Vec<u8>>> {
+        let mut url = start.to_owned();
+        for _ in 0..=MAX_REDIRECTS {
+            if let Err(wait) = self.cover_limit.acquire() {
+                return Err(Error::Provider(format!(
+                    "Open Library's cover limit is used up for now; try again in {}",
+                    limit::human(wait)
+                )));
+            }
+            let reply =
+                http::get_bytes(&self.cover_agent, &url, "image/*", MAX_ONLINE_COVER_BYTES)?;
+            match reply.status {
+                200..=299 => {
+                    let kind = reply.header("content-type").unwrap_or("image/");
+                    if !kind.trim().to_ascii_lowercase().starts_with("image/") {
+                        return Err(Error::Provider(format!(
+                            "Open Library sent {} instead of a cover image",
+                            super::config::printable(kind)
+                        )));
+                    }
+                    return Ok(Some(reply.body));
+                }
+                301 | 302 | 303 | 307 | 308 => {
+                    let location = reply.header("location").unwrap_or_default();
+                    let next = resolve(&url, location).ok_or_else(|| {
+                        Error::Provider("Open Library sent an unusable cover redirect".into())
+                    })?;
+                    if !self.cover_hosts.allows(&next) {
+                        return Err(Error::Provider(format!(
+                            "Open Library redirected a cover to {}, which is not an Open Library or Internet Archive address",
+                            super::config::printable(
+                                &secrets::origin(&next).unwrap_or_else(|_| "another site".into())
+                            )
+                        )));
+                    }
+                    url = next;
+                }
+                404 | 410 => return Ok(None),
+                429 => {
+                    let wait = http::Reply {
+                        status: reply.status,
+                        body: String::new(),
+                        headers: reply.headers,
+                    }
+                    .retry_after()
+                    .unwrap_or(Duration::from_secs(60));
+                    self.cover_limit.hold(wait);
+                    return Err(Error::Provider(format!(
+                        "Open Library asked to wait before more covers; try again in {}",
+                        limit::human(wait)
+                    )));
+                }
+                status => {
+                    return Err(Error::Provider(format!(
+                        "Open Library answered HTTP {status} for a cover"
+                    )))
+                }
+            }
+        }
+        Err(Error::Provider(
+            "Open Library redirected a cover too many times".into(),
+        ))
+    }
+}
+
+/// `location` (absolute, or a path on `current`'s origin) as an absolute URL.
+fn resolve(current: &str, location: &str) -> Option<String> {
+    let location = location.trim();
+    let lower = location.to_ascii_lowercase();
+    if lower.starts_with("https://") || lower.starts_with("http://") {
+        Some(location.to_owned())
+    } else if location.starts_with('/') && !location.starts_with("//") {
+        Some(format!("{}{location}", secrets::origin(current).ok()?))
+    } else {
+        None
+    }
+}
+
+/// The edition's first cover id (`details.covers`; `-1` means none).
+fn cover_id(details: &Value) -> Option<String> {
+    details["covers"]
+        .as_array()?
+        .iter()
+        .filter_map(Value::as_i64)
+        .find(|id| *id > 0)
+        .map(|id| id.to_string())
 }
 
 /// The ISBN (10 or 13 characters, digits and a final X) in a request's signals.
@@ -174,6 +343,20 @@ impl TagProvider for OpenLibrary {
         Some(isbn(req).unwrap_or_default())
     }
 
+    fn fetches_covers(&self) -> bool {
+        true
+    }
+
+    fn cover(&self, id: &str) -> Result<Option<Vec<u8>>> {
+        if id.is_empty() || id.len() > 12 || !id.chars().all(|c| c.is_ascii_digit()) {
+            return Ok(None);
+        }
+        self.download(&format!(
+            "{}/b/id/{id}-L.jpg?default=false",
+            self.covers_base
+        ))
+    }
+
     fn tag(&self, req: &TagRequest) -> Result<TagResponse> {
         let Some(isbn) = isbn(req) else {
             return Ok(TagResponse::default());
@@ -198,6 +381,7 @@ impl TagProvider for OpenLibrary {
         }
         let mut response = parse_details(details);
         response.fields.insert("isbn".into(), isbn);
+        response.cover = cover_id(details);
         response
             .validated()
             .map_err(|e| Error::Provider(format!("Open Library: {e}")))
@@ -222,6 +406,42 @@ mod tests {
         assert_eq!(year_of("March 1989").as_deref(), Some("1989"));
         assert_eq!(year_of("12345"), None);
         assert_eq!(year_of("n.d."), None);
+    }
+
+    #[test]
+    fn cover_ids_hosts_and_redirects() {
+        let details: Value = serde_json::from_str(r#"{"covers":[-1, 11204800, 5]}"#).unwrap();
+        assert_eq!(cover_id(&details).as_deref(), Some("11204800"));
+        assert_eq!(cover_id(&serde_json::json!({"covers": [-1]})), None);
+        assert_eq!(cover_id(&serde_json::json!({})), None);
+
+        let public = CoverHosts::Public;
+        assert!(public.allows("https://covers.openlibrary.org/b/id/1-L.jpg"));
+        assert!(public.allows("https://archive.org/download/x/y.zip/1-L.jpg"));
+        assert!(public.allows("https://ia800505.us.archive.org/view_archive.php?a=1"));
+        assert!(
+            !public.allows("http://archive.org/download/x"),
+            "not over plain HTTP"
+        );
+        assert!(!public.allows("https://openlibrary.org.evil.net/x"));
+        assert!(!public.allows("https://evilarchive.org/x"));
+        assert!(!public.allows("https://ia1.us.archive.org:8443/x"));
+        assert!(!public.allows("https://example.com/x"));
+        let same = CoverHosts::Same("http://127.0.0.1:5000".into());
+        assert!(same.allows("http://127.0.0.1:5000/b/id/1-L.jpg"));
+        assert!(!same.allows("http://127.0.0.1:5001/b/id/1-L.jpg"));
+        assert!(!same.allows("https://archive.org/x"));
+
+        assert_eq!(
+            resolve("https://covers.openlibrary.org/b/id/1-L.jpg", "/b/x").as_deref(),
+            Some("https://covers.openlibrary.org/b/x")
+        );
+        assert_eq!(
+            resolve("https://a.example/x", "https://archive.org/y").as_deref(),
+            Some("https://archive.org/y")
+        );
+        assert_eq!(resolve("https://a.example/x", "//evil.net/y"), None);
+        assert_eq!(resolve("https://a.example/x", "y"), None);
     }
 
     #[test]

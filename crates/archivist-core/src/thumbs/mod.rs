@@ -16,6 +16,14 @@
 //! [`RenderConfig`] is set ([`render`]), else none (PDFs are never parsed in this
 //! process); plain JPEG/PNG/GIF/WebP files.
 //!
+//! **Online covers** ([`Thumbs::store_online`]): a book whose file has no readable cover
+//! (a `.none` marker) can get one from a look-up (Open Library, by ISBN, during a
+//! look-up run only). It is cached next to the file's own as
+//! `<hex hash>-online-<px>.jpg`, re-encoded from the download like any other cover,
+//! never the raw download. Which one an item shows is [`CoverChoice`] (stored per item
+//! in the catalog): by default the file's own cover wins and the online one is a
+//! fallback ([`Thumbs::cover`]).
+//!
 //! Generating never needs the library lock: [`Thumbs`] is a cheap, cloneable handle
 //! (`Send + Sync`) and [`ThumbSource`]s are looked up once with
 //! [`crate::Library::thumb_sources`], so an app can render covers on a worker thread
@@ -99,6 +107,76 @@ pub struct ThumbSource {
     /// Absolute on-disk path of a present (not cloud-only) location.
     pub path: PathBuf,
 }
+
+/// Which cover an item shows (per item, `items.cover` in the catalog).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CoverChoice {
+    /// The file's own cover; the online one only when the file has none.
+    #[default]
+    Auto,
+    /// Always the file's own cover (none: a generated one), never the online one.
+    File,
+    /// The online cover whenever there is one.
+    Online,
+}
+
+impl CoverChoice {
+    /// `auto` | `file` | `online`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CoverChoice::Auto => "auto",
+            CoverChoice::File => "file",
+            CoverChoice::Online => "online",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<CoverChoice> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "auto" | "" => Some(CoverChoice::Auto),
+            "file" => Some(CoverChoice::File),
+            "online" => Some(CoverChoice::Online),
+            _ => None,
+        }
+    }
+
+    /// The catalog's value (`NULL` for [`CoverChoice::Auto`]).
+    pub(crate) fn to_db(self) -> Option<&'static str> {
+        match self {
+            CoverChoice::Auto => None,
+            other => Some(other.as_str()),
+        }
+    }
+
+    pub(crate) fn from_db(value: Option<&str>) -> CoverChoice {
+        value.and_then(CoverChoice::parse).unwrap_or_default()
+    }
+}
+
+/// Where a shown cover comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CoverKind {
+    /// Read from the file itself.
+    File,
+    /// Downloaded by a look-up ([`Thumbs::store_online`]).
+    Online,
+}
+
+/// What the cache holds for one blob, and what an item with `choice` shows.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CoverStatus {
+    /// The file's own cover is cached.
+    pub file: bool,
+    /// An online cover is cached.
+    pub online: bool,
+    pub choice: CoverChoice,
+    /// What is shown (`None`: a generated cover).
+    pub shown: Option<CoverKind>,
+}
+
+/// Largest online cover downloaded (bytes).
+pub const MAX_ONLINE_COVER_BYTES: u64 = 5 * 1024 * 1024;
 
 /// Result of rendering one source.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -207,6 +285,101 @@ impl Thumbs {
 
     fn marker(&self, hash: &ContentHash) -> PathBuf {
         self.shard(hash).join(format!("{}.none", hash.to_hex()))
+    }
+
+    /// Where the online cover of `hash` at `size` is (or would be) cached.
+    pub fn online_path(&self, hash: &ContentHash, size: ThumbSize) -> PathBuf {
+        self.shard(hash)
+            .join(format!("{}-online-{}.jpg", hash.to_hex(), size.px()))
+    }
+
+    /// The cached online cover of `hash` at `size`, if any.
+    pub fn lookup_online(&self, hash: &ContentHash, size: ThumbSize) -> Option<PathBuf> {
+        let path = self.online_path(hash, size);
+        path.is_file().then_some(path)
+    }
+
+    /// The cover an item with `choice` shows for blob `hash` at `size`, and where it
+    /// comes from (lookups only; `None`: a generated cover). The file's own cover is
+    /// used when it is cached; the online one per [`CoverChoice`].
+    pub fn cover(
+        &self,
+        hash: &ContentHash,
+        size: ThumbSize,
+        choice: CoverChoice,
+    ) -> Option<(PathBuf, CoverKind)> {
+        let file = || match self.lookup(hash, size) {
+            Cached::Hit(path) => Some((path, CoverKind::File)),
+            _ => None,
+        };
+        let online = || {
+            self.lookup_online(hash, size)
+                .map(|path| (path, CoverKind::Online))
+        };
+        match choice {
+            CoverChoice::Auto => file().or_else(online),
+            CoverChoice::File => file(),
+            CoverChoice::Online => online().or_else(file),
+        }
+    }
+
+    /// What the cache holds for `hash` and what an item with `choice` shows.
+    pub fn status(&self, hash: &ContentHash, choice: CoverChoice) -> CoverStatus {
+        CoverStatus {
+            file: matches!(self.lookup(hash, ThumbSize::Small), Cached::Hit(_)),
+            online: self.lookup_online(hash, ThumbSize::Small).is_some(),
+            choice,
+            shown: self
+                .cover(hash, ThumbSize::Small, choice)
+                .map(|(_, kind)| kind),
+        }
+    }
+
+    /// Cache a downloaded cover image for `hash` as its online cover (both sizes,
+    /// replacing an older one). The bytes are never stored as they are: at most
+    /// [`MAX_ONLINE_COVER_BYTES`], a JPEG / PNG / GIF / WebP by its magic bytes, decoded
+    /// within the limits and byte budget the file covers use, and re-encoded.
+    pub fn store_online(&self, hash: &ContentHash, bytes: &[u8]) -> Result<()> {
+        let bad = |why: String| Error::Provider(format!("unusable cover image: {why}"));
+        if bytes.len() as u64 > MAX_ONLINE_COVER_BYTES {
+            return Err(bad(format!(
+                "larger than {} MB",
+                MAX_ONLINE_COVER_BYTES / (1024 * 1024)
+            )));
+        }
+        let format = match image::guess_format(bytes) {
+            Ok(
+                f @ (image::ImageFormat::Jpeg
+                | image::ImageFormat::Png
+                | image::ImageFormat::Gif
+                | image::ImageFormat::WebP),
+            ) => f,
+            _ => return Err(bad("not a JPEG, PNG, GIF or WebP image".into())),
+        };
+        let files = {
+            let _permit = crate::extract::BUDGET.acquire(bytes.len() as u64);
+            catch_unwind(AssertUnwindSafe(|| {
+                cover::decode(bytes, Some(format)).and_then(|image| encode_sizes(&image))
+            }))
+            .unwrap_or_else(|_| Err("the image decoder panicked".to_owned()))
+            .map_err(bad)?
+        };
+        fs::create_dir_all(self.shard(hash))?;
+        for (size, bytes) in files {
+            write_replace(&self.online_path(hash, size), &bytes)?;
+        }
+        Ok(())
+    }
+
+    /// Remove the online cover of `hash` (nothing to remove is fine).
+    pub fn remove_online(&self, hash: &ContentHash) -> Result<()> {
+        for size in ThumbSize::ALL {
+            match fs::remove_file(self.online_path(hash, size)) {
+                Err(e) if e.kind() != ErrorKind::NotFound => return Err(Error::Io(e)),
+                _ => {}
+            }
+        }
+        Ok(())
     }
 
     /// What the cache holds for `hash` at `size`, without reading the file.
@@ -504,6 +677,59 @@ impl crate::catalog::Catalog {
             out.extend(hash.map(|h| (id, h)));
         }
         Ok(out)
+    }
+
+    /// [`crate::catalog::Catalog::cover_hashes`] with each item's [`CoverChoice`].
+    pub fn cover_picks(&self, item_ids: &[i64]) -> Result<Vec<(i64, ContentHash, CoverChoice)>> {
+        let hashes = self.cover_hashes(item_ids)?;
+        let mut stmt = self
+            .conn()
+            .prepare_cached("SELECT cover FROM items WHERE id = ?1")?;
+        let mut out = Vec::with_capacity(hashes.len());
+        for (id, hash) in hashes {
+            let value: Option<String> =
+                rusqlite::OptionalExtension::optional(stmt.query_row([id], |r| r.get(0)))?
+                    .flatten();
+            out.push((id, hash, CoverChoice::from_db(value.as_deref())));
+        }
+        Ok(out)
+    }
+
+    /// The blob whose cover stands for the item `uid` (see
+    /// [`crate::catalog::Catalog::cover_hashes`]); `None`: no present file.
+    pub fn item_cover_hash(&self, uid: &str) -> Result<Option<ContentHash>> {
+        let id: Option<i64> = rusqlite::OptionalExtension::optional(
+            self.conn()
+                .prepare_cached("SELECT id FROM items WHERE uid = ?1")?
+                .query_row([uid], |r| r.get(0)),
+        )?;
+        let id = id.ok_or_else(|| Error::ItemNotFound(uid.to_owned()))?;
+        Ok(self.cover_hashes(&[id])?.first().map(|(_, h)| *h))
+    }
+
+    /// Which cover the item `uid` shows.
+    pub fn item_cover_choice(&self, uid: &str) -> Result<CoverChoice> {
+        let value: Option<Option<String>> = rusqlite::OptionalExtension::optional(
+            self.conn()
+                .prepare_cached("SELECT cover FROM items WHERE uid = ?1")?
+                .query_row([uid], |r| r.get(0)),
+        )?;
+        match value {
+            Some(value) => Ok(CoverChoice::from_db(value.as_deref())),
+            None => Err(Error::ItemNotFound(uid.to_owned())),
+        }
+    }
+
+    /// Set which cover the item `uid` shows.
+    pub fn item_set_cover_choice(&mut self, uid: &str, choice: CoverChoice) -> Result<()> {
+        let changed = self.conn().execute(
+            "UPDATE items SET cover = ?2 WHERE uid = ?1",
+            rusqlite::params![uid, choice.to_db()],
+        )?;
+        if changed == 0 {
+            return Err(Error::ItemNotFound(uid.to_owned()));
+        }
+        Ok(())
     }
 
     /// [`crate::catalog::Catalog::cover_hashes`] of every item.
@@ -871,6 +1097,66 @@ mod tests {
         };
         assert!(thumbs.generate(&src).is_err());
         assert_eq!(thumbs.lookup(&src.hash, ThumbSize::Small), Cached::Unknown);
+    }
+
+    #[test]
+    fn online_covers_are_checked_reencoded_and_chosen() {
+        let dir = tempfile::tempdir().unwrap();
+        let thumbs = Thumbs::new(dir.path());
+        let hash = ContentHash([3; 32]);
+        // Not images, or too large: refused, nothing stored.
+        assert!(thumbs.store_online(&hash, b"<html>nope</html>").is_err());
+        let huge = vec![0xFF; MAX_ONLINE_COVER_BYTES as usize + 1];
+        assert!(thumbs.store_online(&hash, &huge).is_err());
+        let mut truncated = encoded(300, 400, [1, 2, 3], ImageFormat::Png);
+        truncated.truncate(60);
+        assert!(thumbs.store_online(&hash, &truncated).is_err());
+        assert_eq!(thumbs.lookup_online(&hash, ThumbSize::Small), None);
+        assert_eq!(
+            thumbs.cover(&hash, ThumbSize::Small, CoverChoice::Auto),
+            None
+        );
+
+        let online = encoded(600, 900, [10, 200, 10], ImageFormat::Png);
+        thumbs.store_online(&hash, &online).unwrap();
+        let large = thumbs.lookup_online(&hash, ThumbSize::Large).unwrap();
+        assert_eq!(image::image_dimensions(&large).unwrap(), (341, 512));
+        assert!(close(color_at_center(&large), [10, 200, 10]));
+        // The file has no cover (or it is not known yet): the online one stands in,
+        // unless the file's is chosen.
+        let pick = |choice| {
+            thumbs
+                .cover(&hash, ThumbSize::Small, choice)
+                .map(|(_, kind)| kind)
+        };
+        assert_eq!(pick(CoverChoice::Auto), Some(CoverKind::Online));
+        assert_eq!(pick(CoverChoice::Online), Some(CoverKind::Online));
+        assert_eq!(pick(CoverChoice::File), None);
+        // The file's own cover wins by default; the online one when chosen.
+        fs::write(
+            thumbs.path(&hash, ThumbSize::Small),
+            encoded(10, 10, [0, 0, 0], ImageFormat::Jpeg),
+        )
+        .unwrap();
+        assert_eq!(pick(CoverChoice::Auto), Some(CoverKind::File));
+        assert_eq!(pick(CoverChoice::File), Some(CoverKind::File));
+        assert_eq!(pick(CoverChoice::Online), Some(CoverKind::Online));
+        let status = thumbs.status(&hash, CoverChoice::Online);
+        assert!(status.file && status.online);
+        assert_eq!(status.shown, Some(CoverKind::Online));
+        thumbs.remove_online(&hash).unwrap();
+        thumbs.remove_online(&hash).unwrap();
+        assert_eq!(pick(CoverChoice::Online), Some(CoverKind::File));
+
+        for (text, choice) in [
+            ("auto", CoverChoice::Auto),
+            ("FILE", CoverChoice::File),
+            ("online", CoverChoice::Online),
+        ] {
+            assert_eq!(CoverChoice::parse(text), Some(choice));
+            assert_eq!(CoverChoice::from_db(choice.to_db()), choice);
+        }
+        assert_eq!(CoverChoice::parse("web"), None);
     }
 
     #[test]

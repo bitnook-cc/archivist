@@ -450,6 +450,17 @@
 .insp__hero .cover--lg {
   width: 136px;
 }
+/* Which cover is shown, when an online one exists (online covers, Open Library). */
+.insp__cover-source {
+  margin-top: calc(-1 * var(--space-3));
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 2px var(--space-2);
+  font-size: var(--text-sm);
+  color: var(--text-2);
+  text-align: center;
+}
 .insp__titles {
   text-align: center;
   display: flex;

@@ -24,6 +24,7 @@ export function resultText(r: LookupResult, cancelled = false): string {
   if (!r.items) parts.push("There was nothing to ask about.");
   else if (r.answered) parts.push(`Found suggestions for ${r.answered.toLocaleString()} of ${plural(r.items, "item")}.`);
   else parts.push(`Nothing found for ${r.items === 1 ? "this item" : `these ${plural(r.items, "item")}`}.`);
+  if (r.covers) parts.push(r.covers === 1 ? "Found a cover online for a book without one." : `Found ${r.covers.toLocaleString()} covers online for books without one.`);
   if (r.failed) parts.push(`${r.failed.toLocaleString()} couldn’t be checked.`);
   return parts.join(" ");
 }

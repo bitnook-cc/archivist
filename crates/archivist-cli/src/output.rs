@@ -98,6 +98,12 @@ impl archivist_core::ProviderSink for StderrProgress {
             archivist_core::ProviderPhase::Analyzing => {
                 format!("analyzing {}/{}", update.done, update.total)
             }
+            archivist_core::ProviderPhase::Covers => {
+                format!(
+                    "covers from {} {}/{}",
+                    update.provider, update.done, update.total
+                )
+            }
         };
         let finished = update.total > 0 && update.done == update.total;
         self.show(&counts, update.current_path.as_deref(), finished);
@@ -541,8 +547,13 @@ pub fn print_provider_report(report: &archivist_core::ProviderReport) {
         report.answered, report.items
     );
     for p in &report.providers {
+        let covers = if p.covers > 0 {
+            format!(", {} covers", p.covers)
+        } else {
+            String::new()
+        };
         println!(
-            "  {:<12} {} asked, {} cached, {} failed, {} tags",
+            "  {:<12} {} asked, {} cached, {} failed, {} tags{covers}",
             p.id, p.asked, p.cached, p.failed, p.tags
         );
     }
@@ -565,6 +576,37 @@ pub fn print_provider_report(report: &archivist_core::ProviderReport) {
         println!(
             "Re-analyzed: {} suggestions ({} confident). Review with `archivist suggestions`.",
             analysis.suggestions, analysis.confident
+        );
+    }
+}
+
+/// An item's cover (`archivist cover`).
+pub fn print_cover(uid: &str, status: Option<&archivist_core::CoverStatus>) {
+    use archivist_core::{CoverChoice, CoverKind};
+    let Some(status) = status else {
+        println!("{uid} has no file on this computer, so no cover.");
+        return;
+    };
+    let shown = match status.shown {
+        Some(CoverKind::File) => "the file's own cover",
+        Some(CoverKind::Online) => "the online cover",
+        None => "a generated cover",
+    };
+    let choice = match status.choice {
+        CoverChoice::Auto => "automatic: the file's own, else the online one",
+        CoverChoice::File => "the file's cover",
+        CoverChoice::Online => "the online cover",
+    };
+    let yes = |b: bool| if b { "yes" } else { "no" };
+    println!("{uid} shows {shown} (chosen: {choice}).");
+    println!(
+        "  own cover: {}, online cover: {}",
+        yes(status.file),
+        yes(status.online)
+    );
+    if !status.online && !status.file {
+        println!(
+            "  Books with an ISBN get an online cover from Open Library during `archivist providers run`."
         );
     }
 }

@@ -384,6 +384,18 @@ type MockReply = (u16, Vec<(&'static str, String)>, String);
 /// An HTTP server on 127.0.0.1 answering every request with `handler`'s reply,
 /// recording every request.
 fn serve(handler: impl Fn(&Recorded) -> MockReply + Send + 'static) -> Mock {
+    serve_bytes(move |req| {
+        let (status, extra, body) = handler(req);
+        (status, extra, body.into_bytes())
+    })
+}
+
+/// A reply with a binary body: status, extra headers (a `content-type` among them
+/// replaces the default JSON one), body.
+type MockBytesReply = (u16, Vec<(&'static str, String)>, Vec<u8>);
+
+/// [`serve`] with binary bodies (images).
+fn serve_bytes(handler: impl Fn(&Recorded) -> MockBytesReply + Send + 'static) -> Mock {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
     let requests = Arc::new(Mutex::new(Vec::new()));
@@ -423,8 +435,14 @@ fn serve(handler: impl Fn(&Recorded) -> MockReply + Send + 'static) -> Mock {
                 headers,
                 body: String::from_utf8_lossy(&body).into_owned(),
             };
-            let (status, extra, reply) = handler(&recorded);
+            let (status, mut extra, reply) = handler(&recorded);
             log.lock().unwrap().push(recorded);
+            if !extra
+                .iter()
+                .any(|(n, _)| n.eq_ignore_ascii_case("content-type"))
+            {
+                extra.insert(0, ("Content-Type", "application/json".to_owned()));
+            }
             let extra: String = extra
                 .iter()
                 .map(|(name, value)| {
@@ -437,13 +455,13 @@ fn serve(handler: impl Fn(&Recorded) -> MockReply + Send + 'static) -> Mock {
             let _ = write!(
                 stream,
                 "HTTP/1.1 {status} X
-Content-Type: application/json
 {extra}Content-Length: {}
 Connection: close
 
-{reply}",
+",
                 reply.len()
             );
+            let _ = stream.write_all(&reply);
         }
     });
     Mock { origin, requests }
@@ -680,6 +698,232 @@ fn openlibrary_looks_up_isbns() {
     assert_eq!(names, ["Terry Pratchett", "Discworld"]);
     assert_eq!(book.fields["series_index"], "8");
     assert!(book.confidence < HIGH_CONFIDENCE);
+}
+
+fn png(w: u32, h: u32, color: [u8; 3]) -> Vec<u8> {
+    let mut out = std::io::Cursor::new(Vec::new());
+    image::RgbImage::from_pixel(w, h, image::Rgb(color))
+        .write_to(&mut out, image::ImageFormat::Png)
+        .unwrap();
+    out.into_inner()
+}
+
+/// An EPUB with an ISBN and a cover image of its own.
+fn epub_with_cover(isbn: &str) -> Vec<u8> {
+    let container = r#"<container><rootfiles><rootfile full-path="OEBPS/content.opf"/></rootfiles></container>"#;
+    let opf = format!(
+        r#"<package><metadata><dc:title>Mort</dc:title><dc:identifier opf:scheme="ISBN">{isbn}</dc:identifier></metadata>
+        <manifest><item id="c" href="cover.png" media-type="image/png" properties="cover-image"/></manifest></package>"#
+    );
+    let cover = png(60, 90, [200, 30, 30]);
+    let mut out = std::io::Cursor::new(Vec::new());
+    {
+        let mut zip = zip::ZipWriter::new(&mut out);
+        let options = zip::write::SimpleFileOptions::default();
+        for (name, content) in [
+            ("mimetype", b"application/epub+zip".as_slice()),
+            ("META-INF/container.xml", container.as_bytes()),
+            ("OEBPS/content.opf", opf.as_bytes()),
+            ("OEBPS/cover.png", &cover),
+        ] {
+            zip.start_file(name, options).unwrap();
+            zip.write_all(content).unwrap();
+        }
+        zip.finish().unwrap();
+    }
+    out.into_inner()
+}
+
+/// The uid of the item whose cover is the blob with `bytes`.
+fn uid_of(library: &Library, bytes: &[u8]) -> String {
+    let hash = archivist_core::ContentHash::from(blake3::hash(bytes));
+    let page = library
+        .catalog()
+        .items_query(&Default::default(), None, 100)
+        .unwrap();
+    let ids: Vec<i64> = page.items.iter().map(|i| i.id).collect();
+    let id = library
+        .catalog()
+        .cover_hashes(&ids)
+        .unwrap()
+        .into_iter()
+        .find(|(_, h)| *h == hash)
+        .unwrap()
+        .0;
+    page.items.into_iter().find(|i| i.id == id).unwrap().uid
+}
+
+/// Online covers: only for books without a cover of their own, by the cover id from
+/// the books answer (never by ISBN), redirects followed within the endpoint, the
+/// image re-encoded into the thumbnail cache, and the per-item choice.
+#[test]
+fn openlibrary_fetches_covers_only_for_books_without_one() {
+    use archivist_core::{CoverChoice, CoverKind, ThumbSize};
+    archivist_core::home::isolate_for_tests();
+    let (bare_isbn, covered_isbn) = ("9780261103573", "9780575046252");
+    let image = png(300, 450, [20, 40, 220]);
+    let served = image.clone();
+    let server = serve_bytes(move |req| {
+        let target = req.target.as_str();
+        if target.starts_with("/api/books") {
+            let isbn = if target.contains(bare_isbn) {
+                bare_isbn
+            } else {
+                covered_isbn
+            };
+            let body = serde_json::json!({
+                format!("ISBN:{isbn}"): { "details": { "title": "Some Book", "covers": [-1, 4242] } }
+            });
+            (200, Vec::new(), body.to_string().into_bytes())
+        } else if target == "/b/id/4242-L.jpg?default=false" {
+            (
+                302,
+                vec![("Location", "/storage/4242.png".to_owned())],
+                Vec::new(),
+            )
+        } else if target == "/storage/4242.png" {
+            (
+                200,
+                vec![("Content-Type", "image/png".to_owned())],
+                served.clone(),
+            )
+        } else {
+            (404, Vec::new(), Vec::new())
+        }
+    });
+    let bare = epub_with_isbn(bare_isbn);
+    let covered = epub_with_cover(covered_isbn);
+    let mut f = fixture(
+        "books",
+        &[
+            ("bare.epub", bare.clone()),
+            ("covered.epub", covered.clone()),
+        ],
+    );
+    f.set_providers(&format!(
+        "enabled = [\"openlibrary\"]\n\n[providers.openlibrary]\nendpoint = \"{}\"\n",
+        server.origin
+    ));
+    assert!(f.info("openlibrary").sends[0].contains("cover"));
+    f.approve("openlibrary");
+    let report = f.run();
+    assert_eq!(report.providers[0].failed, 0, "{report:?}");
+    assert_eq!(report.providers[0].covers, 1, "{report:?}");
+    let targets: Vec<String> = server.requests().into_iter().map(|r| r.target).collect();
+    let covers: Vec<&String> = targets.iter().filter(|t| !t.starts_with("/api/")).collect();
+    assert_eq!(
+        covers,
+        ["/b/id/4242-L.jpg?default=false", "/storage/4242.png"],
+        "one cover, by id, for the book without its own: {targets:?}"
+    );
+
+    let thumbs = f.library.thumbs();
+    let bare_hash = archivist_core::ContentHash::from(blake3::hash(&bare));
+    let large = thumbs.lookup_online(&bare_hash, ThumbSize::Large).unwrap();
+    assert_eq!(image::image_dimensions(&large).unwrap(), (300, 450));
+    let small = thumbs.lookup_online(&bare_hash, ThumbSize::Small).unwrap();
+    assert_eq!(image::image_dimensions(&small).unwrap(), (171, 256));
+    assert_ne!(
+        fs::read(&large).unwrap(),
+        image,
+        "re-encoded, not the download"
+    );
+    assert!(small.to_string_lossy().contains("-online-256.jpg"));
+
+    let bare_uid = uid_of(&f.library, &bare);
+    let status = f.library.cover_status(&bare_uid).unwrap().unwrap();
+    assert!(!status.file && status.online);
+    assert_eq!(status.shown, Some(CoverKind::Online));
+    let status = f
+        .library
+        .set_cover_choice(&bare_uid, CoverChoice::File)
+        .unwrap()
+        .unwrap();
+    assert_eq!((status.choice, status.shown), (CoverChoice::File, None));
+    let covered_uid = uid_of(&f.library, &covered);
+    let status = f.library.cover_status(&covered_uid).unwrap().unwrap();
+    assert!(status.file && !status.online);
+    assert_eq!(status.shown, Some(CoverKind::File));
+
+    // A second run: answers from the cache and the cover already there, no request.
+    let before = server.requests().len();
+    let report = f.run();
+    assert_eq!(report.providers[0].covers, 0);
+    assert_eq!(server.requests().len(), before);
+    // The thumbnail folder is disposable: the cached answer's cover id fetches it
+    // again without asking the books API.
+    thumbs.clear().unwrap();
+    let report = f.run();
+    assert_eq!(report.providers[0].covers, 1, "{report:?}");
+    let again: Vec<String> = server.requests()[before..]
+        .iter()
+        .map(|r| r.target.clone())
+        .collect();
+    assert!(again.iter().all(|t| !t.starts_with("/api/")), "{again:?}");
+    // The choice is kept in the catalog.
+    assert_eq!(
+        f.library.cover_status(&bare_uid).unwrap().unwrap().choice,
+        CoverChoice::File
+    );
+}
+
+/// A cover redirect to a host the endpoint does not own, a non-image and a missing
+/// cover: no online cover, the first two reported, nothing stored.
+#[test]
+fn openlibrary_covers_refuse_other_hosts_and_non_images() {
+    archivist_core::home::isolate_for_tests();
+    let isbns = ["9780261103573", "9780575046252", "9780552131063"];
+    let server = serve_bytes(move |req| {
+        let target = req.target.as_str();
+        if let Some(i) = isbns.iter().position(|isbn| target.contains(isbn)) {
+            let body = serde_json::json!({
+                format!("ISBN:{}", isbns[i]): { "details": { "title": "B", "covers": [100 + i] } }
+            });
+            (200, Vec::new(), body.to_string().into_bytes())
+        } else if target.starts_with("/b/id/100-") {
+            (
+                302,
+                vec![("Location", "https://evil.example/x.jpg".to_owned())],
+                Vec::new(),
+            )
+        } else if target.starts_with("/b/id/101-") {
+            (
+                200,
+                vec![("Content-Type", "text/html".to_owned())],
+                b"<html>".to_vec(),
+            )
+        } else {
+            (404, Vec::new(), Vec::new())
+        }
+    });
+    let mut f = fixture(
+        "books",
+        &[
+            ("a.epub", epub_with_isbn(isbns[0])),
+            ("b.epub", epub_with_isbn(isbns[1])),
+            ("c.epub", epub_with_isbn(isbns[2])),
+        ],
+    );
+    f.set_providers(&format!(
+        "enabled = [\"openlibrary\"]\n\n[providers.openlibrary]\nendpoint = \"{}\"\n",
+        server.origin
+    ));
+    f.approve("openlibrary");
+    let report = f.run();
+    assert_eq!(report.providers[0].covers, 0, "{report:?}");
+    let messages: Vec<&str> = report.failures.iter().map(|f| f.message.as_str()).collect();
+    assert_eq!(messages.len(), 2, "{messages:?}");
+    assert!(
+        messages.iter().any(|m| m.contains("evil.example")),
+        "{messages:?}"
+    );
+    assert!(
+        messages.iter().any(|m| m.contains("text/html")),
+        "{messages:?}"
+    );
+    assert!(!server.requests().iter().any(|r| r.target.contains("x.jpg")));
+    // The answers themselves still count.
+    assert_eq!(report.answered, 3);
 }
 
 #[test]

@@ -778,6 +778,7 @@ impl<R: Runtime> Throttle<'_, R> {
         let phase = match update.phase {
             ProviderPhase::Asking => "asking",
             ProviderPhase::Analyzing => "analyzing",
+            ProviderPhase::Covers => "covers",
         };
         {
             let mut last = lock(&self.last_emit);
@@ -808,6 +809,7 @@ fn result_of(report: &ProviderReport, names: &Names) -> LookupResult {
         failed: sum(|s| s.failed),
         reused: sum(|s| s.cached),
         asked: sum(|s| s.asked),
+        covers: sum(|s| s.covers),
         asked_lookups: report
             .providers
             .iter()

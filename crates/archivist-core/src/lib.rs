@@ -84,7 +84,10 @@ pub use review::{
 pub use scan::{NoProgress, ProgressSink, ScanPhase, ScanProgress, ScanReport};
 pub use stamp::StampHandle;
 pub use tags::{FacetInfo, ItemTag, TagSyncReport, TagValue};
-pub use thumbs::{RenderConfig, ThumbReport, ThumbSink, ThumbSize, ThumbSource, Thumbs};
+pub use thumbs::{
+    CoverChoice, CoverKind, CoverStatus, RenderConfig, ThumbReport, ThumbSink, ThumbSize,
+    ThumbSource, Thumbs,
+};
 
 /// Version of the core library, shown in the app's About box and `archivist --version`.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

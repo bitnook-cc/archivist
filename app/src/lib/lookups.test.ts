@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { Lookup } from "../api";
 import { askLabel, listNames, nextStep, resultText, setupHint, skippedText, waitingForSetup, whoIsAsked } from "./lookups";
 
-const r = { items: 34, answered: 21, touched: 21, failed: 3, reused: 0, asked: 34, askedLookups: [], notAllowed: [], missingCredential: [], failures: [] };
+const r = { items: 34, answered: 21, touched: 21, failed: 3, reused: 0, asked: 34, covers: 0, askedLookups: [], notAllowed: [], missingCredential: [], failures: [] };
 
 describe("look-up copy", () => {
   it("names who is asked", () => {
@@ -18,6 +18,9 @@ describe("look-up copy", () => {
     expect(resultText({ ...r, touched: 0, failed: 0, reused: 21 })).toBe("Found suggestions for 21 of 34 items.");
     expect(resultText({ ...r, answered: 0, touched: 0, failed: 0 })).toBe("Nothing found for these 34 items.");
     expect(resultText({ ...r, items: 0, answered: 0, touched: 0, failed: 0 }, true)).toBe("Stopped. There was nothing to ask about.");
+    // Open Library found covers for books without one of their own.
+    expect(resultText({ ...r, failed: 0, covers: 2 })).toBe("Found suggestions for 21 of 34 items. Found 2 covers online for books without one.");
+    expect(resultText({ ...r, failed: 0, covers: 1 })).toBe("Found suggestions for 21 of 34 items. Found a cover online for a book without one.");
   });
 });
 

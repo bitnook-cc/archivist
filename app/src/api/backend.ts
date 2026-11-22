@@ -38,6 +38,7 @@ import type {
   InsideResults,
   ReaderPosition,
   ReadingStatus,
+  CoverChoice,
   RecentLibrary,
   ScanProgress,
   Lookups,
@@ -240,6 +241,8 @@ export interface Backend {
   readerBookUrl(book: ReaderBook): string;
   /** Set an item's reading status (Details). */
   itemSetReading(uid: string, reading: ReadingStatus): Promise<{ reading: ReadingStatus }>;
+  /** Choose which cover an item shows (Details): its file's own or the online one. */
+  itemSetCover(uid: string, choice: CoverChoice): Promise<void>;
 
   /** Search inside files for the open library on this computer: estimate, status, the one-time prompt. */
   indexOverview(): Promise<IndexOverview>;

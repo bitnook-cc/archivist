@@ -465,7 +465,26 @@ fn item_get<R: Runtime>(
         std::iter::once(&mut item.summary),
     );
     reader::fill_progress(&reader, std::iter::once(&mut item.summary));
+    item.cover = thumbs::status(&reader, &thumbs::cache(&root), &uid);
     Ok(item)
+}
+
+/// Choose which cover an item shows (`auto`, `file` or `online`) from Details.
+#[tauri::command(async)]
+fn item_set_cover(
+    state: State<'_, AppState>,
+    session: Option<u64>,
+    uid: String,
+    choice: String,
+) -> CmdResult<()> {
+    let choice = archivist_core::CoverChoice::parse(&choice).ok_or("That isn't a cover choice.")?;
+    state.with_session(session, |open| {
+        open.write(|lib| {
+            lib.catalog_mut()
+                .item_set_cover_choice(&uid, choice)
+                .map_err(review::write_err)
+        })
+    })
 }
 
 #[tauri::command(async)]
@@ -1451,6 +1470,7 @@ fn with_commands<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
             reader_progress,
             reader_set_rtl,
             item_set_reading,
+            item_set_cover,
             smoke::dev_log,
             providers_list,
             provider_allow,

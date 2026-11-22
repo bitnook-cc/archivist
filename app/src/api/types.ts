@@ -362,6 +362,25 @@ export interface Item extends ItemSummary {
   details: Record<string, string>;
   /** What Details can offer for its files: download them, or free up space. */
   cloud: ItemCloud;
+  /** Its own cover and an online one, and which is shown; null: no file on this computer. */
+  cover: ItemCover | null;
+}
+
+/** Which cover an item shows: `auto` = the file's own, else the online one. */
+export type CoverChoice = "auto" | "file" | "online";
+
+/**
+ * An item's covers. An online cover is downloaded by a look-up (Open Library, by ISBN) only for
+ * books whose file has no cover of its own; the user can switch between the two.
+ */
+export interface ItemCover {
+  /** The file has a cover of its own (cached). */
+  file: boolean;
+  /** An online cover was downloaded. */
+  online: boolean;
+  choice: CoverChoice;
+  /** What is shown; null: a generated cover. */
+  shown: "file" | "online" | null;
 }
 
 // ---- Cloud files: download / free up space ------------------------------------------------
@@ -796,6 +815,8 @@ export interface LookupResult {
   /** Answers reused from earlier. */
   reused: number;
   asked: number;
+  /** Online covers downloaded for books without one of their own. */
+  covers: number;
   askedLookups: string[];
   notAllowed: string[];
   /** Allowed look-ups that were skipped because their login or key isn't saved. */
@@ -805,7 +826,7 @@ export interface LookupResult {
 
 /** Payload of `providers://progress`. */
 export interface LookupProgress {
-  phase: "asking" | "analyzing" | "done" | "cancelled" | "error";
+  phase: "asking" | "covers" | "analyzing" | "done" | "cancelled" | "error";
   /** The look-up being asked (its name). */
   lookup: string | null;
   done: number;
