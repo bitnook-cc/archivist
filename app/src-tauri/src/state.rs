@@ -70,6 +70,8 @@ pub const NOT_FOUND: &str =
 const EMIT_EVERY: Duration = Duration::from_millis(100);
 /// How many unreadable paths a `done` event names.
 const ERROR_PATHS: usize = 5;
+/// How many files whose details could not be read a finished scan lists.
+const DETAIL_PATHS: usize = 50;
 
 /// A command named a library opening that is no longer the open one (S13).
 pub const SWITCHED: &str =
@@ -1123,6 +1125,17 @@ impl<R: Runtime> ScanJob<R> {
                 .errors
                 .len()
                 .saturating_sub(analysis.extract.changed) as u64,
+            details_unreadable_paths: analysis
+                .extract
+                .errors
+                .iter()
+                .filter(|(_, reason)| reason != archivist_core::extract::CHANGED_SINCE_SCAN)
+                .take(DETAIL_PATHS)
+                .map(|(path, reason)| crate::dto::UnreadableFile {
+                    path: path.clone(),
+                    reason: reason.clone(),
+                })
+                .collect(),
             changed_since_scan: analysis.extract.changed as u64,
             vanished: report.vanished as u64,
             suspicious_vanish: report.suspicious_vanish,

@@ -134,6 +134,9 @@ pub struct ScanProgress {
     /// On `done`: files whose details (embedded metadata) could not be read.
     #[serde(skip_serializing_if = "is_zero")]
     pub details_unreadable: u64,
+    /// On `done`: the first few of those paths, each with what went wrong.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub details_unreadable_paths: Vec<UnreadableFile>,
     /// On `done`: files that changed while they were being looked at (not read; scan
     /// again to include them).
     #[serde(skip_serializing_if = "is_zero")]
@@ -184,6 +187,7 @@ impl ScanProgress {
             unreadable: 0,
             unreadable_paths: Vec::new(),
             details_unreadable: 0,
+            details_unreadable_paths: Vec::new(),
             changed_since_scan: 0,
             vanished: 0,
             suspicious_vanish: false,
@@ -1081,4 +1085,12 @@ pub struct CloudProgress {
     pub not_finished: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+}
+
+/// A file whose details could not be read, and why (the extractor's message).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UnreadableFile {
+    pub path: String,
+    pub reason: String,
 }

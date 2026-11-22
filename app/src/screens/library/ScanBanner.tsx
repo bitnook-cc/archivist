@@ -1,4 +1,4 @@
-import { Cloud, CloudOff, Copy, FileWarning, Info, MonitorSmartphone, Network, X } from "lucide-react";
+import { Cloud, CloudOff, Copy, FileWarning, FolderSearch, Info, MonitorSmartphone, Network, X } from "lucide-react";
 import { useState } from "react";
 import { api, type LibraryWarning, type ScanProgress } from "../../api";
 import { plural, relativeTime } from "../../lib/format";
@@ -104,7 +104,7 @@ function ScanNoticeBanner() {
   if (!notice) return null;
   // Dismissing another notice leaves the online-only one (it has its own memory).
   const dismiss = () =>
-    setNotice(notice.onlineOnly ? { ...notice, unreadable: 0, unreadablePaths: [], detailsUnreadable: 0, changedSinceScan: 0, parked: [], suspiciousVanish: false } : null);
+    setNotice(notice.onlineOnly ? { ...notice, unreadable: 0, unreadablePaths: [], detailsUnreadable: 0, detailsUnreadablePaths: [], changedSinceScan: 0, parked: [], suspiciousVanish: false } : null);
   // Remembered per library: it only comes back when the number of online-only files changes.
   const dismissCloud = () => {
     if (root) dismissOnlineOnly(root, notice.onlineOnly);
@@ -184,6 +184,9 @@ function ScanNoticeBanner() {
           <div className="notice__body">
             <strong>{detailsUnreadableText(notice.detailsUnreadable).title}</strong>
             <p>{detailsUnreadableText(notice.detailsUnreadable).text}</p>
+            {notice.detailsUnreadablePaths.length > 0 && (
+              <FileReasonList files={notice.detailsUnreadablePaths} all={notice.detailsUnreadablePaths.length === notice.detailsUnreadable} />
+            )}
           </div>
           <IconButton label="Dismiss" icon={<X size={14} />} size="sm" onClick={dismiss} />
         </div>
@@ -205,6 +208,27 @@ function ScanNoticeBanner() {
         </div>
       )}
     </>
+  );
+}
+
+/** Files with what went wrong for each, and a way to find each one on disk. */
+function FileReasonList({ files, all }: { files: { path: string; reason: string }[]; all: boolean }) {
+  const reveal = (path: string) => api.revealPath(path).catch((e) => toast({ tone: "error", title: "Couldn’t show the file", description: String(e) }));
+  return (
+    <details className="notice__details">
+      <summary>{all ? "Show the files" : `Show the files (the first ${files.length.toLocaleString()})`}</summary>
+      <ul role="list" className="notice__files">
+        {files.map((f) => (
+          <li key={f.path} className="notice__file">
+            <span className="notice__file-text">
+              <span className="mono">{f.path}</span>
+              <span className="notice__file-reason">{f.reason}</span>
+            </span>
+            <IconButton label="Show in folder" icon={<FolderSearch size={14} />} size="sm" onClick={() => void reveal(f.path)} />
+          </li>
+        ))}
+      </ul>
+    </details>
   );
 }
 
