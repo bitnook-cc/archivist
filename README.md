@@ -26,7 +26,9 @@ preceded the release is in [docs/review.md](docs/review.md).
 - **Organize with undo.** A preview shows every move; files are moved with no-replace
   semantics through a crash-safe journal and can be put back. An interrupted run is
   offered for finishing or putting back.
-- **Covers.** Thumbnails from CBZ, EPUB, PDF and image files, cached by content.
+- **Covers.** Thumbnails from CBZ, EPUB, PDF and image files, cached by content. Books
+  without a cover of their own can get one from Open Library (by ISBN) when you run that
+  look-up; you choose per item which cover to show.
 - **Look-ups (optional).** Ask Open Library, an OpenAI-compatible AI model (Ollama,
   LM Studio, OpenAI, …) or your own script about your files. A look-up defined in a
   library runs only after you allowed it on this computer; API keys stay in the system
