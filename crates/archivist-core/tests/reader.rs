@@ -88,19 +88,35 @@ fn a_crash_fails_that_page_and_a_new_helper_draws_the_others() {
     assert_eq!(starts(&path), 2);
 }
 
+/// Review X6: a page that misses its time limit is stopped, but it is not a crash:
+/// asked again it gets a longer limit, and timeouts never disable the document.
 #[test]
-fn a_page_that_takes_too_long_is_stopped() {
+fn a_page_that_takes_too_long_is_stopped_and_tried_again_later() {
     let dir = tempfile::tempdir().unwrap();
     let path = pdf(dir.path(), "hang.pdf");
     let book = PdfBook::open(&fake(dir.path()), &path, Duration::from_secs(60)).unwrap();
     let started = Instant::now();
     let err = book.page(1, 800).unwrap_err();
-    assert!(matches!(err, ReaderError::Crashed(_)), "{err}");
+    assert!(
+        matches!(&err, ReaderError::Io(e) if e.kind() == std::io::ErrorKind::TimedOut),
+        "{err}"
+    );
     assert!(err.to_string().contains("too long"), "{err}");
     // The 1 s limit plus the grace period, not the minute the fake sleeps.
     assert!(started.elapsed() < Duration::from_secs(10));
     assert!(!book.helper_running());
     assert!(book.page(0, 800).is_ok());
+
+    // Asked again: tried (not refused as a crashed page), with four times the limit.
+    let started = Instant::now();
+    let err = book.page(1, 800).unwrap_err();
+    assert!(matches!(&err, ReaderError::Io(_)), "{err}");
+    assert!(started.elapsed() >= Duration::from_secs(4));
+    // More timeouts than MAX_CRASHES: the other pages still draw.
+    for _ in 1..archivist_core::reader::pdf::MAX_CRASHES {
+        let _ = book.page(1, 800);
+    }
+    assert!(book.page(2, 800).is_ok());
 }
 
 #[test]
@@ -110,6 +126,15 @@ fn answers_that_break_the_protocol_count_as_a_crash() {
     let book = PdfBook::open(&fake(dir.path()), &path, Duration::from_secs(60)).unwrap();
     assert!(matches!(book.page(1, 800), Err(ReaderError::Crashed(_))));
     assert!(book.page(2, 800).is_ok());
+
+    // Review X7: an answer for another page than the one asked for.
+    let path = pdf(dir.path(), "wrongpage.pdf");
+    let book = PdfBook::open(&fake(dir.path()), &path, Duration::from_secs(60)).unwrap();
+    assert!(matches!(book.page(1, 800), Err(ReaderError::Crashed(_))));
+    assert_eq!(
+        book.page(2, 800).unwrap().bytes.as_slice(),
+        b"page 2 at 800"
+    );
 }
 
 #[test]
@@ -229,8 +254,8 @@ fn pdfs_over_the_extraction_cap_open_in_the_reader() {
 
 #[test]
 fn deeply_nested_pdfs_are_left_to_the_helper() {
-    // The nesting pre-scan guards lopdf in this process; the helper is isolated, so a
-    // PDF nested too deeply for lopdf still goes to it (a crash there fails the open
+    // No PDF is parsed in this process; the helper is isolated, so a
+    // deeply nested PDF simply goes to it (a crash there fails the open
     // or that page, calmly).
     let dir = tempfile::tempdir().unwrap();
     let deep = dir.path().join("deep.pdf");

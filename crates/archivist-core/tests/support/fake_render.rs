@@ -11,6 +11,10 @@
 //! - contains `garbage`: exits 0 after writing a file that is not a PNG;
 //! - otherwise: writes a 362×512 PNG filled with [`COLOR`] and exits 0.
 //!
+//! `--info` (details, text excerpts): the `/Title (…)`, `/Author (…)`, … of the raw
+//! bytes and the page objects counted; `text page <n>` per page when text is asked
+//! for; `crash` aborts, `hang` sleeps, `encrypted` exits 4.
+//!
 //! `--serve` (the reader): a document of [`PAGES`] pages of 600×800 points. A page is
 //! answered with the bytes `page <n> at <width>` (as a "JPEG" of `width` × 4/3 width).
 //! - contains `encrypted`: exits 4 before the hello line;
@@ -18,6 +22,7 @@
 //! - contains `crash`: aborts when asked for page 1;
 //! - contains `hang`: sleeps for a minute when asked for page 1;
 //! - contains `garbage`: answers page 1 with a line that is not JSON;
+//! - contains `wrongpage`: answers page 1 as page 2;
 //! - `--idle <s>`: leaves (exit 0) after that long without a request.
 
 use std::{
@@ -33,12 +38,20 @@ const PAGES: usize = 3;
 fn main() {
     let mut args = std::env::args_os().skip(1);
     let (mut input, mut output, mut serve, mut idle) = (None, None, false, 300u64);
+    let (mut info, mut text_chars) = (false, 0usize);
     let mut max_bytes: Option<u64> = None;
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("--input") => input = args.next().map(PathBuf::from),
             Some("--output") => output = args.next().map(PathBuf::from),
             Some("--serve") => serve = true,
+            Some("--info") => info = true,
+            Some("--text-chars") => {
+                text_chars = args
+                    .next()
+                    .and_then(|v| v.to_str().and_then(|s| s.parse().ok()))
+                    .unwrap_or(0)
+            }
             Some("--idle") => {
                 idle = args
                     .next()
@@ -50,7 +63,7 @@ fn main() {
                     .next()
                     .and_then(|v| v.to_str().and_then(|s| s.parse().ok()))
             }
-            Some("--pdfium" | "--size" | "--timeout") => {
+            Some("--pdfium" | "--size" | "--timeout" | "--text-pages") => {
                 args.next();
             }
             _ => std::process::exit(2),
@@ -78,6 +91,9 @@ fn main() {
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
+    if info {
+        return details(&input, &name, text_chars);
+    }
     if serve {
         return serve_pages(&name, Duration::from_secs(idle));
     }
@@ -176,6 +192,12 @@ fn serve_pages(name: &str, idle: Duration) {
             out.flush().unwrap();
             continue;
         }
+        // `wrongpage`: page 1 is answered as page 2 (a confused helper).
+        let page = if page == 1 && name.contains("wrongpage") {
+            2
+        } else {
+            page
+        };
         let body = format!("page {page} at {width}");
         writeln!(
             out,
@@ -188,4 +210,51 @@ fn serve_pages(name: &str, idle: Duration) {
         out.flush().unwrap();
         *last.lock().unwrap() = Instant::now();
     }
+}
+
+/// `--info`: the fields of an uncompressed PDF's info dictionary (`/Title (…)`), its
+/// page objects counted, and `text page <n>` per page when text is asked for.
+fn details(input: &std::path::Path, name: &str, text_chars: usize) {
+    if name.contains("crash") {
+        std::process::abort();
+    }
+    if name.contains("hang") {
+        std::thread::sleep(Duration::from_secs(60));
+        return;
+    }
+    if name.contains("encrypted") {
+        std::process::exit(4);
+    }
+    let bytes = std::fs::read(input).unwrap_or_default();
+    let text = String::from_utf8_lossy(&bytes);
+    let mut out = serde_json::Map::new();
+    out.insert("ok".into(), true.into());
+    let pages = regex::Regex::new(r"/Type\s*/Page[^s]")
+        .unwrap()
+        .find_iter(&text)
+        .count();
+    out.insert("pages".into(), pages.into());
+    for (key, field) in [
+        ("Title", "title"),
+        ("Author", "author"),
+        ("Subject", "subject"),
+        ("Keywords", "keywords"),
+        ("Creator", "creator"),
+        ("Producer", "producer"),
+    ] {
+        let re = regex::Regex::new(&format!(r"/{key}\s*\(([^)]*)\)")).unwrap();
+        if let Some(found) = re.captures(&text) {
+            out.insert(field.into(), found[1].into());
+        }
+    }
+    if text_chars > 0 {
+        let body: String = (1..=pages.min(3))
+            .map(|n| format!("text page {n}\n"))
+            .collect::<String>()
+            .chars()
+            .take(text_chars)
+            .collect();
+        out.insert("text".into(), body.into());
+    }
+    println!("{}", serde_json::Value::Object(out));
 }

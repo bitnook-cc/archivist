@@ -317,7 +317,9 @@ impl Drop for FilingRun {
 }
 
 impl OpenLibrary {
-    pub fn new(library: Library) -> Result<Self, String> {
+    pub fn new(mut library: Library) -> Result<Self, String> {
+        // The PDF helper: covers, and also PDF details in analysis and look-up text.
+        library.set_renderer(crate::thumbs::renderer());
         let root = library.root().to_owned();
         // Read-only: no migrations, and it can never take the write lock away from a scan.
         let reader =

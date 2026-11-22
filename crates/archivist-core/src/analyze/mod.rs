@@ -165,17 +165,19 @@ fn is_classifier(vocab: &Vocab, name: &str) -> bool {
     })
 }
 
-/// Run a full analysis. Usually called through [`crate::Library::analyze`].
+/// Run a full analysis. Usually called through [`crate::Library::analyze`]. PDF details
+/// need the PDF helper (`renderer`).
 pub fn analyze(
     catalog: &mut Catalog,
     root: &Path,
     schema: &Schema,
     seed: &BTreeMap<String, Vec<SeedNode>>,
+    renderer: Option<&crate::thumbs::RenderConfig>,
     progress: &dyn AnalysisSink,
     cancel: &AtomicBool,
 ) -> Result<AnalyzeReport> {
     let mut report = AnalyzeReport {
-        extract: extract::run(catalog, root, progress, cancel)?,
+        extract: extract::run(catalog, root, renderer, progress, cancel)?,
         ..AnalyzeReport::default()
     };
     if report.extract.cancelled || cancel.load(Ordering::Relaxed) {

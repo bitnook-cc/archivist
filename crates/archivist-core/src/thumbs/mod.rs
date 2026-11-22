@@ -13,8 +13,8 @@
 //! image in natural order (`__MACOSX/` and hidden entries skipped); EPUB — the OPF cover
 //! (`properties="cover-image"`, `<meta name="cover">`), else the first image of the
 //! first spine document; PDF — page 1 drawn by PDFium in a helper process when a
-//! [`RenderConfig`] is set ([`render`]), else (or when that fails) the largest JPEG or
-//! 8-bit raw/Flate image on page 1; plain JPEG/PNG/GIF/WebP files.
+//! [`RenderConfig`] is set ([`render`]), else none (PDFs are never parsed in this
+//! process); plain JPEG/PNG/GIF/WebP files.
 //!
 //! Generating never needs the library lock: [`Thumbs`] is a cheap, cloneable handle
 //! (`Send + Sync`) and [`ThumbSource`]s are looked up once with
@@ -159,12 +159,17 @@ pub struct Thumbs {
 
 /// What the page renderer did for one PDF.
 enum PageRender {
-    /// No renderer (or it could not run): the cover comes from embedded images.
+    /// No renderer (or it could not run): no cover until there is one.
     Off,
     /// It was tried (now or, for a file that crashed it, before) and gave nothing.
     Tried,
+    /// It ran out of time: not cached, tried again later with a longer limit.
+    TimedOut(String),
     Image(DynamicImage),
 }
+
+/// How much longer a PDF that timed out before may take the next time.
+const SLOW_FACTOR: u32 = 4;
 
 impl Thumbs {
     /// The cache of the library whose `.archivist/` folder is `meta_dir`.
@@ -175,7 +180,7 @@ impl Thumbs {
         }
     }
 
-    /// Draw PDF covers with this page renderer (`None`: embedded images only).
+    /// Draw PDF covers with this page renderer (`None`: PDFs get no cover).
     pub fn with_renderer(mut self, renderer: Option<RenderConfig>) -> Thumbs {
         self.renderer = renderer;
         self
@@ -227,8 +232,8 @@ impl Thumbs {
         }
     }
 
-    /// Marks a PDF that stopped the render helper (crash or timeout): not rendered
-    /// again until [`THUMB_VERSION`] changes.
+    /// Marks a PDF that crashed the render helper: not rendered again until
+    /// [`THUMB_VERSION`] changes.
     fn no_render_marker(&self, hash: &ContentHash) -> PathBuf {
         self.shard(hash).join(format!("{}.norender", hash.to_hex()))
     }
@@ -240,8 +245,15 @@ impl Thumbs {
             .is_some_and(|v| v >= THUMB_VERSION)
     }
 
+    /// Marks a PDF whose page 1 ran out of time: the next try gets [`SLOW_FACTOR`]
+    /// times the limit. Never permanent: a timeout says as much about the disk or the
+    /// machine as about the file.
+    fn slow_marker(&self, hash: &ContentHash) -> PathBuf {
+        self.shard(hash).join(format!("{}.slow", hash.to_hex()))
+    }
+
     /// Page 1 of a PDF through the render helper, when one is set. Only an I/O error
-    /// reading the file is an error; everything else falls back to embedded images.
+    /// reading the file is an error.
     fn render_page(&self, source: &ThumbSource) -> Result<PageRender> {
         let Some(config) = &self.renderer else {
             return Ok(PageRender::Off);
@@ -249,16 +261,26 @@ impl Thumbs {
         if self.render_failed_before(&source.hash) {
             return Ok(PageRender::Tried);
         }
-        // The helper's own size cap (much larger than lopdf's: PDFium reads lazily from
-        // disk). No nesting pre-scan: it protects lopdf in this process, while a
-        // helper that overflows its stack only ends itself (a crash, marked below).
+        // The helper's own size cap (PDFium reads lazily from disk). No pre-scan of the
+        // file: a helper that overflows its stack only ends itself (a crash, marked
+        // below).
         if fs::metadata(&source.path)?.len() > config.max_bytes() {
             return Ok(PageRender::Tried);
         }
-        match render::render(config, &source.path, ThumbSize::Large.px()) {
-            render::Outcome::Image(image) => Ok(PageRender::Image(image)),
+        let slow = self.slow_marker(&source.hash);
+        let timeout = if slow.is_file() {
+            config.timeout() * SLOW_FACTOR
+        } else {
+            config.timeout()
+        };
+        match render::render_within(config, &source.path, ThumbSize::Large.px(), timeout) {
+            render::Outcome::Image(image) => {
+                let _ = fs::remove_file(&slow);
+                Ok(PageRender::Image(image))
+            }
             render::Outcome::Declined(message) => {
                 tracing::debug!(path = %source.path.display(), %message, "page not rendered");
+                let _ = fs::remove_file(&slow);
                 Ok(PageRender::Tried)
             }
             render::Outcome::Crashed(message) => {
@@ -268,7 +290,14 @@ impl Thumbs {
                     &self.no_render_marker(&source.hash),
                     THUMB_VERSION.to_string().as_bytes(),
                 )?;
+                let _ = fs::remove_file(&slow);
                 Ok(PageRender::Tried)
+            }
+            render::Outcome::TimedOut(message) => {
+                tracing::info!(path = %source.path.display(), %message, "the page took too long; trying again later");
+                fs::create_dir_all(self.shard(&source.hash))?;
+                write_replace(&slow, THUMB_VERSION.to_string().as_bytes())?;
+                Ok(PageRender::TimedOut(message))
             }
             render::Outcome::Unavailable(message) => {
                 tracing::warn!(%message, "page renderer not available");
@@ -284,18 +313,14 @@ impl Thumbs {
     /// the process dies reading this file, it counts as having no cover next time
     /// (retried when [`THUMB_VERSION`] changes).
     pub fn generate(&self, source: &ThumbSource) -> Result<Generated> {
-        self.generate_with(source, None)
+        self.generate_with(source, &crate::extract::BUDGET)
     }
 
     fn attempt_marker(&self, hash: &ContentHash) -> PathBuf {
         self.shard(hash).join(format!("{}.attempt", hash.to_hex()))
     }
 
-    fn generate_with(
-        &self,
-        source: &ThumbSource,
-        budget: Option<&ByteBudget>,
-    ) -> Result<Generated> {
+    fn generate_with(&self, source: &ThumbSource, budget: &ByteBudget) -> Result<Generated> {
         // Transient problems (gone, locked, offline) must not be cached as "no cover".
         fs::File::open(&source.path)?;
         let marker = self.attempt_marker(&source.hash);
@@ -318,8 +343,14 @@ impl Thumbs {
         let unrendered = pdf && matches!(page, PageRender::Off);
         let found = match page {
             PageRender::Image(image) => Ok(Some(image)),
+            // Not the file's fault for sure: nothing cached, tried again later.
+            PageRender::TimedOut(message) => {
+                return Err(Error::Io(std::io::Error::new(ErrorKind::TimedOut, message)))
+            }
+            // PDFs are never parsed in this process: no page, no cover.
+            PageRender::Off | PageRender::Tried if pdf => Ok(None),
             PageRender::Off | PageRender::Tried => match catch_unwind(AssertUnwindSafe(|| {
-                cover::cover(&source.path, &source.media_type, budget)
+                cover::cover(&source.path, &source.media_type, Some(budget))
             })) {
                 Ok(found) => found,
                 Err(_) => Err(ReadError::Bad("cover reader panicked".to_owned())),
@@ -381,8 +412,8 @@ impl Thumbs {
         }
     }
 
-    /// Render every source that is not cached yet, a few at a time (at most
-    /// [`crate::extract`]'s PDF byte budget of PDFs in memory at once). Set `cancel` to
+    /// Render every source that is not cached yet, a few at a time (archive entries and
+    /// images within the process-wide byte budget, [`crate::extract::BUDGET`]). Set `cancel` to
     /// stop after the files being rendered.
     pub fn generate_all(
         &self,
@@ -405,7 +436,6 @@ impl Thumbs {
             .collect();
         let total = todo.len() as u64;
         let done = AtomicU64::new(0);
-        let budget = ByteBudget::new(crate::extract::PDF_BUDGET_BYTES);
         let threads = std::thread::available_parallelism()
             .map_or(1, usize::from)
             .clamp(1, MAX_THREADS);
@@ -415,13 +445,7 @@ impl Thumbs {
                     if cancel.load(Ordering::Relaxed) {
                         return None;
                     }
-                    let pdf = source.media_type == "application/pdf"
-                        && source.size <= crate::extract::MAX_PDF_BYTES;
-                    let _permit = pdf.then(|| budget.acquire(source.size));
-                    if cancel.load(Ordering::Relaxed) {
-                        return None;
-                    }
-                    let result = self.generate_with(source, Some(&budget));
+                    let result = self.generate(source);
                     progress.progress(ThumbProgress {
                         done: done.fetch_add(1, Ordering::Relaxed) + 1,
                         total,
@@ -621,7 +645,6 @@ mod tests {
     use super::test_images::*;
     use super::*;
     use image::{GenericImageView, ImageFormat};
-    use lopdf::dictionary;
 
     fn source(dir: &Path, name: &str, bytes: &[u8], media_type: &str) -> ThumbSource {
         let path = dir.join(name);
@@ -736,46 +759,22 @@ mod tests {
     }
 
     #[test]
-    fn pdf_jpeg_and_flate_images() {
+    fn pdfs_are_never_parsed_in_this_process() {
+        // Review X2: an xref stream with `/W [1099511627776 0 0]` made the PDF parser
+        // that used to read embedded images here allocate a terabyte and abort. PDFs
+        // are only drawn by the helper now; without one there is simply no cover yet.
         let dir = tempfile::tempdir().unwrap();
         let thumbs = Thumbs::new(dir.path());
-        // The larger of two images wins.
-        let small = encoded(20, 20, [0, 0, 200], ImageFormat::Jpeg);
-        let big = encoded(200, 300, [200, 200, 0], ImageFormat::Jpeg);
-        let jpeg = |w: i64, h: i64| {
-            dictionary! {
-                "Type" => "XObject", "Subtype" => "Image", "Width" => w, "Height" => h,
-                "ColorSpace" => "DeviceRGB", "BitsPerComponent" => 8, "Filter" => "DCTDecode",
-            }
-        };
-        let pdf = pdf_with_images(vec![(jpeg(20, 20), small), (jpeg(200, 300), big)]);
-        let src = source(dir.path(), "a.pdf", &pdf, "application/pdf");
-        assert_eq!(thumbs.generate(&src).unwrap(), Generated::Written);
-        let path = thumbs.path(&src.hash, ThumbSize::Small);
-        assert_eq!(image::image_dimensions(&path).unwrap(), (171, 256));
-        assert!(close(color_at_center(&path), [200, 200, 0]));
-
-        // Flate-compressed gray pixels with PNG predictors.
-        let (w, h) = (30usize, 20usize);
-        let mut rows = Vec::new();
-        for _ in 0..h {
-            rows.push(0u8);
-            rows.extend(std::iter::repeat_n(90u8, w));
-        }
-        let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
-        std::io::Write::write_all(&mut z, &rows).unwrap();
-        let data = z.finish().unwrap();
-        let dict = dictionary! {
-            "Type" => "XObject", "Subtype" => "Image", "Width" => w as i64, "Height" => h as i64,
-            "ColorSpace" => "DeviceGray", "BitsPerComponent" => 8, "Filter" => "FlateDecode",
-            "DecodeParms" => dictionary! { "Predictor" => 15, "Columns" => w as i64, "Colors" => 1 },
-        };
-        let pdf = pdf_with_images(vec![(dict, data)]);
-        let src = source(dir.path(), "b.pdf", &pdf, "application/pdf");
-        assert_eq!(thumbs.generate(&src).unwrap(), Generated::Written);
-        let path = thumbs.path(&src.hash, ThumbSize::Large);
-        assert_eq!(image::image_dimensions(&path).unwrap(), (30, 20));
-        assert!(close(color_at_center(&path), [90, 90, 90]));
+        let pdf = crate::extract::test_files::huge_xref_width_pdf();
+        let src = source(dir.path(), "w.pdf", &pdf, "application/pdf");
+        assert_eq!(thumbs.generate(&src).unwrap(), Generated::NoCover);
+        let marker = fs::read_to_string(thumbs.marker(&src.hash)).unwrap();
+        assert!(marker.ends_with(UNRENDERED), "{marker}");
+        let with_renderer = thumbs.with_renderer(Some(RenderConfig::new("none", "none")));
+        assert_eq!(
+            with_renderer.lookup(&src.hash, ThumbSize::Small),
+            Cached::Unknown
+        );
     }
 
     #[test]
@@ -818,15 +817,9 @@ mod tests {
     }
 
     #[test]
-    fn nested_pdfs_and_crash_markers_mean_no_cover() {
+    fn crash_markers_mean_no_cover() {
         let dir = tempfile::tempdir().unwrap();
         let thumbs = Thumbs::new(dir.path());
-        // The reviewer's probe: refused by the pre-scan, not a stack overflow.
-        let evil = crate::extract::pdfsafe::tests::nested_pdf(100_000);
-        let src = source(dir.path(), "evil.pdf", &evil, "application/pdf");
-        assert_eq!(thumbs.generate(&src).unwrap(), Generated::NoCover);
-        assert!(!thumbs.attempt_marker(&src.hash).exists());
-
         // A marker left by a process that died while reading the file: no cover, and
         // not retried until THUMB_VERSION changes.
         let img = encoded(50, 50, [1, 2, 3], ImageFormat::Png);

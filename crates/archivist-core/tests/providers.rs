@@ -1612,3 +1612,60 @@ fn series_only_libraries_keep_the_look_ups_publisher_as_a_clue() {
         .unwrap();
     assert_eq!(series.parent.as_deref(), Some("Image"));
 }
+
+/// Review X3: the PDF text excerpt is read by the PDF helper process, not parsed here
+/// (a PDF that kills its reader used to kill the app on every look-up).
+#[test]
+fn pdf_text_excerpts_come_from_the_pdf_helper() {
+    archivist_core::home::isolate_for_tests();
+    let pdf = b"%PDF-1.4\n1 0 obj << /Type /Page >> endobj\n2 0 obj << /Type /Page >> endobj\n";
+    let mut f = fixture(
+        "ttrpg",
+        &[
+            ("a.pdf", pdf.to_vec()),
+            ("crash.pdf", [&pdf[..], b"% x"].concat()),
+        ],
+    );
+    f.fake_provider("tags", "concurrency = 1\nsend = { text_chars = 12 }");
+    f.fake_response(r#"{"tags":[]}"#);
+    f.approve("fake");
+    // Without the helper: no excerpt.
+    f.run();
+    let texts = |f: &Fixture| -> Vec<(String, serde_json::Value)> {
+        let mut out: Vec<_> = f
+            .fake_requests()
+            .iter()
+            .map(|r| {
+                (
+                    r["name"].as_str().unwrap_or("").to_owned(),
+                    r["text"].clone(),
+                )
+            })
+            .collect();
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    };
+    assert!(
+        texts(&f).iter().all(|(_, t)| t.is_null()),
+        "{:?}",
+        texts(&f)
+    );
+
+    // With it: the first pages' text, whitespace collapsed; a crash means no excerpt.
+    fs::remove_file(f.state.path().join("requests.jsonl")).unwrap();
+    f.library
+        .set_renderer(Some(archivist_core::RenderConfig::new(
+            env!("CARGO_BIN_EXE_archivist-fake-render"),
+            "pdfium",
+        )));
+    f.fake_provider(
+        "tags",
+        "concurrency = 1\nsend = { text_chars = 12 }\nversion = \"2\"",
+    );
+    f.approve("fake");
+    f.run();
+    let got = texts(&f);
+    assert_eq!(got.len(), 2, "{got:?}");
+    assert_eq!(got[0].1, "text page 1 ", "{got:?}");
+    assert!(got[1].1.is_null(), "{got:?}");
+}

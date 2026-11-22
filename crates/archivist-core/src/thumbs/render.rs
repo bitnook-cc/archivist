@@ -5,17 +5,20 @@
 //! draws page 1 with its long edge at the asked size and writes a PNG. This side bounds
 //! it: at most [`MAX_HELPERS`] at a time, a timeout after which the helper and anything
 //! it started are killed (the providers' process tree), and an output size cap. The
-//! helper's exit code says what happened:
+//! helper's exit code says what happened (the same codes for `--info`, which reads a
+//! PDF's details and text for extraction and look-up excerpts, [`info`]):
 //!
 //! | code | meaning | here |
 //! |---|---|---|
 //! | 0 | PNG written | decoded within the usual limits |
 //! | 3, 4, 5, 6 | no page, needs a password, PDFium cannot read it, too large | [`Outcome::Declined`] |
 //! | 2, 8 | bad arguments, PDFium library not loadable | [`Outcome::Unavailable`] |
-//! | 7, anything else, a signal, our timeout | its own watchdog fired, or it crashed | [`Outcome::Crashed`] |
+//! | 7, our timeout | its own watchdog fired, or ours | [`Outcome::TimedOut`] (tried again later) |
+//! | anything else, a signal | it crashed | [`Outcome::Crashed`] |
 
 use super::cover;
 use std::{
+    ffi::OsString,
     io::Read,
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -37,11 +40,11 @@ pub const PDFIUM_LIBRARY: &str = if cfg!(windows) {
 };
 /// How long one page may take (the helper's own watchdog gets the same).
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(15);
-/// Largest PDF handed to the helper (covers and the reader): 4 GiB.
+/// Largest PDF handed to the helper (covers, details, text excerpts and the reader):
+/// 4 GiB.
 ///
-/// Much larger than the in-process cap ([`crate::extract::MAX_PDF_BYTES`], 200 MB),
-/// which exists because lopdf reads the whole file into memory. PDFium reads a
-/// document lazily from disk through a seekable reader (the cross-reference table,
+/// PDFium reads a document lazily from disk through a seekable reader (the
+/// cross-reference table,
 /// then only the objects a page needs), so a big scan costs little more memory than a
 /// small one, and it runs out of process with a time limit per page and its process
 /// tree killed on a stall. The cap is only a sanity bound, well beyond real books and
@@ -63,7 +66,7 @@ pub fn helper_file_name() -> String {
 
 /// Where the page renderer is: the helper executable and the PDFium library it loads.
 /// Set on [`super::Thumbs::with_renderer`] or [`crate::Library::set_renderer`];
-/// without one, PDF covers come from embedded images only.
+/// without one, PDFs get no cover, details or text excerpt.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RenderConfig {
     helper: PathBuf,
@@ -137,11 +140,40 @@ impl RenderConfig {
 pub(crate) enum Outcome {
     Image(image::DynamicImage),
     /// The helper ran and declined (no page, encrypted, unreadable, too large, or an
-    /// unusable image): use the embedded-image cover instead.
+    /// unusable image): no rendered cover.
     Declined(String),
-    /// It crashed or ran out of time: do not render this file again.
+    /// It crashed: do not render this file again.
     Crashed(String),
+    /// It ran out of time (its watchdog or ours): a slow disk or a busy machine as
+    /// much as the file, so it is tried again later, with a longer limit.
+    TimedOut(String),
     /// It could not run at all (missing, PDFium not loadable): not the file's fault.
+    Unavailable(String),
+}
+
+/// What the helper's `--info` mode found in a PDF (see [`info`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize)]
+pub(crate) struct PdfDetails {
+    #[serde(default)]
+    pub pages: u64,
+    pub title: Option<String>,
+    pub author: Option<String>,
+    pub subject: Option<String>,
+    pub keywords: Option<String>,
+    pub creator: Option<String>,
+    pub producer: Option<String>,
+    /// The text of the first pages, when asked for.
+    pub text: Option<String>,
+}
+
+/// What reading a PDF's details gave.
+#[derive(Debug)]
+pub(crate) enum InfoOutcome {
+    Details(PdfDetails),
+    /// Encrypted, unreadable, too large: the file has no details.
+    Declined(String),
+    Crashed(String),
+    TimedOut(String),
     Unavailable(String),
 }
 
@@ -186,32 +218,41 @@ impl Drop for TempFile {
     }
 }
 
-/// Render page 1 of `pdf` with its long edge at `px`.
-pub(crate) fn render(config: &RenderConfig, pdf: &Path, px: u32) -> Outcome {
+/// How a run of the helper ended.
+enum Ran {
+    /// It exited with this code (`None`: a signal); its stdout (at most the asked
+    /// cap) and stderr.
+    Exited {
+        code: Option<i32>,
+        stdout: Vec<u8>,
+        stderr: String,
+    },
+    /// We stopped it at the deadline.
+    Stopped,
+    /// It could not be started or waited for.
+    Failed(String),
+}
+
+/// Run the helper with `args` (after `--pdfium <lib>`) within `timeout` (its own
+/// watchdog gets the same; we kill its process tree [`KILL_GRACE`] later), keeping
+/// up to `max_stdout` bytes of its stdout.
+fn run_helper(config: &RenderConfig, args: &[OsString], timeout: Duration, max_stdout: u64) -> Ran {
     let _slot = Slot::acquire();
     let temp = std::env::temp_dir();
-    let output = TempFile(temp.join(format!(
-        "archivist-render-{}.png",
-        uuid::Uuid::new_v4().simple()
-    )));
-    let pdf = std::path::absolute(pdf).unwrap_or_else(|_| pdf.to_owned());
     let mut command = Command::new(&config.helper);
     command
         .arg("--pdfium")
         .arg(&config.pdfium)
-        .arg("--input")
-        .arg(&pdf)
-        .arg("--output")
-        .arg(&output.0)
-        .arg("--size")
-        .arg(px.to_string())
-        .arg("--max-bytes")
-        .arg(config.max_bytes.to_string())
+        .args(args)
         .arg("--timeout")
-        .arg(config.timeout.as_secs().max(1).to_string())
+        .arg(timeout.as_secs().max(1).to_string())
         .current_dir(&temp)
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
+        .stdout(if max_stdout > 0 {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stderr(Stdio::piped());
     #[cfg(windows)]
     {
@@ -222,21 +263,36 @@ pub(crate) fn render(config: &RenderConfig, pdf: &Path, px: u32) -> Outcome {
     crate::providers::tree::configure(&mut command);
     let mut child = match command.spawn() {
         Ok(child) => child,
-        Err(e) => {
-            return Outcome::Unavailable(format!("cannot start {}: {e}", config.helper.display()))
-        }
+        Err(e) => return Ran::Failed(format!("cannot start {}: {e}", config.helper.display())),
     };
     let mut tree = crate::providers::tree::Tree::attach(&child);
-    let stderr = child.stderr.take().expect("piped");
-    let (err_tx, err_rx) = mpsc::channel();
-    std::thread::spawn(move || {
-        let mut bytes = Vec::new();
-        let mut stderr = stderr;
-        let _ = (&mut stderr).take(MAX_STDERR).read_to_end(&mut bytes);
-        let _ = std::io::copy(&mut stderr, &mut std::io::sink());
-        let _ = err_tx.send(bytes);
-    });
-    let deadline = Instant::now() + config.timeout + KILL_GRACE;
+    let drain = |pipe: Option<Box<dyn Read + Send>>, limit: u64| {
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            if let Some(mut pipe) = pipe {
+                let _ = (&mut pipe).take(limit).read_to_end(&mut bytes);
+                let _ = std::io::copy(&mut pipe, &mut std::io::sink());
+            }
+            let _ = tx.send(bytes);
+        });
+        rx
+    };
+    let out_rx = drain(
+        child
+            .stdout
+            .take()
+            .map(|p| Box::new(p) as Box<dyn Read + Send>),
+        max_stdout,
+    );
+    let err_rx = drain(
+        child
+            .stderr
+            .take()
+            .map(|p| Box::new(p) as Box<dyn Read + Send>),
+        MAX_STDERR,
+    );
+    let deadline = Instant::now() + timeout + KILL_GRACE;
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
@@ -244,35 +300,75 @@ pub(crate) fn render(config: &RenderConfig, pdf: &Path, px: u32) -> Outcome {
                 tree.kill();
                 let _ = child.kill();
                 let _ = child.wait();
-                return Outcome::Crashed(format!(
-                    "no page within {} s (stopped)",
-                    config.timeout.as_secs()
-                ));
+                return Ran::Stopped;
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(10)),
             Err(e) => {
                 tree.kill();
                 let _ = child.kill();
                 let _ = child.wait();
-                return Outcome::Unavailable(e.to_string());
+                return Ran::Failed(e.to_string());
             }
         }
     };
-    // Nothing the helper started outlives it (and the stderr pipe closes).
+    // Nothing the helper started outlives it (and the pipes close).
     tree.kill();
     drop(tree);
+    let stdout = out_rx
+        .recv_timeout(Duration::from_secs(2))
+        .unwrap_or_default();
     let stderr = err_rx
         .recv_timeout(Duration::from_secs(2))
         .unwrap_or_default();
-    let stderr = String::from_utf8_lossy(&stderr).trim().to_owned();
-    let why = |what: &str| {
-        if stderr.is_empty() {
-            what.to_owned()
-        } else {
-            format!("{what}: {stderr}")
+    Ran::Exited {
+        code: status.code(),
+        stdout,
+        stderr: String::from_utf8_lossy(&stderr).trim().to_owned(),
+    }
+}
+
+/// `what`, with the helper's stderr when it said something.
+fn because(what: &str, stderr: &str) -> String {
+    if stderr.is_empty() {
+        what.to_owned()
+    } else {
+        format!("{what}: {stderr}")
+    }
+}
+
+/// Render page 1 of `pdf` with its long edge at `px` within `timeout` (the config's,
+/// or longer for a file that timed out before).
+pub(crate) fn render_within(
+    config: &RenderConfig,
+    pdf: &Path,
+    px: u32,
+    timeout: Duration,
+) -> Outcome {
+    let temp = std::env::temp_dir();
+    let output = TempFile(temp.join(format!(
+        "archivist-render-{}.png",
+        uuid::Uuid::new_v4().simple()
+    )));
+    let pdf = std::path::absolute(pdf).unwrap_or_else(|_| pdf.to_owned());
+    let args: Vec<OsString> = vec![
+        "--input".into(),
+        pdf.into_os_string(),
+        "--output".into(),
+        output.0.clone().into_os_string(),
+        "--size".into(),
+        px.to_string().into(),
+        "--max-bytes".into(),
+        config.max_bytes.to_string().into(),
+    ];
+    let (code, stderr) = match run_helper(config, &args, timeout, 0) {
+        Ran::Exited { code, stderr, .. } => (code, stderr),
+        Ran::Stopped => {
+            return Outcome::TimedOut(format!("no page within {} s (stopped)", timeout.as_secs()))
         }
+        Ran::Failed(message) => return Outcome::Unavailable(message),
     };
-    match status.code() {
+    let why = |what: &str| because(what, &stderr);
+    match code {
         Some(0) => match read_output(&output.0) {
             Ok(image) => Outcome::Image(image),
             Err(e) => Outcome::Declined(format!("unusable page image: {e}")),
@@ -283,9 +379,69 @@ pub(crate) fn render(config: &RenderConfig, pdf: &Path, px: u32) -> Outcome {
         Some(6) => Outcome::Declined(why("too large")),
         Some(2) => Outcome::Unavailable(why("helper refused its arguments")),
         Some(8) => Outcome::Unavailable(why("PDFium could not be loaded")),
-        Some(7) => Outcome::Crashed(why("timed out")),
+        Some(7) => Outcome::TimedOut(why("timed out")),
         Some(code) => Outcome::Crashed(why(&format!("exited with code {code}"))),
         None => Outcome::Crashed(why("killed by a signal")),
+    }
+}
+
+/// Largest `--info` answer accepted (metadata fields are capped by the helper, the text
+/// by what was asked).
+const MAX_INFO_BYTES: u64 = 1024 * 1024;
+
+/// The details of `pdf` (title, author, …, page count) and, when `text_chars` is above
+/// 0, the text of its first `text_pages` pages, read by the helper's `--info` mode.
+pub(crate) fn info(
+    config: &RenderConfig,
+    pdf: &Path,
+    text_pages: u32,
+    text_chars: usize,
+) -> InfoOutcome {
+    let pdf = std::path::absolute(pdf).unwrap_or_else(|_| pdf.to_owned());
+    let args: Vec<OsString> = vec![
+        "--info".into(),
+        "--input".into(),
+        pdf.into_os_string(),
+        "--max-bytes".into(),
+        config.max_bytes.to_string().into(),
+        "--text-pages".into(),
+        text_pages.to_string().into(),
+        "--text-chars".into(),
+        text_chars.to_string().into(),
+    ];
+    let limit = MAX_INFO_BYTES.max(text_chars as u64 * 4 + 64 * 1024);
+    let (code, stdout, stderr) = match run_helper(config, &args, config.timeout, limit + 1) {
+        Ran::Exited {
+            code,
+            stdout,
+            stderr,
+        } => (code, stdout, stderr),
+        Ran::Stopped => {
+            return InfoOutcome::TimedOut(format!(
+                "no answer within {} s (stopped)",
+                config.timeout.as_secs()
+            ))
+        }
+        Ran::Failed(message) => return InfoOutcome::Unavailable(message),
+    };
+    let why = |what: &str| because(what, &stderr);
+    match code {
+        Some(0) if stdout.len() as u64 > limit => {
+            InfoOutcome::Crashed("the answer is too long".into())
+        }
+        Some(0) => match serde_json::from_slice::<PdfDetails>(&stdout) {
+            Ok(details) => InfoOutcome::Details(details),
+            Err(e) => InfoOutcome::Crashed(format!("unreadable answer: {e}")),
+        },
+        Some(3) => InfoOutcome::Details(PdfDetails::default()),
+        Some(4) => InfoOutcome::Declined(why("encrypted")),
+        Some(5) => InfoOutcome::Declined(why("not readable")),
+        Some(6) => InfoOutcome::Declined(why("too large")),
+        Some(2) => InfoOutcome::Unavailable(why("helper refused its arguments")),
+        Some(8) => InfoOutcome::Unavailable(why("PDFium could not be loaded")),
+        Some(7) => InfoOutcome::TimedOut(why("timed out")),
+        Some(code) => InfoOutcome::Crashed(why(&format!("exited with code {code}"))),
+        None => InfoOutcome::Crashed(why("killed by a signal")),
     }
 }
 
@@ -336,7 +492,7 @@ mod tests {
         let pdf = dir.path().join("a.pdf");
         std::fs::write(&pdf, b"%PDF-1.4").unwrap();
         assert!(matches!(
-            render(&config, &pdf, 512),
+            render_within(&config, &pdf, 512, config.timeout()),
             Outcome::Unavailable(_)
         ));
     }

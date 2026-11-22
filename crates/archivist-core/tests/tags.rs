@@ -78,6 +78,11 @@ fn library(kind: &str, files: &[(&str, Vec<u8>)]) -> (TempDir, Library) {
         write(dir.path(), rel, content);
     }
     let mut library = Library::create(dir.path(), "Test", kind).unwrap();
+    // PDF details come from the PDF helper (here the fake one).
+    library.set_renderer(Some(archivist_core::RenderConfig::new(
+        env!("CARGO_BIN_EXE_archivist-fake-render"),
+        "pdfium",
+    )));
     library.scan(&NoProgress, &AtomicBool::new(false)).unwrap();
     analyze(&mut library);
     (dir, library)

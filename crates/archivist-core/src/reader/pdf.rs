@@ -4,13 +4,15 @@
 //! document loads PDFium and the file once and draws pages on request over a pipe
 //! (the protocol is in `crates/archivist-render/src/serve.rs`). This side bounds it:
 //! the helper's size cap ([`RenderConfig::max_bytes`], 4 GiB: PDFium reads lazily
-//! from disk, so this is not the 200 MB in-process cap) before it starts, a time limit
+//! from disk) before it starts, a time limit
 //! per page after
 //! which the helper (and anything it started) is killed, an answer size cap, and a
-//! cache of drawn pages per document ([`CACHE_BYTES`]). When the helper crashes or
-//! runs out of time on a page, that page reports [`ReaderError::Crashed`] from then
+//! cache of drawn pages per document ([`CACHE_BYTES`]). When the helper crashes on a
+//! page (or answers for another page), that page reports [`ReaderError::Crashed`] from then
 //! on (it is not tried again) and the next page starts a fresh helper, at most
-//! [`MAX_CRASHES`] times per document. A helper that left because it was idle
+//! [`MAX_CRASHES`] times per document. A page that runs out of time is not a crash: it
+//! reports a timed-out [`ReaderError::Io`] and is drawn again on request with
+//! [`SLOW_FACTOR`] times the limit. A helper that left because it was idle
 //! (`--idle`) is restarted quietly.
 
 use super::{
@@ -35,8 +37,13 @@ use std::{
 
 /// Drawn pages kept per open document.
 pub const CACHE_BYTES: u64 = 64 * 1024 * 1024;
-/// Helper crashes (or timeouts) after which a document stops drawing pages.
+/// Helper crashes after which a document stops drawing pages.
 pub const MAX_CRASHES: u32 = 3;
+/// How much longer a page that ran out of time may take when it is asked for again.
+pub const SLOW_FACTOR: u32 = 4;
+/// Answers read ahead of the requests waiting for them (each at most
+/// [`MAX_PAGE_BYTES`]): the helper waits on the pipe beyond that.
+const QUEUED_ANSWERS: usize = 1;
 /// The helper leaves after this long without a request (it is restarted on demand).
 pub const DEFAULT_IDLE: Duration = Duration::from_secs(300);
 /// Narrowest and widest page asked for.
@@ -105,8 +112,15 @@ impl Helper {
             .arg(pdf)
             .arg("--max-bytes")
             .arg(config.max_bytes().to_string())
+            // Its own watchdog allows a slow page its longer second chance; this side
+            // stops ordinary pages sooner (see `PdfBook::page`).
             .arg("--timeout")
-            .arg(config.timeout().as_secs().max(1).to_string())
+            .arg(
+                (config.timeout() * SLOW_FACTOR)
+                    .as_secs()
+                    .max(1)
+                    .to_string(),
+            )
             .arg("--idle")
             .arg(idle.as_secs().max(1).to_string())
             .current_dir(&temp)
@@ -140,7 +154,7 @@ impl Helper {
                 kept.extend_from_slice(&chunk[..n.min(room)]);
             }
         });
-        let (tx, frames) = mpsc::channel();
+        let (tx, frames) = mpsc::sync_channel(QUEUED_ANSWERS);
         std::thread::spawn(move || read_frames(stdout, &tx));
         let mut helper = Helper {
             stdin: child.stdin.take(),
@@ -273,7 +287,7 @@ impl Helper {
 }
 
 /// Read answers from the helper's stdout until it closes (or breaks the protocol).
-fn read_frames(stdout: impl Read, tx: &mpsc::Sender<Frame>) {
+fn read_frames(stdout: impl Read, tx: &mpsc::SyncSender<Frame>) {
     let mut reader = BufReader::new(stdout);
     loop {
         let mut line = Vec::new();
@@ -306,8 +320,10 @@ fn read_frames(stdout: impl Read, tx: &mpsc::Sender<Frame>) {
 struct State {
     helper: Option<Helper>,
     crashes: u32,
-    /// Pages the helper crashed or stalled on: not tried again.
+    /// Pages the helper crashed on: not tried again.
     bad: HashSet<usize>,
+    /// Pages that ran out of time: asked again with [`SLOW_FACTOR`] times the limit.
+    slow: HashSet<usize>,
 }
 
 /// An open PDF for the reader: one helper, started when the book opens.
@@ -333,8 +349,8 @@ impl std::fmt::Debug for PdfBook {
 impl PdfBook {
     /// Open the PDF at `path` with the helper of `config` (it leaves after `idle`
     /// without a request). Refused over the helper's size cap
-    /// ([`ReaderError::TooLarge`]). There is no nesting pre-scan (design §6.5): it
-    /// guards lopdf in this process, while a helper that overflows its stack only
+    /// ([`ReaderError::TooLarge`]). No PDF is parsed in this process (design §6.5): a
+    /// helper that overflows its stack only
     /// ends itself, which fails the open ([`ReaderError::Crashed`]) or that page.
     pub fn open(
         config: &RenderConfig,
@@ -360,6 +376,7 @@ impl PdfBook {
                 helper: Some(helper),
                 crashes: 0,
                 bad: HashSet::new(),
+                slow: HashSet::new(),
             }),
             cache: Mutex::new(PageCache::new(CACHE_BYTES)),
         })
@@ -409,7 +426,11 @@ impl PdfBook {
             ));
         }
         let request = serde_json::json!({ "op": "render", "page": n, "width": width });
-        let timeout = self.config.timeout() + GRACE;
+        let timeout = if state.slow.contains(&n) {
+            self.config.timeout() * SLOW_FACTOR + GRACE
+        } else {
+            self.config.timeout() + GRACE
+        };
         let mut restarted_idle = false;
         loop {
             if state.helper.is_none() {
@@ -428,7 +449,19 @@ impl PdfBook {
                 }
             }
             let helper = state.helper.as_mut().expect("started above");
-            match helper.request(&request, timeout) {
+            let answer = helper.request(&request, timeout);
+            // An answer for another page breaks the protocol: treated as a crash.
+            let answer = match answer {
+                Ok(frame)
+                    if frame.header["ok"] == true
+                        && frame.header["page"].as_u64() != Some(n as u64) =>
+                {
+                    helper.kill();
+                    Err(Lost::Gone(None))
+                }
+                other => other,
+            };
+            match answer {
                 Ok(frame) if frame.header["ok"] == true => {
                     let w = frame.header["width"].as_u64().unwrap_or(0) as u32;
                     let h = frame.header["height"].as_u64().unwrap_or(0) as u32;
@@ -455,6 +488,20 @@ impl PdfBook {
                 Err(Lost::Gone(Some(0))) if !restarted_idle => {
                     restarted_idle = true;
                     state.helper = None;
+                }
+                // Out of time (our limit or the helper's own watchdog, exit 7): a slow
+                // disk or a busy machine as much as the page. Not a crash: asked again
+                // later with a longer limit, and it does not count against the document.
+                Err(Lost::TimedOut | Lost::Gone(Some(7))) => {
+                    let helper = state.helper.take().expect("present");
+                    let why = helper.why("the page took too long to draw; try again");
+                    drop(helper);
+                    state.slow.insert(n);
+                    tracing::info!(page = n, %why, "PDF page not drawn in time");
+                    return Err(ReaderError::Io(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        why,
+                    )));
                 }
                 Err(lost) => {
                     let helper = state.helper.take().expect("present");

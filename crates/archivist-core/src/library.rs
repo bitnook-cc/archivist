@@ -236,7 +236,7 @@ pub struct Library {
     /// Id of an interrupted Organize journal, if any (journals are only written through
     /// this handle, which holds the lock, so it is refreshed after each filing call).
     organize_pending: Option<String>,
-    /// PDF page renderer for thumbnails ([`Library::set_renderer`]).
+    /// PDF helper for covers, details and text excerpts ([`Library::set_renderer`]).
     renderer: Option<RenderConfig>,
 }
 
@@ -694,10 +694,16 @@ impl Library {
         Thumbs::new(&self.meta_dir()).with_renderer(self.renderer.clone())
     }
 
-    /// Draw PDF covers with this page renderer from now on (`None`: embedded images
-    /// only, the default). Not stored: the app and the CLI set it on every open.
+    /// Use this PDF helper from now on for covers, details (analysis) and look-up text
+    /// excerpts (`None`, the default: PDFs get none of those). Not stored: the app and
+    /// the CLI set it on every open.
     pub fn set_renderer(&mut self, renderer: Option<RenderConfig>) {
         self.renderer = renderer;
+    }
+
+    /// The PDF helper set with [`Library::set_renderer`].
+    pub fn renderer(&self) -> Option<&RenderConfig> {
+        self.renderer.as_ref()
     }
 
     /// Where to read each of `hashes` for a thumbnail: one present (not cloud-only)
@@ -789,6 +795,7 @@ impl Library {
             &self.root,
             &self.config.schema,
             &seed,
+            self.renderer.as_ref(),
             progress,
             cancel,
         )?;

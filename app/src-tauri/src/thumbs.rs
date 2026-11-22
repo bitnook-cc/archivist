@@ -40,8 +40,8 @@ static RENDERER: OnceLock<Option<RenderConfig>> = OnceLock::new();
 /// and the PDFium library among the bundle's resources (Windows: `pdfium/pdfium.dll`;
 /// macOS: `Contents/Frameworks/libpdfium.dylib`). `ARCHIVIST_RENDER_HELPER` and
 /// `ARCHIVIST_PDFIUM` override both; in debug builds the library is also looked for
-/// where `scripts/fetch-pdfium.sh` puts it. When either is missing, PDF covers come from
-/// embedded images only: never an error.
+/// where `scripts/fetch-pdfium.sh` puts it. When either is missing, PDFs get no cover,
+/// details or text excerpt: never an error.
 pub fn init_renderer<R: Runtime>(app: &AppHandle<R>) {
     let _ = RENDERER.set(find_renderer(app));
 }
@@ -73,7 +73,7 @@ fn find_renderer<R: Runtime>(app: &AppHandle<R>) -> Option<RenderConfig> {
             config.helper().display(),
             config.pdfium().display()
         ),
-        None => eprintln!("archivist: no PDF page renderer; covers from embedded images"),
+        None => eprintln!("archivist: no PDF page renderer; PDFs get no covers or details"),
     }
     found
 }

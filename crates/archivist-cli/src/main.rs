@@ -60,7 +60,7 @@ enum Command {
         #[arg(long)]
         json: bool,
         /// PDFium library for drawing PDF pages (with --render-helper; default:
-        /// $ARCHIVIST_PDFIUM). Without both, PDF covers come from embedded images only.
+        /// $ARCHIVIST_PDFIUM). Without both, PDFs get no cover.
         #[arg(long, value_name = "FILE")]
         pdfium: Option<PathBuf>,
         /// The archivist-render helper that draws PDF pages (default:
@@ -298,7 +298,10 @@ fn open_library(dir: Option<PathBuf>) -> Result<Library> {
     let options = OpenOptions {
         force: FORCE_OPEN.load(Ordering::Relaxed),
     };
-    let library = Library::open_with(library_root(dir)?, options)?;
+    let mut library = Library::open_with(library_root(dir)?, options)?;
+    // PDF covers, details and text excerpts need the PDF helper: from the environment
+    // here (`thumbs` also takes it as options).
+    library.set_renderer(RenderConfig::from_env().filter(RenderConfig::is_available));
     remember(&library);
     Ok(library)
 }
