@@ -4,7 +4,13 @@
 //! Never edit a released migration: append a new one instead.
 
 /// All migrations, oldest first. `MIGRATIONS.len()` is the current schema version.
-pub const MIGRATIONS: &[&str] = &[V1, V2, V3, V4, V5, V6];
+pub const MIGRATIONS: &[&str] = &[V1, V2, V3, V4, V5, V6, V7];
+
+/// Online covers (design §3, Thumbnails): which cover an item shows. `NULL` = automatic
+/// (the file's own, else an online one), `file` or `online` (`thumbs::CoverChoice`).
+const V7: &str = r#"
+ALTER TABLE items ADD COLUMN cover TEXT;
+"#;
 
 /// Analysis fixes of the second review (renumbered when merged).
 ///

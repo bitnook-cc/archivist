@@ -23,7 +23,7 @@ use crate::{
     hash::ContentHash,
     library::Library,
     preset::SeedNode,
-    thumbs::RenderConfig,
+    thumbs::{Cached, Generated, RenderConfig, ThumbSize, ThumbSource, Thumbs},
     Result,
 };
 use rusqlite::{params, Connection, OptionalExtension};
@@ -72,6 +72,9 @@ pub enum ProviderPhase {
     Asking,
     /// Re-running analysis with the new signals.
     Analyzing,
+    /// Downloading covers from `provider` for books without one of their own;
+    /// `done`/`total` count the candidates.
+    Covers,
 }
 
 /// A progress update.
@@ -115,6 +118,8 @@ pub struct ProviderRunStats {
     pub skipped: usize,
     /// Tags received (asked and cached).
     pub tags: usize,
+    /// Online covers downloaded now (for files without a cover of their own).
+    pub covers: usize,
     /// Why it was not asked about the remaining files (repeated timeouts).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stopped: Option<String>,
@@ -268,6 +273,7 @@ pub(crate) fn run(
         known: known_names(library.catalog().conn(), &levels, &library.seed())?,
     };
 
+    let thumbs = library.thumbs();
     let mut touched: HashSet<ContentHash> = HashSet::new();
     let mut answered: HashSet<ContentHash> = HashSet::new();
     for (provider, config_hash, limit) in &providers {
@@ -275,7 +281,8 @@ pub(crate) fn run(
             report.cancelled = true;
             break;
         }
-        let stats = run_one(
+        let mut covers: Vec<(ContentHash, String)> = Vec::new();
+        let mut stats = run_one(
             library.catalog_mut().conn_mut(),
             renderer.as_ref(),
             provider.as_ref(),
@@ -290,7 +297,21 @@ pub(crate) fn run(
             &mut report.failures,
             &mut touched,
             &mut answered,
+            &mut covers,
         )?;
+        if !covers.is_empty() && !cancel.load(Ordering::Relaxed) {
+            fetch_covers(
+                provider.as_ref(),
+                &thumbs,
+                &targets,
+                &covers,
+                options.refresh,
+                sink,
+                cancel,
+                &mut stats,
+                &mut report.failures,
+            );
+        }
         report.providers.push(stats);
     }
     report.touched = touched.len();
@@ -383,7 +404,14 @@ fn run_one(
     failures: &mut Vec<ProviderFailure>,
     touched: &mut HashSet<ContentHash>,
     answered: &mut HashSet<ContentHash>,
+    covers: &mut Vec<(ContentHash, String)>,
 ) -> Result<ProviderRunStats> {
+    let fetches_covers = provider.fetches_covers();
+    let mut note_cover = |hash: ContentHash, response: &TagResponse| {
+        if let Some(reference) = response.cover.as_ref().filter(|_| fetches_covers) {
+            covers.push((hash, reference.clone()));
+        }
+    };
     let id = provider.id().to_owned();
     let mut stats = ProviderRunStats {
         id: id.clone(),
@@ -417,6 +445,7 @@ fn run_one(
             Some(response) => {
                 stats.cached += 1;
                 stats.tags += response.tags.len();
+                note_cover(target.hash, &response);
                 if has_answer(&response) {
                     answered.insert(target.hash);
                 }
@@ -494,6 +523,7 @@ fn run_one(
                         answered.insert(target.hash);
                     }
                     store(conn, target.hash, &id, provider.version(), key, &response)?;
+                    note_cover(target.hash, &response);
                     if apply(conn, target.hash, &source, &response, levels)? {
                         touched.insert(target.hash);
                     }
@@ -540,6 +570,89 @@ fn run_one(
         Ok(())
     })?;
     Ok(stats)
+}
+
+/// Download online covers for the answered files that have no cover of their own
+/// (design §3, Thumbnails): the file's thumbnail is generated first when it is not
+/// known yet, and only a `.none` result ("no readable cover") asks the provider. A
+/// cached online cover is kept unless `refresh`. Failures are reported per file and
+/// never stop the run; the answers themselves are already saved.
+#[allow(clippy::too_many_arguments)]
+fn fetch_covers(
+    provider: &dyn TagProvider,
+    thumbs: &Thumbs,
+    targets: &[Target],
+    covers: &[(ContentHash, String)],
+    refresh: bool,
+    sink: &dyn ProviderSink,
+    cancel: &AtomicBool,
+    stats: &mut ProviderRunStats,
+    failures: &mut Vec<ProviderFailure>,
+) {
+    let id = provider.id().to_owned();
+    let mut seen: HashSet<ContentHash> = HashSet::new();
+    let todo: Vec<(&Target, &str)> = covers
+        .iter()
+        .filter(|(hash, _)| seen.insert(*hash))
+        .filter(|(hash, _)| refresh || thumbs.lookup_online(hash, ThumbSize::Small).is_none())
+        .filter_map(|(hash, reference)| {
+            let target = targets.iter().find(|t| t.hash == *hash)?;
+            Some((target, reference.as_str()))
+        })
+        .collect();
+    let total = todo.len() as u64;
+    for (done, (target, reference)) in todo.into_iter().enumerate() {
+        if cancel.load(Ordering::Relaxed) {
+            return;
+        }
+        sink.progress(ProviderProgress {
+            phase: ProviderPhase::Covers,
+            provider: id.clone(),
+            done: done as u64,
+            total,
+            current_path: Some(target.path.clone()),
+        });
+        let mut fail = |message: String| {
+            tracing::debug!(provider = %id, path = %target.path, %message, "cover not fetched");
+            if failures.len() < MAX_REPORTED_FAILURES {
+                failures.push(ProviderFailure {
+                    provider: id.clone(),
+                    path: target.path.clone(),
+                    message,
+                });
+            }
+        };
+        // Fallback only: the file's own cover always wins.
+        let own = match thumbs.lookup(&target.hash, ThumbSize::Small) {
+            Cached::Unknown => {
+                let source = ThumbSource {
+                    hash: target.hash,
+                    media_type: target.media_type.clone(),
+                    size: std::fs::metadata(&target.abs).map_or(0, |m| m.len()),
+                    path: target.abs.clone(),
+                };
+                match thumbs.generate(&source) {
+                    Ok(Generated::Written) => true,
+                    Ok(Generated::NoCover) => false,
+                    // Unreadable right now: whether it has a cover is unknown.
+                    Err(_) => continue,
+                }
+            }
+            Cached::Hit(_) => true,
+            Cached::NoCover => false,
+        };
+        if own {
+            continue;
+        }
+        match provider.cover(reference) {
+            Ok(Some(bytes)) => match thumbs.store_online(&target.hash, &bytes) {
+                Ok(()) => stats.covers += 1,
+                Err(e) => fail(format!("cover: {e}")),
+            },
+            Ok(None) => {}
+            Err(e) => fail(format!("cover: {e}")),
+        }
+    }
 }
 
 /// A saved answer for the cache key `key`; a "don't know" answer older than
@@ -846,11 +959,14 @@ mod tests {
                 confidence: 1.0,
             }],
             fields: [("year".to_owned(), "2014".to_owned())].into(),
+            cover: Some("123".into()),
         };
         let signals = signals_of("provider:x", &response, &levels);
         let get = |key: &str| signals.iter().find(|s| s.key == key).unwrap();
         assert_eq!(get("edition").confidence, MAX_TAG_CONFIDENCE);
         assert_eq!(get("system").value, "D&D");
         assert_eq!(get("year").confidence, FIELD_CONFIDENCE);
+        // A cover reference is not evidence.
+        assert!(signals.iter().all(|s| s.key != "cover" && s.value != "123"));
     }
 }

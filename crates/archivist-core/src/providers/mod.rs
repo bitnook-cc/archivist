@@ -121,6 +121,11 @@ pub struct TagResponse {
         skip_serializing_if = "BTreeMap::is_empty"
     )]
     pub fields: BTreeMap<String, String>,
+    /// A provider's reference to a cover image it can download
+    /// ([`TagProvider::cover`]; Open Library: the cover id). Kept with the cached
+    /// answer, never a signal; ignored for providers that fetch no covers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cover: Option<String>,
 }
 
 /// One tag: a value for a node type (a schema level feeds the hierarchy; other types
@@ -238,6 +243,13 @@ impl TagResponse {
             .map(|(k, v)| (k.trim().to_lowercase(), clip(v.trim())))
             .filter(|(k, v)| !k.is_empty() && !v.is_empty())
             .collect();
+        // A short token only (an id), else dropped.
+        self.cover = self.cover.take().map(|c| c.trim().to_owned()).filter(|c| {
+            !c.is_empty()
+                && c.len() <= 64
+                && c.chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.'))
+        });
         Ok(self)
     }
 }
@@ -335,6 +347,18 @@ pub trait TagProvider: Send + Sync {
     fn cache_input(&self, req: &TagRequest) -> Option<String> {
         let _ = req;
         None
+    }
+    /// Whether [`TagProvider::cover`] can download covers (default: no).
+    fn fetches_covers(&self) -> bool {
+        false
+    }
+    /// Download the cover image an answer names (its [`TagResponse::cover`]): the raw
+    /// bytes, checked and re-encoded by the caller (`Thumbs::store_online`).
+    /// `Ok(None)`: the service has no image for it. Only asked during a look-up run,
+    /// for files without a readable cover of their own (design §3, Thumbnails).
+    fn cover(&self, reference: &str) -> Result<Option<Vec<u8>>> {
+        let _ = reference;
+        Ok(None)
     }
     /// What requests should contain (default: relative path, no text, known names).
     fn wants(&self) -> Wants {

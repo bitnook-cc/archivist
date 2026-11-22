@@ -912,6 +912,27 @@ impl Library {
         }
     }
 
+    /// What the thumbnail cache holds for the item `uid`'s cover (its own, an online
+    /// one) and which one it shows. `None`: the item has no present file.
+    pub fn cover_status(&self, uid: &str) -> Result<Option<crate::thumbs::CoverStatus>> {
+        let choice = self.catalog.item_cover_choice(uid)?;
+        Ok(self
+            .catalog
+            .item_cover_hash(uid)?
+            .map(|hash| self.thumbs().status(&hash, choice)))
+    }
+
+    /// Choose which cover the item `uid` shows ([`crate::thumbs::CoverChoice`]); kept
+    /// in the catalog. Returns the new [`Library::cover_status`].
+    pub fn set_cover_choice(
+        &mut self,
+        uid: &str,
+        choice: crate::thumbs::CoverChoice,
+    ) -> Result<Option<crate::thumbs::CoverStatus>> {
+        self.catalog.item_set_cover_choice(uid, choice)?;
+        self.cover_status(uid)
+    }
+
     /// Render the thumbnails of `hashes` that are not cached yet (see
     /// [`Thumbs::generate_all`]). For work off the library lock, take
     /// [`Library::thumb_sources`] and [`Library::thumbs`] and call `generate_all` on

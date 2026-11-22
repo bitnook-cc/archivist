@@ -93,6 +93,70 @@ fn read(mut response: ureq::http::Response<ureq::Body>) -> Result<Reply> {
     })
 }
 
+/// A response with a binary body (images).
+pub(crate) struct BytesReply {
+    pub status: u16,
+    pub body: Vec<u8>,
+    /// Response headers (names lowercase).
+    pub headers: Vec<(String, String)>,
+}
+
+impl BytesReply {
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, v)| v.as_str())
+    }
+}
+
+/// `GET url` for a binary body of at most `max` bytes (a larger one is an error, and
+/// is not read further). Redirects are returned, not followed (see [`agent`]).
+pub(crate) fn get_bytes(
+    agent: &ureq::Agent,
+    url: &str,
+    accept: &str,
+    max: u64,
+) -> Result<BytesReply> {
+    let mut response = agent
+        .get(url)
+        .header("Accept", accept)
+        .call()
+        .map_err(transport)?;
+    let status = response.status().as_u16();
+    let headers = response
+        .headers()
+        .iter()
+        .filter_map(|(name, value)| {
+            Some((
+                name.as_str().to_ascii_lowercase(),
+                value.to_str().ok()?.to_owned(),
+            ))
+        })
+        .collect();
+    let body = if (200..300).contains(&status) {
+        response
+            .body_mut()
+            .with_config()
+            .limit(max)
+            .read_to_vec()
+            .map_err(|e| match e {
+                ureq::Error::BodyExceedsLimit(_) => Error::Provider(format!(
+                    "the download is larger than {} MB",
+                    max / (1024 * 1024)
+                )),
+                other => transport(other),
+            })?
+    } else {
+        Vec::new()
+    };
+    Ok(BytesReply {
+        status,
+        body,
+        headers,
+    })
+}
+
 pub(crate) fn get(agent: &ureq::Agent, url: &str) -> Result<Reply> {
     get_with(agent, url, None)
 }
