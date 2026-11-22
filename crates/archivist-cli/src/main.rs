@@ -2,8 +2,9 @@ mod output;
 
 use anyhow::{Context, Result};
 use archivist_core::{
-    backup, providers, recent, teach_candidates, AssignOptions, ItemFilter, Library, OpenOptions,
-    PlanScope, Preset, ProviderScope, RenderConfig, SuggestionFilter, HIGH_CONFIDENCE,
+    backup, providers, recent, stamp, teach_candidates, AssignOptions, ItemFilter, Library,
+    LibraryConfig, LibraryWarning, LocationWarning, OpenOptions, PlanScope, Preset, ProviderScope,
+    ReadOnlyLibrary, RenderConfig, SuggestionFilter, HIGH_CONFIDENCE, META_DIR,
 };
 use clap::{Parser, Subcommand};
 use std::{
@@ -318,17 +319,45 @@ fn open_library(dir: Option<PathBuf>) -> Result<Library> {
     // PDF covers, details and text excerpts need the PDF helper: from the environment
     // here (`thumbs` also takes it as options).
     library.set_renderer(RenderConfig::from_env().filter(RenderConfig::is_available));
-    remember(&library);
+    remember(library.root(), library.config());
     Ok(library)
 }
 
-/// Put `library` at the top of the recent list (shared with the app).
-fn remember(library: &Library) {
-    let root: PathBuf = std::path::absolute(library.root())
-        .unwrap_or_else(|_| library.root().to_owned())
+/// Open the library enclosing `dir` (or the current directory) for reading only: no
+/// lock and no stamp, so the command works while the app has the library open (design
+/// §3). What only a writing open can do first (migrate an older catalog, finish an
+/// interrupted restore, start a catalog with `--new-catalog`) is done by opening it
+/// for writing once, as these commands always did; if that fails too (the app has it
+/// open), the read-only open's explanation is shown.
+fn open_read_only(dir: Option<PathBuf>) -> Result<ReadOnlyLibrary> {
+    use archivist_core::Error as E;
+    let root = library_root(dir)?;
+    let writing_open_fixes = |e: &E| match e {
+        E::CatalogNeedsUpgrade { .. } | E::RestorePending => true,
+        E::CatalogMissing { .. } => NEW_CATALOG.load(Ordering::Relaxed),
+        _ => false,
+    };
+    let library = match ReadOnlyLibrary::open(&root) {
+        Ok(library) => library,
+        Err(e) if writing_open_fixes(&e) => {
+            match open_library(Some(root.clone())) {
+                Ok(writer) => drop(writer),
+                Err(_) => return Err(e.into()),
+            }
+            ReadOnlyLibrary::open(&root)?
+        }
+        Err(e) => return Err(e.into()),
+    };
+    remember(library.root(), library.config());
+    Ok(library)
+}
+
+/// Put the library at `root` at the top of the recent list (shared with the app).
+fn remember(root: &Path, config: &LibraryConfig) {
+    let root: PathBuf = std::path::absolute(root)
+        .unwrap_or_else(|_| root.to_owned())
         .components()
         .collect();
-    let config = library.config();
     recent::touch(&root, &config.name, &config.kind, None);
 }
 
@@ -369,7 +398,7 @@ fn main() -> Result<()> {
                     .unwrap_or_else(|| "Library".into()),
             };
             let library = Library::create(&dir, &name, &kind)?;
-            remember(&library);
+            remember(library.root(), library.config());
             println!(
                 "Created {} library '{}' in {}",
                 library.config().kind,
@@ -453,15 +482,28 @@ fn main() -> Result<()> {
             }
         }
         Command::Info { dir, json } => {
-            let library = open_library(dir)?;
+            let library = open_read_only(dir)?;
             let config = library.config();
-            let warnings = library.warnings();
+            // What opening found that still holds: the location and conflict copies.
+            let warnings: Vec<LibraryWarning> = library
+                .location_warning()
+                .map(|w| match w {
+                    LocationWarning::SyncFolder => LibraryWarning::SyncFolder,
+                    LocationWarning::NetworkShare => LibraryWarning::NetworkShare,
+                })
+                .into_iter()
+                .chain(
+                    stamp::conflict_copies(&library.root().join(META_DIR))
+                        .into_iter()
+                        .map(|file| LibraryWarning::ConflictCopy { file }),
+                )
+                .collect();
             if json {
                 let info = serde_json::json!({
                     "config": config,
                     "location_warning": library.location_warning(),
                     "warnings": warnings,
-                    "backups": library.backups()?.len(),
+                    "backups": backup::list(library.root())?.len(),
                 });
                 println!("{}", serde_json::to_string_pretty(&info)?);
             } else {
@@ -470,8 +512,8 @@ fn main() -> Result<()> {
                 println!("Root:     {}", library.root().display());
                 println!("Levels:   {}", config.schema.levels.join(" › "));
                 println!("Template: {}", config.schema.template);
-                println!("Backups:  {}", library.backups()?.len());
-                for warning in warnings {
+                println!("Backups:  {}", backup::list(library.root())?.len());
+                for warning in &warnings {
                     println!("Warning:  {warning}");
                 }
             }
@@ -511,7 +553,7 @@ fn main() -> Result<()> {
             limit,
             json,
         } => {
-            let library = open_library(dir)?;
+            let library = open_read_only(dir)?;
             let filter = ItemFilter {
                 text: search,
                 status,
@@ -522,10 +564,7 @@ fn main() -> Result<()> {
             let mut cursor = None;
             let mut more = false;
             while items.len() < limit {
-                let page =
-                    library
-                        .catalog()
-                        .items_query(&filter, cursor.as_ref(), limit - items.len())?;
+                let page = library.items_query(&filter, cursor.as_ref(), limit - items.len())?;
                 items.extend(page.items);
                 match page.next {
                     Some(next) => {
@@ -548,8 +587,8 @@ fn main() -> Result<()> {
             }
         }
         Command::Dups { dir, json } => {
-            let library = open_library(dir)?;
-            let groups = library.catalog().duplicates()?;
+            let library = open_read_only(dir)?;
+            let groups = library.duplicates()?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&groups)?);
             } else {
@@ -557,8 +596,8 @@ fn main() -> Result<()> {
             }
         }
         Command::Stats { dir, json } => {
-            let library = open_library(dir)?;
-            let stats = library.catalog().stats()?;
+            let library = open_read_only(dir)?;
+            let stats = library.stats()?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&stats)?);
             } else {
@@ -580,8 +619,8 @@ fn main() -> Result<()> {
             }
         }
         Command::Tree { dir, ids, json } => {
-            let library = open_library(dir)?;
-            let tree = library.catalog().ontology_tree()?;
+            let library = open_read_only(dir)?;
+            let tree = library.ontology_tree()?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&tree)?);
             } else {
@@ -595,7 +634,7 @@ fn main() -> Result<()> {
             limit,
             json,
         } => {
-            let library = open_library(dir)?;
+            let library = open_read_only(dir)?;
             let filter = SuggestionFilter {
                 min_confidence: min,
                 max_confidence: max,
@@ -604,7 +643,7 @@ fn main() -> Result<()> {
             let mut cursor = None;
             let mut more = false;
             while suggestions.len() < limit {
-                let page = library.catalog().suggestions_list(
+                let page = library.suggestions_list(
                     &filter,
                     cursor.as_ref(),
                     limit - suggestions.len(),
@@ -804,7 +843,7 @@ fn main() -> Result<()> {
             output::print_filing_report("Undid", &report);
         }
         Command::History { dir, json } => {
-            let library = open_library(dir)?;
+            let library = open_read_only(dir)?;
             let history = library.history_list()?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&history)?);

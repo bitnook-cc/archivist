@@ -170,6 +170,7 @@ dependencies = [
  "clap",
  "rpassword",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]
