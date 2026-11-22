@@ -40,6 +40,7 @@ import type {
   ThumbReady,
 } from "../types";
 import { coverArt } from "./covers";
+import { createIndexMock } from "./indexing";
 import { demoComicPage, demoEpub, demoPdfFind, demoPdfPage, kindOf } from "./reader";
 import { buildComics, buildTtrpg, emptyLibrary, fakeHash, markFreshNodes, rng, type MItem, type MLibrary } from "./data";
 import { applied, decorate, DECADE, facetCounts, itemDecade, matchesTags } from "./tags";
@@ -876,8 +877,19 @@ function startCloud(s: Session, action: CloudAction, scope: CloudScope) {
   }, action === "download" ? 120 : 260);
 }
 
+/** Search inside files (`./indexing`): a pass after every scan while it is on. */
+const indexMock = createIndexMock({
+  info: () => session?.info ?? null,
+  files: () => session?.lib.items.flatMap((it) => it.files) ?? [],
+  busy: () => (scanTimer ? "scan" : filing ? "organize" : lookupTimer ? "lookups" : null),
+});
+scanListeners.add((p) => {
+  if (p.phase === "done") setTimeout(indexMock.afterScan, 0);
+});
+
 export const mockBackend: Backend = {
   kind: "mock",
+  ...indexMock.methods,
 
   async coreVersion() {
     return "0.1.0-mock";
@@ -954,6 +966,7 @@ export const mockBackend: Backend = {
     }
     session = null;
     stopThumbs();
+    indexMock.close();
   },
   async libraryRecentRemove(root) {
     const i = recent.findIndex((r) => r.root === root);

@@ -1,6 +1,7 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { ChevronRight, FolderOpen, Plus, Unplug, X } from "lucide-react";
-import { api } from "../../api";
+import { useState } from "react";
+import { api, type RecentLibrary } from "../../api";
 import { keys, useRecent, useVersion } from "../../api/queries";
 import { openLibraryAt } from "../../state/openFlow";
 import { relativeTime, plural } from "../../lib/format";
@@ -9,6 +10,7 @@ import { useUI } from "../../state/store";
 import { Button, Truncate } from "../../ui";
 import { UpdateNotice } from "../UpdateNotice";
 import { CreateLibrarySheet } from "./CreateLibrarySheet";
+import { ForgetLibraryDialog, startForget, type Forgetting } from "./ForgetLibrary";
 import logo from "../../../app-icon.svg";
 import "./welcome.css";
 
@@ -24,11 +26,14 @@ export function Welcome() {
   const recent = useRecent();
   const version = useVersion();
   const qc = useQueryClient();
-  const forget = (root: string) =>
+  const remove = (root: string) =>
     api
       .libraryRecentRemove(root)
       .then(() => qc.invalidateQueries({ queryKey: keys.recent }))
       .catch(() => undefined);
+  // A library with a search index on this computer: offer to delete that too.
+  const [forgetting, setForgetting] = useState<Forgetting | null>(null);
+  const forget = (r: RecentLibrary) => void startForget(r, remove).then(setForgetting);
 
   const open = useMutation({
     mutationFn: (root: string) => openLibraryAt(root),
@@ -82,7 +87,7 @@ export function Welcome() {
                       <ChevronRight size={16} className="recent__chevron" aria-hidden />
                     </button>
                     {!r.available && (
-                      <button type="button" className="recent__forget icon-btn icon-btn--sm icon-btn--ghost" aria-label={`Remove ${r.name} from this list`} title="Remove from this list" onClick={() => forget(r.root)}>
+                      <button type="button" className="recent__forget icon-btn icon-btn--sm icon-btn--ghost" aria-label={`Remove ${r.name} from this list`} title="Remove from this list" onClick={() => forget(r)}>
                         <X size={14} />
                       </button>
                     )}
@@ -114,6 +119,7 @@ export function Welcome() {
         </footer>
       </div>
       <CreateLibrarySheet open={sheet === "create"} onOpenChange={(o) => openSheet(o ? "create" : null)} />
+      <ForgetLibraryDialog forgetting={forgetting} onClose={() => setForgetting(null)} remove={remove} />
     </div>
   );
 }

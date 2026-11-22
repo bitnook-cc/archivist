@@ -557,6 +557,63 @@ set_enabled, set_auto}`: `toml_edit`, comments, formatting and unknown keys are 
 atomically). The approval store (`provider-approvals.json` in the per-user settings folder) and
 keychain are only touched when the library defines look-ups.
 
+
+## Search inside files (docs/indexing.md §2.1, §4.6, §5.2)
+
+Per library, **on this computer** (`indexing.json` next to the `indexes` folder in the local
+app data folder; never `library.toml`). The shell only schedules the core's indexing worker: after
+every scan, when turned on, and on opening a library whose first scan is held back. A pass runs on
+its own thread at background priority with a read-only library handle and the index lock; it
+waits between books while the user paused it and while a scan, Organize or look-up runs, and it
+stops when the library is closed or replaced, taken over, or an update is installed.
+
+| Command | Args | Returns | |
+|---|---|---|---|
+| `index_overview` | – | `IndexOverview` — switch, estimate, progress and notes for the open library | ✅ |
+| `index_set_enabled` | `{ on: boolean, delete?: boolean }` | `IndexOverview` — on: also marks the prompt answered and starts a pass; off stops the pass, and with `delete` deletes this library's index (Keep or Delete, §2.1) | ✅ |
+| `index_dismiss_prompt` | – | `null` — "Not now": the one-time prompt doesn't come back for this library on this computer | ✅ |
+| `index_pause` | `{ paused: boolean }` | `null` — the pass waits before its next book | ✅ |
+| `index_status` | – | `IndexProgress \| null` — the running pass's latest progress | ✅ |
+| `index_purge_unused` | – | `number` — "Delete unused text now": files whose text went (no location in the library any more), without waiting 30 days; the pass stops for it and goes on afterwards | ✅ |
+| `indexes_list` | – | `IndexList` — every search index on this computer, largest first | ✅ |
+| `indexes_delete` | `{ folder?: string }` | `IndexDeleted` — one index (`IndexEntry.folder`) or all; indexing is turned off for their libraries; an index in use right now is left (`busy`) | ✅ |
+| `index_for_root` | `{ root: string }` (on the recent list) | `IndexEntry \| null` — Welcome: forgetting a library offers to delete its index | ✅ |
+| `index_delete_for_root` | `{ root: string }` (on the recent list, not the open library) | `number` — bytes freed | ✅ |
+
+```jsonc
+// IndexOverview
+{ "enabled": false, "prompt": true, "promptDismissed": false,
+  "exists": false,                    // an index exists here (also when off: kept)
+  "copyOf": null | "D:\Books",        // a copied library gets its own index (§4.5)
+  "estimate": { "files": 312, "pages": 14800, "bytes": 65120000, "minutes": 3, "measured": false },
+  "pagesDone": 1240, "pagesTotal": 14800, "filesWaiting": 290,
+  "onlineOnlyWaiting": 4, "looksScanned": 2, "bytes": 5000000, "totalBytes": 28400000,
+  "noRenderer": false, "paused": false, "progress": IndexProgress | null }
+
+// IndexList / IndexEntry / IndexDeleted
+{ "totalBytes": 28400000, "indexes": [{ "folder": "<library id>", "name": "Novels" | null,
+  "root": "D:\Libraries\Novels" | null, "rootExists": true, "enabled": true, "bytes": 23400000,
+  "lastOpened": "2026-11-17T09:12:00Z" | null, "current": false }] }
+{ "deleted": 1, "bytes": 23400000, "busy": 0 }
+```
+
+Event **`index://progress`**, payload `IndexProgress` (at most ~4/s; phase changes always):
+
+```jsonc
+{ "session": 3,
+  "phase": "checking" | "reading" | "paused" | "waiting" | "done" | "error",
+  "pagesDone": 1240, "pagesTotal": 14800,   // "Reading the text of your books… 1,240 of 14,800 pages"
+  "filesDone": 20, "filesTotal": 312,
+  "paused": false,                          // the user's Pause
+  "heldBy": null | "scan" | "organize" | "lookups",
+  "waiting": 0, "noRenderer": false,        // done: files still waiting; PDFs wait for the PDF helper
+  "error": null }
+```
+
+`waiting`: another Archivist (the CLI's `archivist index`) holds the index lock; the pass tries
+again every 30 seconds without saying more. Indexes of libraries not opened for 90 days are
+deleted when the app starts.
+
 ## Files
 
 | Command | Args | Returns | |

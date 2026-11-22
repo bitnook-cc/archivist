@@ -25,6 +25,11 @@ import type {
   PresetInfo,
   Proposals,
   ContentAt,
+  IndexDeleted,
+  IndexEntry,
+  IndexList,
+  IndexOverview,
+  IndexProgress,
   PageFind,
   ReaderBook,
   ReaderContent,
@@ -224,6 +229,28 @@ export interface Backend {
   readerBookUrl(book: ReaderBook): string;
   /** Set an item's reading status (Details). */
   itemSetReading(uid: string, reading: ReadingStatus): Promise<{ reading: ReadingStatus }>;
+
+  /** Search inside files for the open library on this computer: estimate, status, the one-time prompt. */
+  indexOverview(): Promise<IndexOverview>;
+  /** Turn reading the text on (starts in the background) or off; off with `deleteIndex` also deletes the index. */
+  indexSetEnabled(on: boolean, deleteIndex?: boolean): Promise<IndexOverview>;
+  /** "Not now": the one-time prompt doesn't come back for this library on this computer. */
+  indexDismissPrompt(): Promise<void>;
+  /** Pause or resume reading the text (it stops between books). */
+  indexPause(paused: boolean): Promise<void>;
+  /** The running pass's latest progress, or null. */
+  indexStatus(): Promise<IndexProgress | null>;
+  onIndexProgress(cb: (p: IndexProgress) => void): Promise<Unlisten>;
+  /** "Delete unused text now": the text of files no longer in the library goes at once. Resolves to the number of files. */
+  indexPurgeUnused(): Promise<number>;
+  /** Every search index on this computer, with the space they take. */
+  indexesList(): Promise<IndexList>;
+  /** Delete one search index (by folder) or all of them; indexing is turned off for their libraries. */
+  indexesDelete(folder?: string): Promise<IndexDeleted>;
+  /** The search index of a library on the recent list, if this computer has one. */
+  indexForRoot(root: string): Promise<IndexEntry | null>;
+  /** Delete the search index of a library on the recent list (before it is forgotten). Resolves to the bytes freed. */
+  indexDeleteForRoot(root: string): Promise<number>;
 
   /** Native menu items (`menu://<id>` events), e.g. "new-library", "settings". */
   onMenu(cb: (id: MenuId) => void): Promise<Unlisten>;
