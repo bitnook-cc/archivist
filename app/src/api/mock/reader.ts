@@ -156,7 +156,11 @@ ${script}
 /** A three-chapter EPUB 3 (one chapter carries a script, which must not run). */
 export function demoEpub(title: string): Uint8Array {
   const chapters = ["The First Box", "Rain on the Skylight", "A Thing Put Right"];
-  const manifest = chapters.map((_, i) => `<item id="c${i + 1}" href="c${i + 1}.xhtml" media-type="application/xhtml+xml"/>`).join("");
+  // The chapter with the script declares a type with a parameter, which foliate hands over
+  // unparsed (as a Blob): the reader must clean it all the same (F10).
+  const manifest = chapters
+    .map((_, i) => `<item id="c${i + 1}" href="c${i + 1}.xhtml" media-type="application/xhtml+xml${i === 1 ? ";charset=utf-8" : ""}"/>`)
+    .join("");
   const spine = chapters.map((_, i) => `<itemref idref="c${i + 1}"/>`).join("");
   const nav = chapters.map((c, i) => `<li><a href="c${i + 1}.xhtml">${c}</a></li>`).join("");
   return storedZip([

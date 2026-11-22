@@ -14,10 +14,11 @@ import { isForControl } from "../../lib/keys";
 import { HierarchyPicker, type Pick } from "./HierarchyPicker";
 import { useOptimisticHide } from "./optimistic";
 import { NewTags } from "./NewTags";
+import { LateFiles } from "./LateFiles";
 import { reviewSummary } from "./summary";
 import "./review.css";
 
-type Tab = "items" | "tags";
+type Tab = "items" | "tags" | "files";
 
 /** Where an item has no place yet but its deepest level is known ("The Invisibles", a series): what is missing above it. */
 export function missingAbove(p: ItemProposal, levels: string[]): { type: string; name: string; missing: string } | null {
@@ -65,6 +66,7 @@ export function ReviewScreen() {
   const items = useMemo(() => (proposals.data?.items ?? []).filter((p) => !handled.has(p.id)), [proposals.data, handled]);
   const askable = useMemo(() => items.filter((p) => !p.item.onlineOnly), [items]);
   const nodes = proposals.data?.nodes ?? [];
+  const lateFiles = proposals.data?.attachments ?? [];
   // "Sure" is the core's verdict (complete and confident), never the score alone.
   const summary = useMemo(() => reviewSummary(items), [items]);
   const sure = summary.sure;
@@ -129,8 +131,22 @@ export function ReviewScreen() {
     if (busy) return toast({ title: BUSY_HINT });
     const ids = sure.map((p) => p.id);
     setHeroDismissed(true);
+    const uids = sure.map((p) => p.item.uid);
     void run(ids, () => acceptAll.mutateAsync(HIGH_CONFIDENCE), failed).then((n) => {
-      if (n !== undefined) toast({ tone: "success", title: `Accepted ${plural(n, "item")}`, description: items.length > ids.length ? "Now let’s look at the rest." : undefined });
+      if (n === undefined) return;
+      toast({
+        tone: "success",
+        title: `Accepted ${plural(n, "item")}`,
+        description: items.length > ids.length ? "Now let’s look at the rest." : undefined,
+        // Nothing has moved yet: the placements can be taken back (F14).
+        action: {
+          label: "Undo",
+          onClick: () =>
+            Promise.all(uids.map((uid) => unplace.mutateAsync(uid)))
+              .then(() => unhide(ids))
+              .catch((e) => toast({ tone: "error", title: "Couldn't undo all of that", description: String(e) })),
+        },
+      });
     });
   }
 
@@ -154,6 +170,11 @@ export function ReviewScreen() {
           <button type="button" role="tab" aria-selected={tab === "tags"} className={["tab", tab === "tags" && "is-active"].filter(Boolean).join(" ")} onClick={() => setTab("tags")}>
             New names <Count value={nodes.length} tone={tab === "tags" ? "primary" : "neutral"} />
           </button>
+          {(lateFiles.length > 0 || tab === "files") && (
+            <button type="button" role="tab" aria-selected={tab === "files"} className={["tab", tab === "files" && "is-active"].filter(Boolean).join(" ")} onClick={() => setTab("files")}>
+              Added files <Count value={lateFiles.length} tone={tab === "files" ? "primary" : "neutral"} />
+            </button>
+          )}
         </div>
         <div className="spacer" />
         {tab === "items" && items.length > 0 && (
@@ -192,6 +213,8 @@ export function ReviewScreen() {
           </EmptyState>
         ) : tab === "tags" ? (
           <NewTags nodes={nodes} />
+        ) : tab === "files" ? (
+          <LateFiles files={lateFiles} />
         ) : items.length === 0 ? (
           busy && scan ? <Loading label={scanLabel(scan)} /> : <AllCaughtUp newNames={nodes.length} onShowNames={() => setTab("tags")} />
         ) : showHero ? (

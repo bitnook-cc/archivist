@@ -45,6 +45,8 @@ import { applied, decorate, DECADE, facetCounts, itemDecade, matchesTags } from 
 /** Series read right to left (by series node, else item). */
 const rtlSeries = new Set<number | string>();
 
+/** Numbers library openings, like the shell (S13). */
+let nextSession = 1;
 const delay = (ms = 140) => new Promise((r) => setTimeout(r, ms + Math.random() * 80));
 
 const PRESETS: PresetInfo[] = [
@@ -78,6 +80,8 @@ const TYPE_LABELS: Record<string, string> = {
  * - lowspace: little free space on the library's drive (the download confirmation says so)
  * - elsewhere: opening a library finds it open on another computer ("Open anyway")
  * - damaged: opening a library finds its catalog damaged ("Restore the latest backup")
+ * - missing: opening a library finds its records missing (backup, or "Start new, empty records")
+ * - strays: History mentions a copy of an organize record under another name
  * - update: a newer version is available ("Restart to update"; the daily check runs 8 s after start)
  * - lookups: the library defines look-ups, so "Ask …" and Settings › Look-ups can be tried. A comics
  *   library lists Metron (allowed, but its login isn't saved: a run skips it) and ComicVine (allowed,
@@ -209,7 +213,11 @@ let lookupCancel: (() => void) | null = null;
 const savedKeys = new Map<string, string | null>();
 const lookupListeners = new Set<(p: LookupProgress) => void>();
 const hash = () => `b3:${Math.random().toString(16).slice(2).padEnd(16, "0")}`;
-const isLocal = (origin: string) => /^https?:\/\/(localhost|127\.|\[::1\])/i.test(origin);
+/** Like the app: the host must *be* localhost or a loopback address (127.0.0.1.example.com is not). */
+const isLocal = (origin: string) => {
+  const host = new URL(origin).hostname.replace(/^\[|\]$/g, "").toLowerCase();
+  return host === "localhost" || host === "::1" || /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host);
+};
 const thousands = (n: number) => n.toLocaleString("en-US");
 
 const COMIC_ADDRESS = { metron: "https://metron.cloud", comicvine: "https://comicvine.gamespot.com" } as const;
@@ -220,28 +228,41 @@ function makeLookup(id: string, kind: Lookup["kind"], opts: { address?: string; 
   const address = comic ? COMIC_ADDRESS[kind] : opts.address;
   const origin = address ? new URL(address).origin : null;
   const local = !!origin && isLocal(origin);
-  const place = origin ? `${origin}${local ? " (on this computer)" : ""}` : "";
+  const credential: Lookup["credential"] = kind === "metron" ? "login" : kind === "comicvine" || kind === "llm" ? "api-key" : "none";
+  // The whole address a key is bound to (origin and path), like the app.
+  const keyFor = address && credential !== "none" ? `${origin}${new URL(address).pathname.replace(/\/+$/, "")}` : null;
+  const shown = keyFor ?? address ?? origin;
+  const place = shown ? `${shown}${local ? " (on this computer)" : shown.startsWith("http://") ? " (not encrypted)" : ""}` : "";
   const text = opts.textChars ? ` and the first ${thousands(opts.textChars)} characters of text` : "";
   const summary =
     kind === "llm"
-      ? `Sends file names${text} to ${place}.`
+      ? `Sends file names, folders, details read from the files${text} to ${place}.`
       : kind === "openlibrary"
         ? `Looks up books by their ISBN at ${place}.`
         : comic
           ? "" // depends on whether the login or key is saved, see named()
-          : `Runs ${opts.runs} in this library’s folder.`;
+          : `Runs ${opts.runs} for each file, in a temporary folder of its own.`;
+  const common = [
+    "The file name",
+    "Its file type",
+    "What Archivist knows about the file: its folder and file name, details read from it (title, author, series, …) and your own corrections",
+    "A fingerprint of the file's content (not the content itself)",
+    "The kind of library",
+    "The library's folder levels",
+    "Names already in this library (for consistent answers)",
+  ];
   const sends =
     kind === "llm"
-      ? ["The file name and its path inside the library", "Extracted metadata (title, author, series, …)", ...(opts.textChars ? [`Up to ${opts.textChars} characters of the file's text`] : []), "Names already in this library (for consistent answers)"]
+      ? ["The file's path inside the library", ...common, ...(opts.textChars ? [`Up to ${thousands(opts.textChars)} characters of the file's text`] : [])]
       : kind === "openlibrary"
         ? ["The ISBN of books that have one"]
         : comic
-          ? ["Series name, issue number, year and publisher"]
-          : ["The file's full path on this computer (the command can read the whole file)", "Its file name, folder and extracted metadata", "Names already in this library (for consistent answers)"];
+          ? ["The series name and the issue (or volume) number"]
+          : ["The file's full path on this computer (the command can read the whole file)", ...common];
   return {
     id, kind, name: id, title: id, status, problem: null, summary, sends,
-    runs: opts.runs ?? null, address: address ?? null, origin, local, model: opts.model ?? null,
-    credential: kind === "metron" ? "login" : kind === "comicvine" || kind === "llm" ? "api-key" : "none",
+    runs: opts.runs ?? null, address: address ?? null, origin, keyFor, local, model: opts.model ?? null,
+    credential,
     credentialRequired: comic, account: null, hasCredential: false, enabled: true,
     ready: status === "allowed", configHash: hash(),
   };
@@ -263,7 +284,7 @@ function named(list: Lookup[]): Lookup[] {
                 ? "Your AI model"
                 : `AI model “${l.model ?? l.id}”`
               : `Your script “${l.id}”`;
-    const hasCredential = !!l.origin && savedKeys.has(l.origin);
+    const hasCredential = !!l.keyFor && savedKeys.has(l.keyFor);
     const comic = l.kind === "metron" || l.kind === "comicvine";
     const what = l.kind === "metron" ? "Metron login" : "ComicVine API key";
     return {
@@ -271,8 +292,8 @@ function named(list: Lookup[]): Lookup[] {
       name,
       title: l.kind === "openlibrary" ? `Book details from ${name}` : comic ? `Comic details from ${name}` : name,
       hasCredential,
-      account: l.kind === "metron" && l.origin ? (savedKeys.get(l.origin) ?? null) : null,
-      summary: comic ? `Sends series name, issue number, year and publisher to ${l.origin?.replace(/^https?:\/\//, "")} (${hasCredential ? "with" : "needs"} your ${what}).` : l.summary,
+      account: l.kind === "metron" && l.keyFor ? (savedKeys.get(l.keyFor) ?? null) : null,
+      summary: comic ? `Sends the series name and the issue (or volume) number to ${l.origin?.replace(/^https?:\/\//, "")} (${hasCredential ? "with" : "needs"} your ${what}).` : l.summary,
       ready: l.status === "allowed" && l.enabled && (!l.credentialRequired || hasCredential),
     };
   });
@@ -845,7 +866,7 @@ export const mockBackend: Backend = {
   async libraryCreate(root, name, kind) {
     await delay(300);
     const schema = PRESET_SCHEMA[kind] ?? PRESET_SCHEMA.custom;
-    const info: LibraryInfo = { root, name, kind, ...schema, tagLevels: [], warnings: warningsFor(root) };
+    const info: LibraryInfo = { root, name, kind, ...schema, tagLevels: [], warnings: warningsFor(root), session: nextSession++ };
     openSession(info, emptyLibrary(kind));
     // Like the app: the first scan starts by itself.
     setTimeout(() => mockBackend.scanStart().catch(() => undefined), 300);
@@ -854,14 +875,15 @@ export const mockBackend: Backend = {
   async libraryOpen(root, force) {
     await delay(250);
     if (DEMO.has("elsewhere") && !force) return { kind: "open-elsewhere", host: "STUDIO-PC", since: new Date(Date.now() - 6e5).toISOString() };
-    if (DEMO.has("damaged")) return { kind: "catalog-damaged", wrongLibrary: false, backup: backupsFor()[0] };
+    if (DEMO.has("damaged")) return { kind: "catalog-damaged", wrongLibrary: false, missing: false, backup: backupsFor()[0] };
+    if (DEMO.has("missing")) return { kind: "catalog-damaged", wrongLibrary: false, missing: true, backup: backupsFor()[0] };
     if (force) DEMO.add("took-over");
     const known = recent.find((r) => r.root === root);
     const kind = known?.kind ?? (/rpg|tabletop/i.test(root) ? "ttrpg" : "comics");
     const schema = PRESET_SCHEMA[kind] ?? PRESET_SCHEMA.custom;
     if (known && !known.available) throw new Error("That folder can't be found. If it's on an external drive, check that the drive is connected.");
     if (filing) throw new Error("Archivist is organizing your files right now. Please wait until it's finished.");
-    const info: LibraryInfo = { root, name: known?.name ?? root.split(/[\\/]/).pop() ?? "Library", kind, ...schema, tagLevels: [], warnings: warningsFor(root) };
+    const info: LibraryInfo = { root, name: known?.name ?? root.split(/[\\/]/).pop() ?? "Library", kind, ...schema, tagLevels: [], warnings: warningsFor(root), session: nextSession++ };
     DEMO.delete("took-over");
     openSession(info, kind === "ttrpg" ? buildTtrpg(false) : buildComics(1950, false));
     // Like the app: opening a library checks for changes and sorts anything new, unless
@@ -872,7 +894,17 @@ export const mockBackend: Backend = {
   async libraryRestoreBackup(root) {
     await delay(600);
     DEMO.delete("damaged");
+    DEMO.delete("missing");
     return mockBackend.libraryOpen(root);
+  },
+  async libraryNewCatalog(root) {
+    await delay(400);
+    DEMO.delete("missing");
+    return mockBackend.libraryOpen(root);
+  },
+  async onTakenOver() {
+    // One computer in the browser.
+    return () => undefined;
   },
   async libraryClose() {
     if (filing) throw new Error("Archivist is organizing your files right now. Please wait until it's finished.");
@@ -1111,7 +1143,13 @@ export const mockBackend: Backend = {
       })
       .filter((n) => n.itemCount > 0)
       .sort((a, b) => Number(b.similar.length > 0) - Number(a.similar.length > 0) || b.itemCount - a.itemCount);
-    return { items, nodes };
+    // The mock never adds files late.
+    return { items, nodes, attachments: [] };
+  },
+  async attachmentDecide() {
+    await delay(80);
+    needIdle();
+    throw new Error("This file is no longer waiting for a decision.");
   },
   async proposalAccept(ids, nodeId) {
     await delay(ids.length > 20 ? 400 : 120);
@@ -1413,6 +1451,15 @@ export const mockBackend: Backend = {
     afterRecovery(s);
     return r;
   },
+  async journalAdopt() {
+    await delay(80);
+    needIdle();
+  },
+  async journalStrays() {
+    await delay(60);
+    need();
+    return DEMO.has("strays") ? ["20261121-153012-ab12 (STUDIO-PC's conflicted copy).json"] : [];
+  },
   async journalRollback(id) {
     const s = need();
     const j = s.journals.find((x) => x.entry.id === id && x.entry.status === "interrupted");
@@ -1430,7 +1477,9 @@ export const mockBackend: Backend = {
   async backupRestore() {
     const s = needIdle();
     await delay(500);
-    return { kind: "opened" as const, info: s.info };
+    // Like the shell: closed and opened again, as a new session.
+    s.info = { ...s.info, session: nextSession++ };
+    return { outcome: { kind: "opened" as const, info: s.info }, error: null };
   },
   async settingsGet() {
     await delay(80);
@@ -1466,37 +1515,37 @@ export const mockBackend: Backend = {
     Object.assign(findLookup(id), { status: "not-allowed", ready: false, configHash: hash() });
     return lookupList();
   },
-  async providerSetKey(id, origin, key) {
+  async providerSetKey(id, keyFor, key) {
     await delay(200);
     needNoLookupRun();
     const l = findLookup(id);
     if (!key.trim()) throw new Error("Please paste the key first.");
-    if (l.origin !== origin) throw new Error("The address of this look-up changed. Please check it again before saving a key.");
+    if (l.keyFor !== keyFor) throw new Error("The address of this look-up changed. Please check it again before saving a key.");
     if (l.credential === "login" && key.includes(":"))
       throw new Error("That doesn't look like a Metron API token. To use your user name and password, choose “Use your login instead”.");
-    savedKeys.set(origin, null);
+    savedKeys.set(keyFor, null);
     return lookupList();
   },
-  async providerSetLogin(id, origin, user, password) {
+  async providerSetLogin(id, keyFor, user, password) {
     await delay(250);
     needNoLookupRun();
     const l = findLookup(id);
     if (!user.trim()) throw new Error("Please enter your user name.");
     if (user.includes(":")) throw new Error("A user name can't contain “:”. Please check it.");
     if (!password.trim()) throw new Error("Please enter your password.");
-    if (l.origin !== origin) throw new Error("The address of this look-up changed. Please check it again before saving a key.");
+    if (l.keyFor !== keyFor) throw new Error("The address of this look-up changed. Please check it again before saving a key.");
     if (l.credential !== "login") throw new Error("This look-up uses an API key, not a login.");
-    savedKeys.set(origin, user.trim());
+    savedKeys.set(keyFor, user.trim());
     return lookupList();
   },
   async openServicePage(page) {
     console.info("[mock] open in the browser", page);
   },
-  async providerClearKey(id, origin) {
+  async providerClearKey(id, keyFor) {
     await delay(150);
     needNoLookupRun();
-    if (findLookup(id).origin !== origin) throw new Error("The address of this look-up changed. Please check it again before saving a key.");
-    savedKeys.delete(origin);
+    if (findLookup(id).keyFor !== keyFor) throw new Error("The address of this look-up changed. Please check it again before saving a key.");
+    savedKeys.delete(keyFor);
     return lookupList();
   },
   async providerAdd(draft) {

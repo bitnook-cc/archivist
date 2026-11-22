@@ -281,11 +281,18 @@ pub fn print_analyze_report(report: &AnalyzeReport, elapsed: Duration) {
         "  nodes           {} proposed, {} pruned",
         report.nodes_created, report.nodes_pruned
     );
-    if !report.extract.errors.is_empty() {
+    let unreadable = report.extract.errors.len() - report.extract.changed;
+    if unreadable > 0 {
+        println!("  unreadable      {unreadable} files (no embedded metadata used)");
+    }
+    if report.extract.changed > 0 {
         println!(
-            "  unreadable      {} files (no embedded metadata used)",
-            report.extract.errors.len()
+            "  changed         {} files since the last scan (not read; scan again)",
+            report.extract.changed
         );
+    }
+    if report.unsettled {
+        println!("  not settled     analyzing again may still change suggestions");
     }
     if report.confident > 0 {
         println!(
@@ -517,7 +524,9 @@ pub fn print_providers(list: &[archivist_core::ProviderInfo], auto: bool) {
         println!("Approve one with `archivist providers approve <id>`.");
     }
     if auto {
-        println!("Approved providers run after each scan ([providers] auto = true).");
+        println!(
+            "Approved providers run after each scan on this computer (`archivist providers auto off` stops it)."
+        );
     }
 }
 

@@ -68,9 +68,9 @@ This keeps the core testable without a window and leaves the door open for nativ
 `zip` (CBZ/EPUB), `unrar` (CBR: bindings to the official unRAR C++ source, built by `cc`
 with the platform's default compiler; its licence allows extraction only, see
 `crates/archivist-core/THIRD-PARTY.md`), `sevenz-rust2` (CB7, pure Rust, no AES),
-`quick-xml` (OPF, ComicInfo), `lopdf` (PDF info, first-page images),
+`quick-xml` (OPF, ComicInfo), `lopdf` (test fixtures only: the app parses no PDF itself),
 `pdfium-render` (in the separate `archivist-render` helper only: PDF page covers and
-reader pages with PDFium, §3, §9.1), `foliate-js` (the app's EPUB reader, §9.1), `image` (decode, resize, JPEG encode), `flate2` (PDF image streams), `thiserror`, `tracing`, `uuid`, `rayon` (parallel hashing),
+reader pages, PDF details and text with PDFium, §3, §6.5, §9.1), `foliate-js` (the app's EPUB reader, §9.1), `image` (decode, resize, JPEG encode), `flate2` (ZIP inflate), `thiserror`, `tracing`, `uuid`, `rayon` (parallel hashing),
 `notify` (inbox watcher), `ureq` (providers: blocking, rustls, no async runtime), `keyring` (provider secrets).
 
 ### Tauri boundary
@@ -117,32 +117,76 @@ Decisions:
   `[backups] keep` (default 5) are kept. `archivist backups` lists them,
   `archivist restore --latest` restores one (also when the catalog no longer opens:
   `Error::CatalogDamaged`; the replaced catalog is moved aside to
-  `backups/replaced-<date>-<time>[-n].sqlite3`, never overwriting an earlier one, not
-  deleted), and a scan
-  afterwards reconciles the files. If the whole `.archivist/` folder is deleted, a new
+  `backups/replaced-<date>-<time>[-n].sqlite3` with its `-wal` or `-journal`, never
+  overwriting an earlier one, not deleted), and a scan
+  afterwards reconciles the files. A failed snapshot (full disk, a sync client holding a
+  file) is a warning on the open (`LibraryWarning::SnapshotFailed`), never a reason not
+  to open; leftover `.tmp` files of interrupted snapshots are removed.
+  **Opening never creates a catalog** (review C24): only `Library::create` does. When
+  `library.toml` is there but the catalog is not (deleted, or a sync client delivered
+  the config first), opening fails with `Error::CatalogMissing`, and the app and CLI
+  offer the newest snapshot exactly as for a damaged one; starting over with an empty
+  catalog is a deliberate choice (`Library::open_new_catalog`, CLI `--new-catalog`).
+  Each catalog has a **lineage** (`meta.lineage`, a random id given when it is created)
+  carried in its snapshots' names (`catalog-<date>-<time>-<counter>-<lineage>.sqlite3`);
+  retention only deletes snapshots of the current lineage, so a new catalog never
+  rotates the old one's snapshots out (snapshots from before lineages count as the
+  lineage of the catalog that existed then, `meta.lineage_legacy`).
+  **Restore takes the same ownership as open** (review C25): the lock, and another
+  machine's fresh stamp refuses unless forced; both are held for the whole replacement.
+  The staged copy is fsynced, a snapshot of another library is refused
+  (`Error::WrongCatalog`), and `restore-pending.json` marks the swap while it runs (the
+  old catalog's log files are moved before its main file): an interrupted restore is
+  finished or undone on the next open (`LibraryWarning::RestoreRecovered`).
+  If the whole `.archivist/` folder is deleted, a new
   scan and analysis recover what the folder structure shows; other decisions (aliases,
   merges, rejections, accepted-but-unfiled items, fields) are lost.
 - **One machine at a time.** The `lock` file is an OS lock and only works on one
   machine: it does not travel through Dropbox, OneDrive or iCloud. So an open library
   also keeps `open-on.json` (a separate file, because sync clients cannot upload an
   exclusively locked file): a stable per-installation machine id (generated once, kept
-  in the per-user settings folder, below), the host name and a heartbeat refreshed about once a
-  minute (the app calls `Library::heartbeat`, or a `StampHandle` from
-  `Library::stamp_handle()`, on a timer; there is no background thread). The handle is
-  `Send + Sync + Clone` and needs no library lock, so the stamp stays fresh while a long
-  scan or filing run holds the `Library`; after the library is closed it does nothing,
-  so it never brings a removed stamp back. It is written atomically and removed on a clean close. On open, a fresh
-  stamp (heartbeat within 10 minutes) of another machine refuses the open
+  in the local, non-roaming data folder: `%LOCALAPPDATA%\Archivist` on Windows, so two
+  computers sharing a roaming profile do not share it), the host name and a heartbeat.
+  A stamp is this machine's only when both the id and the host name match. Every
+  writable session refreshes the stamp on a core background thread every minute (the
+  CLI included, review C27); an app may also call `Library::heartbeat` or a
+  `StampHandle` (`Library::stamp_handle()`, `Send + Sync + Clone`, no library lock
+  needed). Every heartbeat reads the stamp first: when another machine's stamp is there,
+  or ours vanished after a gap longer than the stale time (this machine slept and
+  someone took over and closed meanwhile), the session has lost the library: it never
+  writes the stamp again, and every write operation of `Library` fails with
+  `Error::TakenOver` (`Library::ensure_owner`). The desktop app's heartbeat notices it
+  too: it closes the library there and says calmly "This library was opened on <host>.
+  It was closed here to keep it safe." In the app, restoring a backup while another
+  computer seems to have the library open offers "Restore anyway", and records that are
+  missing altogether offer the latest backup or "Start new, empty records"; an
+  interrupted organize another computer started is finished here only after "This
+  organize was started on <host>. Finish it here?". After close the handle does nothing,
+  so it never brings a removed stamp back. It is written atomically and removed on a
+  clean close (unless it is another machine's by then). On open (and restore), a fresh
+  stamp of another machine refuses
   (`Error::OpenElsewhere`, naming the host and time) unless the user opens anyway
-  (`OpenOptions { force }`, CLI `--force-open`); a stale stamp is taken over.
+  (`OpenOptions { force }`, CLI `--force-open`); a stale stamp is taken over. Fresh
+  means a heartbeat within 15 minutes (10, plus 5 of tolerated clock difference between
+  machines); a heartbeat from the future is fresh only within the same bound.
   `Library::warnings()` reports a sync-folder or network-share location, conflict
   copies of the catalog left by a sync client (`catalog (conflicted copy …).sqlite3`,
   `catalog-HOST.sqlite3`, `catalog (1).sqlite3`), a taken-over stamp and an unclean last
   close; `archivist info` prints them. In a sync folder the WAL is checkpointed
   (`TRUNCATE`) on close, so a closed library is one consistent file for the sync client.
+- **Acceptance rule: every catalog writer takes the same ownership** (review D6.2). Open,
+  restore, every long CLI job (scan, analyze, organize, look-ups, resume) and the
+  desktop app all hold the lock for as long as they write and keep the machine stamp
+  fresh; every write method checks ownership first (`Library::ensure_owner`) and fails
+  with `Error::TakenOver` once another machine has taken over. Partial states never
+  create a catalog silently: no catalog but a config means `Error::CatalogMissing`
+  (snapshot or a deliberate `open_new_catalog`); snapshots of another library are
+  refused; a staged restore (`restore-pending.json`) is finished or undone on the next
+  open before anything else touches the catalog. A new writer gets a test that opens the
+  library elsewhere (or takes the stamp) while it runs and checks it stops writing.
 - **The catalog belongs to its library.** `meta.library_id` must equal the `id` in
   `library.toml`; a catalog copied in from another library is refused
-  (`Error::WrongCatalog`).
+  (`Error::WrongCatalog`), checked before it is snapshotted or migrated (review C26).
 - **Nested libraries:** a scan stops at any subfolder containing `.archivist/`.
 - **Ignored paths:** `.archivist/`, dotfiles, OS junk (`Thumbs.db`, `.DS_Store`), plus
   user globs in `library.toml`.
@@ -154,7 +198,16 @@ Decisions:
   (dismissal remembered per library; the `done` scan event carries the count and the
   first 50 paths). The files show as greyed items with a cloud badge until they are
   downloaded. Archivist never downloads on its own: only when the user asks (below,
-  or "Open (downloads it)" in the details panel, through the OS).
+  or "Open (downloads it)" in the details panel, through the OS). The catalog's
+  `present` is only what the last scan saw, and a cloud client may evict a file at any
+  time, so every background reader opens files through one helper,
+  `cloud::open_local` (or checks with `cloud::ensure_local` right before a reader that
+  opens the path itself): it re-checks the placeholder state (Windows attributes, macOS
+  `SF_DATALESS`, an iCloud stub) immediately before the open, without opening the file,
+  and returns an `io::Error` wrapping `cloud::NotLocal` (`cloud::is_not_local`) for a
+  file that is not here (review C13). Scan hashing (and with it filing's verify),
+  extraction, covers and look-up excerpts use it; a refused file is skipped and
+  retried later, never recorded as unreadable.
 - **Download and free up space** (`archivist_core::cloud`, the shell's `cloud.rs`,
   commands `cloud_plan` / `cloud_start` / `cloud_cancel` / `cloud_status`, event
   `cloud://progress`). The user can bring online-only files to this computer and make
@@ -256,13 +309,16 @@ folder owned by the core (`archivist_core::home::dir()`), shared by the app and 
 | macOS    | `~/Library/Application Support/Archivist` |
 | Linux    | `$XDG_CONFIG_HOME/archivist` (usually `~/.config/archivist`) |
 
-It holds `machine-id` (§3, one machine at a time), `provider-approvals.json` (which tag
+It holds `provider-approvals.json` (which tag
 providers this computer allowed, §7.3) and `recent.json` (recently opened libraries:
 `archivist_core::recent::{list, touch, update, remove}`, or a `RecentList` for another
 folder; newest first, at most 10, a folder that is no longer a library is dropped, one
 that cannot be reached is kept with `available: false`). The CLI touches the list
 whenever it opens or creates a library and `archivist recent` lists it (`--forget <dir>`
-removes one). The environment variable `ARCHIVIST_HOME` overrides the folder; the tests
+removes one). `machine-id` (§3, one machine at a time) lives in the local data folder
+instead (`%LOCALAPPDATA%\Archivist`, the platform's local data folder elsewhere; an id
+from the settings folder of older builds is carried over). The environment variable
+`ARCHIVIST_HOME` overrides both folders; the tests
 set it (`home::isolate_for_tests`) so they never touch the real one. Window state and
 webview storage stay with Tauri. API keys are not here: they live in the OS keychain
 (§7.3).
@@ -279,8 +335,8 @@ the version is bumped. A file that cannot be read (gone, locked, offline: an I/O
 from opening or from inside a reader) caches nothing and is retried. Rendering is
 guarded by `<hash>.attempt` (holding `THUMB_VERSION`), written before the reader starts
 and removed when it ends: if the process dies mid-parse (a stack overflow aborts it),
-the next attempt finds the marker and caches "no cover" instead of crashing again,
-until `THUMB_VERSION` changes. Threads of this process working on the same file do not
+the next attempt retries the file alone, and only when that dies too caches "no cover"
+instead of crashing again, until `THUMB_VERSION` changes (review C28, §6.5). Threads of this process working on the same file do not
 take each other's markers for crashes. Files are written via a unique temp name and a replacing rename,
 not synced: the folder is disposable (`Thumbs::clear`, CLI `archivist thumbs --clear`).
 
@@ -289,18 +345,15 @@ not synced: the folder is disposable (`Thumbs::clear`, CLI `archivist thumbs --c
   OPF item with `properties="cover-image"`, else the one `<meta name="cover">` names (an
   image, or a cover page to look into), else an image item whose id or file name says
   cover, else the first `<img>`/SVG `<image>` of the first spine document. PDF: page 1
-  as drawn by PDFium (below, "Rendering") when a renderer is set; else, or when it
-  declines or fails, the embedded images: lopdf
-  loads the file with every stream's data dropped (dictionaries only); the image
-  XObjects of page 1 (and of Form XObjects on it, two levels deep) are tried largest
-  first, their data read from the file at the xref offset: `DCTDecode` is decoded as
-  JPEG, raw or `FlateDecode` 8-bit Gray/RGB/CMYK/ICC (with PNG predictors) as pixels.
-  Without the renderer a page of text and vector art and JPX/CCITT/JBIG2 images have no
-  cover; encrypted files never do (the UI draws a generated one). Plain JPEG/PNG/GIF/WebP files are
-  their own cover. CBR / CB7 (and plain RAR / 7z): the same page choice as CBZ, by the
-  container sniffed from the file (a `.cbr` that is a ZIP is read as a ZIP), the chosen
-  entry extracted into memory (§6.5). `THUMB_VERSION` is 3 (2: CBR / CB7; 3: page
-  rendering), so earlier "no cover" files are retried; existing thumbnails are kept.
+  as drawn by PDFium (below, "Rendering") when a renderer is set, and nothing else: no
+  PDF is parsed in the app's process (§6.5), so without the renderer, or when it
+  declines or crashes, a PDF has no cover (the UI draws a generated one). Plain
+  JPEG/PNG/GIF/WebP files are their own cover. CBR / CB7 (and plain RAR / 7z): the same
+  page choice as CBZ, by the container sniffed from the file (a `.cbr` that is a ZIP is
+  read as a ZIP), the chosen entry extracted into memory by the archive helper (§6.5).
+  Decoded images are turned by their EXIF orientation. `THUMB_VERSION` is 3 (2: CBR /
+  CB7; 3: page rendering), so earlier "no cover" files are retried; existing thumbnails
+  are kept.
 - **Rendering** (`thumbs::render`, crate `archivist-render`). PDFs are untrusted and
   PDFium (Chrome's PDF engine, C++) is not memory-safe, so it never runs in the app's
   process: a `RenderConfig` (helper executable + PDFium library path, set with
@@ -314,38 +367,38 @@ not synced: the folder is disposable (`Thumbs::clear`, CLI `archivist thumbs --c
   at most 2048 px a side) and writes a PNG; exit 0 = written, 3 no pages, 4 needs a
   password, 5 PDFium cannot read it, 6 over `--max-bytes`, 7 its own watchdog fired
   (it exits after `--timeout` even if nobody waits), 8 PDFium not loadable, 2 bad
-  arguments (`--version` says `protocol 2`: version 2 added the reader's long-lived
-  `--serve` mode, §9.1). Core checks the render cap before starting it
-  (`thumbs::render::MAX_RENDER_PDF_BYTES`, 4 GiB, `RenderConfig::max_bytes`; the in-process
-  200 MB cap exists because lopdf loads the whole file, which PDFium does not, and PDFium
-  runs out of process with a time limit, so 4 GiB is only a sanity bound beyond real books
-  and scans). There is no nesting pre-scan for the helper (§6.5: it guards lopdf in this
-  process; a helper that overflows its stack only ends itself, which counts as a crash
-  below). It runs at most 2 helpers at once (in an empty temp folder, no console window, in
-  the providers' process tree: a Job Object / process group), kills the tree 2 s after
-  the timeout, accepts at most 32 MB of PNG and decodes it within the usual limits; the
-  512 px page is written as `-512.jpg` and downscaled for `-256.jpg`. Declined (3–6)
-  or an unusable image: fall back to the embedded images. A crash (any other exit, a
-  signal) or a timeout writes `<hash>.norender` (holding `THUMB_VERSION`): that file is
-  not rendered again until the version changes, and falls back to embedded images.
-  A helper that cannot start or a library that does not load (2, 8) turn rendering off
-  for that file without marking it. A PDF without a cover that was looked at *without*
-  a renderer gets `<hash>.none` holding `3 unrendered`: a `Thumbs` with a renderer
-  treats it as not generated, so turning rendering on later retries it, while
-  thumbnails that exist are never redone. The whole run sits inside the `<hash>.attempt`
-  guard like any other reader.
-- **Bounds.** lopdf (the embedded-image fallback) does not open PDFs over the extraction
-  cap (200 MB) and batches keep those loads within the 256 MB extraction budget; the
-  helper takes PDFs up to 4 GiB (larger ones get no cover) and needs no budget (nothing is
-  loaded in this process); archive entries and PDF image streams over
-  64 MB are not read; archives whose central directory lists more than 100 000 entries
-  or exceeds 32 MB are refused before the zip crate reads it, and archive entries are
-  read within the same 256 MB byte budget; RAR / 7z: the same entry and count limits,
-  encrypted entries refused, at most 256 MB of earlier entries decompressed in a solid
-  archive; decoding is limited to 20 000 px a side and 256 MB of pixels;
-  inflated output is capped at the expected pixel size. Batches render on at most 4
-  threads. Reader panics become "no cover". PDFs are guarded against deep nesting
-  (§6.5).
+  arguments (`--version` says `protocol 3`: version 2 added the reader's long-lived
+  `--serve` mode, §9.1, version 3 `--info`, §6.5). Core checks the render cap before
+  starting it (`thumbs::render::MAX_RENDER_PDF_BYTES`, 4 GiB, `RenderConfig::max_bytes`;
+  PDFium reads lazily and runs out of process with a time limit, so 4 GiB is only a
+  sanity bound beyond real books and scans). There is no pre-scan of the file: a helper
+  that overflows its stack only ends itself, which counts as a crash below. It runs at
+  most 2 helpers at once (in an empty temp folder, no console window, in the providers'
+  process tree: a Job Object / process group), kills the tree 2 s after the timeout,
+  accepts at most 32 MB of PNG and decodes it within the usual limits; the 512 px page
+  is written as `-512.jpg` and downscaled for `-256.jpg`. Declined (3–6) or an unusable
+  image: no cover. A crash (any exit not listed, a signal) writes `<hash>.norender`
+  (holding `THUMB_VERSION`): that file is not rendered again until the version changes.
+  A timeout (exit 7, or ours) is not a crash: a slow disk or a busy machine is as likely
+  as the file. Nothing is cached (the generate call fails with a timed-out I/O error, so
+  the file is retried like an unreadable one), `<hash>.slow` is written, and the next
+  try gets 4 × the limit; it is never made permanent. A helper that cannot start or a
+  library that does not load (2, 8) turn rendering off for that file without marking
+  it. A PDF without a cover that was looked at *without* a renderer gets `<hash>.none`
+  holding `3 unrendered`: a `Thumbs` with a renderer treats it as not generated, so
+  turning rendering on later retries it, while thumbnails that exist are never redone.
+  The whole run sits inside the `<hash>.attempt` guard like any other reader.
+- **Bounds.** The PDF helper takes PDFs up to 4 GiB (larger ones get no cover) and needs
+  no budget (nothing is loaded in this process); archive entries over 64 MB are not
+  read; archives whose central directory lists more than 100 000 entries or exceeds
+  32 MB (by any end-of-directory record in the file's tail: the zip crate may fall back
+  to an earlier one) are refused before the zip crate reads it; archive entries and
+  images being decoded are taken from the one process-wide 256 MB byte budget
+  (`extract::BUDGET`, shared with extraction and the reader); RAR / 7z: the same entry
+  and count limits, encrypted entries refused, at most 256 MB of earlier entries
+  decompressed in a solid archive, all inside the archive helper (§6.5); decoding is
+  limited to 20 000 px a side and 256 MB of pixels. Batches render on at most 4
+  threads. Reader panics become "no cover".
 - **API.** `Library::thumbnail(hash, size) -> Result<Option<PathBuf>>` (lazy: cached
   path, or render now; `None` = no cover, or no present copy right now;
   `Error::HashNotFound` for an unknown blob), `Library::thumbnails_generate(hashes,
@@ -356,9 +409,10 @@ not synced: the folder is disposable (`Thumbs::clear`, CLI `archivist thumbs --c
   `Catalog::cover_hashes(item_ids)` / `cover_hashes_all()` name the blob standing for
   each item (its preferred file, else a main one, else any present one). CLI:
   `archivist thumbs [dir] [--clear] [--pdfium <lib> --render-helper <exe>]` (or
-  `ARCHIVIST_PDFIUM` / `ARCHIVIST_RENDER_HELPER`). The app finds the helper next to its
-  executable (the sidecar) and PDFium among its bundle files (§10); either missing
-  means embedded images only, never an error.
+  `ARCHIVIST_PDFIUM` / `ARCHIVIST_RENDER_HELPER`, which every other command uses too).
+  The app finds the helper next to its executable (the sidecar) and PDFium among its
+  bundle files (§10) and sets it on every library it opens; either missing means PDFs
+  get no cover, details or text excerpt, never an error.
 
 ## 4. Data model
 
@@ -458,7 +512,12 @@ Implementation notes (M1), deviations from the sketch below:
     placeholder item is merged into it (`review::join_items`, its uid redirected via
     `item_redirects`); when the existing item is undecided and the placeholder item was
     placed by the user, the placement (leaf, fields, title, status, `assigned_by`)
-    carries over, as do a reading status and tags.
+    carries over, as do a reading status and tags. A whole item is merged only when it
+    consists of that placeholder alone (review C22): when the placeholder stood for an
+    item with other content (a known file that went online-only and came back holding
+    something else), only that location changes owner; the item and its blobs stay, and
+    if its content still lives at another present path the downloaded file is treated
+    as new content, never as that item's.
   - *Known file made online-only again:* keeps its blob and item (stat matches). If its
     stat changed while online-only, the location loses its hash and becomes a
     placeholder of the same item (no second item); the downloaded content joins it.
@@ -466,8 +525,8 @@ Implementation notes (M1), deviations from the sketch below:
     one vanished never-read placeholder (and no other new placeholder) takes over its
     item (`renamed`).
   - *Gone:* a vanished placeholder is marked `missing` like any file (the item shows as
-    missing); one the `[scan]` rules now exclude is dropped, and a placeholder item left
-    with neither content nor a path is deleted.
+    missing); one the `[scan]` rules now exclude is marked excluded like any file (its
+    item is kept, see below).
   - `ScanReport::online_only` counts never-read placeholders seen by the scan (also
     counted in `pending`), `online_only_paths` lists the first 50.
   - Tests simulate online-only files with iCloud stubs (`.Name.pdf.icloud`), which the
@@ -479,10 +538,14 @@ Implementation notes (M1), deviations from the sketch below:
 - A scan whose root cannot be read fails instead of marking everything missing; when
   more than half of the known files (and at least 20) vanish at once, none is marked
   missing and the report sets `suspicious_vanish` (`Library::scan_confirm_missing`
-  marks them after the user confirms). File keys are compared by inode only (device
+  marks them after the user confirms). Both sides of that ratio count the same
+  population: paths that were live (present or online-only) and are still in scope
+  (review C30). File keys are compared by inode only (device
   numbers change on remount). Files are hashed by streaming (no mmap) and discarded
   if their size or mtime changed while reading. A changed file whose old content is
-  still present elsewhere (copy, then edit) becomes a new item instead of superseding;
+  still present elsewhere (copy, then edit) becomes a new item instead of superseding.
+  Content changes at known paths are recorded after every other file of the scan
+  (review C23), so a copy found in the same scan counts whatever the file names;
   a superseding blob takes over the `preferred` flag. Hard links (same file key) are
   not duplicates.
 - A cancelled scan keeps the batches it already committed and skips marking files as
@@ -491,8 +554,14 @@ Implementation notes (M1), deviations from the sketch below:
   (and the same file key where both have one; without keys only when the match is
   unique) is a rename and is not read again. Known paths that the current `[scan]`
   rules no longer include (narrowed extensions, a new ignore glob, a new nested library)
-  are *excluded*, not missing: their rows are dropped (`ScanReport::excluded`) and they
-  do not count towards a mass vanish. Zero-length files are skipped. On macOS, dataless
+  are *excluded*, not missing (review C29): their locations get the state `excluded`
+  (`ScanReport::excluded`), they do not count towards a mass vanish, and their items
+  keep every decision (place, fields, tags, reading state; online-only placeholder
+  items included). An item whose paths are all excluded is hidden from lists and
+  counts (`items_query`, `items_count`, `stats`; it still opens by uid) and loses its
+  pending suggestion; when the rule is removed the files are found again at their
+  rows and the item comes back unchanged. Excluded rows are never taken for the old
+  path of a rename. Zero-length files are skipped. On macOS, dataless
   files (`SF_DATALESS` in `st_flags`: iCloud Drive "optimize storage", Dropbox and
   OneDrive via File Provider) are placeholders like OneDrive's Windows placeholders.
 
@@ -794,42 +863,99 @@ What `archivist analyze` / `Library::analyze` actually does (modules `extract`,
   status `accepted` (placed in the hierarchy, not yet filed; M3 sets `filed`).
 - **Extraction.** Content signals (`comicinfo`, `opf`, `pdfinfo`) are extracted once per
   hash and `CONTENT_VERSION`, in parallel, best-effort (errors and panics → no signals +
-  a `tracing::debug!` line, listed in the report). PDFs go through `lopdf` with page
-  content streams dropped while loading; files > 200 MB are skipped; encrypted files
-  without an empty password yield nothing. Comic archives are read by the container they
+  a `tracing::debug!` line, listed in the report). PDFs are read by the PDF helper
+  (`archivist-render --info`, below) when the library has a renderer
+  (`Library::set_renderer`; the app sets it on every open, the CLI from
+  `ARCHIVIST_PDFIUM` / `ARCHIVIST_RENDER_HELPER`): title, author, subject, keywords,
+  creator, producer and the page count, for PDFs up to the render cap (4 GiB); encrypted
+  files yield nothing. Without a renderer PDFs are left pending (nothing recorded, no
+  error) until there is one; a helper that ran out of time or could not start is retried
+  next time, one that crashed records the file as having no details. Comic archives are
+  read by the container they
 really are, sniffed from the magic bytes whatever the extension (`PK\x03\x04` ZIP,
 `Rar!\x1a\x07\x00` RAR 4, `Rar!\x1a\x07\x01\x00` RAR 5, `7z\xbc\xaf\x27\x1c` 7z;
 unknown bytes are tried as a ZIP), and the scan records that container: a `.cbr` that is
 a ZIP becomes `application/vnd.comicbook+zip`, a RAR `application/vnd.comicbook-rar`, a
 7z `application/x-cb7` (module `extract::archive`). ZIPs keep the directory limits
-below; RAR goes through `unrar` (list, then extract the one entry into memory), 7z
-through `sevenz-rust2` (the 32-byte start header is checked first: the header it names
-must lie inside the file and be ≤ 32 MB). Both: at most 100 000 entries, `ComicInfo.xml`
+below and are read in-process (entries stored with `\` are found by the `/` name they
+are listed under); RAR goes through `unrar` (list, then extract the one entry into
+memory), 7z through `sevenz-rust2` (the 32-byte start header is checked first: the
+header it names must lie inside the file and be ≤ 32 MB), both only in the archive
+helper process (below). Both: at most 100 000 entries, `ComicInfo.xml`
 ≤ 4 MB, encrypted entries and archives with encrypted headers refused, entries split
 across volumes refused, and in solid archives at most 256 MB of earlier entries are
 decompressed (and dropped) to reach one, else the entry is refused. `CONTENT_VERSION` is
-3 (2 re-extracted files read before CBR/CB7 support; 3 reads the tag fields of §6.1, so
-an existing library re-reads its files' metadata once on the next analysis). Path
+4 (2 re-extracted files read before CBR/CB7 support; 3 reads the tag fields of §6.1; 4
+reads PDFs through PDFium, PDFs over 200 MB included, so an existing library re-reads
+its files' metadata once on the next analysis). Path
 signals (`dir`)
   and filename signals (`cleaned`, `series`, `volume`, `issue`, `year`, `edition`,
   `edition_prefix`, `category`, `product_code`, `tag`, `format`, `level_range`) are
   recomputed when the blob's first present path (or `PATH_VERSION`, now 4) changes.
-- **Deeply nested PDFs** (`extract::pdfsafe`). lopdf's parsers recurse once per nesting
-  level, and a stack overflow aborts the process (no `catch_unwind`). Three layers, for
-  metadata, embedded-image covers and provider text excerpts (everything lopdf parses in
-  this process; PDFium in the crash-isolated helper — rendered covers, the reader — is not
-  pre-scanned: a helper that dies is a crash there, marked like any other): (1) a bounded, streaming pre-scan of the
-  raw bytes tracks the depth of `[` and `<<` (skipping literal strings with escapes and
-  nested parentheses, hex strings, comments, names and `stream`…`endstream` bodies) and
-  refuses files nested deeper than 256 before lopdf sees them; compressed object
-  streams are checked the same way inside the load filter (and dropped when too deep),
-  page content streams before `extract_text`; (2) lopdf runs on a thread with a 64 MB
-  stack; (3) "attempting" markers: `.archivist/attempts/<hash>.extract` (holding
-  `CONTENT_VERSION`) is written before a file's content is parsed and removed after;
-  a marker left by a process that died makes the next analysis record the file as
-  having no metadata (reported: "reading this file stopped Archivist last time"),
-  retried only when `CONTENT_VERSION` changes. Thumbnails use `<hash>.attempt` the same
-  way (§3).
+  **Details belong to the content the scan hashed** (second review, C21): before a
+  file is read and again after, its size and modification time must equal the scan's
+  location row. Otherwise the result is discarded, `content_ver` is not written (the
+  hash stays unextracted, so the next analysis after a scan reads it) and the file is
+  reported as "changed since the last scan: scan again" (`ExtractReport::changed`,
+  also in `errors`). The check wraps the PDF helper's `--info` read the same way, and
+  a file evicted to the cloud since the scan is skipped and retried before any helper
+  opens it (`cloud::ensure_local`, C13). Thumbnails, look-up text and the planned
+  text index need the same contract (owned elsewhere).
+- **Acceptance rule: derived results belong to verified content** (review D6.3). A
+  worker that stores anything derived from a file (details, signals, text, covers,
+  look-up input, index entries) checks that the file it opened is the one its job's
+  hash names: size and modification time equal the scan's location row before and
+  after the read (or a rehash equals the hash), and an online-only file is never
+  downloaded by the worker. On a mismatch nothing is stored and the hash stays pending.
+  A downloaded placeholder joins an item only by content (C22). Every such worker gets
+  tests that replace the file between scan and extraction and between queueing and
+  running, and check that nothing attaches to the wrong book.
+- **Hostile files are parsed out of process.** A failed allocation or a stack overflow
+  aborts a Rust process, and `catch_unwind` does not help, so the parsers that allocate
+  or recurse on what a file says run in helper processes, never in the app:
+  - *PDF*: PDFium in `archivist-render` (covers, §3; the reader, §9.1; and `--info`:
+    `--pdfium <lib> --info --input <pdf> [--text-chars N] [--text-pages N]
+    [--max-bytes N] [--timeout S]` prints one JSON line `{"ok":true,"pages":N,"title":…,
+    "author":…,"subject":…,"keywords":…,"creator":…,"producer":…,"text":…}`, values
+    without control characters and at most 4096 characters, text only when asked for (at
+    most 100 000 characters), with the one-shot exit codes; `thumbs::render::info`). There
+    is no PDF parser in the app any more (lopdf, whose `/W` widths, object-stream
+    inflation and recursion were unbounded, is only a test dependency).
+  - *RAR and 7z*: the archive helper (`extract::unpack`). The app and the CLI host it
+    themselves: their `main` calls `archivist_core::unpack::init()` first, which serves
+    one request and exits when the process was started with `--archivist-unpack <path>`,
+    and otherwise registers the running executable as the helper (tests use the
+    `archivist-unpack` test binary through `unpack::set_helper`; unit tests of the core
+    parse in-process). One process per request (`list`, `solid`, `read`, `run`: one JSON
+    line on stdin, a JSON line and the entries' bytes on stdout), at most 4 at once, killed
+    with its process tree after 60 s, limited to 1 GiB of committed memory (Windows Job
+    Object; Linux: 2 GiB of address space, set by the helper itself; macOS: no limit,
+    only the isolation), the caller's byte budget taken after the size line and before
+    the bytes are read, answers checked against what was asked. A helper that dies or
+    answers nonsense makes the archive unreadable ("reading this archive stopped the
+    archive helper"), cached like any damaged file; a timeout or a helper that cannot
+    start is an I/O error, retried later. RAR dictionaries above the memory limit cannot
+    be read.
+  - *In-process* stays only what is bounded before it allocates: ZIP (directory size
+    and entry count checked from every end record first, entries capped and taken from
+    the byte budget), XML, and image decoding (dimensions and pixel bytes checked before
+    the buffer is made).
+  - "Attempting" markers remain for what still runs in-process:
+    `.archivist/attempts/<hash>.extract` (holding `CONTENT_VERSION`) is written before a
+    file's content is parsed and removed after; a marker left by a process that died is
+    first only a suspect (review C28: when the process dies for any reason, every
+    worker's current file has a marker): the next attempt runs that file alone, with no
+    other guarded attempt in flight (waiting at most a minute, else it runs alongside
+    again and stays a suspect), and marks it `<version> solo`. Only a file whose solo
+    attempt died too is recorded as having no metadata (reported: "reading this file
+    stopped Archivist last time"), retried only when `CONTENT_VERSION` changes.
+    Thumbnails use `<hash>.attempt` the same way (§3). The CLI wires Ctrl-C to the
+    cancel flag of long operations (`interrupt::cancel_on_ctrl_c`; a second Ctrl-C quits
+    at once), so an interrupted command ends cleanly and leaves no markers.
+- **One byte budget.** Extraction, thumbnails and the reader take what they hold in
+  memory at once (archive entries, images being decoded) from one process-wide 256 MB
+  budget (`extract::BUDGET`); a request larger than the budget waits until it can run
+  alone.
 - **Levels.** Node levels are the schema levels minus a last level equal to
   `schema.item` (TTRPG `product` is the item title, stored as field `product`). A level
   written `{level?}` in the template is optional; the TTRPG template is now
@@ -847,7 +973,7 @@ signals (`dir`)
   names, folder names, bracket tags and PDF titles (longest alias wins; one-word aliases
   only at a segment start, on acronym-like words or when ≥ 7 letters). Distinct seeded
   edition aliases (`PF2e`, `SR5`, `Cyberpunk RED`) imply their system. Unmatched values
-  are matched fuzzily (normalized Levenshtein, word order ignored; ≥ 0.88, categories
+  are matched fuzzily (normalized Levenshtein, reordered words at most 0.95; ≥ 0.88, categories
   ≥ 0.86, editions exact only) and otherwise become new proposed nodes, so later items
   cluster onto them. Since M3, names whose number tokens differ, whose word counts
   differ, or with a differing word that is not itself a near match (≥ 0.75) are never
@@ -875,8 +1001,11 @@ signals (`dir`)
   other standalone documents), or a single PDF next to `Maps/`, `Handouts/`…, becomes
   one item (PDF `main`, the rest `extra`); in one folder, `X - Maps.zip` /
   `X - Player Handouts.pdf` join `X.pdf`. Other presets: same folder + same cleaned name
-  + different extension → `alt-format`. Only `auto`-grouped undecided items are joined;
-  nothing is split automatically.
+  + different extension → `alt-format`, and the parsed volume, issue and year must agree
+  (or be absent on both: `Batman 001 (2011)` and `Batman 001 (2016)` are two items).
+  Chains of supplements (`X Maps Player.png` → `X Maps.pdf` → `X.pdf`) join their
+  final owner. Only `auto`-grouped undecided items are joined; nothing is split
+  automatically.
 - **Review API** (`Catalog`): `suggestions_list(filter, cursor, limit)` (keyset by
   confidence desc), `suggestion_get`, `suggestion_accept`, `accept_all(min)`,
   `suggestion_reject` (stores a `user` signal `rejected_path`; since M3 that exact path
@@ -911,9 +1040,9 @@ signals (`dir`)
   their assignment; hand-grouped items are never changed. Normalization removes only
   Latin accents (U+0300–U+036F) and keeps other marks (`ガンダム` ≠ `カンタム`). The search
   index covers the names and aliases of the item's hierarchy path and is refreshed on
-  assign, accept and node rename, alias, merge, move and reject. PDF extraction holds
-  at most 256 MB of PDFs in memory at once (larger files run alone; the cap is 200 MB
-  per file) and checks cancel per file.
+  assign, accept and node rename, alias, merge, move and reject. Extraction holds no
+  PDF in memory (PDFs are read by the PDF helper, §6.5; archive entries come from the
+  shared byte budget) and checks cancel per file.
 - **Siblings follow a placement.** `Library::refresh_suggestions` (`analyze::refresh`)
   runs the group → resolve → write rounds again from the stored signals, without
   reading any file, so a place the user just created or confirmed is vocabulary for
@@ -945,6 +1074,39 @@ signals (`dir`)
   0.96). Such an ancestor still fills a level nothing names, but it is ignored when the
   item names that level itself, and an item placed somewhere only because look-ups
   said so gives other items no "known" bonus there.
+- **Second review (analysis).**
+  - *Odd names.* A value whose normalized key is empty (`?`, `!!!`, `…`) is no
+    candidate, and `item_assign_path` refuses it like `node_create`. Should a node insert
+    still conflict, that item gets no suggestion this time instead of the whole run
+    rolling back.
+  - *Fuzzy stays fuzzy.* Analysis stores no alias from what matched (a value with
+    another key only ever matched fuzzily), so a fuzzy match is capped at 0.7 in every
+    round and run; `item_assign_path` reuses only exact matches.
+  - *No inflation within a run.* Nodes analysis only proposed (this run or earlier) are
+    no known names: they are not spotted in text and do not count as an exact folder
+    name. A suggestion with no confirmed or seeded node in its path is capped at 0.79,
+    unless embedded metadata (ComicInfo, OPF) or the user named every level (a book
+    whose OPF gives author and series stays bulk-acceptable, as in §6.1). An analysis
+    that hits the round limit commits but says so (`AnalyzeReport::unsettled`).
+  - *Rejections.* Checked against the node a value leads to, not the text, in every
+    branch: another spelling of a rejected seed name, a deeper name implying it
+    (`PF2e` → a rejected Pathfinder), template instances and spotted children. Tag sync
+    does not recreate a rejected tag value (adding it by hand does, and clears the
+    rejection). A rejection goes with its parent node (trigger
+    `nodes_delete_rejections`, so a reused node id never inherits one).
+  - *Late files* (review C9, module `attach`, table `attachments`). A file analysis
+    joins to a decided, auto-grouped product is recorded as `added`; review lists it
+    under "Added files" with *Looks right* or *Undo* (split off into an item of its
+    own, grouped by hand). Items grouped by hand are still never changed: their late
+    files are `offered` instead (*Add to item* joins, *Keep separate* marks the file's
+    item as grouped by hand). `Catalog::attachments_list` (read only) and
+    `attachment_decide`; app command `attachment_decide`, `Proposals.attachments`.
+  - *Smaller.* New places and the assignment of `item_assign_path` are one transaction;
+    undecided items with no file present or online lose their suggestion on analysis
+    and `accept_all` skips them; unplacing a placeholder item drops its stored choice;
+    Cyrillic `й`/`и` and `ї`/`і` stay distinct (`ё` still folds to `е`), and aliases
+    stored from node names by the older normalization are renewed once
+    (`meta.normalize_version`).
 - **Measured:** the comics fixture (34 items, flat + organized + ComicInfo) and the
   TTRPG fixture (48 items) in `tests/analyze.rs` get every confident expectation right
   (29/29, 43/43) with all ambiguous items below 0.8; 20k items analyze in ~3.5 s
@@ -998,8 +1160,9 @@ pub trait TagProvider: Send + Sync {
 }
 ```
 
-Answers are validated (`TagResponse::from_json`): at most 100 tags, confidences in
-0..=1 (missing = 0.5), values trimmed and clipped to 300 characters, empty tags dropped.
+Answers are validated (`TagResponse::from_json`): at most 100 tags and 50 fields, tag
+types and field names at most 64 characters, confidences in 0..=1 (missing = 0.5),
+values trimmed and clipped to 300 characters, empty tags dropped.
 
 Each tag becomes a signal with `source = provider:<id>` and `key = type` (confidence
 clamped to ≤ 0.95); a tag's `parent` also becomes a signal for the level above unless
@@ -1008,36 +1171,42 @@ whose type is a schema level feed the hierarchy; fields like `year`, `isbn`,
 `series_index` fill the suggestion's fields; a provider's `title` is used for books
 without an OPF title. Other types become tags when they name an active tag group
 (§4.2): applied right away, labelled with their source (`provider:<id>`), removable one
-by one or all at once per source. Level values are matched against existing nodes and
-aliases; unknown ones become *proposed* nodes in review.
+by one or all at once per source. A tag value only a look-up names is created as a
+**proposed** node (review P6), not a confirmed one; another source naming it (the file
+itself, the user) confirms it, and seed spellings are confirmed anyway. (Showing these
+proposed tag values for review in the Review screen is still to do.) Level values are
+matched against existing nodes and aliases; unknown ones become *proposed* nodes in
+review.
 
 **Capped confidence.** In resolution (`analyze/resolve.rs`) providers rank like folder
-evidence (between embedded metadata and file names), but a provider's confidence counts
-fully only when the value names a **confirmed or seeded** node. Otherwise it is capped
-at `PROVIDER_CAP = 0.7` for that level (the whole level: several look-ups agreeing,
-or a look-up plus what it implies through nodes analysis only proposed, stay at 0.7
-unless a folder, file name or embedded metadata names the value too), and other items
-agreeing *only through providers* earn no "known" bonus. One capped level keeps the overall confidence
-(`0.7·min + 0.3·mean`) below `HIGH_CONFIDENCE` (0.8), so provider output alone never
-makes an item bulk-acceptable; corroborating built-in evidence (a file name, a folder)
-still adds up.
+evidence (between embedded metadata and file names). A level that only look-ups name
+(the whole level: several look-ups agreeing, or a look-up plus what it implies through
+nodes analysis only proposed, unless a folder, file name or embedded metadata names the
+value too) is capped: at `PROVIDER_CAP = 0.7`, or at `PROVIDER_KNOWN_CAP = 0.72` when the
+value names a **confirmed or seeded** node (review P6: an LLM is given the library's
+known names, so echoing one must not reach "Sure"). Other items agreeing *only through
+providers* earn no "known" bonus. A level capped at 0.72 keeps the overall confidence
+(`0.7·min + 0.3·mean`) below `HIGH_CONFIDENCE` (0.8) for any realistic number of
+levels, so provider output alone never makes an item bulk-acceptable; corroborating
+built-in evidence (a file name, a folder) still adds up.
 
 ### 7.2 Provider kinds
 
 | Kind | How it runs | Status |
 |------|-------------|--------|
-| **command** | `command = [argv…]`, no shell, in a fresh empty folder outside the library (a relative program path with a separator is taken from the library; relative arguments naming library files or folders are passed absolute; `ARCHIVIST_LIBRARY` names the library; `PYTHONSAFEPATH=1`, `PYTHONDONTWRITEBYTECODE=1`, `NODE_PATH` unset). Optional `files = [...]`: more library files or folders it loads (part of the approval, see §7.3). `TagRequest` JSON on stdin, `TagResponse` JSON on stdout. Timeout (default 60 s, then the command and everything it started are killed: a Windows Job Object with kill-on-close, a Unix process group; leftovers are also killed when the command exits), stdout ≤ 4 MiB, a non-zero exit is an error with an excerpt of stderr. No console window on Windows. | done |
+| **command** | `command = [argv…]`, no shell, in a fresh empty folder outside the library (relative arguments naming library files or folders are passed absolute; `ARCHIVIST_LIBRARY` names the library; `PYTHONDONTWRITEBYTECODE=1`, `NODE_PATH` unset; `PYTHONSAFEPATH=1` only for a script at the top of the library, so a script in a folder of its own, all of which is approved, can import its siblings). **The program** (review P2): a bare name (`python`) is the system's `PATH` search; a path inside the library is resolved by Archivist to the exact file that runs, Windows' rule included (`tools/tag` → `tools\tag.exe` when that exists; `run.bat` → `run.bat.exe` if there is one), must exist, is part of the approval hash, and is passed as a full path so the system adds nothing; an absolute path elsewhere must exist when it runs; a relative path climbing out of the library is invalid. Optional `files = [...]`: more library files or folders it loads (part of the approval, see §7.3). `TagRequest` JSON on stdin, `TagResponse` JSON on stdout. Timeout (default 60 s, at most 600 s, then the command and everything it started are killed: a Windows Job Object with kill-on-close that the process joins before it runs (created suspended, assigned, resumed), a Unix process group; leftovers are also killed when the command exits, and cancelling a run stops a running command at once), stdout ≤ 4 MiB, a non-zero exit is an error with an excerpt of stderr. No console window on Windows. | done |
 | **llm** | OpenAI-compatible `POST {endpoint}/chat/completions` (`endpoint` usually ends in `/v1`), `model`, temperature 0, `response_format: json_object` (dropped automatically when the server answers 400; `json_mode = false` turns it off). System prompt: a built-in one per library type (comics, ttrpg, books, generic) or `prompt = "…"` (`{type}`, `{levels}` expand); the user message is the `TagRequest` JSON. The answer's JSON object is taken out of code fences/chatter and validated; an invalid one is retried once with the validation error, then reported. Default timeout 120 s, concurrency 1. | done |
 | **openlibrary** (built-in, books) | ISBN (10/13) from the signals → `GET {endpoint}/api/books?bibkeys=ISBN:…&format=json&jscmd=details` (default endpoint `https://openlibrary.org`, injectable for tests) → author, series (+ index), title, year, publisher. No key; files without an ISBN make no request. Can be enabled by id alone (`enabled = ["openlibrary"]`). | done |
 | **metron** (built-in, comics) | Login (§7.3). `GET {endpoint}/api/series/?name=<series>` (≤ 3 pages, `next` followed only on the same origin) → `GET /api/issue/?series_id=<id>&number=<n>` → `GET /api/issue/<id>/` (title, credits, arcs, characters, teams, universes, imprint, series genres). Default endpoint `https://metron.cloud`. | done (mock-tested; not run against the live service) |
 | **comicvine** (built-in, comics) | API key (§7.3), sent as `api_key=` with `format=json` and a `field_list`: `GET {endpoint}/api/volumes/?filter=name:<series>` → `GET /api/issues/?filter=volume:<id>,issue_number:<n>` → `GET /api/issue/4000-<id>/` (tags; `details = false` leaves it out); publisher and series start year from the volume. Default endpoint `https://comicvine.gamespot.com`. | done (mock-tested; not run against the live service) |
 | Google Books | needs a key | TODO |
 
-**Comic look-ups (metron, comicvine; `providers/comics.rs`).** Both take only the series
+**Comic look-ups (metron, comicvine; `providers/comics.rs`).** Both take the series
 name, issue number (else a file name's volume number, for collected editions; never
 ComicInfo's `<Volume>`, which is the series volume), year and publisher from the
-signals (user, then ComicInfo, then file name) and send nothing else; an item without a
-series makes no request. Only series whose normalized name equals the query's are
+signals (user, then ComicInfo, then file name). Only the series name and the number are
+sent (the consent text says exactly that); the year and publisher choose among the
+answers on this computer. An item without a series makes no request. Only series whose normalized name equals the query's are
 candidates (no fuzzy guesses); several are narrowed by series type (Metron: collected
 editions for volume numbers), publisher, then year (the series ran in it; then the
 latest started by then). Answer: `publisher` and `series` tags (series `parent` =
@@ -1060,8 +1229,9 @@ a year); chosen among several: 0.8 (0.7 without a year); series without the issu
 a contradicting cover year: 0.5 and no issue fields; several and nothing to tell them
 apart: 0.5, the name and a shared publisher only. Resolution caps these at 0.7 unless
 they name known nodes (§7.1). Series look-ups are memoized per run (fifty issues of one
-series cost one series request); answers are cached per content hash like every
-provider's (a renamed file keeps its cached answer). Concurrency is always 1. User-Agent
+series cost one series request); answers are cached per content hash and query (series,
+number, year, publisher; §7.3), so a corrected file name or ComicInfo asks again while a
+move does not. Concurrency is always 1. User-Agent
 `Archivist/<version> (+https://github.com/bitnook-cc/archivist)` (all HTTP providers).
 
 **Rate limits** (`providers/limit.rs`, per run, not persisted, shared by the worker
@@ -1070,7 +1240,7 @@ threads): a sliding-window log per limit plus a minimum gap. Metron: 20 / minute
 the lower published defaults are used), 250 ms apart, and its `X-RateLimit-*-Remaining:
 0` / `-Reset` headers are followed. ComicVine: 200 / hour per resource (`volumes`,
 `issues`) and at least 1 s between requests. A `429` (or ComicVine's `420`) holds every
-limiter for `Retry-After` (default 60 s) and retries up to 3 times; a wait over 2 minutes
+limiter for `Retry-After` (default 60 s, at most a day) and retries up to 3 times; a wait over 2 minutes
 (a used-up hourly or daily allowance) fails that file at once with "…'s request limit is
 used up for now; try again in 37 min" instead of blocking the run. Endpoints on this
 machine (tests, mirrors) are not throttled. ComicVine's `status_code` 100 (bad key) and
@@ -1078,7 +1248,8 @@ machine (tests, mirrors) are not throttled. ComicVine's `status_code` 100 (bad k
 (`[redacted]`, also URL-encoded) from every error text.
 
 Text excerpts (`send.text_chars`, default 0, max 20000): the first 3 pages of a PDF
-via lopdf `extract_text` (PDFs ≤ 200 MB), the start of a plain-text file; other formats
+read by PDFium in the PDF helper (`--info --text-chars`, §6.5; none without a renderer),
+the start of a plain-text file; other formats
 send file name and metadata only. `send.page_image` is accepted but not supported yet.
 
 HTTP uses `ureq` (blocking, rustls; no async runtime in core) with a global timeout,
@@ -1095,7 +1266,11 @@ text_chars, known }` (`known` = include the library's names, default true).
   still describes itself, but a provider runs only after *this machine* approved it.
   Approvals are stored outside every library, as `provider-approvals.json` in the
   per-user settings folder (§3, next to the machine id; `Approvals` in
-  `providers/consent.rs`), keyed by **library id, provider id and config hash**.
+  `providers/consent.rs`), keyed by **library id, provider id, the library's folder on
+  this machine (canonical; case-folded on Windows) and config hash**. The folder is part
+  of the key so a copy of a library elsewhere (same id, same config) does not inherit
+  the approval (review P9); a moved library asks again. Approvals written before the
+  folder was recorded match no folder and show as changed.
   The config hash is blake3 over the provider id and its `[providers.<id>]` table in a
   canonical form (key order and formatting do not matter) plus, for command providers,
   the code they can load from the library: the whole folder tree (recursive, sorted,
@@ -1106,7 +1281,15 @@ text_chars, known }` (`known` = include the library's names, default true).
   library must be listed in `files` itself, and a folder argument may not be the
   library. Interpreter flags that load library code by name (`python -m tools.tag`,
   `node --require/-r/--import/--loader`) are refused unless that code's folder is
-  declared in `files`. So a script changed by a sync needs approval again. The hash is
+  declared in `files`. **Nothing outside the library is touched** (review P1): every
+  argument and `files` entry is classified by its text alone (`config::library_rel`:
+  `.`/`..` resolved lexically; an absolute path counts only when it starts with the
+  library's own path; on Windows UNC paths, drive-relative paths and `a:b` streams never
+  do), and only paths inside the library are looked at, without following links (a link
+  or junction on the way, or inside a hashed folder, makes the path not a library path
+  or the provider invalid). So listing look-ups, which hashes, never makes Windows
+  contact a `\\host\share` a received `library.toml` names. A script changed by a sync
+  needs approval again. The hash is
   recomputed right before every command start and must still equal the approved one
   (a script changed during a run is refused, not run), and the command runs outside the
   library (§7.2), so a stray `json.py` next to the library's files cannot shadow a
@@ -1118,12 +1301,39 @@ text_chars, known }` (`known` = include the library's names, default true).
   permission; `[providers]` is read straight from the file each time, so what is
   checked is what runs. Opening a library someone else made never runs its commands or
   sends its data anywhere by itself.
+- **What the consent says** (review P3, P7). `sends` is generated from the same list of
+  request fields the request builder fills (`request_fields`, `field_text`; a test
+  serializes a full request and checks that every field is named): for command and LLM
+  look-ups the path, file name, file type, everything Archivist knows about the file
+  (folder and file name, details read from it, the user's own corrections), a
+  fingerprint of the content, the kind of library and its levels, known names (unless
+  `send.known = false`) and text (when asked for). Commands are described as running
+  in a temporary folder. Control characters and Unicode direction overrides in anything
+  shown (`runs`, `summary`, errors) become `�`, so `library.toml` cannot rewrite the line
+  being approved in a terminal. "On this computer" means the host *is* `localhost` or
+  parses as a loopback IP address (`secrets::is_loopback`, shared by core and app;
+  `127.0.0.1.example.com` is not).
+- **Native confirmation in the app** (review P4). The page cannot approve by itself:
+  `provider_allow` shows a native OS dialog (tauri-plugin-dialog, from Rust) whose text
+  the shell builds from the core's description of the definition as it is now (what
+  runs or where data goes, what is sent); the page only names which look-up and the hash
+  it showed. Only "Allow" in that dialog approves, and only the definition the dialog
+  described (`approve_at` re-checks the hash). A script in the webview can raise the
+  dialog but cannot answer it, read it or change its text; the webview has no
+  permission to call the dialog plugin itself. The CLI asks on the terminal (`--yes`
+  skips it).
 - **Secrets.** API keys and logins live in the OS keychain (`keyring`: macOS Keychain,
-  Windows Credential Manager), service `archivist`, account = the endpoint's **origin**
-  (`https://api.openai.com`; scheme + host + non-default port; URLs with user info are
-  refused). A provider looks up only the key of its own endpoint's origin and sends
-  requests only there, so a `library.toml` that points it elsewhere finds no key.
-  Never in `library.toml`. Behind a `SecretStore` trait (`KeychainSecrets`,
+  Windows Credential Manager), service `archivist`, account = the endpoint's **origin
+  and path** (`secrets::key_scope`, review P5: `https://gateway.example/v1/me`; scheme +
+  host + non-default port + path without trailing `/`; user info, queries, fragments
+  and `.`/`..` segments are refused). A provider looks up only the key of its own
+  endpoint and sends requests only there, so a `library.toml` that points it elsewhere,
+  another host or another path on the same host, finds no key; the consent text names
+  the whole endpoint. Keys are never sent over plain `http://` to another computer, and
+  saving one for such an endpoint is refused (`may_send_key`); such a look-up is
+  marked "not encrypted". Built-in services have no path, so their keys keep the origin
+  as the account; an LLM key saved for an origin before must be saved again for its
+  endpoint. Never in `library.toml`. Behind a `SecretStore` trait (`KeychainSecrets`,
   `MemorySecrets` for tests). What a look-up needs is `ProviderInfo.credential`:
   `none` (command, Open Library), `api-key` (`set_key`: ComicVine, required; LLM,
   optional) or `login` (`set_login(endpoint, user, password)`: Metron, required; stored
@@ -1136,8 +1346,12 @@ text_chars, known }` (`known` = include the library's names, default true).
   providers get the library-relative path.
 - **When.** Never implicitly: analysis does not call providers. The app asks
   explicitly (`Library::providers_run(scope)`, scope `Inbox | Items(uids) | All`, e.g.
-  "Ask llm-local about 34 unsorted items"), or after a scan when the library opts in
-  with `[providers] auto = true` (`providers::auto`; the CLI `scan` honours it).
+  "Ask llm-local about 34 unsorted items"), or after a scan when the library asks for
+  it with `[providers] auto = true` **and this machine turned it on** (review P8:
+  part of the per-machine consent, kept in the approval store per library and folder;
+  `providers::auto`, `set_auto_here`; the app's switch and `archivist providers auto
+  on|off` set both; the CLI `scan` honours it). A synced `library.toml` that flips
+  `auto` starts nothing by itself.
 - **Running.** Approved, enabled, valid providers run in `enabled` order on each item's
   main file (preferred, else role `main`; duplicate content once), after bringing
   extracted signals up to date. Workers per provider = `concurrency`; each request has
@@ -1147,17 +1361,30 @@ text_chars, known }` (`known` = include the library's names, default true).
   direct assignment). When nothing changed but some answer came from the cache, the
   suggestions are refreshed from the stored signals anyway (`refresh_suggestions`, no
   file read, no request), so a library whose suggestions were written by an older
-  resolution gets corrected ones by asking again. Cancel stops before the next file.
-- **Caching.** By `(hash, provider id, provider version, config hash)`, so a changed model, prompt or endpoint never reuses old answers. Content addressing
-  means a moved, renamed or duplicate file never triggers a second call, and a rebuilt
-  catalog keeps its cache if `provider_cache` is preserved.
+  resolution gets corrected ones by asking again. Cancel stops the running commands at
+  once (HTTP requests run to their timeout) and asks nothing more; after 3 timeouts in a
+  row a provider is not asked about the rest of the run (`ProviderRunStats.stopped`, and
+  a failure line saying so).
+- **Caching.** By `(hash, provider id, provider version, config hash + request
+  inputs)` (review P9), so a changed model, prompt or endpoint never reuses old answers,
+  and neither does a changed request: the request inputs are a hash of the request
+  without its text (it follows from the content), without `library.known` and with the
+  library-relative path; providers that use only part of the request key by that part
+  (`TagProvider::cache_input`: Open Library the ISBN, the comic databases their query).
+  So a corrected file name asks again; a duplicate file never triggers a second call,
+  and a rebuilt catalog keeps its cache if `provider_cache` is preserved. Both parts
+  live in the `config` column (`<config hash>|r:<hex>`), so no migration was needed;
+  answers cached before this change are asked once more. "Don't know" answers are kept
+  for 30 days, then asked again; `ProviderOptions { refresh: true }`
+  (`Library::providers_run_options`, `archivist providers run --refresh`) ignores the
+  cache.
 
 ```sql
 CREATE TABLE provider_cache (
   hash     BLOB NOT NULL,
   provider TEXT NOT NULL,
   version  TEXT NOT NULL,
-  config   TEXT NOT NULL,                    -- config hash (§7.3)
+  config   TEXT NOT NULL,                    -- config hash | request inputs (§7.3)
   response TEXT NOT NULL,                    -- TagResponse JSON
   created  INTEGER NOT NULL,
   PRIMARY KEY(hash, provider, version, config)
@@ -1168,16 +1395,19 @@ CREATE TABLE provider_cache (
 
 ```rust
 providers::configured(&Library) -> Result<Vec<ProviderInfo>>      // id, kind, enabled, approved,
-    // changed, config_hash, runs, endpoint, origin, sends, summary, has_key, credential
-    // (None | ApiKey | Login), credential_required, account (Login: the user name), error
+    // changed, config_hash, runs, endpoint, origin, key_for (what a key is bound to),
+    // local, sends, summary, has_key, credential (None | ApiKey | Login),
+    // credential_required, account (Login: the user name), error
 providers::approve(&Library, id, config_hash) -> Result<()>
 providers::revoke(&Library, id) -> Result<bool>
-providers::auto(&Library) -> bool
+providers::auto(&Library) -> bool                // library asks for it and this machine said yes
 // *_in variants take a ProviderEnv { approvals, secrets } (tests, app settings); the
 // *_at variants need no open Library, only what they use, so the app can list and
 // approve while a scan or provider run holds the library:
 providers::configured_at(root, library_id, &ProviderEnv) / approve_at(root, library_id, &env, id, hash)
-providers::revoke_at(library_id, &env, id) / auto_at(root)
+providers::revoke_at(library_id, &env, id) / auto_at(root, library_id, &env)
+providers::set_auto_here(root, library_id, &env, bool)   // library.toml + this machine
+providers::{is_loopback, key_scope, may_send_key, printable, root_key}
 // [providers] writer (toml_edit: comments, formatting and unknown keys kept; atomic):
 providers::add(root, &ProviderDraft::{OpenLibrary | Metron | ComicVine
     | Llm { endpoint, model, text_chars }}) -> id   // built-ins: id = kind, added once
@@ -1190,7 +1420,8 @@ Library::providers_run(&mut self, &ProviderScope, &dyn ProviderSink, &AtomicBool
     -> Result<ProviderReport>    // items, answered, providers[{id, asked, cached, failed, skipped, tags}],
                                  // not_approved, invalid, missing_credential, touched,
                                  // failures, analysis, cancelled
-// providers_run_with takes a ProviderEnv
+// providers_run_with takes a ProviderEnv; providers_run_options also ProviderOptions
+// { refresh }. ProviderRunStats.stopped: why a provider was not asked about the rest.
 ```
 
 `answered` counts the items some provider had an answer for (tags or fields), asked now
@@ -1205,8 +1436,8 @@ current_path }`.
 CLI: `archivist providers [dir]` (list: status, what runs / where data goes, key),
 `providers [dir] approve <id> [--yes]` (shows the summary, asks), `revoke <id>`,
 `set-key <id>` (reads the key without echo, or from piped stdin), `set-login <id>
-<user>` (reads the password the same way), `clear-key <id>`,
-`run [uid…] [--all]`.
+<user>` (reads the password the same way), `clear-key <id>`, `auto on|off` (run after
+each scan on this computer), `run [uid…] [--all] [--refresh]`.
 
 Tests (`crates/archivist-core/tests/providers.rs`, with a fake command provider binary
 `archivist-fake-provider` and a std `TcpListener` mock server): an unapproved or
@@ -1250,10 +1481,14 @@ is not covered by a fixture (only unRAR's own code decompresses it).
      `MoveFileExW` without `MOVEFILE_REPLACE_EXISTING` on Windows), update the catalog
      row, mark the journal entry done.
    - Cross-volume moves (rare: inbox on another drive) = copy → verify hash of the copy
-     → delete source.
-   - Remove folders left empty, only within the library.
+     → record in the journal that this run published it → delete source.
+   - Remove folders left empty, only within the library (never the inbox).
 4. **Undo:** replay the journal in reverse with the same no-replace checks.
 5. **Resume:** on open, any journal not marked complete is offered for resume or rollback.
+   Recovery decides what happened by content, never by a path merely being free, and
+   deletes a source only when the journal records that this run published its copy.
+   A journal is trusted only for its own library, with every path inside it; one
+   recorded on another computer is resumed only after the user confirms.
 
 `filing.mode = "catalog-only"` skips steps 3–5 entirely: the hierarchy exists only in
 the app (a "virtual view").
@@ -1302,22 +1537,31 @@ journal_resume, journal_rollback, history_list, save_config}`.
   tags only); `{decade}` is available in templates but Decade is not offered as a
   folder level in the app; changing the primary tag moves the files at the next
   Organize, like any change of place.
-- **Sanitizer** (per component): NFC; control chars removed; `:` → ` -`; `<>"/\|?*` →
+- **Sanitizer** (per component): NFC; control chars and zero-width/bidi formatting
+  characters (U+200B–200F, U+202A–202E, U+2060–2064, U+2066–2069, U+061C, U+FEFF)
+  removed; `:` → ` -`; `<>"/\|?*` →
   `_`; whitespace collapsed; leading dots/spaces removed (a leading dot would hide the
   file and the scanner skips dotfiles); trailing dots/spaces removed; Windows device
-  names (`CON`, `NUL`, `COM1`–`9`, `LPT1`–`9`, also `COM¹²³`, with any extension) get a
+  names (`CON`, `NUL`, `COM0`–`9`, `LPT0`–`9`, also `COM¹²³`, with any extension) get a
   `_` after the base name; at most 200 bytes, cut on a char boundary keeping an
   extension of ≤ 16 bytes; never empty (`_`).
 - **Plan.** Scope: all `accepted` and `filed` items (filed ones so a changed template
   re-files them; in-place files are `unchanged`), or given uids. Per blob one present
-  location: one already at its target, else the first path; other copies are
-  `duplicates` (left in place). Pending (cloud) and missing files are `skipped` and the
+  location: one already at its target, else, for a single-file item, the first path;
+  for a multi-file item, the shallowest copy inside the deepest folder that holds a
+  copy of every file (so a stray duplicate elsewhere neither moves nor flattens the
+  item's structure); other copies are `duplicates` (left in place). `{file}` is cut
+  relative to that folder by whole path components, falling back to the file name
+  (never by a length taken from another path). Pending (cloud) and missing files are `skipped` and the
   item is not `complete` (it is not marked filed); so are the never-read files of
   placeholder items (`plan::CLOUD_REASON`, "cloud file not downloaded yet"). Collisions compare paths
   case-insensitively after NFC (`schema::path_key`): two moves to one target, a target
   that stays occupied by an unchanged/duplicate file, or a target that exists on disk
   and is not moved away block the items involved (iterated to a fixed point); the rest
-  proceeds. Target folders are spelled as they already exist on disk (matched
+  proceeds. So does a target whose existing ancestor folder is a link or junction (the
+  file would leave the library), a file, inside a nested library or matched by
+  `[scan] ignore` (it would go missing), or whose absolute path is too long for the
+  platform (macOS 1023 bytes, Linux 4095, Windows 32,000 UTF-16 units). Target folders are spelled as they already exist on disk (matched
   case-insensitively after NFC; else as an earlier move of the same plan spells them),
   so a template saying `Image/Saga` next to an existing `image/saga` files into
   `image/saga` and records that spelling in the catalog: planning again settles.
@@ -1331,21 +1575,32 @@ journal_resume, journal_rollback, history_list, save_config}`.
   (`.archivist-<id>-<n>.tmp` in the source folder; a case-only rename's two halves are
   adjacent). The journal
   (`.archivist/journal/<id>.json`: entries `pending|done|failed|undone`, items with
-  their previous status, removed folders, `seq` for ordering) is written via temp file
-  + fsync + rename + directory fsync before the first move, and flushed every 32
-  entries and at the end. Per entry: the source must exist and match the catalog stat
+  their previous status, removed folders, `seq` for ordering, and `library_id`,
+  `machine_id`, `host` of the writer) is written via temp file
+  + fsync + rename + directory fsync (and a parent fsync when `journal/` is created)
+  before the first move, and flushed every 32 entries, before a move into a path that
+  an unflushed move vacated (swaps, chains), around every cross-volume copy, and at the
+  end. Per entry: the source must exist and match the catalog stat
   (else a rehash must equal the expected hash), the target must not exist; the rename
-  is no-replace (`renamex_np(RENAME_EXCL)` on macOS with a checked-rename fallback on
-  filesystems without it, `MoveFileExW` without `MOVEFILE_REPLACE_EXISTING` on Windows,
-  `link`+`unlink` elsewhere); `EXDEV`/`ERROR_NOT_SAME_DEVICE` → copy to `<to>.archivist-part`,
-  fsync, BLAKE3-verify, rename into place, delete the source. Windows sharing/lock
+  is no-replace (`renamex_np(RENAME_EXCL)` on macOS, `MoveFileExW` without
+  `MOVEFILE_REPLACE_EXISTING` on Windows (paths with a NUL refused), `link`+`unlink`
+  elsewhere, the link removed again if the unlink fails). Filesystems without an atomic
+  no-replace rename (exFAT, some shares) claim the target name with an exclusively
+  created empty placeholder and rename over it. `EXDEV`/`ERROR_NOT_SAME_DEVICE` →
+  record the partial copy `.archivist-part-<random>.tmp` (target folder) in the entry
+  (`part`) and flush, copy into it (created exclusively; removed on failure only if this
+  call created it), fsync, BLAKE3-verify, rename it into place, record `copied_to` and
+  flush, then delete the source; if the source cannot be deleted, the copy is removed
+  again and the entry fails ("nothing was moved"). Partial copies are dotfiles (never
+  cataloged) and temporary names (scans report leftovers in `ScanReport.parked`).
+  Windows sharing/lock
   violations are retried 3× (100/250/500 ms), then the entry fails with a plain message.
   The catalog row (path, stat, `disk_path`) and the item's search text are updated in
   the same step. A failed second half of a temp move puts the file back. Items whose
   entries all succeeded (and that were complete) become `filed`. Then folders left
-  empty are removed (never the root or
-  `.archivist/`; `.DS_Store`, `Thumbs.db`, `desktop.ini`… do not keep a folder alive and
-  are deleted with it). Cancel stops after the current move, but never while any file
+  empty are removed (never the root, `.archivist/` or the configured inbox; `.DS_Store`,
+  `Thumbs.db`, `desktop.ini`… do not keep a folder alive and are deleted with it, only
+  when nothing else is in the folder, which is checked again before it is removed). Cancel stops after the current move, but never while any file
   sits at a temporary name (the set of parked files is tracked from the journal: a
   park done, its unpark not); the journal stays `applying`. **No file is ever left at a
   temporary name in a finished journal:** at the end of every apply, undo, resume or
@@ -1355,23 +1610,54 @@ journal_resume, journal_rollback, history_list, save_config}`.
   `.archivist-*.tmp` files in `ScanReport.parked` (they are dotfiles, never cataloged).
   While any journal is pending, apply, undo of another plan, scans and
   `Library::item_assign_path` fail with `Error::OrganizePending { id }`; the app offers
-  resume or rollback first. Long paths use `\\?\` / `\\?\UNC\` for the Win32 calls.
+  resume or rollback first. A journal file that cannot be used (unreadable or
+  unparseable, a newer format, or a path that is not a plain relative path inside the
+  library) blocks the same way with
+  `Error::InvalidJournal` naming the file, and is listed by `pending_journals()` with
+  that message as its summary; the user moves it away. A readable journal under a
+  different file name (a sync client's conflict copy) is ignored and listed by
+  `Library::stray_journals()`. Long paths use `\\?\` / `\\?\UNC\` for the Win32 calls.
+  Journal and catalog paths go through `fsops::try_abs_path`, which refuses empty
+  parts, `.`/`..`, absolute, drive or UNC parts, `\` and `:` on Windows, NUL and any
+  `.archivist` part; `fsops::abs_path` returns an unusable path (with a NUL) for those.
 - **Undo** reverses `done` entries newest first with the same checks; items whose
-  entries were all reversed get their previous status back. When a step fails, files
+  files this undo moved back, or that this plan filed and no newer applied plan filed
+  again, get their previous status back (others are left alone). When a step fails, files
   the undo already parked under a temporary name go back on to where the plan put them
   (the mirror of the apply side), so that part stays applied and the undo can be
   retried. If some entry cannot be
   reversed (its original path is taken, the file changed), the journal stays `complete`
   so undo can be retried; otherwise it becomes `undone`.
 - **Resume / rollback.** `Library::open` logs pending journals; `pending_journals()`
-  lists them. Both first *reconcile*: an entry whose file is already at its destination
-  (and verifies) is recorded as done, which covers a crash between the rename and the
-  journal flush; the second half of a temporary move only after its first half (on a
-  case-insensitive volume the untouched source would otherwise "verify" at the
-  target). `journal_resume` finishes the interrupted operation; `journal_rollback`
-  reverses it (an interrupted undo is rolled back by re-applying). Crash-injection tests
-  (`filing::tests`, a `cfg(test)` hook aborting right after the N-th rename, before the
-  catalog and journal record it) check that both leave disk and catalog consistent.
+  lists them. Only a journal of this library (`library_id`) written or adopted on this
+  computer (`machine_id`) is run; otherwise `Error::JournalForeign { id, host }` asks
+  for confirmation, then `Library::journal_adopt(id)` takes it over (the CLI asks on the
+  terminal). Both first *reconcile* by content, because a swap or a chain reuses source
+  paths: the interrupted run's moves (an apply's pending entries in order, an undo's
+  done entries reversed) are walked backwards; a move happened if the next move of the
+  same file (the next one leaving its destination) happened, or else if its
+  destination holds the entry's hash under exactly its name (compared after NFC,
+  case-sensitively) and its source does not hold it, or the entry records that this run
+  published a verified copy there (`copied_to`; the source is then deleted). Recorded
+  moves are applied to the catalog in their original order. Partial copies recorded in
+  `part` are removed. A destination that already holds the content without a
+  `copied_to` record (a sync client, a second download) is never adopted: the entry
+  fails and both files stay. `journal_resume` finishes the interrupted operation;
+  `journal_rollback` reverses it (an interrupted undo is rolled back by re-applying).
+  Crash-injection tests (`filing::tests`, `cfg(test)` hooks aborting right after the
+  N-th rename, after a catalog commit, after a partial or a published cross-volume copy
+  and inside `finish`; a hook forcing the cross-volume path) interrupt swaps and chains
+  after every rename, also with the journal's progress lost, and check names, contents,
+  undo and catalog consistency.
+- **Acceptance rule: recovery keeps only what the app can prove** (review D6.1). A source
+  is deleted only on evidence that this run put the same content at the destination:
+  the next move of the same file happened, or the destination holds the entry's hash
+  under exactly its name while the source does not, or the journal records a verified
+  copy this run published (`copied_to`). For every step of a swap, a chain and a
+  cross-volume move (before and after each rename, copy, verify, publish, delete and
+  catalog commit) the crash tests say which state Undo continues from and check it. A
+  file with the same content that the run did not create is a separate location: it is
+  never adopted, and both files stay.
 - **History:** `history_list()` (or `journal::history_at(root)`, which needs no open
   library and no lock, for an app that wants the history without the library mutex)
   reads the journals: id, created, finished, state,
@@ -1384,7 +1670,8 @@ journal_resume, journal_rollback, history_list, save_config}`.
   one is refused). `Library::save_config` validates templates and globs, keeps id/format, merges
   the values into the existing TOML with `toml_edit` (unchanged values keep their
   formatting; comments and unknown tables such as `[providers]` survive), writes
-  atomically and re-syncs node types.
+  atomically and re-syncs node types. When the existing file cannot be read or parsed
+  (a half-finished hand edit) it returns an error and writes nothing (review C32).
 - **Browser queries (for the app).** `items_query` returns per-row file count, size,
   `added`, `has_duplicates`, `has_missing`, the breadcrumb (assigned path, else the
   suggested one, `path_suggested`), fields and suggestion confidence, computed set-wise
@@ -1455,6 +1742,14 @@ backdrop and fit the window with 24 px margins. Placing an item says "Placed in
 Image › Black Cloak" with Undo (`item_unplace`); the review queue then shows next an
 item that now has the same suggested place. Organize's preview heading counts only the
 ticked files and their folders.
+
+**Acceptance rule: test the desktop entry point at library scale** (review D6.4). The
+Tauri commands the main screen calls (first page, next page under another sort, the
+missing list, sidebar counts) are tested through the IPC layer on a library of
+thousands of items against a time budget (`a_large_library_answers_quickly` in
+`app/src-tauri/tests/ipc.rs`: 4,000 items, 1.5 s per call in a debug build). Queries
+run outside the app's state lock, so a slow one never blocks cancel or writes. A command
+that lists or counts gets a case there.
 
 **File types.** Each item shows what its files are (module `format`): a calm upper-case
 badge on the cover in the grid, bottom left (10 px, white on a 36 % black chip, above the
@@ -1544,19 +1839,20 @@ book is found again by its hash and read from there.
 order without `__MACOSX/` and hidden entries (the cover rules, minus the `cover*`
 preference), up to 20 000 pages; each page read when asked, through the same limits as
 covers (64 MB per entry, directory limits, encrypted entries refused) and within a
-256 MB reader byte budget for what is being read at once. Pages are kept in a 96 MB LRU
+process-wide 256 MB byte budget (shared with extraction and thumbnails, §6.5) for what is
+being read at once; RAR and 7z pages come from the archive helper (§6.5). Pages are kept in a 96 MB LRU
 per book. A **solid** RAR or 7z can only reach a page by decompressing what comes before
 it, so a miss there decodes a *run* — that page and up to 15 more, at most 48 MB — in one
 pass (`extract::archive::read_run`, still capped at 256 MB skipped) and keeps them:
 paging forward re-reads the archive once per run, not once per page.
 
 **PDF pages** (`reader::PdfBook`): one long-lived `archivist-render --serve` helper per
-open PDF (protocol 2, `crates/archivist-render/src/serve.rs`): it loads PDFium and the
+open PDF (protocol 3, `crates/archivist-render/src/serve.rs`): it loads PDFium and the
 document once and answers line-delimited JSON on stdin — `{"op":"render","page":i,
 "width":w}` → a header line `{"ok":true,"width":W,"height":H,"len":L}` and `L` bytes of
 JPEG (quality 88) on stdout; `{"op":"count"}`; `{"op":"quit"}` / end of stdin.
 Out-of-range pages and bad requests get `{"ok":false,"error":…}` and the helper carries
-on. Before it starts: the render cap (4 GiB, §3 "Rendering"; no nesting pre-scan, §6.5);
+on. Before it starts: the render cap (4 GiB, §3 "Rendering"; no PDF is parsed in the app, §6.5);
 over it, `ReaderError::TooLarge` and "This PDF is too large to show here. Open it in your
 PDF app." with **Open in your PDF app** (the reader's open errors that name the PDF app —
 this one and "no renderer" — offer that button, opening the item's preferred PDF). At start
@@ -1569,29 +1865,46 @@ cross-reference table (PDFium rebuilds it by reading the file) 0.3 s; one A4 pag
 1200 dpi (45 MB JPEG) 0.6 s at 1280 px and 0.9 s at 4096 px
 (`timing_a_1_gb_scanned_pdf` in `crates/archivist-render/tests/pdfium.rs`, `--ignored`). A
 cold read adds the disk's time for the bytes a page needs (a page's own image, not the
-file), so the limit stays 15 s, also for the first page. The helper's own watchdog ends it after `--timeout` (15 s) on one
-page and after `--idle` (300 s) without a request; this side waits timeout + 2 s, caps
-answers at 64 MB and lines at 1 MB, and kills the helper's process tree (Job Object /
-process group, so the helper also dies with the app). A crash, a stall or an answer that
-breaks the protocol fails *that* page (`Crashed`, never tried again) and the next page
-starts a fresh helper, at most 3 times per document; an idle exit restarts quietly.
+file), so the limit stays 15 s, also for the first page. The helper is started with
+`--timeout` 60 s (4 × 15 s) for its own watchdog, which also covers opening the document
+(before the hello line), and leaves after `--idle` (300 s) without a request; this side
+waits 15 s + 2 s for a page (60 s + 2 s for a page that timed out before), caps answers
+at 64 MB and lines at 1 MB, reads at most one answer ahead, checks that an answer is for
+the page asked, and kills the helper's process tree (Job Object / process group, so the
+helper also dies with the app). A crash or an answer that breaks the protocol (or names
+another page) fails *that* page (`Crashed`, never tried again) and the next page starts
+a fresh helper, at most 3 times per document. A page that runs out of time is not a
+crash: it fails with a timed-out I/O error ("try again"), the helper is restarted, and
+the page is drawn on the next request with the longer limit; timeouts never disable
+the document. An idle exit restarts quietly.
 Drawn pages are kept in a 64 MB LRU per (page, width).
 
 **EPUB sandboxing.** The EPUB file is fetched whole through its token and unpacked by
 foliate-js in the webview (zip.js without workers); its chapters render in iframes from
-`blob:` URLs, which inherit the app's CSP. Three locks: (1) the CSP allows scripts only
-from the app (`script-src 'self'`, no `blob:`, no inline), so book scripts never run —
-foliate-js needs `allow-scripts` on its frames (WebKit bug 218086), which is exactly why
-the CSP matters; (2) before a chapter or stylesheet is handed to the renderer
-(foliate's `transformTarget` `data` hook) `<script>`, frames, `<object>`/`<embed>`,
-forms, `<base>`, `meta refresh`, `on*` attributes and every URL that leaves the book
-(`https:`, `//`, `javascript:`, `file:`…) are removed, also from CSS `@import` / `url()`
-(`app/src/screens/reader/sanitize.ts`, tested) — this also covers `npm run dev`, where
-the CSP is not applied; (3) nothing in the CSP allows a remote host (`connect-src`,
-`img-src`, `font-src` and `style-src` name only the app, IPC, the asset and page schemes,
-`data:` and `blob:`), and links out of the book (`external-link`) are cancelled instead of
-opening a window. Styles in the book stay. The CFI of the current location is the stored
-position.
+`blob:` URLs, which inherit the app's CSP. Four locks: (1) the CSP allows scripts only
+from the app (`script-src 'self'`, no `blob:`, no inline), so book scripts never run;
+(2) the page frames have no `allow-scripts` where the engine allows it (Chromium, i.e.
+WebView2 on Windows; foliate's sandbox is patched at build time in `vite.config.ts`).
+WebKit (macOS) only delivers the app's events to frames that may run scripts (WebKit bug
+218086), so there the frames keep it and the other locks hold; (3) every resource goes
+through foliate's `transformTarget` `data` hook, whatever type it declares: the type is
+normalised (lower case, no parameters), and anything a browser would show as a document
+(HTML, XHTML, SVG, any XML), as text or as a Blob, is rebuilt from an allow-list of
+elements and attributes and always served as XML, so it is read exactly as it was
+cleaned (no `<noscript>` or raw-text surprises). Scripts, frames, `<object>`/`<embed>`,
+forms, `<base>`, `meta refresh`, `on*`, `target`, `xml:base`, XSLT, link-setting SVG
+animation and every URL that leaves the book (`https:`, `//`, `javascript:`, `file:`,
+non-image `data:`, as the browser normalises them) are removed, also from stylesheets,
+`<style>` and `style=` (`url()`, `@import`, `image-set()`, CSS escapes). Types that
+aren't known are handed over as plain text (`app/src/screens/reader/sanitize.ts`,
+tested) — this also covers `npm run dev`, where the CSP is not applied; (4) nothing in the
+CSP allows a remote host (`connect-src`, `img-src`, `font-src` and `style-src` name
+only the app, IPC, the page and cover schemes, `data:` and `blob:`), and links out of the
+book (`external-link`) are cancelled instead of opening a window. Styles in the book stay.
+The CFI of the current location is the stored position. foliate-js needs a few built-ins
+older Safari lacks (`Object.groupBy`, `Map.groupBy`, `Array.prototype.at`,
+`findLast(Index)`): `app/src/lib/polyfills.ts` adds them, and its one lookbehind regular
+expression is rewritten at build time, so EPUBs open on macOS 11.
 
 **Mock.** `npm run dev` without Tauri reads demo books: generated comic pages (24, SVG),
 pre-drawn PDF text pages (14) and a three-chapter EPUB built in memory (one chapter
@@ -1605,11 +1918,9 @@ start-up, opens every readable item and lets the webview itself load pages throu
 scheme as `<img>` and `fetch`; results are printed as `[reader smoke] …`
 (`app/src-tauri/src/smoke.rs`).
 
-**Not yet.** PDFs over 200 MB open and get covers but have no details (title, author, page
-count) and no look-up text excerpt: those are read in-process by lopdf, which loads the whole
-file. A small `--info` / `--text` mode of the helper could read them through PDFium; it needs
-the render config in the analysis pipeline and a `CONTENT_VERSION` bump, so it is left for
-later. No search inside books, no bookmarks or highlights, no fixed-layout tuning
+**Not yet.** In a solid RAR / 7z, pages after the first 256 MB of the archive cannot be
+shown, and each run of pages decodes the archive from its start again (one helper
+process per run). No search inside books, no bookmarks or highlights, no fixed-layout tuning
 for comics made as EPUB, no reading of PDFs without the renderer (they open in the
 PDF app), no per-book zoom memory, and no touch gestures beyond the mouse equivalents.
 
@@ -1658,20 +1969,31 @@ PDF app), no per-book zoom memory, and no touch gestures beyond the mouse equiva
   sidebar (and Settings › Check for updates); never a blocking dialog, and not while files
   are being organized. Windows installs through NSIS in passive mode.
 - **Webview security**: CSP `default-src 'self'; script-src 'self'`, `connect-src` IPC
-  and the reader's page scheme, images from `'self'`, the asset protocol, the page
-  scheme, `data:` and `blob:`, styles `'self' 'unsafe-inline' blob:`, fonts `'self'
+  and the reader's page scheme, images from `'self'`, the page and cover schemes,
+  `data:` and `blob:`, styles `'self' 'unsafe-inline' blob:`, fonts `'self'
   data: blob:`, frames only `blob:` (the EPUB renderer), no workers, no objects, no
-  forms; no remote host anywhere. The asset protocol is scoped to
-  `**/.archivist/thumbs/**` (plus the open library's thumbnail folder at runtime): the
-  only files the webview can load are cover thumbnails, and the pages of a book open in
-  the reader through its token on the `archivist-page` scheme (§9.1).
+  forms; no remote host anywhere. There is no asset protocol: cover thumbnails come on
+  the `archivist-thumb` scheme, only from the open library's `.archivist/thumbs` folder,
+  only as images (`nosniff`, a sandbox CSP), and the pages of a book open in the reader
+  through its token on the `archivist-page` scheme (§9.1). A navigation guard keeps the
+  window on the app's own pages (and `blob:` book frames): a file dropped on the window or
+  a link never replaces the app; the webview also ignores `dragover`/`drop`.
+- **Library sessions**: every opening of a library has a session number
+  (`LibraryInfo.session`). The webview names it in every call and the changing commands
+  refuse another one, so an action meant for a library that was replaced meanwhile never
+  lands on the new one; scan, plan and cloud events carry it. A replaced or closed
+  library's events stop at once, and the old screen takes no input while another library
+  opens. Queries use their own connection behind their own lock, so lists and counts never
+  hold the app state while a cancel or a write waits.
 - **CI**: GitHub Actions matrix `macos-latest` + `windows-latest`, started by hand
   (`workflow_dispatch`) on a branch before it is merged into `main` (Actions minutes are
   limited; macOS minutes count ×10): `npm ci`, `npm run build` (includes the typecheck), `npm test`, `npm run lint`,
   `scripts/fetch-pdfium.sh` (sets `ARCHIVIST_PDFIUM`, so the real-PDFium tests in
   `crates/archivist-render/tests/pdfium.rs` run), `scripts/build-render-helper.sh`,
   `cargo fmt --check`, `cargo clippy --workspace --all-targets -D warnings`,
-  `cargo test --workspace`. The release workflow fetches PDFium (`mac-univ` /
+  `cargo test --workspace`. The release workflow runs the same checks (on
+  `windows-latest` only) before it builds, never builds a version that already has a
+  release (a draft included), runs one at a time, and pins its actions by commit. It fetches PDFium (`mac-univ` /
   `win-x64`), builds the helper (universal on macOS), checks that it loads the library
   (`--probe`) and passes the render config to `tauri build`.
 

@@ -85,6 +85,8 @@ pub struct Session {
     /// Key of reader choices shared by the item's series (`rtl:<key>`).
     pub series: String,
     pub book: Book,
+    /// Where the file was when last opened or found again.
+    path: Mutex<PathBuf>,
     used: Mutex<Instant>,
 }
 
@@ -207,7 +209,8 @@ pub fn read_kind(detail: &ItemDetail) -> Option<String> {
     let from_blobs = blobs.into_iter().find_map(|b| {
         b.locations
             .iter()
-            .filter(|l| l.state != "missing")
+            // Neither missing files nor ones the skip rules now leave out ("excluded").
+            .filter(|l| !matches!(l.state.as_str(), "missing" | "excluded"))
             .find_map(|l| BookKind::of(Path::new(&l.path), &b.media_type))
     });
     let from_placeholders = || {
@@ -284,7 +287,7 @@ pub fn open(state: &AppState, uid: &str) -> Result<ReaderBook, String> {
     // archive or a PDF) outside it.
     let (root, detail, chosen) = state.with(|open| {
         let detail = open
-            .reader
+            .read()
             .item_get(uid)
             .map_err(items::db_err)?
             .ok_or("This item no longer exists. Try refreshing the list.")?;
@@ -335,6 +338,7 @@ pub fn open(state: &AppState, uid: &str) -> Result<ReaderBook, String> {
         hash: chosen.hash,
         series: series.clone(),
         book,
+        path: Mutex::new(chosen.abs.clone()),
         used: Mutex::new(Instant::now()),
     };
     state.with(|open| {
@@ -407,7 +411,7 @@ pub fn set_reading(state: &AppState, uid: &str, reading: &str) -> Result<ReaderS
         return Err("That isn't a reading status.".into());
     }
     state.with(|open| {
-        open.reader
+        open.read()
             .item_get(uid)
             .map_err(items::db_err)?
             .ok_or("This item no longer exists. Try refreshing the list.")?;
@@ -421,7 +425,7 @@ pub fn set_reading(state: &AppState, uid: &str, reading: &str) -> Result<ReaderS
 
 // ---- The URI scheme ----------------------------------------------------------------
 
-fn plain(status: StatusCode, message: &str) -> Response<Vec<u8>> {
+pub(crate) fn plain(status: StatusCode, message: &str) -> Response<Vec<u8>> {
     Response::builder()
         .status(status)
         .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
@@ -447,7 +451,7 @@ fn bytes(mime: &str, body: Vec<u8>) -> Response<Vec<u8>> {
 }
 
 /// `%xx`-decode a path segment (the webview encodes the `/` between token and page).
-fn decode(text: &str) -> String {
+pub(crate) fn decode(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -490,7 +494,7 @@ fn parse(path: &str, query: Option<&str>) -> Option<(String, String, Option<u32>
 fn relocate<R: Runtime>(app: &AppHandle<R>, session: &Session) -> bool {
     let found = app.state::<AppState>().with(|open| {
         let detail = open
-            .reader
+            .read()
             .item_get(&session.uid)
             .map_err(items::db_err)?
             .ok_or("gone")?;
@@ -507,9 +511,25 @@ fn relocate<R: Runtime>(app: &AppHandle<R>, session: &Session) -> bool {
     match found {
         Ok(path) => {
             session.book.relocate(&path);
+            *lock(&session.path) = path;
             true
         }
         Err(_) => false,
+    }
+}
+
+/// Whether a failed page may be because the file moved (Organize ran meanwhile). The
+/// backends say "not found" differently (an I/O error, or an archive or PDF that can't be
+/// read), so anything but a bad page number or a missing renderer counts once the file is
+/// no longer where the book was opened (S18).
+fn may_have_moved(outcome: &Result<Response<Vec<u8>>, ReaderError>, session: &Session) -> bool {
+    match outcome {
+        Ok(_)
+        | Err(ReaderError::OutOfRange(_) | ReaderError::Unavailable(_) | ReaderError::TooLarge) => {
+            false
+        }
+        Err(ReaderError::Io(_)) => true,
+        Err(_) => !lock(&session.path).exists(),
     }
 }
 
@@ -560,7 +580,7 @@ pub fn respond<R: Runtime>(app: &AppHandle<R>, request: &Request<Vec<u8>>) -> Re
         return plain(StatusCode::NOT_FOUND, CLOSED);
     };
     let mut outcome = serve_once(&session, &page, width);
-    if matches!(&outcome, Err(ReaderError::Io(_))) && relocate(app, &session) {
+    if may_have_moved(&outcome, &session) && relocate(app, &session) {
         outcome = serve_once(&session, &page, width);
     }
     match outcome {

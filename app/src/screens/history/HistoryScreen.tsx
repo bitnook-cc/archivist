@@ -1,7 +1,7 @@
 import { CirclePause, History, TriangleAlert, Undo2, Wand2 } from "lucide-react";
 import { useState } from "react";
 import type { FilingResult, HistoryEntry } from "../../api";
-import { useHistory, useResume, useRollback, useUndo } from "../../api/queries";
+import { useHistory, useJournalStrays, useResume, useRollback, useUndo, settle } from "../../api/queries";
 import { formatDate, plural, relativeTime } from "../../lib/format";
 import { useBusy, useUI } from "../../state/store";
 import { Badge, Button, Dialog, EmptyState, Loading, toast, Toolbar, Tooltip } from "../../ui";
@@ -13,6 +13,20 @@ function report(title: string) {
     if (r.failed.length) toast({ tone: "error", title: `${title}, except ${plural(r.failed.length, "file")}`, description: "Those files stayed where they were. Try again later." });
     else toast({ tone: "success", title });
   };
+}
+
+/** Copies of Organize records under another name (usually a sync service's conflict copies): a quiet word. */
+export function StrayRecords() {
+  const strays = useJournalStrays();
+  const n = strays.data?.length ?? 0;
+  if (!n) return null;
+  return (
+    <p className="history__intro muted" role="note">
+      {n === 1 ? "There is a copy" : `There are ${n} copies`} of these records under another name, probably made by a sync service. Archivist
+      ignores {n === 1 ? "it" : "them"}; you can delete {n === 1 ? "it" : "them"} from the library’s .archivist/journal folder:{" "}
+      <span className="mono">{strays.data!.join(", ")}</span>
+    </p>
+  );
 }
 
 export function HistoryScreen() {
@@ -57,6 +71,7 @@ export function HistoryScreen() {
         ) : (
           <div className="history__inner">
             <p className="history__intro">Every organize run is recorded. Undo puts files back exactly where they were.</p>
+            <StrayRecords />
             <ul role="list" className="history__list card">
               {history.data.map((h) => {
                 const isRunning = working && runningId === h.id;
@@ -79,10 +94,10 @@ export function HistoryScreen() {
                     ) : h.status === "interrupted" ? (
                       <div className="hrow__actions">
                         <Badge tone="warning">Didn’t finish</Badge>
-                        <Button size="sm" variant="ghost" disabled={disabled} loading={isRunning && rollback.isPending} onClick={() => rollback.mutate(h.id, { onSuccess: report("Put back"), onError: fail })}>
+                        <Button size="sm" variant="ghost" disabled={disabled} loading={isRunning && rollback.isPending} onClick={() => settle(rollback.mutateAsync(h.id), { onSuccess: report("Put back"), onError: fail })}>
                           {pendingText(h).rollback}
                         </Button>
-                        <Button size="sm" variant="secondary" disabled={disabled} loading={isRunning && resume.isPending} onClick={() => resume.mutate(h.id, { onSuccess: report("Finished"), onError: fail })}>
+                        <Button size="sm" variant="secondary" disabled={disabled} loading={isRunning && resume.isPending} onClick={() => settle(resume.mutateAsync(h.id), { onSuccess: report("Finished"), onError: fail })}>
                           {pendingText(h).resume}
                         </Button>
                       </div>
@@ -131,7 +146,7 @@ export function HistoryScreen() {
               onClick={() => {
                 const h = confirm!;
                 setConfirm(null);
-                undo.mutate(h.id, { onSuccess: report("Undone"), onError: fail });
+                settle(undo.mutateAsync(h.id), { onSuccess: report("Undone"), onError: fail });
               }}
             >
               Undo

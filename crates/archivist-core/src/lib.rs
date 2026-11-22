@@ -3,7 +3,26 @@
 //! This crate is UI-agnostic: the desktop app and the CLI are thin layers over it.
 //! See `docs/design.md` for the overall design and milestones.
 
+/// SQL (a string literal, for `concat!`) selecting the ids of items whose every path is
+/// excluded by the scan rules (`locations.state = 'excluded'`, and at least one such
+/// path): hidden from lists and counts until the rule is removed (review C29).
+macro_rules! excluded_items_sql {
+    () => {
+        "SELECT x.item_id FROM (
+           SELECT b.item_id FROM locations l JOIN blobs b ON b.hash = l.hash
+           WHERE l.state = 'excluded' AND b.item_id IS NOT NULL
+           UNION SELECT item_id FROM locations
+           WHERE state = 'excluded' AND item_id IS NOT NULL) x
+         WHERE NOT EXISTS (SELECT 1 FROM blobs b JOIN locations l ON l.hash = b.hash
+                           WHERE b.item_id = x.item_id AND l.state != 'excluded')
+           AND NOT EXISTS (SELECT 1 FROM locations l
+                           WHERE l.item_id = x.item_id AND l.state != 'excluded')"
+    };
+}
+pub(crate) use excluded_items_sql;
+
 pub mod analyze;
+pub mod attach;
 pub(crate) mod attempt;
 pub mod backup;
 pub mod catalog;
@@ -13,6 +32,7 @@ pub mod filing;
 pub mod format;
 pub mod hash;
 pub mod home;
+pub mod interrupt;
 pub mod journal;
 pub mod library;
 pub mod lock;
@@ -32,8 +52,10 @@ pub mod thumbs;
 pub use analyze::{
     AnalysisPhase, AnalysisProgress, AnalysisSink, AnalyzeReport, Reason, HIGH_CONFIDENCE,
 };
+pub use attach::Attachment;
 pub use backup::BackupInfo;
 pub use catalog::{Catalog, ItemCursor, ItemFilter, ItemList, ItemSort, SortKey};
+pub use extract::unpack;
 pub use filing::{FilingProgress, FilingReport, FilingSink};
 pub use hash::ContentHash;
 pub use journal::{history_at, iso_utc, HistoryEntry, Journal, JournalState};
@@ -45,8 +67,8 @@ pub use ontology::{NodeInfo, PathNode, TreeNode};
 pub use plan::{Collision, Move, Plan, PlanScope};
 pub use preset::{Preset, SeedNode};
 pub use providers::{
-    ProviderEnv, ProviderInfo, ProviderPhase, ProviderProgress, ProviderReport, ProviderScope,
-    ProviderSink, TagProvider, TagRequest, TagResponse,
+    ProviderEnv, ProviderInfo, ProviderOptions, ProviderPhase, ProviderProgress, ProviderReport,
+    ProviderScope, ProviderSink, TagProvider, TagRequest, TagResponse,
 };
 pub use recent::{RecentLibrary, RecentList};
 pub use review::{
@@ -99,8 +121,20 @@ pub enum Error {
     },
     /// The catalog belongs to another library (its `library_id` differs from
     /// `library.toml`), e.g. it was copied in from elsewhere.
-    #[error("the catalog {} belongs to another library; restore a snapshot of this library or remove the file to start a new catalog", path.display())]
+    #[error("the catalog {} belongs to another library; restore a snapshot of this library (`archivist restore --latest`), or move the file away and start a new catalog (`--new-catalog`)", path.display())]
     WrongCatalog { path: std::path::PathBuf },
+    /// `library.toml` is there but the catalog is not (deleted, or a sync client has
+    /// not delivered it yet). Never silently replaced by an empty one (review C24):
+    /// offer [`backup::restore`] with the latest snapshot, or
+    /// [`Library::open_new_catalog`] to start over on purpose.
+    #[error("the catalog {} is missing (a sync may still be in progress); restore a snapshot (`archivist restore --latest`) or start a new, empty catalog (`--new-catalog`)", path.display())]
+    CatalogMissing { path: std::path::PathBuf },
+    /// Another computer took this library over while it was open here (its stamp
+    /// replaced ours, see [`stamp`]). Nothing more is written; close the library.
+    #[error(
+        "{host} has taken this library over; close it here (changes from now on would conflict)"
+    )]
+    TakenOver { host: String },
     #[error("no catalog snapshot {0}")]
     BackupNotFound(String),
     #[error(
@@ -134,6 +168,11 @@ pub enum Error {
     JournalNotFound(String),
     #[error("invalid journal {0}")]
     InvalidJournal(String),
+    /// The interrupted Organize run `id` was recorded on another computer (`host`, if
+    /// known) or by an older version: ask the user, then
+    /// [`Library::journal_adopt`] it before resuming or rolling it back.
+    #[error("plan {id} was interrupted on {}; confirm before finishing it here", host.as_deref().unwrap_or("another computer or an older version of Archivist"))]
+    JournalForeign { id: String, host: Option<String> },
     /// A tag provider failed, or its configuration, approval or key is unusable.
     #[error("{0}")]
     Provider(String),

@@ -6,7 +6,16 @@
 //! linked through `locations.item_id` (NULL on every location with a hash). When a
 //! later scan finds the file downloaded and hashes it, the new blob joins that same
 //! item (uid, place, fields and reading status kept); if the content turns out to be
-//! known already, the placeholder item is merged into the item owning it.
+//! known already, the placeholder item is merged into the item owning it, but only
+//! when the placeholder item consists of that placeholder alone (review C22). A
+//! placeholder that stood for an item with other content (a known file that went
+//! online-only and came back holding something else) is re-attached on its own: that
+//! item and its blobs stay where they are.
+//!
+//! **Content changes are decided last** (review C23). A known path whose content
+//! changed is recorded only after every other file of the scan, so "does the old
+//! content still live at another path?" also sees copies found in this same scan,
+//! whatever their names.
 
 use super::{hasher::Hashed, walk::FileEntry, ScanReport};
 use crate::{catalog, hash::ContentHash, Result};
@@ -20,6 +29,9 @@ use std::{
 pub(crate) const PRESENT: &str = "present";
 pub(crate) const PENDING: &str = "pending";
 pub(crate) const MISSING: &str = "missing";
+/// A known path the current `[scan]` rules leave out (review C29): not missing, and
+/// its item keeps every decision; an item with only such paths is hidden.
+pub(crate) const EXCLUDED: &str = "excluded";
 
 /// A `locations` row as loaded at the start of a scan (the stat cache).
 #[derive(Debug, Clone)]
@@ -80,6 +92,9 @@ pub(crate) struct Recorder<'a> {
     /// Items whose search text must be rebuilt.
     touched: HashSet<i64>,
     now: i64,
+    /// Known paths with new content, held back until every other file is recorded
+    /// (see the module docs); `None` once they are being recorded.
+    deferred: Option<Vec<(FileEntry, Hashed)>>,
 }
 
 fn unix_now() -> i64 {
@@ -121,7 +136,18 @@ impl<'a> Recorder<'a> {
             report,
             touched: HashSet::new(),
             now: unix_now(),
+            deferred: Some(Vec::new()),
         }
+    }
+
+    /// Record the content changes held back by [`Recorder::record_hashed`], now that
+    /// every other file of the scan is in the catalog. Call once, after the last batch.
+    pub fn record_deferred(&mut self, conn: &Connection) -> Result<()> {
+        let deferred = self.deferred.take().unwrap_or_default();
+        for (file, hashed) in &deferred {
+            self.record_hashed(conn, file, hashed)?;
+        }
+        Ok(())
     }
 
     /// Stat cache hit: only fix the state if the path was missing or pending.
@@ -133,6 +159,12 @@ impl<'a> Recorder<'a> {
         if cached.disk_path.as_deref().unwrap_or(&file.rel) != file.disk_rel {
             conn.prepare_cached("UPDATE locations SET disk_path = ?2 WHERE path = ?1")?
                 .execute(params![file.rel, disk_path(file)])?;
+        }
+        // A row recorded while the file was online-only may lack its file key: store
+        // it now, so the rename shortcut can tell files apart (review C33).
+        if cached.file_key.is_none() && file.file_key.is_some() {
+            conn.prepare_cached("UPDATE locations SET file_key = ?2 WHERE path = ?1")?
+                .execute(params![file.rel, file.file_key])?;
         }
         if cached.state != PRESENT {
             conn.prepare_cached("UPDATE locations SET state = ?2 WHERE path = ?1")?
@@ -226,12 +258,28 @@ impl<'a> Recorder<'a> {
         hashed: &Hashed,
     ) -> Result<()> {
         let old_hash = self.cache.get(&file.rel).and_then(|c| c.hash);
+        if let (Some(deferred), Some(old)) = (self.deferred.as_mut(), old_hash) {
+            if old != hashed.hash {
+                deferred.push((file.clone(), hashed.clone()));
+                return Ok(());
+            }
+        }
         // An online-only file that was never read, now downloaded.
-        let placeholder = self
+        let mut placeholder = self
             .cache
             .get(&file.rel)
             .filter(|c| c.hash.is_none())
             .and_then(|c| c.item_id);
+        if let Some(item) = placeholder {
+            if !placeholder_alone(conn, item, &file.rel)?
+                && self.has_live_content(conn, item, &file.rel)?
+            {
+                // The placeholder stood for an item whose content still lives at
+                // another path: only this location changes owner (review C22).
+                self.touched.insert(item);
+                placeholder = None;
+            }
+        }
         match old_hash {
             Some(old) if old == hashed.hash => {
                 // Touched (stat changed) but same content.
@@ -286,8 +334,12 @@ impl<'a> Recorder<'a> {
             self.ensure_blob(conn, file, hashed, None, placeholder)?;
             return Ok(());
         }
+        // Excluded paths are never walked, so they are not evidence of a rename.
         let others: Vec<(String, String)> = conn
-            .prepare_cached("SELECT path, state FROM locations WHERE hash = ?1 AND path != ?2")?
+            .prepare_cached(
+                "SELECT path, state FROM locations
+                 WHERE hash = ?1 AND path != ?2 AND state != 'excluded'",
+            )?
             .query_map(params![hashed.hash, file.rel], |r| {
                 Ok((r.get(0)?, r.get(1)?))
             })?
@@ -331,8 +383,14 @@ impl<'a> Recorder<'a> {
         match existing {
             Some(Some(owner)) => {
                 if let Some(from) = placeholder.filter(|&p| p != owner) {
-                    merge_placeholder(conn, from, owner, hashed.hash)?;
-                    self.touched.remove(&from);
+                    if placeholder_alone(conn, from, &file.rel)? {
+                        merge_placeholder(conn, from, owner, hashed.hash)?;
+                        self.touched.remove(&from);
+                    } else {
+                        // The item has other content: keep it, only this path joins
+                        // the content's owner (review C22).
+                        self.touched.insert(from);
+                    }
                     self.touched.insert(owner);
                 }
             }
@@ -432,6 +490,19 @@ impl<'a> Recorder<'a> {
         Ok(())
     }
 
+    /// Whether `item` has content at a present path found on disk in this scan, other
+    /// than `path`.
+    fn has_live_content(&self, conn: &Connection, item: i64, path: &str) -> Result<bool> {
+        let paths: Vec<String> = conn
+            .prepare_cached(
+                "SELECT l.path FROM blobs b JOIN locations l ON l.hash = b.hash
+                 WHERE b.item_id = ?1 AND l.state = 'present' AND l.path != ?2",
+            )?
+            .query_map(params![item, path], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(paths.iter().any(|p| self.on_disk.contains(p)))
+    }
+
     /// Whether `path` lies under a folder that could not be listed.
     pub(crate) fn under_unreadable(&self, path: &str) -> bool {
         self.unreadable
@@ -442,8 +513,10 @@ impl<'a> Recorder<'a> {
     /// Mark known locations that are no longer on disk as missing. Paths under folders
     /// that could not be listed are left alone, and so is everything when most of the
     /// library vanished at once (unless `allow_mass` is set). Paths the current rules
-    /// exclude (`excluded`) are not missing: their rows are dropped and counted in
-    /// `ScanReport::excluded`, and they do not count towards a mass vanish.
+    /// exclude (`excluded`) are not missing: they are marked excluded (counted in
+    /// `ScanReport::excluded`), keep their item and its decisions, and do not count
+    /// towards a mass vanish. An item left with excluded paths only is hidden from
+    /// lists and counts, and comes back when the rule is removed (review C29).
     pub fn mark_missing(
         &mut self,
         conn: &Connection,
@@ -453,48 +526,57 @@ impl<'a> Recorder<'a> {
         type Row = (String, Option<ContentHash>, Option<i64>);
         let mut gone: Vec<Row> = Vec::new();
         let mut dropped: Vec<Row> = Vec::new();
+        // Excluded earlier, included again, but no longer there.
+        let mut stale: Vec<Row> = Vec::new();
+        // Rows that were live (present or online-only): the population of the
+        // mass-vanish ratio, on both sides (review C30).
+        let live = |state: &str| state == PRESENT || state == PENDING;
+        let mut known = 0usize;
         for (path, cached) in &self.cache {
+            let in_scope = !excluded(path);
+            if live(&cached.state) && in_scope {
+                known += 1;
+            }
             if self.on_disk.contains(path) || self.under_unreadable(path) {
                 continue;
             }
             let row = (path.clone(), cached.hash, cached.item_id);
-            if excluded(path) {
-                dropped.push(row);
-            } else if cached.state != MISSING {
+            if !in_scope {
+                if cached.state != EXCLUDED {
+                    dropped.push(row);
+                }
+            } else if cached.state == EXCLUDED {
+                stale.push(row);
+            } else if live(&cached.state) {
                 gone.push(row);
             }
         }
-        let dropped_present = dropped
-            .iter()
-            .filter(|(path, _, _)| self.cache.get(path).is_some_and(|c| c.state == PRESENT))
-            .count();
-        let mut delete = conn.prepare_cached("DELETE FROM locations WHERE path = ?1")?;
-        let mut orphans = Vec::new();
+        let mut update = conn.prepare_cached("UPDATE locations SET state = ?2 WHERE path = ?1")?;
+        let mut hidden_candidates = Vec::new();
         for (path, hash, item) in dropped {
-            delete.execute([&path])?;
+            update.execute(params![path, EXCLUDED])?;
             self.report.excluded += 1;
             self.touch_cached(conn, hash, item)?;
-            orphans.extend(item);
+            match (hash, item) {
+                (_, Some(item)) => hidden_candidates.push(item),
+                (Some(hash), None) => hidden_candidates.extend(blob_item(conn, hash)?),
+                (None, None) => {}
+            }
         }
-        drop(delete);
-        // A placeholder item left with neither content nor a path is gone with its file.
-        for item in orphans {
-            let empty = !conn
-                .prepare_cached(
-                    "SELECT 1 FROM blobs WHERE item_id = ?1
-                     UNION ALL SELECT 1 FROM locations WHERE item_id = ?1",
-                )?
-                .exists([item])?;
-            if empty {
-                conn.prepare_cached("DELETE FROM items_fts WHERE rowid = ?1")?
+        for (path, hash, item) in stale {
+            update.execute(params![path, MISSING])?;
+            self.touch_cached(conn, hash, item)?;
+        }
+        drop(update);
+        // An item now hidden keeps its place and fields, but not a pending suggestion
+        // (Review would otherwise list it, and "accept all" accept it).
+        for item in hidden_candidates {
+            if item_excluded(conn, item)? {
+                conn.prepare_cached("DELETE FROM suggestions WHERE item_id = ?1")?
                     .execute([item])?;
-                conn.prepare_cached("DELETE FROM items WHERE id = ?1")?
-                    .execute([item])?;
-                self.touched.remove(&item);
             }
         }
         self.report.vanished = gone.len();
-        let known = self.cache.values().filter(|c| c.state == PRESENT).count() - dropped_present;
         if !allow_mass && gone.len() >= super::MASS_VANISH_MIN && gone.len() * 2 > known {
             self.report.suspicious_vanish = true;
             return Ok(());
@@ -548,6 +630,28 @@ fn upsert_location(
         item
     ])?;
     Ok(())
+}
+
+/// Whether every path of `item` is excluded by the scan rules (and it has one).
+fn item_excluded(conn: &Connection, item: i64) -> Result<bool> {
+    Ok(conn
+        .prepare_cached(concat!(
+            "SELECT 1 WHERE ?1 IN (",
+            crate::excluded_items_sql!(),
+            ")"
+        ))?
+        .exists([item])?)
+}
+
+/// Whether placeholder item `item` consists of the placeholder at `path` alone: no
+/// content, no other path.
+fn placeholder_alone(conn: &Connection, item: i64, path: &str) -> Result<bool> {
+    Ok(!conn
+        .prepare_cached(
+            "SELECT 1 FROM blobs WHERE item_id = ?1
+             UNION ALL SELECT 1 FROM locations WHERE item_id = ?1 AND path != ?2",
+        )?
+        .exists(params![item, path])?)
 }
 
 /// The item owning blob `hash`, if any.

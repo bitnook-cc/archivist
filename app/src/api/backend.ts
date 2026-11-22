@@ -1,5 +1,7 @@
 import type {
   BackupRef,
+  BackupRestored,
+  TakenOver,
   CloudAction,
   CloudPlan,
   CloudProgress,
@@ -52,7 +54,12 @@ export interface Backend {
   /** `force`: open even though another computer seems to have it open. */
   libraryOpen(root: string, force?: boolean): Promise<OpenOutcome>;
   /** Restore the newest-or-chosen backup of a library that couldn't be opened, then open it. */
-  libraryRestoreBackup(root: string, id: string): Promise<OpenOutcome>;
+  /** `force`: restore even though another computer seems to have the library open ("Restore anyway"). */
+  libraryRestoreBackup(root: string, id: string, force?: boolean): Promise<OpenOutcome>;
+  /** Open a library whose records are missing with new, empty ones ("Start new, empty records"). */
+  libraryNewCatalog(root: string, force?: boolean): Promise<OpenOutcome>;
+  /** Another computer took the open library over; it was closed here. */
+  onTakenOver(cb: (e: TakenOver) => void): Promise<Unlisten>;
   /** Release the open library (stops a running scan). */
   libraryClose(): Promise<void>;
   libraryRecent(): Promise<RecentLibrary[]>;
@@ -94,6 +101,8 @@ export interface Backend {
   itemAssignPath(uid: string, names: string[], teach?: string[]): Promise<number | null>;
   /** Take back a placement that waits for Organize; the item gets a suggestion again. */
   itemUnplace(uid: string): Promise<void>;
+  /** Keep a late file in (or add it to) its item, or make it an item of its own. Resolves to the item it belongs to. */
+  attachmentDecide(hash: string, keep: boolean): Promise<string>;
 
   /** All tag groups, also empty ones, in display order (Decade last: derived, not editable). */
   facetsList(): Promise<Facet[]>;
@@ -131,24 +140,31 @@ export interface Backend {
   journalPending(): Promise<HistoryEntry[]>;
   journalResume(id: string): Promise<FilingResult>;
   journalRollback(id: string): Promise<FilingResult>;
+  /** Take over an interrupted run another computer started, after the user said yes. */
+  journalAdopt(id: string): Promise<void>;
+  /** Copies of Organize records under another name (a sync service's conflict copies). */
+  journalStrays(): Promise<string[]>;
 
   settingsGet(): Promise<LibrarySettings>;
   settingsSave(settings: LibrarySettings): Promise<LibraryInfo>;
   /** Catalog snapshots of the open library, newest first. */
   backupsList(): Promise<BackupRef[]>;
   /** Put the open library's catalog back to a snapshot (closes and reopens it). */
-  backupRestore(id: string): Promise<OpenOutcome>;
+  backupRestore(id: string): Promise<BackupRestored>;
 
   /** Look-ups (tag providers) with this computer's permission. */
   providersList(): Promise<Lookups>;
-  /** Allow a look-up on this computer, for the definition the user was shown. */
+  /**
+   * Allow a look-up on this computer, for the definition the user was shown. The app asks the user to
+   * confirm in a system dialog first; after "Cancel" the list comes back unchanged.
+   */
   providerAllow(id: string, configHash: string): Promise<Lookups>;
   providerRevoke(id: string): Promise<Lookups>;
-  /** Save a key in the system keychain for the address (origin) the user was shown. */
-  providerSetKey(id: string, origin: string, key: string): Promise<Lookups>;
-  providerClearKey(id: string, origin: string): Promise<Lookups>;
-  /** Save a Metron user name and password in the system keychain (for `origin` as shown). Removed with `providerClearKey`. */
-  providerSetLogin(id: string, origin: string, user: string, password: string): Promise<Lookups>;
+  /** Save a key in the system keychain for the address (`keyFor`) the user was shown. */
+  providerSetKey(id: string, keyFor: string, key: string): Promise<Lookups>;
+  providerClearKey(id: string, keyFor: string): Promise<Lookups>;
+  /** Save a Metron user name and password in the system keychain (for `keyFor` as shown). Removed with `providerClearKey`. */
+  providerSetLogin(id: string, keyFor: string, user: string, password: string): Promise<Lookups>;
   /** Open a look-up service's sign-up page in the system browser. */
   openServicePage(page: ServicePage): Promise<void>;
   /** Add an AI model or Open Library (still needs "Allow on this computer"). */

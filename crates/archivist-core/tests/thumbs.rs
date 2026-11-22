@@ -183,6 +183,8 @@ fn items_have_cover_hashes() {
 #[test]
 fn cbr_and_cb7_covers_and_comicinfo_by_their_real_container() {
     archivist_core::home::isolate_for_tests();
+    // RAR and 7z are read by the archive helper process.
+    archivist_core::unpack::set_helper(env!("CARGO_BIN_EXE_archivist-unpack"), Vec::new());
     let dir = tempfile::tempdir().unwrap();
     let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
     let cases = [

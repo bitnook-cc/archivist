@@ -42,8 +42,8 @@ use std::{
     panic::{catch_unwind, AssertUnwindSafe},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, Ordering},
-        mpsc, Arc, Mutex, MutexGuard,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc, Arc, Mutex, MutexGuard, TryLockError,
     },
     thread::JoinHandle,
     time::{Duration, Instant},
@@ -68,6 +68,15 @@ const EMIT_EVERY: Duration = Duration::from_millis(100);
 /// How many unreadable paths a `done` event names.
 const ERROR_PATHS: usize = 5;
 
+/// A command named a library opening that is no longer the open one (S13).
+pub const SWITCHED: &str =
+    "Another library was opened in the meantime, so nothing was changed. Please try again.";
+/// How long closing a library waits for its scan thread to end.
+const SCAN_STOP_WAIT: Duration = Duration::from_secs(10);
+
+/// Numbers library openings (`OpenLibrary::session`), unique for the app's lifetime.
+static NEXT_SESSION: AtomicU64 = AtomicU64::new(1);
+
 /// Test hook (see `testing::hold_scans`): scans wait at the start while this is set.
 pub static HOLD_SCANS: AtomicBool = AtomicBool::new(false);
 
@@ -87,11 +96,16 @@ pub struct FilingFlag {
 }
 
 pub struct OpenLibrary {
+    /// This opening of the library (S13): mutating commands name it and are refused when
+    /// it is not the open one any more; events carry it.
+    pub session: u64,
     pub root: PathBuf,
     pub config: LibraryConfig,
     library: Arc<Mutex<Library>>,
     /// Query connection, independent of the scan's write connection.
-    pub reader: Catalog,
+    /// Behind its own mutex, so a long query never holds the state mutex (S15): commands
+    /// clone the handle ([`OpenLibrary::read_handle`]) and query outside it.
+    reader: Arc<Mutex<Catalog>>,
     pub warnings: Vec<LibraryWarning>,
     scan: Option<ScanTask>,
     /// Keeps this machine's stamp fresh (D2) until the library is dropped.
@@ -109,7 +123,8 @@ pub struct OpenLibrary {
     /// Books open in the reader, by token (they close with the library).
     pub books: Books,
     /// Reading changes waiting for the library (busy with a scan, Organize or look-ups).
-    reading_pending: Vec<ReadingOp>,
+    /// Shared with the scan thread, which writes them when it lets go of the library.
+    reading_pending: Arc<Mutex<Vec<ReadingOp>>>,
     /// A download or "free up space" request (it needs no library lock).
     pub cloud: Arc<CloudTask>,
 }
@@ -120,7 +135,7 @@ struct ScanTask {
     /// Set when the library is closed or replaced: the scan stops quietly (no events
     /// that the next library's UI would mistake for its own).
     detached: Arc<AtomicBool>,
-    /// The last progress event, for `scan_status`.
+    /// The last progress event, for `scan_status`: the terminal one once it finished.
     last: Arc<Mutex<Option<ScanProgress>>>,
     handle: Option<JoinHandle<()>>,
 }
@@ -130,11 +145,24 @@ impl ScanTask {
         !self.finished.load(Ordering::Acquire)
     }
 
-    fn stop(&mut self) {
+    /// No further events (the library is being closed or replaced).
+    fn detach(&self) {
         self.detached.store(true, Ordering::Release);
         self.cancel.store(true, Ordering::Release);
+    }
+
+    /// Cancel and wait for the thread, at most `wait` (S4); a thread that takes longer
+    /// is left to finish on its own.
+    fn stop(&mut self, wait: Duration) {
+        self.detach();
         if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
+            let deadline = Instant::now() + wait;
+            while !handle.is_finished() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            if handle.is_finished() {
+                let _ = handle.join();
+            }
         }
     }
 }
@@ -145,7 +173,7 @@ impl Drop for OpenLibrary {
         self.lookups.cancel();
         self.cloud.detach();
         if let Some(scan) = &mut self.scan {
-            scan.stop();
+            scan.stop(SCAN_STOP_WAIT);
         }
         // After the scan: a finishing scan may still hand the worker a job (or start
         // look-ups). A request in flight may hold the library a little longer.
@@ -165,15 +193,10 @@ impl Drop for OpenLibrary {
         while Arc::strong_count(&self.library) > 1 && std::time::Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(10));
         }
-        // Reading progress that waited for the library is written now.
-        if !self.reading_pending.is_empty() {
-            if let Ok(library) = self.library.try_lock() {
-                for op in self.reading_pending.drain(..) {
-                    if let Err(e) = op.apply(library.catalog()) {
-                        eprintln!("archivist: reading progress not saved ({e})");
-                    }
-                }
-            }
+        // Reading progress that waited for the library is written now (also after a
+        // worker panicked and poisoned the lock, S18).
+        if let Some(library) = try_lock(&self.library) {
+            apply_pending(&self.reading_pending, library.catalog());
         }
     }
 }
@@ -226,17 +249,40 @@ impl ReadingOp {
     }
 }
 
+/// Told the host of the computer that took the library over.
+type OnLost = Arc<Mutex<Option<Box<dyn Fn(String) + Send>>>>;
+
 struct Heartbeat {
     stop: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
+    stamp: StampHandle,
+    on_lost: OnLost,
+}
+
+/// One heartbeat. `true` when the library was taken over by another computer: the
+/// heartbeat stops and `on_lost` hears about it (once).
+fn beat(stamp: &StampHandle, on_lost: &OnLost) -> bool {
+    match stamp.heartbeat() {
+        Err(archivist_core::Error::TakenOver { host }) => {
+            if let Some(tell) = lock(on_lost).take() {
+                tell(host);
+            }
+            true
+        }
+        // A failed write (disk busy, share offline) is retried next minute.
+        _ => false,
+    }
 }
 
 /// Refresh the machine stamp about every `HEARTBEAT_EVERY` (D2) through a
 /// `StampHandle`, which needs no library lock: it keeps going while a long scan or
-/// Organize run holds the library. Stops with the library.
+/// Organize run holds the library. Stops with the library, or once another computer
+/// took the library over.
 fn start_heartbeat(stamp: StampHandle) -> Option<Heartbeat> {
     let stop = Arc::new(AtomicBool::new(false));
+    let on_lost: OnLost = Arc::default();
     let flag = stop.clone();
+    let (beating, told) = (stamp.clone(), on_lost.clone());
     let handle = std::thread::Builder::new()
         .name("archivist-heartbeat".into())
         .spawn(move || {
@@ -247,11 +293,9 @@ fn start_heartbeat(stamp: StampHandle) -> Option<Heartbeat> {
                 if last.elapsed() < every {
                     continue;
                 }
-                if !stamp.is_open() {
+                if !beating.is_open() || beat(&beating, &told) {
                     break;
                 }
-                // A failed write (disk busy, share offline) is retried next minute.
-                let _ = stamp.heartbeat();
                 last = Instant::now();
             }
         })
@@ -259,7 +303,30 @@ fn start_heartbeat(stamp: StampHandle) -> Option<Heartbeat> {
     Some(Heartbeat {
         stop,
         handle: Some(handle),
+        stamp,
+        on_lost,
     })
+}
+
+pub const TAKEN_OVER_EVENT: &str = "library://taken-over";
+
+/// Payload of [`TAKEN_OVER_EVENT`].
+#[derive(Clone, serde::Serialize)]
+pub struct TakenOver {
+    pub session: u64,
+    pub host: String,
+}
+
+/// Another computer took library `session` over: say so and close it here (on another
+/// thread: closing joins the heartbeat thread this is called from).
+fn taken_over<R: Runtime>(app: &AppHandle<R>, session: u64, host: String) {
+    let _ = app.emit(TAKEN_OVER_EVENT, TakenOver { session, host });
+    let app = app.clone();
+    std::thread::spawn(move || {
+        if app.state::<AppState>().close_session(session) {
+            crate::menu::set_library_open(&app, false);
+        }
+    });
 }
 
 /// Turn core errors from opening/creating into plain sentences.
@@ -292,6 +359,25 @@ pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// `try_lock` that also takes a lock a panicking worker poisoned (S18): `None` only
+/// while someone holds it.
+pub(crate) fn try_lock<T>(m: &Mutex<T>) -> Option<MutexGuard<'_, T>> {
+    match m.try_lock() {
+        Ok(guard) => Some(guard),
+        Err(TryLockError::Poisoned(e)) => Some(e.into_inner()),
+        Err(TryLockError::WouldBlock) => None,
+    }
+}
+
+/// Write the reading changes that waited for the library.
+fn apply_pending(pending: &Mutex<Vec<ReadingOp>>, catalog: &Catalog) {
+    for op in lock(pending).drain(..) {
+        if let Err(e) = op.apply(catalog) {
+            eprintln!("archivist: reading progress not saved ({e})");
+        }
+    }
+}
+
 /// Releases the Organize flag when a run ends, however it ends.
 pub struct FilingRun {
     library: Arc<Mutex<Library>>,
@@ -317,7 +403,9 @@ impl Drop for FilingRun {
 }
 
 impl OpenLibrary {
-    pub fn new(library: Library) -> Result<Self, String> {
+    pub fn new(mut library: Library) -> Result<Self, String> {
+        // The PDF helper: covers, and also PDF details in analysis and look-up text.
+        library.set_renderer(crate::thumbs::renderer());
         let root = library.root().to_owned();
         // Read-only: no migrations, and it can never take the write lock away from a scan.
         let reader =
@@ -327,12 +415,13 @@ impl OpenLibrary {
         let heartbeat = start_heartbeat(library.stamp_handle());
         let library = Arc::new(Mutex::new(library));
         Ok(OpenLibrary {
+            session: NEXT_SESSION.fetch_add(1, Ordering::Relaxed),
             config,
             warnings,
             root,
             heartbeat,
             library,
-            reader,
+            reader: Arc::new(Mutex::new(reader)),
             scan: None,
             filing: Arc::default(),
             plan: None,
@@ -340,7 +429,7 @@ impl OpenLibrary {
             scan_deferred: false,
             lookups: Arc::default(),
             books: Books::default(),
-            reading_pending: Vec::new(),
+            reading_pending: Arc::default(),
             cloud: Arc::default(),
         })
     }
@@ -349,12 +438,8 @@ impl OpenLibrary {
     /// item's reading status as it is (or will be) after the change.
     pub fn reading_write(&mut self, op: ReadingOp) -> String {
         if self.idle().is_ok() {
-            if let Ok(library) = self.library.try_lock() {
-                for waiting in self.reading_pending.drain(..) {
-                    if let Err(e) = waiting.apply(library.catalog()) {
-                        eprintln!("archivist: reading progress not saved ({e})");
-                    }
-                }
+            if let Some(library) = try_lock(&self.library) {
+                apply_pending(&self.reading_pending, library.catalog());
                 match op.apply(library.catalog()) {
                     Ok(status) => return status,
                     Err(e) => eprintln!("archivist: reading progress not saved ({e})"),
@@ -366,31 +451,27 @@ impl OpenLibrary {
             .map(|uid| self.reading_status(uid))
             .unwrap_or_default();
         let status = op.predict(&current);
-        self.reading_pending.push(op);
+        lock(&self.reading_pending).push(op);
         status
     }
 
     /// Write the reading changes that waited, if the library is free now.
     pub fn reading_flush(&mut self) {
-        if self.reading_pending.is_empty() || self.idle().is_err() {
+        if lock(&self.reading_pending).is_empty() || self.idle().is_err() {
             return;
         }
-        if let Ok(library) = self.library.try_lock() {
-            for op in self.reading_pending.drain(..) {
-                if let Err(e) = op.apply(library.catalog()) {
-                    eprintln!("archivist: reading progress not saved ({e})");
-                }
-            }
+        if let Some(library) = try_lock(&self.library) {
+            apply_pending(&self.reading_pending, library.catalog());
         }
     }
 
     /// The reading status of `uid`, counting changes that wait.
     pub fn reading_status(&self, uid: &str) -> String {
         let stored = self
-            .reader
+            .read()
             .reading_status(uid)
             .unwrap_or_else(|_| archivist_core::catalog::reading::UNMARKED.to_owned());
-        self.reading_pending
+        lock(&self.reading_pending)
             .iter()
             .filter(|op| op.uid() == Some(uid))
             .fold(stored, |status, op| op.predict(&status))
@@ -398,12 +479,15 @@ impl OpenLibrary {
 
     /// Where the reader left off in `uid`, counting a position that waits.
     pub fn reading_progress(&self, uid: &str) -> Option<String> {
-        let waiting = self.reading_pending.iter().rev().find_map(|op| match op {
-            ReadingOp::Progress(u, update) if u == uid => Some(update.position.clone()),
-            _ => None,
-        });
+        let waiting = lock(&self.reading_pending)
+            .iter()
+            .rev()
+            .find_map(|op| match op {
+                ReadingOp::Progress(u, update) if u == uid => Some(update.position.clone()),
+                _ => None,
+            });
         waiting.or_else(|| {
-            self.reader
+            self.read()
                 .reading_progress(uid)
                 .ok()
                 .flatten()
@@ -413,14 +497,27 @@ impl OpenLibrary {
 
     /// A reader preference, counting one that waits.
     pub fn reading_pref(&self, key: &str) -> Option<String> {
-        let waiting = self.reading_pending.iter().rev().find_map(|op| match op {
-            ReadingOp::Pref(k, value) if k == key => Some(value.clone()),
-            _ => None,
-        });
+        let waiting = lock(&self.reading_pending)
+            .iter()
+            .rev()
+            .find_map(|op| match op {
+                ReadingOp::Pref(k, value) if k == key => Some(value.clone()),
+                _ => None,
+            });
         match waiting {
             Some(value) => value,
-            None => self.reader.reading_pref(key).ok().flatten(),
+            None => self.read().reading_pref(key).ok().flatten(),
         }
+    }
+
+    /// The query connection (blocks while another query runs on it).
+    pub fn read(&self) -> MutexGuard<'_, Catalog> {
+        lock(&self.reader)
+    }
+
+    /// The query connection, to use after letting go of the state mutex (S15).
+    pub fn read_handle(&self) -> Arc<Mutex<Catalog>> {
+        self.reader.clone()
     }
 
     pub fn info(&self) -> LibraryInfo {
@@ -432,7 +529,44 @@ impl OpenLibrary {
             tag_levels: self.config.schema.tag_levels.clone(),
             template: self.config.schema.template.clone(),
             warnings: self.warnings.clone(),
+            session: self.session,
         }
+    }
+
+    /// When another computer takes this library over (its stamp replaced ours), tell the
+    /// webview (`library://taken-over`) and close the library here.
+    pub fn watch_takeover<R: Runtime>(&self, app: &AppHandle<R>) {
+        let Some(hb) = &self.heartbeat else {
+            return;
+        };
+        let (app, session) = (app.clone(), self.session);
+        *lock(&hb.on_lost) = Some(Box::new(move |host| taken_over(&app, session, host)));
+    }
+
+    /// Check the stamp now instead of at the next heartbeat (tests).
+    pub fn heartbeat_now(&self) {
+        if let Some(hb) = &self.heartbeat {
+            beat(&hb.stamp, &hb.on_lost);
+        }
+    }
+
+    /// Refuse a change meant for another opening of a library (S13). `None`: the caller
+    /// named none (tests, or a command without one).
+    pub fn check_session(&self, session: Option<u64>) -> Result<(), String> {
+        match session {
+            Some(s) if s != self.session => Err(SWITCHED.into()),
+            _ => Ok(()),
+        }
+    }
+
+    /// Stop sending events: this library is being replaced or closed. Quick (flags only),
+    /// so it runs under the state mutex the moment the switch happens (S13, S18).
+    fn detach_events(&self) {
+        if let Some(scan) = &self.scan {
+            scan.detach();
+        }
+        self.lookups.stop(Duration::ZERO);
+        self.cloud.detach();
     }
 
     pub fn scanning(&self) -> bool {
@@ -498,7 +632,7 @@ impl OpenLibrary {
     pub fn lookups_list<R: Runtime>(&self, app: &AppHandle<R>) -> Result<Lookups, String> {
         Ok(Lookups {
             lookups: lookups::describe(app, self.lib())?,
-            auto: lookups::read_defs(&self.root).auto,
+            auto: lookups::auto_on(app, self.lib()),
             busy: self.looking_up(),
         })
     }
@@ -517,12 +651,10 @@ impl OpenLibrary {
         Ok((out, self.lookups_list(app)?))
     }
 
-    /// The scan's latest progress, or `None` when no scan runs.
+    /// The scan's latest progress; once it finished, its terminal event (S18: a fast
+    /// first scan can end before the webview listens). `None` before the first scan.
     pub fn scan_status(&self) -> Option<ScanProgress> {
-        self.scan
-            .as_ref()
-            .filter(|s| s.running())
-            .and_then(|s| lock(&s.last).clone())
+        self.scan.as_ref().and_then(|s| lock(&s.last).clone())
     }
 
     pub fn cancel_scan(&self) {
@@ -539,6 +671,14 @@ impl OpenLibrary {
     /// no library lock, so it answers while a scan or Organize run holds the library.
     pub fn history(&self) -> Vec<archivist_core::HistoryEntry> {
         archivist_core::history_at(&self.root).unwrap_or_default()
+    }
+
+    /// Journal copies under another file name (`Library::stray_journals`); empty while
+    /// background work holds the library.
+    pub fn journal_strays(&self) -> Vec<String> {
+        try_lock(&self.library)
+            .and_then(|lib| lib.stray_journals().ok())
+            .unwrap_or_default()
     }
 
     pub fn pending(&self) -> Vec<archivist_core::HistoryEntry> {
@@ -602,14 +742,17 @@ impl OpenLibrary {
         if !self.pending().is_empty() {
             return Err(organize::INTERRUPTED.into());
         }
-        if let Some(mut old) = self.scan.take() {
-            old.stop(); // already finished; reap the thread
-        }
+        // The last scan already finished; its thread ends on its own (never joined under
+        // the state mutex, S4).
+        self.scan = None;
         self.plan = None;
         let cancel = Arc::new(AtomicBool::new(false));
         let finished = Arc::new(AtomicBool::new(false));
         let detached = Arc::new(AtomicBool::new(false));
-        let last = Arc::new(Mutex::new(Some(ScanProgress::phase("walking"))));
+        let last = Arc::new(Mutex::new(Some(ScanProgress {
+            session: self.session,
+            ..ScanProgress::phase("walking")
+        })));
         let job = ScanJob {
             app: app.clone(),
             library: self.library.clone(),
@@ -619,9 +762,11 @@ impl OpenLibrary {
             confirm_missing,
             thumbs: self.thumbs.clone(),
             lookups: self.lookups.clone(),
+            reading_pending: self.reading_pending.clone(),
         };
         let throttle = Throttle {
             app: app.clone(),
+            session: self.session,
             last_emit: Mutex::new((None, "", None)),
             detached: detached.clone(),
             last: last.clone(),
@@ -704,6 +849,7 @@ struct ScanJob<R: Runtime> {
     confirm_missing: bool,
     thumbs: Arc<ThumbWorker>,
     lookups: Arc<LookupTask>,
+    reading_pending: Arc<Mutex<Vec<ReadingOp>>>,
 }
 
 /// What a finished scan job hands back: the terminal event, the covers to render and
@@ -713,15 +859,16 @@ type ScanOutcome = (ScanProgress, Option<ThumbJob>, bool);
 /// Rate-limits `scan://progress` events; phase (and step) changes always go out.
 struct Throttle<R: Runtime> {
     app: AppHandle<R>,
+    session: u64,
     last_emit: Mutex<(Option<Instant>, &'static str, Option<&'static str>)>,
     detached: Arc<AtomicBool>,
     last: Arc<Mutex<Option<ScanProgress>>>,
 }
 
 impl<R: Runtime> Throttle<R> {
-    fn emit(&self, p: ScanProgress) {
-        let terminal = matches!(p.phase, "done" | "cancelled" | "error");
-        *lock(&self.last) = (!terminal).then(|| p.clone());
+    fn emit(&self, mut p: ScanProgress) {
+        p.session = self.session;
+        *lock(&self.last) = Some(p.clone());
         if !self.detached.load(Ordering::Acquire) {
             let _ = self.app.emit(SCAN_EVENT, p);
         }
@@ -803,6 +950,7 @@ impl<R: Runtime> ScanJob<R> {
         }
         .map_err(|e| match e {
             archivist_core::Error::OrganizePending { .. } => organize::INTERRUPTED.to_owned(),
+            archivist_core::Error::InvalidJournal(detail) => organize::invalid_journal(&detail),
             e => format!("The scan stopped because of an error ({e})."),
         })?;
         if report.cancelled {
@@ -853,7 +1001,14 @@ impl<R: Runtime> ScanJob<R> {
                 .take(ERROR_PATHS)
                 .map(|(p, _)| p.clone())
                 .collect(),
-            details_unreadable: analysis.extract.errors.len() as u64,
+            // Files that changed since the scan were not read: not "unreadable", just
+            // worth a rescan.
+            details_unreadable: analysis
+                .extract
+                .errors
+                .len()
+                .saturating_sub(analysis.extract.changed) as u64,
+            changed_since_scan: analysis.extract.changed as u64,
             vanished: report.vanished as u64,
             suspicious_vanish: report.suspicious_vanish,
             excluded: report.excluded as u64,
@@ -872,6 +1027,9 @@ impl<R: Runtime> ScanJob<R> {
         let result = catch_unwind(AssertUnwindSafe(|| self.work(throttle))).unwrap_or_else(|_| {
             Err("Something went wrong while scanning. Please try again.".into())
         });
+        // Reading changes made while the scan held the library are written before it lets
+        // go (S18), so lists read from the catalog show them.
+        apply_pending(&self.reading_pending, lock(&self.library).catalog());
         let (event, thumbs, auto) = result.unwrap_or_else(|error| {
             let event = ScanProgress {
                 error: Some(error),
@@ -940,7 +1098,14 @@ impl AppState {
     /// is released (stopping its scan may take a moment).
     pub fn install(&self, new: OpenLibrary) -> LibraryInfo {
         let info = new.info();
-        let old = self.guard().replace(new);
+        let old = {
+            let mut guard = self.guard();
+            // Its events stop now, not when it is dropped (which may take a while).
+            if let Some(old) = guard.as_ref() {
+                old.detach_events();
+            }
+            guard.replace(new)
+        };
         drop(old);
         info
     }
@@ -948,16 +1113,64 @@ impl AppState {
     /// Close the open library (stopping any scan), outside the state mutex.
     pub fn close(&self) -> Result<Option<PathBuf>, String> {
         self.ensure_replaceable()?;
-        let old = self.guard().take();
+        let old = {
+            let mut guard = self.guard();
+            if let Some(old) = guard.as_ref() {
+                old.detach_events();
+            }
+            guard.take()
+        };
         Ok(old.map(|o| o.root.clone()))
+    }
+
+    /// Close the open library if it is opening `session` (even while organizing: another
+    /// computer has it now, so nothing here can go on). Whether it was closed.
+    pub fn close_session(&self, session: u64) -> bool {
+        let old = {
+            let mut guard = self.guard();
+            if guard.as_ref().is_none_or(|o| o.session != session) {
+                return false;
+            }
+            if let Some(old) = guard.as_ref() {
+                old.detach_events();
+            }
+            guard.take()
+        };
+        drop(old);
+        true
+    }
+
+    /// Run `f` on the open library if it is the opening `session` names (S13).
+    pub fn with_session<T>(
+        &self,
+        session: Option<u64>,
+        f: impl FnOnce(&mut OpenLibrary) -> Result<T, String>,
+    ) -> Result<T, String> {
+        self.with(|open| {
+            open.check_session(session)?;
+            f(open)
+        })
     }
 
     /// On exit: stop the scan and any Organize run, waiting at most `timeout` so the
     /// process never lingers without a window.
     pub fn shutdown(&self, timeout: Duration) {
-        let Some(open) = self.guard().take() else {
+        // The timer starts now: a command holding the state mutex must not keep the
+        // process alive without a window (S4).
+        let deadline = Instant::now() + timeout;
+        let taken = loop {
+            if let Some(mut guard) = try_lock(&self.open) {
+                break guard.take();
+            }
+            if Instant::now() >= deadline {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        let Some(open) = taken else {
             return;
         };
+        open.detach_events();
         open.cancel_scan();
         open.cancel_filing();
         let filing = open.filing.clone();
@@ -970,7 +1183,7 @@ impl AppState {
             }
             let _ = tx.send(());
         });
-        let _ = rx.recv_timeout(timeout);
+        let _ = rx.recv_timeout(deadline.saturating_duration_since(Instant::now()));
     }
 
     /// Remember a folder the user picked in a native dialog.

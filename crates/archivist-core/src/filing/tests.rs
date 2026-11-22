@@ -1028,3 +1028,7 @@ fn targets_use_the_spelling_of_existing_folders() {
     assert!(again.moves.is_empty(), "{:?}", again.moves);
     assert!(dir.path().join("image/saga/Saga v01.cbz").is_file());
 }
+
+/// Regression tests for the second review (O1–O10).
+#[path = "tests_review2.rs"]
+mod review2;

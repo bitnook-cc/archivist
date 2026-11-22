@@ -1,7 +1,7 @@
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { memo, useCallback, useEffect, useRef, type MouseEvent } from "react";
 import type { ItemSummary } from "../../api";
-import { coverSeed, formatBadge, formatBytes, readingText, shownProgress, STATUS } from "../../lib/format";
+import { coverSeed, formatBadge, formatBytes, readingText, shownProgress, statusOf } from "../../lib/format";
 import { useUI } from "../../state/store";
 import { Badge, Cover, Truncate } from "../../ui";
 import { useIsSelected, useListKeys, usePick } from "./useItemList";
@@ -82,7 +82,7 @@ const Row = memo(function Row({
   onSelect: (uid: string, e: MouseEvent) => void;
   onActivate: (i: ItemSummary) => void;
 }) {
-  const status = STATUS[item.status];
+  const status = statusOf(item.status);
   const location = item.path.map((n) => n.name).join(" › ");
   const format = formatBadge(item.formats);
   return (

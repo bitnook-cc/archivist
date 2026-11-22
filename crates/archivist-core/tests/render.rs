@@ -1,5 +1,6 @@
 //! PDF covers through a page-render helper, with a fake helper
 //! (`tests/support/fake_render.rs`) that draws, crashes, hangs or declines by file name.
+//! PDFs are never parsed in this process: without a rendered page there is no cover.
 
 use archivist_core::{
     thumbs::{Cached, Generated},
@@ -124,50 +125,55 @@ fn a_rendered_page_is_the_cover_at_both_sizes() {
 }
 
 #[test]
-fn a_crash_is_remembered_and_falls_back_to_embedded_images() {
+fn a_crash_is_remembered() {
     let dir = tempfile::tempdir().unwrap();
     let thumbs = Thumbs::new(&dir.path().join(".archivist")).with_renderer(Some(fake(dir.path())));
 
-    // Text only: nothing to fall back to, so no cover.
-    let text = source(dir.path(), "crash-text.pdf", &pdf(None, "b"));
-    assert_eq!(thumbs.generate(&text).unwrap(), Generated::NoCover);
-    assert_eq!(thumbs.lookup(&text.hash, ThumbSize::Small), Cached::NoCover);
-    assert!(shard_file(&thumbs, &text.hash, "norender").exists());
-    assert!(!shard_file(&thumbs, &text.hash, "attempt").exists());
-    // Asked again (the "no cover" marker gone): the helper is not run again.
-    fs::remove_file(shard_file(&thumbs, &text.hash, "none")).unwrap();
-    assert_eq!(thumbs.generate(&text).unwrap(), Generated::NoCover);
-    assert_eq!(calls(&text), 1);
-
-    // With an embedded image: that is the cover.
-    let img = source(
-        dir.path(),
-        "crash-image.pdf",
-        &pdf(Some([20, 20, 200]), "c"),
-    );
-    assert_eq!(thumbs.generate(&img).unwrap(), Generated::Written);
-    assert!(close(
-        center(&thumbs.path(&img.hash, ThumbSize::Large)),
-        [20, 20, 200]
-    ));
-    assert!(shard_file(&thumbs, &img.hash, "norender").exists());
+    // No cover (PDFs are not parsed in this process, so there is nothing to fall back
+    // to, embedded image or not).
+    for (name, salt) in [("crash-text.pdf", "b"), ("crash-image.pdf", "c")] {
+        let image = name.contains("image").then_some([20, 20, 200]);
+        let src = source(dir.path(), name, &pdf(image, salt));
+        assert_eq!(thumbs.generate(&src).unwrap(), Generated::NoCover);
+        assert_eq!(thumbs.lookup(&src.hash, ThumbSize::Small), Cached::NoCover);
+        assert!(shard_file(&thumbs, &src.hash, "norender").exists());
+        assert!(!shard_file(&thumbs, &src.hash, "attempt").exists());
+        // Asked again (the "no cover" marker gone): the helper is not run again.
+        fs::remove_file(shard_file(&thumbs, &src.hash, "none")).unwrap();
+        assert_eq!(thumbs.generate(&src).unwrap(), Generated::NoCover);
+        assert_eq!(calls(&src), 1);
+    }
 }
 
+/// Review X6: a page that misses its time limit is not a crash. Nothing is cached, the
+/// next try gets a longer limit, and it is never made permanent.
 #[test]
-fn a_hanging_helper_is_killed_at_the_timeout() {
+fn a_hanging_helper_is_killed_at_the_timeout_and_tried_again_later() {
     let dir = tempfile::tempdir().unwrap();
     let config = fake(dir.path()).with_timeout(Duration::from_secs(1));
     let thumbs = Thumbs::new(&dir.path().join(".archivist")).with_renderer(Some(config));
     let src = source(dir.path(), "hang.pdf", &pdf(None, "d"));
     let started = Instant::now();
-    assert_eq!(thumbs.generate(&src).unwrap(), Generated::NoCover);
+    let err = thumbs.generate(&src).unwrap_err();
     let took = started.elapsed();
+    assert!(err.to_string().contains("within 1 s"), "{err}");
     assert!(took < Duration::from_secs(20), "took {took:?}");
-    assert!(shard_file(&thumbs, &src.hash, "norender").exists());
+    assert!(!shard_file(&thumbs, &src.hash, "norender").exists());
+    assert!(!shard_file(&thumbs, &src.hash, "none").exists());
+    assert!(shard_file(&thumbs, &src.hash, "slow").exists());
+    assert_eq!(thumbs.lookup(&src.hash, ThumbSize::Small), Cached::Unknown);
+
+    // The next try waits four times as long, and still caches nothing.
+    let started = Instant::now();
+    let err = thumbs.generate(&src).unwrap_err();
+    assert!(err.to_string().contains("within 4 s"), "{err}");
+    assert!(started.elapsed() >= Duration::from_secs(4));
+    assert_eq!(thumbs.lookup(&src.hash, ThumbSize::Small), Cached::Unknown);
+    assert_eq!(calls(&src), 2);
 }
 
 #[test]
-fn declined_or_unavailable_rendering_falls_back_without_a_crash_mark() {
+fn declined_or_unavailable_rendering_leaves_no_crash_mark() {
     let dir = tempfile::tempdir().unwrap();
     let thumbs = Thumbs::new(&dir.path().join(".archivist")).with_renderer(Some(fake(dir.path())));
     for (name, salt) in [
@@ -176,18 +182,14 @@ fn declined_or_unavailable_rendering_falls_back_without_a_crash_mark() {
         ("nolib.pdf", "g"),
     ] {
         let src = source(dir.path(), name, &pdf(Some([200, 200, 0]), salt));
-        assert_eq!(thumbs.generate(&src).unwrap(), Generated::Written, "{name}");
-        assert!(close(
-            center(&thumbs.path(&src.hash, ThumbSize::Small)),
-            [200, 200, 0]
-        ));
+        assert_eq!(thumbs.generate(&src).unwrap(), Generated::NoCover, "{name}");
         assert!(
             !shard_file(&thumbs, &src.hash, "norender").exists(),
             "{name}"
         );
     }
 
-    // A helper that is not there: embedded images, and the file is tried again once a
+    // A helper that is not there: no cover, and the file is tried again once a
     // renderer works.
     let gone = RenderConfig::new(dir.path().join("missing-helper"), dir.path().join("x"));
     let thumbs = Thumbs::new(&dir.path().join(".archivist")).with_renderer(Some(gone));
@@ -269,8 +271,7 @@ fn covers_use_the_render_cap() {
         [archivist_core::thumbs::render::MAX_RENDER_PDF_BYTES.to_string()]
     );
 
-    // At the cap: rendered. One byte over: not handed to the helper; the embedded
-    // image is the cover (the file is well under lopdf's cap).
+    // At the cap: rendered. One byte over: not handed to the helper, so no cover.
     let bytes = pdf(Some([10, 120, 220]), "l");
     let len = bytes.len() as u64;
     let at = Thumbs::new(&dir.path().join("at"))
@@ -286,11 +287,7 @@ fn covers_use_the_render_cap() {
     let over = Thumbs::new(&dir.path().join("over"))
         .with_renderer(Some(fake(dir.path()).with_max_bytes(len - 1)));
     let src = source(dir.path(), "over.pdf", &bytes);
-    assert_eq!(over.generate(&src).unwrap(), Generated::Written);
-    assert!(close(
-        center(&over.path(&src.hash, ThumbSize::Large)),
-        [10, 120, 220]
-    ));
+    assert_eq!(over.generate(&src).unwrap(), Generated::NoCover);
     assert_eq!(calls(&src), 0);
     assert!(!shard_file(&over, &src.hash, "norender").exists());
 }
@@ -299,7 +296,7 @@ fn covers_use_the_render_cap() {
 fn pdfs_over_the_extraction_cap_get_a_rendered_cover() {
     let dir = tempfile::tempdir().unwrap();
     let src = big_source(dir.path(), "big.pdf", OVER_EXTRACTION_CAP, 1);
-    // Without the renderer: lopdf does not open it, so no cover…
+    // Without the renderer: no cover…
     let plain = Thumbs::new(&dir.path().join(".archivist"));
     assert_eq!(plain.generate(&src).unwrap(), Generated::NoCover);
     // …with it, page 1 drawn by the helper.
@@ -317,7 +314,7 @@ fn a_crash_on_a_large_pdf_is_still_marked() {
     let dir = tempfile::tempdir().unwrap();
     let thumbs = Thumbs::new(&dir.path().join(".archivist")).with_renderer(Some(fake(dir.path())));
     let src = big_source(dir.path(), "crash-big.pdf", OVER_EXTRACTION_CAP, 2);
-    // Crashed, nothing to fall back to (too large for lopdf): no cover, marked, and
+    // Crashed: no cover, marked, and
     // the attempt marker is gone.
     assert_eq!(thumbs.generate(&src).unwrap(), Generated::NoCover);
     assert!(shard_file(&thumbs, &src.hash, "norender").exists());

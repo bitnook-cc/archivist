@@ -21,16 +21,55 @@ const LOCK_RETRIES: [Duration; 3] = [
     Duration::from_millis(500),
 ];
 
-/// Suffix of a partial copy during a cross-device move.
-const PART_SUFFIX: &str = ".archivist-part";
+/// Prefix of the file name of a partial copy during a cross-device move
+/// (`.archivist-part-<random>.tmp` in the target's folder): a dotfile, so scans never
+/// catalog it, and a filing temporary name, so scans report a leftover one.
+const PART_PREFIX: &str = ".archivist-part-";
 
-/// Absolute path of the catalog path `rel` (`/`-separated) under `root`.
-pub(crate) fn abs_path(root: &Path, rel: &str) -> PathBuf {
+/// Whether `rel` is a safe library-relative path (`/`-separated): not empty, every
+/// part one plain name (no `.`/`..`, no absolute, drive or UNC part, no `\` or `:` on
+/// Windows, no NUL), and nothing inside a `.archivist` folder (any part, any case).
+/// Journals and catalog paths must pass this before they reach the disk (review O2).
+pub(crate) fn is_safe_rel(rel: &str) -> bool {
+    if rel.is_empty() || rel.contains('\0') || (cfg!(windows) && rel.contains(':')) {
+        return false;
+    }
+    rel.split('/').all(|part| {
+        let mut comps = Path::new(part).components();
+        match (comps.next(), comps.next()) {
+            (Some(std::path::Component::Normal(c)), None) => {
+                c == std::ffi::OsStr::new(part) && !part.eq_ignore_ascii_case(META_DIR)
+            }
+            _ => false,
+        }
+    })
+}
+
+/// Absolute path of the catalog path `rel` under `root` (`""` is the root itself);
+/// `InvalidInput` unless `rel` [`is_safe_rel`].
+pub(crate) fn try_abs_path(root: &Path, rel: &str) -> io::Result<PathBuf> {
+    if rel.is_empty() {
+        return Ok(root.to_path_buf());
+    }
+    if !is_safe_rel(rel) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("refusing the path {rel:?}: it is not a plain path inside the library"),
+        ));
+    }
     let mut path = root.to_path_buf();
-    for part in rel.split('/').filter(|p| !p.is_empty()) {
+    for part in rel.split('/') {
         path.push(part);
     }
-    path
+    Ok(path)
+}
+
+/// Absolute path of the catalog path `rel` (`/`-separated) under `root`. A path that
+/// is not [`is_safe_rel`] is refused: the result then contains a NUL, so every file
+/// operation on it fails (`InvalidInput`) instead of reaching outside the library.
+/// Code that can report the reason uses [`try_abs_path`].
+pub(crate) fn abs_path(root: &Path, rel: &str) -> PathBuf {
+    try_abs_path(root, rel).unwrap_or_else(|_| root.join(META_DIR).join("refused\0path"))
 }
 
 /// `path` in a form the Windows API accepts beyond `MAX_PATH` (`\\?\C:\…`,
@@ -121,6 +160,16 @@ fn rename_no_replace_raw(from: &Path, to: &Path) -> io::Result<()> {
             .collect()
     };
     let (from_w, to_w) = (wide(from), wide(to));
+    // An interior NUL would silently cut the path short.
+    if [&from_w, &to_w]
+        .iter()
+        .any(|w| w[..w.len() - 1].contains(&0))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "path contains a NUL character",
+        ));
+    }
     // SAFETY: both pointers are valid NUL-terminated UTF-16 strings that outlive the
     // call. Flags 0: no MOVEFILE_REPLACE_EXISTING (fail if the target exists) and no
     // MOVEFILE_COPY_ALLOWED (fail with ERROR_NOT_SAME_DEVICE across volumes).
@@ -137,7 +186,10 @@ fn rename_no_replace_raw(from: &Path, to: &Path) -> io::Result<()> {
 #[cfg(not(any(windows, target_os = "macos")))]
 fn rename_no_replace_raw(from: &Path, to: &Path) -> io::Result<()> {
     match fs::hard_link(from, to) {
-        Ok(()) => fs::remove_file(from),
+        Ok(()) => fs::remove_file(from).inspect_err(|_| {
+            // Never leave both names behind: drop the link this call made.
+            let _ = fs::remove_file(to);
+        }),
         Err(e)
             if matches!(
                 e.kind(),
@@ -151,17 +203,22 @@ fn rename_no_replace_raw(from: &Path, to: &Path) -> io::Result<()> {
     }
 }
 
-/// Last resort where the filesystem offers no atomic no-replace rename: check, then
-/// rename. Racy only against other programs writing the same path at the same moment.
+/// Last resort where the filesystem offers no atomic no-replace rename (exFAT, some
+/// network shares): claim the name with an empty placeholder created exclusively
+/// (`create_new` fails if anything is there), then rename over that placeholder. A file
+/// another program creates at the target can no longer be replaced (review O5); if the
+/// rename fails the placeholder is removed again.
 #[cfg_attr(windows, allow(dead_code))]
 fn checked_rename(from: &Path, to: &Path) -> io::Result<()> {
-    if fs::symlink_metadata(to).is_ok() {
-        return Err(io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            "the target already exists",
-        ));
-    }
-    fs::rename(from, to)
+    File::options()
+        .write(true)
+        .create_new(true)
+        .open(long_path(to))?;
+    fs::rename(long_path(from), long_path(to)).inspect_err(|_| {
+        if fs::metadata(long_path(to)).is_ok_and(|m| m.len() == 0) {
+            let _ = fs::remove_file(long_path(to));
+        }
+    })
 }
 
 /// No-replace rename, retried while another process holds the file (Windows).
@@ -178,12 +235,17 @@ pub(crate) fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
     }
 }
 
-/// How a file was moved.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Moved {
-    Renamed,
-    /// Copied to another volume, verified, then the source deleted.
-    Copied,
+#[cfg(test)]
+thread_local! {
+    /// Test hook: treat every rename as crossing volumes, so the copy path runs.
+    pub(crate) static FORCE_CROSS_DEVICE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn forced_cross_device() -> bool {
+    #[cfg(test)]
+    return FORCE_CROSS_DEVICE.with(std::cell::Cell::get);
+    #[cfg(not(test))]
+    false
 }
 
 /// A plain-language message for a failed move.
@@ -201,39 +263,75 @@ pub(crate) fn describe(error: &io::Error) -> String {
     }
 }
 
-/// Move the file `from` to `to` without ever replacing an existing file, creating
-/// `to`'s folders. Across volumes the file is copied, synced, verified against
-/// `expected` and only then is the source deleted.
-pub(crate) fn move_file(from: &Path, to: &Path, expected: ContentHash) -> Result<Moved, String> {
+/// How [`rename_into`] went.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Renamed {
+    /// The file is at its target.
+    Done,
+    /// The target is on another volume: nothing happened; copy it instead
+    /// ([`part_name`], [`copy_to_part`], [`publish_part`], then delete the source).
+    CrossDevice,
+}
+
+/// Rename `from` to `to` without ever replacing an existing file, creating `to`'s
+/// folders.
+pub(crate) fn rename_into(from: &Path, to: &Path) -> Result<Renamed, String> {
     if let Some(parent) = to.parent() {
-        fs::create_dir_all(long_path(parent)).map_err(|e| describe(&e))?;
+        create_dirs(parent).map_err(|e| describe(&e))?;
+    }
+    if forced_cross_device() {
+        return Ok(Renamed::CrossDevice);
     }
     match rename_no_replace(from, to) {
         Ok(()) => {
             if let Some(parent) = to.parent() {
                 sync_dir(parent);
             }
-            Ok(Moved::Renamed)
+            Ok(Renamed::Done)
         }
-        Err(e) if is_cross_device(&e) => copy_verified(from, to, expected).map(|()| Moved::Copied),
+        Err(e) if is_cross_device(&e) => Ok(Renamed::CrossDevice),
         Err(e) => Err(describe(&e)),
     }
 }
 
-/// Cross-volume move: copy to a partial file, sync, verify, rename into place, delete
-/// the source.
-fn copy_verified(from: &Path, to: &Path, expected: ContentHash) -> Result<(), String> {
-    let mut part_name = to.file_name().unwrap_or_default().to_owned();
-    part_name.push(PART_SUFFIX);
-    let part = to.with_file_name(part_name);
+/// `create_dir_all`, syncing the parent of every folder it creates (Unix).
+pub(crate) fn create_dirs(dir: &Path) -> io::Result<()> {
+    let mut missing = Vec::new();
+    let mut current = Some(dir);
+    while let Some(d) = current {
+        if fs::symlink_metadata(long_path(d)).is_ok() {
+            break;
+        }
+        missing.push(d);
+        current = d.parent();
+    }
+    fs::create_dir_all(long_path(dir))?;
+    for d in missing.iter().rev() {
+        if let Some(parent) = d.parent() {
+            sync_dir(parent);
+        }
+    }
+    Ok(())
+}
+
+/// A fresh, unique file name for a partial copy (see [`PART_PREFIX`]).
+pub(crate) fn part_name() -> String {
+    let random = uuid::Uuid::new_v4().simple().to_string();
+    format!("{PART_PREFIX}{}.tmp", &random[..12])
+}
+
+/// Copy `from` to the new file `part` (created exclusively, so an existing file is
+/// never touched), sync it and verify it against `expected`. On failure, `part` is
+/// removed only if this call created it (review O6).
+pub(crate) fn copy_to_part(from: &Path, part: &Path, expected: ContentHash) -> Result<(), String> {
+    let mut source = open_with_retry(from).map_err(|e| describe(&e))?;
+    let modified = source.metadata().and_then(|m| m.modified()).ok();
+    let mut target = File::options()
+        .write(true)
+        .create_new(true)
+        .open(long_path(part))
+        .map_err(|e| describe(&e))?;
     let result = (|| -> Result<(), String> {
-        let mut source = open_with_retry(from).map_err(|e| describe(&e))?;
-        let modified = source.metadata().and_then(|m| m.modified()).ok();
-        let mut target = File::options()
-            .write(true)
-            .create_new(true)
-            .open(long_path(&part))
-            .map_err(|e| describe(&e))?;
         let mut buffer = vec![0u8; 1 << 20];
         loop {
             let n = match source.read(&mut buffer) {
@@ -248,28 +346,54 @@ fn copy_verified(from: &Path, to: &Path, expected: ContentHash) -> Result<(), St
             let _ = target.set_modified(modified);
         }
         target.sync_all().map_err(|e| describe(&e))?;
-        drop(target);
-        drop(source);
-        let copied = hasher::hash_file(&long_path(&part)).map_err(|e| describe(&e))?;
-        if copied.hash != expected {
-            return Err("the copy on the other drive did not verify; nothing was moved".into());
-        }
-        rename_no_replace(&part, to).map_err(|e| describe(&e))?;
-        if let Some(parent) = to.parent() {
-            sync_dir(parent);
-        }
         Ok(())
     })();
-    if let Err(message) = result {
-        let _ = fs::remove_file(long_path(&part));
-        return Err(message);
+    drop(target);
+    drop(source);
+    let result = result.and_then(|()| {
+        let copied = hasher::hash_file(&long_path(part)).map_err(|e| describe(&e))?;
+        if copied.hash == expected {
+            Ok(())
+        } else {
+            Err("the copy on the other drive did not verify; nothing was moved".into())
+        }
+    });
+    if result.is_err() {
+        let _ = fs::remove_file(long_path(part));
     }
-    remove_with_retry(from).map_err(|e| {
-        format!(
-            "copied, but the original could not be deleted ({})",
-            describe(&e)
-        )
-    })
+    result
+}
+
+/// Rename the verified partial copy `part` (made by [`copy_to_part`]) to `to`, never
+/// replacing a file. On failure the partial copy is removed.
+pub(crate) fn publish_part(part: &Path, to: &Path) -> Result<(), String> {
+    if let Err(e) = rename_no_replace(part, to) {
+        let _ = fs::remove_file(long_path(part));
+        return Err(describe(&e));
+    }
+    if let Some(parent) = to.parent() {
+        sync_dir(parent);
+    }
+    Ok(())
+}
+
+/// Whether the path is longer than the platform accepts for a file (checked while
+/// planning, so the failure is a plan error instead of a failed move; review O9).
+pub(crate) fn path_too_long(abs: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        // `\\?\` paths: up to 32,767 UTF-16 units.
+        long_path(abs).as_os_str().encode_wide().count() > 32_000
+    }
+    #[cfg(target_os = "macos")]
+    {
+        abs.as_os_str().len() >= 1024
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        abs.as_os_str().len() >= 4096
+    }
 }
 
 fn open_with_retry(path: &Path) -> io::Result<File> {
@@ -303,41 +427,57 @@ pub(crate) fn is_junk_file(name: &str) -> bool {
     crate::scan::walk::is_junk(name)
 }
 
+/// The OS junk files in `dir`, or `None` if it holds anything else (or cannot be read).
+fn only_junk(dir: &Path) -> Option<Vec<PathBuf>> {
+    let mut junk = Vec::new();
+    for entry in fs::read_dir(dir).ok()? {
+        let entry = entry.ok()?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if entry.file_type().is_ok_and(|t| t.is_file()) && is_junk_file(&name) {
+            junk.push(entry.path());
+        } else {
+            return None;
+        }
+    }
+    Some(junk)
+}
+
 /// Remove `dir` (relative to `root`) and then its parents while they hold nothing but
-/// OS junk files. Never removes the root or anything under `.archivist/`. Returns the
-/// removed folders (relative).
-pub(crate) fn remove_empty_dirs(root: &Path, dir: &str) -> Vec<String> {
+/// OS junk files. Never removes the root, anything under `.archivist/`, or a folder in
+/// `keep` (the configured inbox, compared like [`crate::schema::path_key`]). Returns
+/// the removed folders (relative).
+pub(crate) fn remove_empty_dirs(root: &Path, dir: &str, keep: &[&str]) -> Vec<String> {
+    let keep: Vec<String> = keep
+        .iter()
+        .map(|k| crate::schema::path_key(k.trim_matches('/')))
+        .filter(|k| !k.is_empty())
+        .collect();
     let mut removed = Vec::new();
     let mut current = dir.trim_matches('/').to_owned();
     while !current.is_empty() {
-        let first = current.split('/').next().unwrap_or_default();
-        if first == META_DIR {
+        if keep.contains(&crate::schema::path_key(&current)) {
             break;
         }
-        let abs = long_path(&abs_path(root, &current));
-        let Ok(entries) = fs::read_dir(&abs) else {
+        let Ok(abs) = try_abs_path(root, &current) else {
             break;
         };
-        let mut junk = Vec::new();
-        let mut keep = false;
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let is_file = entry.file_type().is_ok_and(|t| t.is_file());
-            if is_file && is_junk_file(&name) {
-                junk.push(entry.path());
-            } else {
-                keep = true;
+        let abs = long_path(&abs);
+        // An empty folder goes first without touching anything; junk files are only
+        // deleted when nothing else is there, and the folder is checked again right
+        // before it is removed.
+        if fs::remove_dir(&abs).is_err() {
+            let Some(junk) = only_junk(&abs) else {
+                break;
+            };
+            if junk.is_empty() {
+                break; // empty, yet it cannot be removed
+            }
+            for file in junk {
+                let _ = fs::remove_file(file);
+            }
+            if only_junk(&abs).is_none_or(|j| !j.is_empty()) || fs::remove_dir(&abs).is_err() {
                 break;
             }
-        }
-        if keep {
-            break;
-        }
-        for file in junk {
-            let _ = fs::remove_file(file);
-        }
-        if fs::remove_dir(&abs).is_err() {
-            break;
         }
         removed.push(current.clone());
         current = match current.rfind('/') {
@@ -365,28 +505,119 @@ mod tests {
         let a = dir.path().join("a.pdf");
         let b = dir.path().join("sub/b.pdf");
         fs::write(&a, b"one").unwrap();
-        assert_eq!(move_file(&a, &b, hash_of(b"one")), Ok(Moved::Renamed));
+        assert_eq!(rename_into(&a, &b), Ok(Renamed::Done));
         assert!(!a.exists());
         fs::write(&a, b"two").unwrap();
-        let err = move_file(&a, &b, hash_of(b"two")).unwrap_err();
+        let err = rename_into(&a, &b).unwrap_err();
         assert!(err.contains("already exists"), "{err}");
         assert_eq!(fs::read(&b).unwrap(), b"one");
         assert_eq!(fs::read(&a).unwrap(), b"two");
     }
 
     #[test]
-    fn copy_verified_checks_the_hash() {
+    fn copies_check_the_hash_and_never_replace() {
         let dir = tempfile::tempdir().unwrap();
         let a = dir.path().join("a.pdf");
         let b = dir.path().join("b.pdf");
+        let part = dir.path().join(part_name());
         fs::write(&a, b"content").unwrap();
-        let err = copy_verified(&a, &b, hash_of(b"other")).unwrap_err();
+        let err = copy_to_part(&a, &part, hash_of(b"other")).unwrap_err();
         assert!(err.contains("did not verify"));
-        assert!(a.exists() && !b.exists());
-        assert!(!dir.path().join("b.pdf.archivist-part").exists());
-        copy_verified(&a, &b, hash_of(b"content")).unwrap();
-        assert!(!a.exists());
+        assert!(a.exists() && !part.exists());
+        copy_to_part(&a, &part, hash_of(b"content")).unwrap();
+        publish_part(&part, &b).unwrap();
+        assert!(!part.exists());
         assert_eq!(fs::read(&b).unwrap(), b"content");
+        // Publishing over an existing file fails and drops only the partial copy.
+        let part = dir.path().join(part_name());
+        copy_to_part(&a, &part, hash_of(b"content")).unwrap();
+        fs::write(&b, b"someone else").unwrap();
+        assert!(publish_part(&part, &b).is_err());
+        assert!(!part.exists());
+        assert_eq!(fs::read(&b).unwrap(), b"someone else");
+    }
+
+    #[test]
+    fn a_failed_copy_never_removes_a_file_it_did_not_create() {
+        // Review O6: a file already at the partial name, or a source that cannot be
+        // opened, must leave that file alone.
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.pdf");
+        let part = dir.path().join(part_name());
+        fs::write(&a, b"content").unwrap();
+        fs::write(&part, b"not ours").unwrap();
+        assert!(copy_to_part(&a, &part, hash_of(b"content")).is_err());
+        assert_eq!(fs::read(&part).unwrap(), b"not ours");
+        let missing = dir.path().join("missing.pdf");
+        assert!(copy_to_part(&missing, &part, hash_of(b"content")).is_err());
+        assert_eq!(fs::read(&part).unwrap(), b"not ours");
+        // Part names are unique per call.
+        assert_ne!(part_name(), part_name());
+        assert!(crate::filing::is_temp_name(&part_name()));
+    }
+
+    #[test]
+    fn checked_rename_claims_the_name_first() {
+        // Review O5: the fallback never replaces a file at the target.
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.pdf");
+        let b = dir.path().join("b.pdf");
+        fs::write(&a, b"mine").unwrap();
+        fs::write(&b, b"theirs").unwrap();
+        let err = checked_rename(&a, &b).unwrap_err();
+        assert!(is_exists(&err), "{err}");
+        assert_eq!(fs::read(&b).unwrap(), b"theirs");
+        fs::remove_file(&b).unwrap();
+        checked_rename(&a, &b).unwrap();
+        assert!(!a.exists());
+        assert_eq!(fs::read(&b).unwrap(), b"mine");
+        // A failed rename leaves no placeholder behind.
+        let c = dir.path().join("c.pdf");
+        assert!(checked_rename(&dir.path().join("gone.pdf"), &c).is_err());
+        assert!(!c.exists());
+    }
+
+    #[test]
+    fn unsafe_relative_paths_are_refused() {
+        // Review O2.
+        let root = Path::new("lib");
+        for good in [
+            "a.pdf",
+            "a/b c/d.pdf",
+            "x/.archivist-abc-1.tmp",
+            "Mörk/ü.pdf",
+        ] {
+            assert!(is_safe_rel(good), "{good}");
+            assert_eq!(abs_path(root, good), try_abs_path(root, good).unwrap());
+        }
+        // The root itself is a folder, never a file path.
+        assert!(!is_safe_rel(""));
+        assert_eq!(try_abs_path(root, "").unwrap(), root);
+        let mut bad = vec![
+            "..",
+            "../x",
+            "a/../../x",
+            "a/./b",
+            "a//b",
+            "/etc/passwd",
+            ".archivist/catalog.db",
+            "a/.ARCHIVIST/x",
+            "a\0b",
+        ];
+        if cfg!(windows) {
+            bad.extend([
+                "C:/x",
+                "C:x",
+                r"a\..\..\x",
+                r"\\srv\share\x",
+                "a.pdf:stream",
+            ]);
+        }
+        for rel in bad {
+            assert!(!is_safe_rel(rel), "{rel:?}");
+            assert!(try_abs_path(root, rel).is_err(), "{rel:?}");
+            assert!(fs::metadata(abs_path(root, rel)).is_err(), "{rel:?}");
+        }
     }
 
     #[test]
@@ -397,13 +628,52 @@ mod tests {
         fs::write(root.join("a/b/c/.DS_Store"), b"x").unwrap();
         fs::write(root.join("a/b/Thumbs.db"), b"x").unwrap();
         fs::write(root.join("a/keep.pdf"), b"x").unwrap();
-        assert_eq!(remove_empty_dirs(root, "a/b/c"), ["a/b/c", "a/b"]);
+        assert_eq!(remove_empty_dirs(root, "a/b/c", &[]), ["a/b/c", "a/b"]);
         assert!(root.join("a/keep.pdf").exists());
         fs::create_dir_all(root.join(".archivist/journal")).unwrap();
-        assert!(remove_empty_dirs(root, ".archivist/journal").is_empty());
+        assert!(remove_empty_dirs(root, ".archivist/journal", &[]).is_empty());
         fs::create_dir_all(root.join("x")).unwrap();
-        assert_eq!(remove_empty_dirs(root, "x"), ["x"]);
+        assert_eq!(remove_empty_dirs(root, "x", &[]), ["x"]);
         assert!(root.exists());
+        // The inbox stays, even when emptied (review O9).
+        fs::create_dir_all(root.join("_Inbox/sub")).unwrap();
+        assert_eq!(
+            remove_empty_dirs(root, "_Inbox/sub", &["_inbox/"]),
+            ["_Inbox/sub"]
+        );
+        assert!(root.join("_Inbox").is_dir());
+        // A folder with a leftover partial copy is kept.
+        fs::create_dir_all(root.join("p")).unwrap();
+        fs::write(root.join("p").join(part_name()), b"x").unwrap();
+        assert!(remove_empty_dirs(root, "p", &[]).is_empty());
+    }
+
+    #[test]
+    fn lock_violations_are_retried() {
+        // Review O10: a file held open without sharing (Windows) is moved once it is
+        // released within the retry window.
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let dir = tempfile::tempdir().unwrap();
+            let a = dir.path().join("a.pdf");
+            let b = dir.path().join("b.pdf");
+            fs::write(&a, b"held").unwrap();
+            let held = File::options().read(true).share_mode(0).open(&a).unwrap();
+            let releaser = thread::spawn(move || {
+                thread::sleep(Duration::from_millis(150));
+                drop(held);
+            });
+            assert_eq!(rename_into(&a, &b), Ok(Renamed::Done));
+            releaser.join().unwrap();
+            assert_eq!(fs::read(&b).unwrap(), b"held");
+            // Held for longer than all retries: a plain message, nothing moved.
+            let held = File::options().read(true).share_mode(0).open(&b).unwrap();
+            let err = rename_into(&b, &a).unwrap_err();
+            assert!(err.contains("open in another program"), "{err}");
+            drop(held);
+            assert!(b.exists() && !a.exists());
+        }
     }
 
     #[test]
@@ -427,7 +697,7 @@ mod tests {
             fs::write(&from, b"deep").unwrap();
             let to = deep.join("a.pdf");
             assert!(to.as_os_str().len() > 260);
-            move_file(&from, &to, hash_of(b"deep")).unwrap();
+            rename_into(&from, &to).unwrap();
             assert!(fs::metadata(long_path(&to)).is_ok());
         }
     }

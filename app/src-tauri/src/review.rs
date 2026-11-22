@@ -7,8 +7,8 @@ use crate::{
     clues,
     detail::{self, PathCache},
     dto::{
-        ItemProposal, NodeProposal, NodeRef, NodeType, OntologyNode, OntologyTree, Proposals,
-        SuggestedNode,
+        AttachmentProposal, ItemProposal, NodeProposal, NodeRef, NodeType, OntologyNode,
+        OntologyTree, Proposals, SuggestedNode,
     },
     items::db_err,
 };
@@ -38,6 +38,7 @@ pub fn write_err(e: archivist_core::Error) -> String {
     use archivist_core::Error as E;
     match e {
         E::OrganizePending { .. } => crate::organize::INTERRUPTED.into(),
+        E::InvalidJournal(detail) => crate::organize::invalid_journal(&detail),
         E::NodeNotFound(_) => "That tag no longer exists. Try refreshing.".into(),
         E::ItemNotFound(_) => "This item no longer exists. Try refreshing.".into(),
         E::Conflict(msg) | E::InvalidOntology(msg) => sentence_case(&msg),
@@ -230,7 +231,34 @@ pub fn proposals_list(catalog: &Catalog, names: &clues::Names) -> Res<Proposals>
     Ok(Proposals {
         nodes: node_proposals(catalog, &examples)?,
         items,
+        attachments: attachment_proposals(catalog)?,
     })
+}
+
+/// Late files of decided items waiting in review (review C9).
+fn attachment_proposals(catalog: &Catalog) -> Res<Vec<AttachmentProposal>> {
+    Ok(catalog
+        .attachments_list()
+        .map_err(db_err)?
+        .into_iter()
+        .map(|a| AttachmentProposal {
+            hash: a.hash.to_string(),
+            path: a.path,
+            state: a.state,
+            role: a.role,
+            item_uid: a.item_uid,
+            item_title: a.item_title,
+            file_item_uid: a.file_item_uid,
+        })
+        .collect())
+}
+
+/// Keep (`keep`) or undo a late file: an added file stays or is split off, an offered
+/// one is joined or kept separate. Returns the uid of the item the file belongs to.
+pub fn attachment_decide(catalog: &mut Catalog, hash: &str, keep: bool) -> Res<String> {
+    let hash = archivist_core::hash::ContentHash::parse(hash)
+        .ok_or_else(|| "That file is not known.".to_owned())?;
+    catalog.attachment_decide(&hash, keep).map_err(write_err)
 }
 
 /// `(type, name)` pairs of a node path, for clue sentences.

@@ -17,7 +17,8 @@
 //! 3. A request that fails gets `{"ok":false,"error":<code>,"message":…}` with `code`
 //!    `out-of-range`, `render` or `bad-request`, and the helper carries on.
 //!
-//! The watchdog ends the process with exit code 7 when one request takes longer than
+//! The watchdog ends the process with exit code 7 when opening the document or one
+//! request takes longer than
 //! `--timeout`, and with 0 after `--idle` seconds without a request (the caller starts
 //! a new helper when it needs one again). A crash simply ends the process: the caller
 //! sees the pipe close.
@@ -72,7 +73,7 @@ pub fn fit(width: f32, height: f32, want: u64) -> Option<(u32, u32)> {
 }
 
 /// Busy or idle since when; read by the watchdog.
-struct Watch {
+pub struct Watch {
     state: Mutex<(bool, Instant)>,
 }
 
@@ -82,9 +83,11 @@ impl Watch {
     }
 }
 
-fn start_watchdog(timeout: Duration, idle: Duration) -> Arc<Watch> {
+/// Start the watchdog, busy: opening the document counts like a request until
+/// [`run`] has sent the hello line.
+pub fn start_watchdog(timeout: Duration, idle: Duration) -> Arc<Watch> {
     let watch = Arc::new(Watch {
-        state: Mutex::new((false, Instant::now())),
+        state: Mutex::new((true, Instant::now())),
     });
     let seen = watch.clone();
     std::thread::spawn(move || loop {
@@ -92,7 +95,7 @@ fn start_watchdog(timeout: Duration, idle: Duration) -> Arc<Watch> {
         let (busy, since) = *seen.state.lock().unwrap_or_else(|e| e.into_inner());
         if busy && since.elapsed() > timeout {
             eprintln!(
-                "archivist-render: a page took longer than {} s",
+                "archivist-render: opening or a page took longer than {} s",
                 timeout.as_secs()
             );
             std::process::exit(i32::from(exit::TIMEOUT));
@@ -134,7 +137,7 @@ fn render(document: &PdfDocument, index: i64, want: u64) -> Result<(u32, u32, Ve
     Ok((rgb.width(), rgb.height(), jpeg))
 }
 
-pub fn run(document: &PdfDocument, timeout: Duration, idle: Duration) -> Result<(), Fail> {
+pub fn run(document: &PdfDocument, watch: &Watch) -> Result<(), Fail> {
     let pages = document.pages();
     let count = pages.len();
     if count <= 0 {
@@ -158,7 +161,7 @@ pub fn run(document: &PdfDocument, timeout: Duration, idle: Duration) -> Result<
         }),
     )
     .map_err(io)?;
-    let watch = start_watchdog(timeout, idle);
+    watch.set(false);
     let stdin = std::io::stdin();
     let mut input = stdin.lock();
     loop {

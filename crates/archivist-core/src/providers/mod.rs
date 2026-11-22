@@ -10,15 +10,23 @@
 //!
 //! **Consent (review D1).** Definitions live in `library.toml` (`[providers.<id>]`), but
 //! a provider runs only after *this machine* approved it ([`consent`]): approvals are
-//! keyed by library id, provider id and [`ProviderInfo::config_hash`], so a changed
-//! config is unapproved again. `[providers] enabled` is an order and an intent, never
-//! permission. API keys and logins live in the OS keychain bound to an endpoint origin
-//! ([`secrets`]) and are never sent anywhere else. Command providers get the absolute
-//! path of the file; HTTP providers get the library-relative path.
+//! keyed by library id, provider id, the library's folder and
+//! [`ProviderInfo::config_hash`], so a changed config (or a copy of the library
+//! elsewhere) is unapproved again. `[providers] enabled` is an order and an intent,
+//! never permission. API keys and logins live in the OS keychain bound to an endpoint
+//! (origin and path, [`secrets`]) and are never sent anywhere else, nor over plain HTTP
+//! to another computer. Command providers get the absolute path of the file; HTTP
+//! providers get the library-relative path. What the consent text says is sent is
+//! generated from the fields a request carries ([`request_fields`]).
+//!
+//! Listing providers never touches a path outside the library: command arguments are
+//! classified by their text ([`config::library_rel`]), and only paths inside the library
+//! are resolved and hashed (review P1).
 //!
 //! Providers never run implicitly: the app calls [`crate::Library::providers_run`]
 //! (e.g. "Ask llm-local about 34 unsorted items"), or after a scan when the library
-//! opted in with `[providers] auto = true` ([`auto`]).
+//! asks for it with `[providers] auto = true` **and** this machine turned that on
+//! ([`auto`], review P8).
 
 mod comics;
 mod comicvine;
@@ -38,21 +46,27 @@ pub mod secrets;
 mod text;
 
 pub use config::{
-    Kind as ProviderKind, SendOptions, COMICVINE_ENDPOINT, MAX_TEXT_CHARS, METRON_ENDPOINT,
-    OPENLIBRARY_ENDPOINT,
+    printable, Kind as ProviderKind, SendOptions, COMICVINE_ENDPOINT, MAX_TEXT_CHARS,
+    MAX_TIMEOUT_SECS, METRON_ENDPOINT, OPENLIBRARY_ENDPOINT,
 };
-pub use consent::{Approval, Approvals};
+pub use consent::{root_key, Approval, Approvals};
 pub use edit::{add, remove, set_auto, set_enabled, ProviderDraft};
 pub(crate) use run::run as run_providers;
 pub use run::{
-    ProviderFailure, ProviderPhase, ProviderProgress, ProviderReport, ProviderRunStats,
-    ProviderScope, ProviderSink,
+    ProviderFailure, ProviderOptions, ProviderPhase, ProviderProgress, ProviderReport,
+    ProviderRunStats, ProviderScope, ProviderSink,
 };
-pub use secrets::{origin, KeychainSecrets, MemorySecrets, SecretStore};
+pub use secrets::{
+    is_loopback, key_scope, may_send_key, origin, KeychainSecrets, MemorySecrets, SecretStore,
+};
 
 use crate::{library::Library, Error, Result};
 use serde::{Deserialize, Deserializer, Serialize};
-use std::{collections::BTreeMap, path::Path, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    path::Path,
+    sync::{atomic::AtomicBool, Arc},
+};
 
 /// What a provider is asked about one file (sent as JSON to command and HTTP
 /// providers).
@@ -153,6 +167,20 @@ fn fields_de<'de, D: Deserializer<'de>>(d: D) -> Result<BTreeMap<String, String>
 pub const MAX_TAGS: usize = 100;
 /// Longest tag or field value kept (characters).
 const MAX_VALUE_CHARS: usize = 300;
+/// Start of the message of a request that ran out of time (a run stops asking a
+/// provider after a few of these in a row).
+pub(crate) const TIMEOUT_MARK: &str = "no answer within";
+
+/// Whether a provider error says a request ran out of time.
+pub(crate) fn is_timeout(error: &Error) -> bool {
+    let text = error.to_string();
+    text.contains(TIMEOUT_MARK) || text.contains("timed out")
+}
+
+/// Most fields accepted in one response (review P6).
+pub const MAX_FIELDS: usize = 50;
+/// Longest tag type or field name accepted (characters).
+pub const MAX_KEY_CHARS: usize = 64;
 
 impl TagResponse {
     /// Parse and validate a JSON answer (also used for cached answers).
@@ -168,6 +196,24 @@ impl TagResponse {
             return Err(format!(
                 "too many tags ({}, at most {MAX_TAGS})",
                 self.tags.len()
+            ));
+        }
+        if self.fields.len() > MAX_FIELDS {
+            return Err(format!(
+                "too many fields ({}, at most {MAX_FIELDS})",
+                self.fields.len()
+            ));
+        }
+        let long_key = self
+            .tags
+            .iter()
+            .map(|t| t.kind.as_str())
+            .chain(self.fields.keys().map(String::as_str))
+            .find(|k| k.trim().chars().count() > MAX_KEY_CHARS);
+        if let Some(key) = long_key {
+            return Err(format!(
+                "the type or field name '{}…' is too long (at most {MAX_KEY_CHARS} characters)",
+                key.chars().take(20).collect::<String>()
             ));
         }
         for tag in &mut self.tags {
@@ -211,6 +257,63 @@ pub struct Wants {
     pub known: bool,
 }
 
+/// What requests of a command or LLM provider contain, from its definition (the
+/// providers and the consent text both use this).
+pub(crate) fn wants_of(parsed: &config::Parsed) -> Wants {
+    Wants {
+        absolute_path: parsed.kind == ProviderKind::Command,
+        text_chars: parsed.text_chars(),
+        known: parsed.def.send.known,
+    }
+}
+
+/// The fields of a [`TagRequest`] sent with these wants, by their JSON names (nested
+/// ones as `library.type`), in the order the consent text lists them (review P7). The
+/// request builder fills exactly these; a test checks that every field a request
+/// carries is listed here and named by [`field_text`].
+pub(crate) fn request_fields(wants: Wants) -> Vec<&'static str> {
+    let mut fields = vec![
+        "path",
+        "name",
+        "media_type",
+        "signals",
+        "hash",
+        "library.type",
+        "library.levels",
+    ];
+    if wants.known {
+        fields.push("library.known");
+    }
+    if wants.text_chars > 0 {
+        fields.push("text");
+    }
+    fields
+}
+
+/// How the consent text names a request field (`None`: not a field).
+pub(crate) fn field_text(field: &str, wants: Wants) -> Option<String> {
+    Some(match field {
+        "path" if wants.absolute_path => {
+            "the file's full path on this computer (the command can read the whole file)".into()
+        }
+        "path" => "the file's path inside the library".into(),
+        "name" => "the file name".into(),
+        "media_type" => "its file type".into(),
+        "signals" => "what Archivist knows about the file: its folder and file name, \
+                      details read from it (title, author, series, …) and your own corrections"
+            .into(),
+        "hash" => "a fingerprint of the file's content (not the content itself)".into(),
+        "library.type" => "the kind of library".into(),
+        "library.levels" => "the library's folder levels".into(),
+        "library.known" => "names already in this library (for consistent answers)".into(),
+        "text" => format!(
+            "up to {} characters of the file's text",
+            thousands(wants.text_chars)
+        ),
+        _ => return None,
+    })
+}
+
 /// A tag provider (design §7.1).
 pub trait TagProvider: Send + Sync {
     /// `openlibrary`, `llm-local`, …
@@ -219,6 +322,20 @@ pub trait TagProvider: Send + Sync {
     fn version(&self) -> &str;
     fn accepts(&self, media_type: &str) -> bool;
     fn tag(&self, req: &TagRequest) -> Result<TagResponse>;
+    /// [`TagProvider::tag`], giving up early once `cancel` is set (default: the request
+    /// runs to its timeout; command providers stop the program).
+    fn tag_until(&self, req: &TagRequest, cancel: &AtomicBool) -> Result<TagResponse> {
+        let _ = cancel;
+        self.tag(req)
+    }
+    /// What an answer depends on besides the file's content, for the cache key
+    /// (review P9). `None` (default): the request itself, without its text (that
+    /// follows from the content) and without `library.known`. Providers that use only
+    /// part of the request (an ISBN, a series and issue) return just that.
+    fn cache_input(&self, req: &TagRequest) -> Option<String> {
+        let _ = req;
+        None
+    }
     /// What requests should contain (default: relative path, no text, known names).
     fn wants(&self) -> Wants {
         Wants {
@@ -290,12 +407,18 @@ pub struct ProviderInfo {
     /// Hash of the provider's config table (and, for commands, the scripts it names
     /// inside the library). Pass it back to [`approve`].
     pub config_hash: String,
-    /// Command providers: the command line that runs (in the library folder).
+    /// Command providers: the command line that runs (in an empty temporary folder; the
+    /// program as the file that actually runs, `tools/tag` → `tools/tag.exe`).
     pub runs: Option<String>,
     /// HTTP providers: the URL data is sent to.
     pub endpoint: Option<String>,
-    /// HTTP providers: the endpoint's origin (the keychain account of its key).
+    /// HTTP providers: the endpoint's origin (scheme, host, port).
     pub origin: Option<String>,
+    /// HTTP providers that use a key: what it is saved for and only ever sent to (the
+    /// endpoint's origin and path, [`key_scope`]; the keychain account).
+    pub key_for: Option<String>,
+    /// HTTP providers: the endpoint is on this computer ([`is_loopback`]).
+    pub local: bool,
     /// What each request contains, in plain words.
     pub sends: Vec<String>,
     /// One sentence: what runs or where data goes, and what is sent.
@@ -362,8 +485,14 @@ pub(crate) fn entries(root: &Path) -> Result<(config::Section, Vec<Entry>)> {
     Ok((section, entries))
 }
 
-fn describe(library_id: &str, env: &ProviderEnv, entry: &Entry) -> Result<ProviderInfo> {
-    let approval = env.approvals.get(library_id, &entry.id)?;
+fn describe(
+    library_id: &str,
+    root: &Path,
+    root_key: &str,
+    env: &ProviderEnv,
+    entry: &Entry,
+) -> Result<ProviderInfo> {
+    let approval = env.approvals.get(library_id, &entry.id, root_key)?;
     let approved = approval
         .as_ref()
         .is_some_and(|a| a.config_hash == entry.config_hash);
@@ -372,11 +501,13 @@ fn describe(library_id: &str, env: &ProviderEnv, entry: &Entry) -> Result<Provid
         kind: "invalid".into(),
         enabled: entry.enabled,
         approved: approved && entry.parsed.is_ok(),
-        changed: approval.is_some() && !approved,
+        changed: !approved && env.approvals.any(library_id, &entry.id)?,
         config_hash: entry.config_hash.clone(),
         runs: None,
         endpoint: None,
         origin: None,
+        key_for: None,
+        local: false,
         sends: Vec::new(),
         summary: String::new(),
         has_key: false,
@@ -388,109 +519,110 @@ fn describe(library_id: &str, env: &ProviderEnv, entry: &Entry) -> Result<Provid
     let parsed = match &entry.parsed {
         Ok(parsed) => parsed,
         Err(error) => {
+            let error = config::printable(error);
             info.summary = format!("{}: invalid definition ({error})", entry.id);
-            info.error = Some(error.clone());
+            info.error = Some(error);
             return Ok(info);
         }
     };
     info.kind = parsed.kind.as_str().into();
     (info.credential, info.credential_required) = parsed.kind.credential();
-    let text = parsed.text_chars();
-    let mut sends = Vec::new();
-    match parsed.kind {
-        ProviderKind::Command => {
-            sends.push(
-                "the file's full path on this computer (the command can read the whole file)"
-                    .to_owned(),
-            );
-            sends.push("its file name, folder and extracted metadata".to_owned());
+    // What leaves this computer, from the same structure that builds the requests
+    // (review P7).
+    let mut sends: Vec<String> = match parsed.kind {
+        ProviderKind::Command | ProviderKind::Llm => {
+            let wants = wants_of(parsed);
+            request_fields(wants)
+                .into_iter()
+                .filter_map(|f| field_text(f, wants))
+                .collect()
         }
-        ProviderKind::Llm => {
-            sends.push("the file name and its path inside the library".to_owned());
-            sends.push("extracted metadata (title, author, series, …)".to_owned());
-        }
-        ProviderKind::OpenLibrary => {
-            sends.push("the ISBN of books that have one".to_owned());
-        }
-        ProviderKind::Metron | ProviderKind::ComicVine => {
-            sends.push("series name, issue number, year and publisher".to_owned());
-        }
-    }
-    if text > 0 {
-        sends.push(format!(
-            "up to {} characters of the file's text",
-            thousands(text)
-        ));
-    }
-    // Built-ins that look up an ISBN or a series never send known names (they only
-    // pick the spelling of an answer on this computer).
-    let sends_known = !matches!(
-        parsed.kind,
-        ProviderKind::OpenLibrary | ProviderKind::Metron | ProviderKind::ComicVine
-    );
-    if sends_known && parsed.def.send.known {
-        sends.push("names already in this library (for consistent answers)".to_owned());
-    }
+        ProviderKind::OpenLibrary => vec![openlibrary::SENDS.to_owned()],
+        ProviderKind::Metron | ProviderKind::ComicVine => vec![comics::SENDS.to_owned()],
+    };
     if parsed.def.send.page_image {
         sends.push("(page_image is not supported yet and is ignored)".to_owned());
     }
+    let model = parsed
+        .def
+        .model
+        .as_deref()
+        .map(|m| format!(" (model {})", config::printable(m)))
+        .unwrap_or_default();
     info.summary = match parsed.kind {
         ProviderKind::Command => {
-            let line = config::command_line(&parsed.def.command);
+            // The program as the file that actually runs (review P2).
+            let mut argv = parsed.def.command.clone();
+            if let Ok(config::ProgramSpec::Library(rel)) = config::program_spec(root, &argv[0]) {
+                if let Ok((runs, _)) = config::library_program(root, &rel) {
+                    argv[0] = runs.to_string_lossy().replace('\\', "/");
+                }
+            }
+            let line = config::command_line(&argv);
             let summary = format!(
-                "Runs `{line}` in the library folder for each file. It receives {}.",
+                "Runs `{line}` for each file, in an empty temporary folder (not the library \
+                 folder; the library's location is passed as {}). It receives {}.",
+                command::LIBRARY_ENV,
                 sends.join(", ")
             );
             info.runs = Some(line);
             summary
         }
-        ProviderKind::Llm | ProviderKind::OpenLibrary => {
+        ProviderKind::Llm
+        | ProviderKind::OpenLibrary
+        | ProviderKind::Metron
+        | ProviderKind::ComicVine => {
             let endpoint = parsed.endpoint().unwrap_or_default();
             let origin = secrets::origin(&endpoint)?;
-            info.has_key = env.secrets.get(&origin)?.is_some();
-            let model = parsed
-                .def
-                .model
-                .as_deref()
-                .map(|m| format!(" (model {m})"))
-                .unwrap_or_default();
-            let key = if info.has_key {
-                ", with the API key saved for it"
+            let scope = secrets::key_scope(&endpoint)?;
+            let secret = secrets::key_for(env.secrets.as_ref(), &endpoint)?;
+            info.has_key = secret.is_some();
+            info.local = secrets::is_loopback(&origin);
+            let encrypted = secrets::may_send_key(&endpoint)?;
+            let plain = if origin.starts_with("http://") && !info.local {
+                " The connection is not encrypted, so no API key is ever sent over it."
             } else {
                 ""
             };
-            let summary = format!("Sends {} to {origin}{model}{key}.", sends.join(", "));
-            info.endpoint = Some(endpoint);
-            info.origin = Some(origin);
-            summary
-        }
-        ProviderKind::Metron | ProviderKind::ComicVine => {
-            let endpoint = parsed.endpoint().unwrap_or_default();
-            let origin = secrets::origin(&endpoint)?;
-            let secret = env.secrets.get(&origin)?;
-            info.has_key = secret.is_some();
-            let metron = parsed.kind == ProviderKind::Metron;
-            if metron {
-                info.account = secret
-                    .as_deref()
-                    .and_then(|s| s.split_once(':'))
-                    .map(|(user, _)| user.to_owned());
-            }
-            let (needs, with) = if metron {
-                ("needs your Metron login", "with your Metron login")
-            } else {
-                (
-                    "needs your ComicVine API key",
-                    "with your ComicVine API key",
-                )
+            let place = config::printable(&scope);
+            let summary = match parsed.kind {
+                ProviderKind::Metron | ProviderKind::ComicVine => {
+                    let metron = parsed.kind == ProviderKind::Metron;
+                    if metron {
+                        info.account = secret
+                            .as_deref()
+                            .and_then(|s| s.split_once(':'))
+                            .map(|(user, _)| config::printable(user));
+                    }
+                    let (needs, with) = if metron {
+                        ("needs your Metron login", "with your Metron login")
+                    } else {
+                        (
+                            "needs your ComicVine API key",
+                            "with your ComicVine API key",
+                        )
+                    };
+                    let how = match (info.has_key, encrypted) {
+                        (true, _) => with,
+                        (false, true) => needs,
+                        (false, false) => "it cannot use a login or key over this connection",
+                    };
+                    let place = place.strip_prefix("https://").unwrap_or(&place);
+                    format!("Sends {} to {place} ({how}).{plain}", sends.join(", "))
+                }
+                _ => {
+                    let key = if info.has_key {
+                        ", with the API key saved for it"
+                    } else {
+                        ""
+                    };
+                    format!("Sends {} to {place}{model}{key}.{plain}", sends.join(", "))
+                }
             };
-            let host = origin.split_once("://").map_or(origin.as_str(), |(_, h)| h);
-            let summary = format!(
-                "Sends {} to {host} ({}).",
-                sends.join(", "),
-                if info.has_key { with } else { needs }
-            );
-            info.endpoint = Some(endpoint);
+            if parsed.kind.credential().0 != Credential::None {
+                info.key_for = Some(scope);
+            }
+            info.endpoint = Some(config::printable(&endpoint));
             info.origin = Some(origin);
             summary
         }
@@ -519,9 +651,10 @@ pub fn configured_at(
     env: &ProviderEnv,
 ) -> Result<Vec<ProviderInfo>> {
     let (_, entries) = entries(root)?;
+    let key = root_key(root);
     entries
         .iter()
-        .map(|entry| describe(library_id, env, entry))
+        .map(|entry| describe(library_id, root, &key, env, entry))
         .collect()
 }
 
@@ -564,6 +697,7 @@ pub fn approve_at(
         library: library_id.to_owned(),
         provider: id.to_owned(),
         config_hash: config_hash.to_owned(),
+        root: root_key(root),
         approved: crate::journal::unix_now(),
         summary: info.summary,
     })
@@ -584,16 +718,29 @@ pub fn revoke_at(library_id: &str, env: &ProviderEnv, id: &str) -> Result<bool> 
     env.approvals.revoke(library_id, id)
 }
 
-/// Whether the library asks for approved providers to run after a scan
-/// (`[providers] auto = true`; default false). The app decides; core never runs
-/// providers implicitly.
+/// Whether approved providers run after a scan of `library` (this user's store): the
+/// library asks for it (`[providers] auto = true`) **and** this machine turned it on
+/// ([`set_auto_here`], review P8). A synced `library.toml` alone never starts look-ups.
+/// The app decides; core never runs providers implicitly.
 pub fn auto(library: &Library) -> bool {
-    auto_at(library.root())
+    ProviderEnv::system().is_ok_and(|env| auto_at(library.root(), &library.config().id, &env))
 }
 
-/// [`auto`] for the library at `root` (no open [`Library`] needed).
-pub fn auto_at(root: &Path) -> bool {
+/// [`auto`] for the library at `root` with id `library_id`, against the given stores.
+pub fn auto_at(root: &Path, library_id: &str, env: &ProviderEnv) -> bool {
     config::read_section(root).is_ok_and(|s| s.auto)
+        && env
+            .approvals
+            .auto(library_id, &root_key(root))
+            .unwrap_or(false)
+}
+
+/// Turn "run the approved providers after each scan" on or off for the library at
+/// `root`: in `library.toml` (the library's intent) and in this machine's approval
+/// store (the consent that makes it happen here).
+pub fn set_auto_here(root: &Path, library_id: &str, env: &ProviderEnv, on: bool) -> Result<()> {
+    env.approvals.set_auto(library_id, &root_key(root), on)?;
+    edit::set_auto(root, on)
 }
 
 /// `4000` → `"4,000"`.
@@ -609,15 +756,29 @@ pub(crate) fn thousands(n: usize) -> String {
     out
 }
 
-/// Save the API key for `endpoint` in the OS keychain. It is bound to the endpoint's
-/// origin and only ever sent there. (ComicVine: `set_key(COMICVINE_ENDPOINT, key)`;
-/// a Metron API token: `set_key(METRON_ENDPOINT, token)`.)
+/// The keychain account for a key that is about to be saved for `endpoint`: its
+/// [`key_scope`], refused when a key could never be sent there ([`may_send_key`]:
+/// plain HTTP to another computer, review P5).
+fn writable_scope(endpoint: &str) -> Result<String> {
+    if !may_send_key(endpoint)? {
+        return Err(Error::Provider(format!(
+            "{} is not encrypted (http://); keys are only sent over https, or to this computer",
+            config::printable(endpoint)
+        )));
+    }
+    key_scope(endpoint)
+}
+
+/// Save the API key for `endpoint` in the OS keychain. It is bound to the endpoint
+/// (origin and path, [`key_scope`]) and only ever sent there; refused for plain HTTP to
+/// another computer. (ComicVine: `set_key(COMICVINE_ENDPOINT, key)`; a Metron API
+/// token: `set_key(METRON_ENDPOINT, token)`.)
 pub fn set_key(endpoint: &str, key: &str) -> Result<()> {
     set_key_in(&KeychainSecrets, endpoint, key)
 }
 
 /// Save a user name and password for `endpoint` in the OS keychain (one secret,
-/// `user:password`, bound to the endpoint's origin and sent only there, as HTTP Basic
+/// `user:password`, bound to the endpoint and sent only there, as HTTP Basic
 /// auth): Metron, `set_login(METRON_ENDPOINT, user, password)`. Removed with
 /// [`clear_key`].
 pub fn set_login(endpoint: &str, user: &str, password: &str) -> Result<()> {
@@ -640,15 +801,15 @@ pub fn set_login_in(
     if password.is_empty() {
         return Err(Error::Provider("the password is empty".into()));
     }
-    store.set(&origin(endpoint)?, &format!("{user}:{password}"))
+    store.set(&writable_scope(endpoint)?, &format!("{user}:{password}"))
 }
 
-/// Remove the API key of `endpoint`'s origin from the OS keychain.
+/// Remove the API key of `endpoint` from the OS keychain.
 pub fn clear_key(endpoint: &str) -> Result<()> {
     clear_key_in(&KeychainSecrets, endpoint)
 }
 
-/// Whether the OS keychain has a key for `endpoint`'s origin.
+/// Whether the OS keychain has a key for `endpoint` that may be sent there.
 pub fn has_key(endpoint: &str) -> Result<bool> {
     has_key_in(&KeychainSecrets, endpoint)
 }
@@ -658,19 +819,19 @@ pub fn set_key_in(store: &dyn SecretStore, endpoint: &str, key: &str) -> Result<
     if key.is_empty() {
         return Err(Error::Provider("the API key is empty".into()));
     }
-    store.set(&origin(endpoint)?, key)
+    store.set(&writable_scope(endpoint)?, key)
 }
 
 pub fn clear_key_in(store: &dyn SecretStore, endpoint: &str) -> Result<()> {
-    store.delete(&origin(endpoint)?)
+    store.delete(&key_scope(endpoint)?)
 }
 
 pub fn has_key_in(store: &dyn SecretStore, endpoint: &str) -> Result<bool> {
-    Ok(store.get(&origin(endpoint)?)?.is_some())
+    Ok(secrets::key_for(store, endpoint)?.is_some())
 }
 
-/// Build the runnable provider of an entry. The key is looked up for the endpoint's
-/// own origin only.
+/// Build the runnable provider of an entry. The key is looked up for the endpoint
+/// itself only ([`secrets::key_for`]).
 pub(crate) fn build(
     root: &Path,
     library_kind: &str,
@@ -691,7 +852,7 @@ pub(crate) fn build(
         )),
         ProviderKind::Llm => {
             let endpoint = parsed.endpoint().unwrap_or_default();
-            let key = env.secrets.get(&origin(&endpoint)?)?;
+            let key = secrets::key_for(env.secrets.as_ref(), &endpoint)?;
             Box::new(llm::LlmProvider::new(
                 &entry.id,
                 version,
@@ -706,7 +867,7 @@ pub(crate) fn build(
         }
         ProviderKind::Metron | ProviderKind::ComicVine => {
             let endpoint = parsed.endpoint().unwrap_or_default();
-            let secret = env.secrets.get(&origin(&endpoint)?)?;
+            let secret = secrets::key_for(env.secrets.as_ref(), &endpoint)?;
             if parsed.kind == ProviderKind::Metron {
                 Box::new(metron::Metron::new(&entry.id, version, parsed, secret)?)
             } else {
@@ -729,7 +890,7 @@ pub(crate) fn missing_credential(
         return Ok(None);
     }
     let endpoint = parsed.endpoint().unwrap_or_default();
-    if env.secrets.get(&origin(&endpoint)?)?.is_some() {
+    if secrets::key_for(env.secrets.as_ref(), &endpoint)?.is_some() {
         return Ok(None);
     }
     let service = match parsed.kind {

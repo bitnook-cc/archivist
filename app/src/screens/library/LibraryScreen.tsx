@@ -11,6 +11,7 @@ import { Inspector } from "./Inspector";
 import { LibrarySidebar } from "./LibrarySidebar";
 import { QuickPreview } from "./QuickPreview";
 import { PendingPrompt } from "../organize/PendingPrompt";
+import { AdoptConfirm } from "../organize/AdoptConfirm";
 import { Reader } from "../reader/Reader";
 import { useReader } from "../../state/reader";
 import { isForControl } from "../../lib/keys";
@@ -81,6 +82,7 @@ export function LibraryScreen() {
       <SettingsSheet />
       <QuickPreview />
       <PendingPrompt />
+      <AdoptConfirm />
       <CloudConfirm />
       <Reader />
     </>

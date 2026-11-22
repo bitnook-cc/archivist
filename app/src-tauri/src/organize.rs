@@ -35,6 +35,28 @@ pub fn is_pending(h: &archivist_core::HistoryEntry) -> bool {
     matches!(h.state, JournalState::Applying | JournalState::Undoing)
 }
 
+/// The start of the question asked before finishing (or putting back) an organize that
+/// another computer, or an older version, started (`Error::JournalForeign`). The webview
+/// recognises it, asks, and calls `journal_adopt` on yes.
+pub const FOREIGN_PREFIX: &str = "This organize was started on ";
+
+/// "This organize was started on STUDIO-PC. Finish it here?"
+pub fn foreign(host: Option<&str>) -> String {
+    let host = host
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+        .unwrap_or("another computer or by an older version of Archivist");
+    format!("{FOREIGN_PREFIX}{host}. Finish it here?")
+}
+
+/// A journal that can't be read or trusted blocks organizing, undo, scans and
+/// placing (it names the file).
+pub fn invalid_journal(detail: &str) -> String {
+    format!(
+        "Archivist can't read the record of an earlier organize ({detail}). Until that is sorted out, nothing is moved, scanned or placed. Your files are safe. Moving that file out of the library's .archivist/journal folder lets Archivist carry on."
+    )
+}
+
 /// Core filing errors as plain sentences.
 pub fn filing_err(e: archivist_core::Error) -> String {
     use archivist_core::Error as E;
@@ -48,9 +70,8 @@ pub fn filing_err(e: archivist_core::Error) -> String {
             "This organize has already been finished. Try refreshing.".into()
         }
         E::JournalNotFound(_) => "That organize run no longer exists. Try refreshing.".into(),
-        E::InvalidJournal(_) => {
-            "Archivist couldn't read the record of that organize run. It may be damaged.".into()
-        }
+        E::InvalidJournal(detail) => invalid_journal(&detail),
+        E::JournalForeign { host, .. } => foreign(host.as_deref()),
         E::InvalidTemplate(msg) => format!(
             "The file name template in the library settings isn't valid ({msg}). Please fix it in Settings."
         ),
@@ -259,15 +280,17 @@ pub fn to_organize(reader: &Catalog, config: &LibraryConfig, root: &Path) -> u64
 /// Sends `plan://progress` for one run, at most ~10 times per second.
 pub struct Progress<R: Runtime> {
     app: AppHandle<R>,
+    session: u64,
     plan_id: String,
     phase: &'static str,
     last: Mutex<Option<Instant>>,
 }
 
 impl<R: Runtime> Progress<R> {
-    pub fn new(app: &AppHandle<R>, plan_id: &str, phase: &'static str) -> Self {
+    pub fn new(app: &AppHandle<R>, session: u64, plan_id: &str, phase: &'static str) -> Self {
         Progress {
             app: app.clone(),
+            session,
             plan_id: plan_id.to_owned(),
             phase,
             last: Mutex::new(None),
@@ -285,6 +308,7 @@ impl<R: Runtime> Progress<R> {
         let _ = self.app.emit(
             PLAN_EVENT,
             PlanProgress {
+                session: self.session,
                 plan_id: self.plan_id.clone(),
                 done,
                 total,

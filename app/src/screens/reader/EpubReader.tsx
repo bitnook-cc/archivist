@@ -7,7 +7,7 @@ import { IconButton, Segmented, Spinner } from "../../ui";
 import { BottomBar, keyForControl, OptionRow, OptionsPanel, TopBar, useChrome } from "./Chrome";
 import { clickZone } from "./nav";
 import { epubPrefs, FONT_SIZES, saveEpubPrefs, type EpubPrefs, type EpubTheme } from "./prefs";
-import { cleanCss, cleanMarkup } from "./sanitize";
+import { frameSandbox, transformResource } from "./sanitize";
 
 const THEMES: Record<EpubTheme, { fg: string; bg: string; link: string }> = {
   light: { fg: "#1d1d1f", bg: "#ffffff", link: "#3452c4" },
@@ -102,22 +102,30 @@ export function EpubReader({ book, onProgress, onClose }: { book: ReaderBook; on
   // Open the book.
   useEffect(() => {
     let cancelled = false;
+    // The book object holds blob URLs of every resource it loaded: released with the reader (F15).
+    let opened: { destroy?(): void } | null = null;
     const host = hostRef.current;
     (async () => {
+      // Read by foliate when it creates a page's frame (patched in at build time, vite.config.ts).
+      (globalThis as { __archivistFrameSandbox?: string }).__archivistFrameSandbox = frameSandbox(navigator.userAgent);
       const { makeBook } = await import("foliate-js/view.js");
       const res = await fetch(api.readerBookUrl(book));
       if (!res.ok) throw new Error((await res.text()) || "The book couldn't be read.");
       const file = new File([await res.blob()], "book.epub", { type: "application/epub+zip" });
       const bookObj = await makeBook(file);
-      // The second lock after the CSP: nothing in the book that could run or reach the network.
+      opened = bookObj;
+      if (cancelled) {
+        bookObj.destroy?.();
+        return;
+      }
+      // The second lock after the CSP: every resource of the book is cleaned before the
+      // renderer sees it, whatever type it claims (F10, see sanitize.ts). The type is set
+      // right away: foliate's own listener (after this one) reads it synchronously.
       bookObj.transformTarget?.addEventListener("data", (event) => {
-        const detail = (event as CustomEvent<{ data: unknown; type: string }>).detail;
-        const type = String(detail.type ?? "");
-        if (/x?html|xml/.test(type) && !/svg/.test(type)) {
-          detail.data = Promise.resolve(detail.data).then((d) => (typeof d === "string" ? cleanMarkup(d, type) : d));
-        } else if (type.includes("css")) {
-          detail.data = Promise.resolve(detail.data).then((d) => (typeof d === "string" ? cleanCss(d) : d));
-        }
+        const detail = (event as CustomEvent<{ data: unknown; type: unknown }>).detail;
+        const cleaned = transformResource(detail.data, String(detail.type ?? ""));
+        detail.data = cleaned.data;
+        detail.type = cleaned.type;
       });
       if (cancelled || !host) return;
       const view = document.createElement("foliate-view") as FoliateView;
@@ -189,6 +197,7 @@ export function EpubReader({ book, onProgress, onClose }: { book: ReaderBook; on
       viewRef.current?.close();
       viewRef.current?.remove();
       viewRef.current = null;
+      opened?.destroy?.();
     };
   }, [book, onKey, next, prev, left, right]);
 

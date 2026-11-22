@@ -9,7 +9,7 @@
 
 use crate::{
     clues,
-    dto::{Item, ItemSummary, NodeRef},
+    dto::{Item, NodeRef},
     items::db_err,
 };
 use archivist_core::{catalog::ItemDetail, Catalog};
@@ -56,47 +56,6 @@ pub fn main_file(d: &ItemDetail) -> Option<&str> {
                 .map(|l| l.path.as_str())
         })
         .or_else(|| d.placeholders.first().map(|l| l.path.as_str()))
-}
-
-/// Fill `path` of item rows (suggested place for proposed items).
-pub fn fill_paths(catalog: &Catalog, rows: &mut [ItemSummary]) -> Res<()> {
-    let mut cache = PathCache::default();
-    for row in rows {
-        if !row.path.is_empty() {
-            continue;
-        }
-        row.path = breadcrumb(catalog, &row.uid, &row.status, &mut cache)?;
-    }
-    Ok(())
-}
-
-fn breadcrumb(
-    catalog: &Catalog,
-    uid: &str,
-    status: &str,
-    cache: &mut PathCache,
-) -> Res<Vec<NodeRef>> {
-    if status == "proposed" {
-        if let Some(s) = catalog.suggestion_get(uid).map_err(db_err)? {
-            return Ok(s
-                .path
-                .into_iter()
-                .map(|n| NodeRef {
-                    id: n.id,
-                    kind: n.type_id,
-                    name: n.name,
-                })
-                .collect());
-        }
-    }
-    match catalog
-        .item_get(uid)
-        .map_err(db_err)?
-        .and_then(|d| d.item.leaf_node)
-    {
-        Some(leaf) => cache.refs(catalog, leaf),
-        None => Ok(Vec::new()),
-    }
 }
 
 /// Add breadcrumb and clues to an inspector item.

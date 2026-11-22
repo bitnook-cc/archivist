@@ -1,10 +1,13 @@
 // Tauri backend: thin wrappers around invoke() and listen().
 // Command names and payloads are documented in COMMANDS.md.
-import { convertFileSrc, invoke } from "@tauri-apps/api/core";
+import { convertFileSrc, invoke as tauriInvoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { currentSession } from "./session";
 import type { Backend, MenuId } from "./backend";
 import type {
   BackupRef,
+  BackupRestored,
+  TakenOver,
   CloudPlan,
   CloudProgress,
   Facet,
@@ -39,10 +42,22 @@ import type { Update } from "@tauri-apps/plugin-updater";
 /** The reader's page scheme (`reader.rs` in the shell). */
 const PAGE_SCHEME = "archivist-page";
 
-/** The core sends cover thumbnails as file paths; the webview loads them through the asset protocol. */
-const url = (path: string | null) => (path ? convertFileSrc(path) : null);
+/** Cover thumbnails come on their own scheme (`thumbs.rs`): only the open library's, always as images (S14). */
+const THUMB_SCHEME = "archivist-thumb";
+
+/** The core sends cover thumbnails as file paths; the webview loads them through the cover scheme. */
+const url = (path: string | null) => (path ? convertFileSrc(path, THUMB_SCHEME) : null);
 function withCovers<T extends { thumb: string | null; thumbLarge: string | null }>(it: T): T {
   return { ...it, thumb: url(it.thumb), thumbLarge: url(it.thumbLarge) };
+}
+
+/**
+ * Every call names the library opening on screen (S13): the shell refuses a change meant for a
+ * library that was replaced meanwhile. Commands that don't take it ignore it.
+ */
+function invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+  const session = currentSession();
+  return tauriInvoke<T>(cmd, session == null ? args : { ...args, session });
 }
 
 /** The update found by the last check, until it is installed. */
@@ -57,7 +72,9 @@ export const tauriBackend: Backend = {
 
   libraryCreate: (root, name, kind) => invoke<LibraryInfo>("library_create", { root, name, kind }),
   libraryOpen: (root, force) => invoke<OpenOutcome>("library_open", { root, force: force ?? null }),
-  libraryRestoreBackup: (root, id) => invoke<OpenOutcome>("library_restore_backup", { root, id }),
+  libraryRestoreBackup: (root, id, force) => invoke<OpenOutcome>("library_restore_backup", { root, id, force: force ?? null }),
+  libraryNewCatalog: (root, force) => invoke<OpenOutcome>("library_new_catalog", { root, force: force ?? null }),
+  onTakenOver: (cb) => listen<TakenOver>("library://taken-over", (e) => cb(e.payload)),
   libraryClose: () => invoke<void>("library_close"),
   libraryRecent: () => invoke<RecentLibrary[]>("library_recent"),
   libraryRecentRemove: (root) => invoke<void>("library_recent_remove", { root }),
@@ -77,7 +94,7 @@ export const tauriBackend: Backend = {
   itemGet: async (uid) => withCovers(await invoke<Item>("item_get", { uid })),
   onThumbsReady: (cb) =>
     listen<{ items: ThumbReady[] }>("thumbs://ready", (e) =>
-      cb(e.payload.items.map((t) => ({ uid: t.uid, thumb: convertFileSrc(t.thumb), thumbLarge: url(t.thumbLarge) }))),
+      cb(e.payload.items.map((t) => ({ uid: t.uid, thumb: convertFileSrc(t.thumb, THUMB_SCHEME), thumbLarge: url(t.thumbLarge) }))),
     ),
 
   ontologyTree: () => invoke<OntologyTree>("ontology_tree"),
@@ -97,6 +114,7 @@ export const tauriBackend: Backend = {
   proposalReject: (ids) => invoke<number>("proposal_reject", { ids }),
   itemAssignPath: (uid, names, teach) => invoke<number | null>("item_assign_path", { uid, names, teach: teach ?? [] }),
   itemUnplace: (uid) => invoke<void>("item_unplace", { uid }),
+  attachmentDecide: (hash, keep) => invoke<string>("attachment_decide", { hash, keep }),
 
   facetsList: () => invoke<Facet[]>("facets_list"),
   facetAdd: (label) => invoke<Facet>("facet_add", { label }),
@@ -118,18 +136,20 @@ export const tauriBackend: Backend = {
   journalPending: () => invoke<HistoryEntry[]>("journal_pending"),
   journalResume: (id) => invoke<FilingResult>("journal_resume", { id }),
   journalRollback: (id) => invoke<FilingResult>("journal_rollback", { id }),
+  journalAdopt: (id) => invoke<void>("journal_adopt", { id }),
+  journalStrays: () => invoke<string[]>("journal_strays"),
 
   settingsGet: () => invoke<LibrarySettings>("settings_get"),
   settingsSave: (settings) => invoke<LibraryInfo>("settings_save", { settings }),
   backupsList: () => invoke<BackupRef[]>("backups_list"),
-  backupRestore: (id) => invoke<OpenOutcome>("backup_restore", { id }),
+  backupRestore: (id) => invoke<BackupRestored>("backup_restore", { id }),
 
   providersList: () => invoke<Lookups>("providers_list"),
   providerAllow: (id, configHash) => invoke<Lookups>("provider_allow", { id, configHash }),
   providerRevoke: (id) => invoke<Lookups>("provider_revoke", { id }),
-  providerSetKey: (id, origin, key) => invoke<Lookups>("provider_set_key", { id, origin, key }),
-  providerClearKey: (id, origin) => invoke<Lookups>("provider_clear_key", { id, origin }),
-  providerSetLogin: (id, origin, user, password) => invoke<Lookups>("provider_set_login", { id, origin, user, password }),
+  providerSetKey: (id, keyFor, key) => invoke<Lookups>("provider_set_key", { id, keyFor, key }),
+  providerClearKey: (id, keyFor) => invoke<Lookups>("provider_clear_key", { id, keyFor }),
+  providerSetLogin: (id, keyFor, user, password) => invoke<Lookups>("provider_set_login", { id, keyFor, user, password }),
   openServicePage: (page) => invoke<void>("open_service_page", { page }),
   providerAdd: (draft) => invoke<{ id: string; list: Lookups }>("provider_add", { draft }),
   providerRemove: (id) => invoke<Lookups>("provider_remove", { id }),
@@ -152,8 +172,14 @@ export const tauriBackend: Backend = {
   },
   async updateRestart() {
     if (!pendingUpdate) throw new Error("There is no update to install.");
-    // On Windows the installer takes over and restarts Archivist itself.
-    await pendingUpdate.install();
+    // On Windows the installer ends Archivist straight away and restarts it itself: stop the
+    // scan and look-ups and let go of the library first (S18).
+    await invoke<void>("app_prepare_update");
+    try {
+      await pendingUpdate.install();
+    } catch (e) {
+      throw new Error(`The update couldn’t be installed (${String(e).replace(/^Error: /, "")}). Please restart Archivist to keep working.`);
+    }
     await invoke<void>("app_restart");
   },
 

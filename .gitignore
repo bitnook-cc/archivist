@@ -22,3 +22,6 @@ app/src-tauri/gen/
 app/src-tauri/resources/pdfium/
 app/src-tauri/resources/pdfium.fetched
 app/src-tauri/binaries/
+
+# Vite cache
+app/.vite/

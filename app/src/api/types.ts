@@ -15,6 +15,11 @@ export interface LibraryInfo {
   template: string;
   /** What the user should know about this library, found when it was opened. */
   warnings: LibraryWarning[];
+  /**
+   * This opening of the library (S13). Calls name it, and changes are refused once another
+   * library (or this one again) was opened; events carry it.
+   */
+  session: number;
 }
 
 /**
@@ -27,7 +32,17 @@ export type LibraryWarning =
   | { kind: "network-share" }
   | { kind: "conflict-copy"; file: string }
   | { kind: "took-over"; host: string; since: number }
-  | { kind: "not-closed-cleanly" };
+  | { kind: "not-closed-cleanly" }
+  /** The backup taken on open failed (full disk, a sync client holding a file); the library opened anyway. */
+  | { kind: "snapshot-failed"; detail: string }
+  /** A restore was interrupted last time and has been finished or undone. */
+  | { kind: "restore-recovered" };
+
+/** `library://taken-over`: another computer took the library (opening `session`) over; it was closed here. */
+export interface TakenOver {
+  session: number;
+  host: string;
+}
 
 /** A catalog snapshot. */
 export interface BackupRef {
@@ -43,7 +58,15 @@ export type OpenOutcome =
   /** Another computer has it open. Retry with `force` ("Open anyway"). */
   | { kind: "open-elsewhere"; host: string; since: string }
   /** The catalog can't be used; `backup` is the newest snapshot, if any. */
-  | { kind: "catalog-damaged"; wrongLibrary: boolean; backup: BackupRef | null };
+  | { kind: "catalog-damaged"; wrongLibrary: boolean; /** The records aren't there at all. */ missing: boolean; backup: BackupRef | null }
+  /** `backup_restore` only: the library was closed and couldn't be opened again. */
+  | { kind: "closed"; message: string };
+
+/** `backup_restore`: where the library is now (opened again, or closed), and why the restore failed if it did (S16). */
+export interface BackupRestored {
+  outcome: OpenOutcome;
+  error: string | null;
+}
 
 /** `thumbs://ready`: items that have a cover now (URLs the webview can load). */
 export interface ThumbReady {
@@ -252,6 +275,8 @@ export interface CloudPlan {
 
 /** `cloud://progress`. */
 export interface CloudProgress {
+  /** The library opening it belongs to (`LibraryInfo.session`). */
+  session?: number;
   action: CloudAction;
   phase: "running" | "done" | "cancelled" | "error";
   filesTotal: number;
@@ -416,9 +441,23 @@ export interface NodeProposal {
   similar: NodeRef[];
 }
 
+/** A file analysis added to a decided item ("added", can be undone) or offers to an item grouped by hand ("offered"). */
+export interface AttachmentProposal {
+  hash: string;
+  path: string;
+  state: "added" | "offered";
+  role: string;
+  itemUid: string;
+  itemTitle: string;
+  /** For an offered file: the item it belongs to meanwhile. */
+  fileItemUid: string | null;
+}
+
 export interface Proposals {
   items: ItemProposal[];
   nodes: NodeProposal[];
+  /** Late files of decided items. */
+  attachments: AttachmentProposal[];
 }
 
 export interface PlanMove {
@@ -473,6 +512,8 @@ export interface PlanPreview {
 }
 
 export interface PlanProgress {
+  /** The library opening it belongs to (`LibraryInfo.session`). */
+  session?: number;
   /** Plan id, or the history id when undoing / finishing / putting back. */
   planId: string;
   done: number;
@@ -510,6 +551,8 @@ export interface FilingResult {
 
 export interface ScanProgress {
   phase: "walking" | "hashing" | "analyzing" | "done" | "cancelled" | "error";
+  /** The library opening the scan belongs to (`LibraryInfo.session`). */
+  session?: number;
   done: number;
   total: number;
   currentPath: string | null;
@@ -524,6 +567,8 @@ export interface ScanProgress {
   unreadablePaths?: string[];
   /** On "done": files whose details couldn't be read. */
   detailsUnreadable?: number;
+  /** On "done": files that changed while they were being looked at; scan again to include them. */
+  changedSinceScan?: number;
   /** On "done": known files not found by this scan. */
   vanished?: number;
   /** On "done": most of the library vanished at once (drive not connected?), so nothing was marked missing. */
@@ -570,13 +615,15 @@ export interface Lookup {
   summary: string;
   /** What each request contains, one line each. */
   sends: string[];
-  /** Command look-ups: the command line that runs in the library folder. */
+  /** Command look-ups: the command line that runs (in a temporary folder of its own). */
   runs: string | null;
   /** Web look-ups: the address requests go to. */
   address: string | null;
-  /** Web look-ups: scheme, host and port (what a key is saved for). */
+  /** Web look-ups: scheme, host and port. */
   origin: string | null;
-  /** The address is on this computer. */
+  /** Web look-ups with a key or login: the whole address (with its path) it is saved for and only ever sent to. Pass it back when saving or removing one. */
+  keyFor: string | null;
+  /** The address is on this computer (localhost or a loopback IP address). */
   local: boolean;
   model: string | null;
   /** What it uses from the keychain: an API key (AI models, ComicVine) or a login (Metron; an API token works too). */
@@ -596,7 +643,7 @@ export interface Lookup {
 
 export interface Lookups {
   lookups: Lookup[];
-  /** Ask the allowed look-ups after each scan. */
+  /** Ask the allowed look-ups after each scan (the library asks for it and this computer turned it on). */
   auto: boolean;
   /** A look-up run is going on: changes wait until it's done. */
   busy: boolean;

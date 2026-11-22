@@ -22,10 +22,16 @@ struct Cli {
     /// that computer is off or crashed, or the sync is behind).
     #[arg(long, global = true)]
     force_open: bool,
+    /// When the library's catalog is missing, start a new, empty one instead of
+    /// stopping (only if no snapshot will do: see `backups` and `restore`).
+    #[arg(long, global = true)]
+    new_catalog: bool,
 }
 
 /// `--force-open` was given.
 static FORCE_OPEN: AtomicBool = AtomicBool::new(false);
+/// `--new-catalog` was given.
+static NEW_CATALOG: AtomicBool = AtomicBool::new(false);
 
 #[derive(Subcommand)]
 enum Command {
@@ -60,7 +66,7 @@ enum Command {
         #[arg(long)]
         json: bool,
         /// PDFium library for drawing PDF pages (with --render-helper; default:
-        /// $ARCHIVIST_PDFIUM). Without both, PDF covers come from embedded images only.
+        /// $ARCHIVIST_PDFIUM). Without both, PDFs get no cover.
         #[arg(long, value_name = "FILE")]
         pdfium: Option<PathBuf>,
         /// The archivist-render helper that draws PDF pages (default:
@@ -259,8 +265,10 @@ enum Command {
     /// `providers [dir] approve <id>` / `revoke <id>` grant or withdraw this computer's
     /// consent; `set-key <id>` / `clear-key <id>` keep an API key in the OS keychain
     /// (read from stdin), `set-login <id> <user>` a user name and password (Metron);
+    /// `auto on|off` runs the approved providers after each scan on this computer
+    /// (sets `[providers] auto` and this computer's consent);
     /// `run [uid…]` asks the approved providers about the inbox (or
-    /// the given items, or `--all`).
+    /// the given items, or `--all`; `--refresh` ignores saved answers).
     Providers {
         /// Optional library folder, then an action and its arguments.
         args: Vec<String>,
@@ -270,6 +278,9 @@ enum Command {
         /// `run`: ask about every item, not only the inbox.
         #[arg(long)]
         all: bool,
+        /// `run`: ask again instead of using saved answers.
+        #[arg(long)]
+        refresh: bool,
         /// Print JSON instead of text.
         #[arg(long)]
         json: bool,
@@ -298,7 +309,15 @@ fn open_library(dir: Option<PathBuf>) -> Result<Library> {
     let options = OpenOptions {
         force: FORCE_OPEN.load(Ordering::Relaxed),
     };
-    let library = Library::open_with(library_root(dir)?, options)?;
+    let root = library_root(dir)?;
+    let mut library = if NEW_CATALOG.load(Ordering::Relaxed) {
+        Library::open_new_catalog(root, options)?
+    } else {
+        Library::open_with(root, options)?
+    };
+    // PDF covers, details and text excerpts need the PDF helper: from the environment
+    // here (`thumbs` also takes it as options).
+    library.set_renderer(RenderConfig::from_env().filter(RenderConfig::is_available));
     remember(&library);
     Ok(library)
 }
@@ -332,9 +351,12 @@ fn quiet_broken_pipe() {
 }
 
 fn main() -> Result<()> {
+    // Started as the archive helper (RAR / 7z are parsed out of process): serve and exit.
+    archivist_core::unpack::init();
     quiet_broken_pipe();
     let cli = Cli::parse();
     FORCE_OPEN.store(cli.force_open, Ordering::Relaxed);
+    NEW_CATALOG.store(cli.new_catalog, Ordering::Relaxed);
     match cli.command {
         Command::Init { dir, name, kind } => {
             let name = match name {
@@ -415,8 +437,8 @@ fn main() -> Result<()> {
                 .map(|(_, hash)| hash)
                 .collect();
             let progress = output::StderrProgress::new();
-            let cancel = AtomicBool::new(false);
-            let report = library.thumbnails_generate(&hashes, &progress, &cancel)?;
+            let cancel = archivist_core::interrupt::cancel_on_ctrl_c();
+            let report = library.thumbnails_generate(&hashes, &progress, cancel)?;
             progress.clear();
             if json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
@@ -464,8 +486,8 @@ fn main() -> Result<()> {
             let started = Instant::now();
             let progress = output::StderrProgress::new();
             // TODO: wire Ctrl-C to this flag.
-            let cancel = AtomicBool::new(false);
-            let report = library.scan(&progress, &cancel)?;
+            let cancel = archivist_core::interrupt::cancel_on_ctrl_c();
+            let report = library.scan(&progress, cancel)?;
             progress.clear();
             if json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
@@ -475,7 +497,7 @@ fn main() -> Result<()> {
             // `[providers] auto = true`: ask the providers this computer approved.
             if providers::auto(&library) {
                 let progress = output::StderrProgress::new();
-                let report = library.providers_run(&ProviderScope::Inbox, &progress, &cancel)?;
+                let report = library.providers_run(&ProviderScope::Inbox, &progress, cancel)?;
                 progress.clear();
                 if !json && !report.providers.is_empty() {
                     output::print_provider_report(&report);
@@ -548,8 +570,8 @@ fn main() -> Result<()> {
             let started = Instant::now();
             let progress = output::StderrProgress::new();
             // TODO: wire Ctrl-C to this flag.
-            let cancel = AtomicBool::new(false);
-            let report = library.analyze(&progress, &cancel)?;
+            let cancel = archivist_core::interrupt::cancel_on_ctrl_c();
+            let report = library.analyze(&progress, cancel)?;
             progress.clear();
             if json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
@@ -704,7 +726,10 @@ fn main() -> Result<()> {
                 (false, [id]) => id.clone(),
                 _ => anyhow::bail!("usage: archivist restore [dir] <snapshot> | --latest"),
             };
-            backup::restore(&root, &id)?;
+            let options = OpenOptions {
+                force: FORCE_OPEN.load(Ordering::Relaxed),
+            };
+            backup::restore_with(&root, &id, options)?;
             println!(
                 "Restored snapshot {id}; the replaced catalog was kept in .archivist/{}/. \
                  Run `archivist scan` to reconcile the files.",
@@ -750,8 +775,8 @@ fn main() -> Result<()> {
                 }
             }
             let progress = output::StderrProgress::new();
-            let cancel = AtomicBool::new(false);
-            let report = library.apply(&plan, &progress, &cancel)?;
+            let cancel = archivist_core::interrupt::cancel_on_ctrl_c();
+            let report = library.apply(&plan, &progress, cancel)?;
             progress.clear();
             if json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
@@ -770,7 +795,11 @@ fn main() -> Result<()> {
                 _ => anyhow::bail!("usage: archivist undo [dir] <plan-id> | --last"),
             };
             let progress = output::StderrProgress::new();
-            let report = library.undo(&id, &progress, &AtomicBool::new(false))?;
+            let report = library.undo(
+                &id,
+                &progress,
+                archivist_core::interrupt::cancel_on_ctrl_c(),
+            )?;
             progress.clear();
             output::print_filing_report("Undid", &report);
         }
@@ -787,8 +816,9 @@ fn main() -> Result<()> {
             args,
             yes,
             all,
+            refresh,
             json,
-        } => providers_command(args, yes, all, json)?,
+        } => providers_command(args, yes, all, refresh, json)?,
         Command::Resume { dir, rollback } => {
             let mut library = open_library(dir)?;
             let pending = library.pending_journals()?;
@@ -797,11 +827,31 @@ fn main() -> Result<()> {
             }
             for journal in pending {
                 let progress = output::StderrProgress::new();
-                let cancel = AtomicBool::new(false);
-                let report = if rollback {
-                    library.journal_rollback(&journal.id, &progress, &cancel)?
-                } else {
-                    library.journal_resume(&journal.id, &progress, &cancel)?
+                let cancel = archivist_core::interrupt::cancel_on_ctrl_c();
+                let finish = |library: &mut Library| {
+                    if rollback {
+                        library.journal_rollback(&journal.id, &progress, cancel)
+                    } else {
+                        library.journal_resume(&journal.id, &progress, cancel)
+                    }
+                };
+                let report = match finish(&mut library) {
+                    // Recorded on another computer (or by an older version): ask first.
+                    Err(archivist_core::Error::JournalForeign { id, host }) => {
+                        progress.clear();
+                        let question = format!(
+                            "Plan {id} was interrupted on {}. {} it on this computer?",
+                            host.as_deref().unwrap_or("another computer"),
+                            if rollback { "Roll back" } else { "Finish" }
+                        );
+                        if !confirm(&question)? {
+                            println!("Left plan {id} as it is.");
+                            continue;
+                        }
+                        library.journal_adopt(&id)?;
+                        finish(&mut library)?
+                    }
+                    other => other?,
                 };
                 progress.clear();
                 output::print_filing_report(
@@ -820,6 +870,12 @@ fn warn_pending(library: &Library) -> Result<()> {
         eprintln!(
             "Plan {} was interrupted ({}). Run `archivist resume` (or `resume --rollback`).",
             journal.id, journal.summary
+        );
+    }
+    for file in library.stray_journals()? {
+        eprintln!(
+            "Ignoring .archivist/journal/{file}: a copy of an Organize record under another \
+             name (left by a sync service). You can delete it."
         );
     }
     Ok(())
@@ -1007,12 +1063,20 @@ const PROVIDER_ACTIONS: &[&str] = &[
     "set-key",
     "set-login",
     "clear-key",
+    "auto",
     "run",
 ];
 
-fn providers_command(mut args: Vec<String>, yes: bool, all: bool, json: bool) -> Result<()> {
+fn providers_command(
+    mut args: Vec<String>,
+    yes: bool,
+    all: bool,
+    refresh: bool,
+    json: bool,
+) -> Result<()> {
     let usage = "usage: archivist providers [dir] [list | approve <id> | revoke <id> | \
-                 set-key <id> | set-login <id> <user> | clear-key <id> | run [uid…] [--all]]";
+                 set-key <id> | set-login <id> <user> | clear-key <id> | auto on|off | \
+                 run [uid…] [--all] [--refresh]]";
     let is_action = |a: &String| PROVIDER_ACTIONS.contains(&a.as_str());
     let dir = match args.first() {
         Some(first) if !is_action(first) => Some(PathBuf::from(args.remove(0))),
@@ -1063,10 +1127,28 @@ fn providers_command(mut args: Vec<String>, yes: bool, all: bool, json: bool) ->
                 println!("'{id}' was not approved on this computer.");
             }
         }
+        ("auto", [switch]) => {
+            let on = match switch.as_str() {
+                "on" => true,
+                "off" => false,
+                _ => anyhow::bail!(usage),
+            };
+            let env = archivist_core::ProviderEnv::system()?;
+            let id = library.config().id.clone();
+            providers::set_auto_here(library.root(), &id, &env, on)?;
+            println!(
+                "{}",
+                if on {
+                    "Approved providers now run after each scan on this computer."
+                } else {
+                    "Providers no longer run after scans on this computer."
+                }
+            );
+        }
         ("set-key" | "clear-key", [id]) => {
             let info = find(&library, id)?;
-            let (Some(endpoint), Some(origin)) = (&info.endpoint, &info.origin) else {
-                anyhow::bail!("provider '{id}' does not use an HTTP endpoint");
+            let (Some(endpoint), Some(origin)) = (&info.endpoint, &info.key_for) else {
+                anyhow::bail!("provider '{id}' does not use a key");
             };
             if action == "clear-key" {
                 providers::clear_key(endpoint)?;
@@ -1079,8 +1161,8 @@ fn providers_command(mut args: Vec<String>, yes: bool, all: bool, json: bool) ->
         }
         ("set-login", [id, user]) => {
             let info = find(&library, id)?;
-            let (Some(endpoint), Some(origin)) = (&info.endpoint, &info.origin) else {
-                anyhow::bail!("provider '{id}' does not use an HTTP endpoint");
+            let (Some(endpoint), Some(origin)) = (&info.endpoint, &info.key_for) else {
+                anyhow::bail!("provider '{id}' does not use a login");
             };
             let password = read_secret(&format!(
                 "Password of {user} at {origin} (only ever sent there): "
@@ -1102,8 +1184,11 @@ fn providers_command(mut args: Vec<String>, yes: bool, all: bool, json: bool) ->
             };
             let progress = output::StderrProgress::new();
             // TODO: wire Ctrl-C to this flag.
-            let cancel = AtomicBool::new(false);
-            let report = library.providers_run(&scope, &progress, &cancel)?;
+            let cancel = archivist_core::interrupt::cancel_on_ctrl_c();
+            let env = archivist_core::ProviderEnv::system()?;
+            let options = archivist_core::ProviderOptions { refresh };
+            let report =
+                library.providers_run_options(&env, &scope, &options, &progress, cancel)?;
             progress.clear();
             if json {
                 println!("{}", serde_json::to_string_pretty(&report)?);

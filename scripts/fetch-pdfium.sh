@@ -97,7 +97,15 @@ fi
 # Only the files we ship are taken out of the archive.
 tar -xzf "$archive" -C "$work/unpacked" "$lib_in_archive" LICENSE licenses
 
-rm -rf "$dest"
+# Never wipe a folder we did not fill: a PDFIUM_DIR that already holds other files and
+# was not written by this script is refused, and only our own files are replaced.
+if [ -n "${PDFIUM_DIR:-}" ] && [ -d "$dest" ] && [ -n "$(ls -A "$dest")" ] \
+  && [ ! -f "${dest}.fetched" ]; then
+  echo "PDFIUM_DIR=$dest is not empty and was not filled by this script; not touching it" >&2
+  exit 1
+fi
+rm -f "$dest/$lib" "$dest/LICENSE"
+rm -rf "$dest/licenses"
 mkdir -p "$dest"
 cp "$work/unpacked/$lib_in_archive" "$dest/$lib"
 cp "$work/unpacked/LICENSE" "$dest/LICENSE"

@@ -27,12 +27,23 @@ const MISSING_OPTIONAL: f64 = 0.5;
 const INCOMPLETE_CAP: f64 = 0.3;
 /// Factor applied when the result equals a path the user rejected.
 const REJECTED_FACTOR: f64 = 0.3;
+/// Highest confidence of a suggestion with no confirmed or seeded node in its path:
+/// just below [`super::HIGH_CONFIDENCE`].
+const UNKNOWN_PATH_CAP: f64 = 0.79;
+/// [`Option_::tier`] of embedded metadata (ComicInfo, OPF) and the user.
+const EMBEDDED_TIER: u8 = 3;
 /// Highest confidence of a level matched only fuzzily (never bulk-acceptable).
 const FUZZY_CAP: f64 = 0.7;
 /// Highest confidence a tag provider's value gets unless it names a confirmed or seeded
 /// node. With one level at 0.7, the overall confidence (`0.7 min + 0.3 mean`) stays
 /// below [`super::HIGH_CONFIDENCE`].
 pub(crate) const PROVIDER_CAP: f64 = 0.7;
+/// Highest confidence of a level only look-ups name even when it names a confirmed or
+/// seeded node (review P6): an LLM is given the library's known names, so echoing one
+/// must not file an item at bulk-accept confidence. With such a level at 0.72, the
+/// overall confidence stays below [`super::HIGH_CONFIDENCE`] for any realistic number
+/// of levels, even when every other level is certain.
+pub(crate) const PROVIDER_KNOWN_CAP: f64 = 0.72;
 /// Signal source prefix of tag providers (`provider:<id>`).
 pub(crate) const PROVIDER_PREFIX: &str = "provider:";
 
@@ -126,17 +137,20 @@ impl Option_ {
     /// (design §7.1). Ranking uses the uncapped [`Option_::score`].
     fn ceiling(&self, vocab: &Vocab) -> f64 {
         let score = self.score_with(vocab, true);
-        if self.vouched(vocab) {
-            return score;
-        }
         // Only look-ups (and what they imply) name this level: however many agree,
-        // the level stays at the cap (design §7.1).
+        // the level stays at the cap (design §7.1); a known node gets a little more,
+        // still never enough for a bulk-acceptable suggestion (review P6).
         let from_providers = self
             .by_source
             .keys()
             .any(|s| s.starts_with(PROVIDER_PREFIX));
         if from_providers && !self.independent() {
-            score.min(PROVIDER_CAP)
+            let cap = if self.vouched(vocab) {
+                PROVIDER_KNOWN_CAP
+            } else {
+                PROVIDER_CAP
+            };
+            score.min(cap)
         } else {
             score
         }
@@ -242,9 +256,7 @@ fn target_of(
 ) -> Option<(Key, f64)> {
     let text = match &cand.value {
         CandValue::Known(Target::Node(n)) if vocab.nodes[*n].parent == parent => {
-            let node = &vocab.nodes[*n];
-            if node.db.is_none() && vocab.is_rejected(level, parent, &vocab.key(level, &node.name))
-            {
+            if vocab.node_rejected(*n) {
                 return None; // a rejected seed name
             }
             return Some((Key::Node(*n), 1.0));
@@ -256,6 +268,8 @@ fn target_of(
         Match::Node(n, q) => Some((Key::Node(n), q)),
         Match::Template(t, q) => Some((Key::Template(t), q)),
         Match::Rejected => None,
+        // A name without a matching key could never be matched again (review C17).
+        Match::None if vocab.key(level, &text).is_empty() => None,
         Match::None => Some((Key::New(text), 1.0)),
     }
 }
@@ -267,6 +281,8 @@ pub(crate) fn resolve(vocab: &mut Vocab, ev: &Evidence) -> Outcome {
     let mut path = Vec::new();
     // Per path entry: chosen on evidence other than look-ups (see `Option_::direct`).
     let mut independent = Vec::new();
+    // Per path entry: the strongest kind of source that named it (`Option_::tier`).
+    let mut tiers = Vec::new();
     let mut confs = Vec::new();
     let mut reasons = Vec::new();
     let mut missing = None;
@@ -297,7 +313,10 @@ pub(crate) fn resolve(vocab: &mut Vocab, ev: &Evidence) -> Outcome {
             } else if cand.level > level {
                 // A known deeper node implies its ancestors ("PF2e" → Pathfinder).
                 if let CandValue::Known(Target::Node(n)) = cand.value {
-                    if let Some(ancestor) = vocab.ancestor_at(n, level) {
+                    if let Some(ancestor) = vocab
+                        .ancestor_at(n, level)
+                        .filter(|&a| !vocab.node_rejected(a))
+                    {
                         // Under a node analysis only proposed, the ancestor is a
                         // previous guess (perhaps this item's own look-up answer): it
                         // fills a level nothing names, but never adds to evidence the
@@ -395,19 +414,11 @@ pub(crate) fn resolve(vocab: &mut Vocab, ev: &Evidence) -> Outcome {
             Key::Template(t) => vocab.instantiate(*t, parent),
             Key::New(name) => vocab.add_node(level, parent, name, Status::Proposed),
         };
-        if vocab.nodes[node].db.is_none() {
-            // Only raw values found for this level name the node; an inferred or
-            // implied candidate carries a deeper level's text ("Daredevil" for Marvel),
-            // which must not become an alias (review C2: it changed the next run).
-            for (raw, source, _, matched) in &option.cands {
-                if *matched || source == "inferred" {
-                    continue;
-                }
-                if vocab.key(level, raw) != vocab.key(level, &vocab.nodes[node].name.clone()) {
-                    vocab.add_alias(node, raw);
-                }
-            }
-        }
+        // No alias is recorded from what matched here: a value whose key differs from
+        // the node's only ever matched it fuzzily (a typo, a plural, a fuzzy merge of
+        // two new values), and an alias would turn that into an exact match in the
+        // next round or run, past the fuzzy cap (review C19). Inferred and implied
+        // candidates carry a deeper level's text anyway (review C2).
         let type_id = vocab.levels[level].type_id.clone();
         for (value, source, confidence, matched) in &option.cands {
             reasons.push(Reason {
@@ -424,6 +435,7 @@ pub(crate) fn resolve(vocab: &mut Vocab, ev: &Evidence) -> Outcome {
         }
         confs.push(conf);
         independent.push(option.independent());
+        tiers.push(option.tier());
         path.push(node);
         parent = Some(node);
     }
@@ -437,6 +449,14 @@ pub(crate) fn resolve(vocab: &mut Vocab, ev: &Evidence) -> Outcome {
     };
     if missing.is_some() {
         confidence = confidence.min(INCOMPLETE_CAP);
+    }
+    let embedded = !tiers.is_empty() && tiers.iter().all(|&t| t >= EMBEDDED_TIER);
+    if !embedded && !path.iter().any(|&n| vocab.is_known(n)) {
+        // A place made only of nodes analysis proposed is its own guess, however many
+        // folders and file names agree: never bulk-acceptable (review C2). Only what
+        // the files themselves say (ComicInfo, OPF) or the user said for every level
+        // can carry it.
+        confidence = confidence.min(UNKNOWN_PATH_CAP);
     }
     let mut rejected = false;
     if let Some(rejected_path) = &ev.rejected_path {
@@ -532,7 +552,10 @@ fn spot_children(
         .collect();
     for &child in &vocab.nodes[parent].children {
         let node = &vocab.nodes[child];
-        if node.level != level || !(node.seeded || node.status == Status::Confirmed) {
+        if node.level != level
+            || !(node.seeded || node.status == Status::Confirmed)
+            || vocab.node_rejected(child)
+        {
             continue;
         }
         let mut best: Option<(f64, &str, &str)> = None;
@@ -600,7 +623,7 @@ fn infer_from_below(
             .find_anywhere(below, &cand.raw)
             .iter()
             .filter_map(|&n| Some((vocab.ancestor_at(n, level)?, n)))
-            .filter(|&(a, _)| vocab.nodes[a].parent == parent)
+            .filter(|&(a, _)| vocab.nodes[a].parent == parent && !vocab.node_rejected(a))
             .map(|(a, n)| (a, link_vouched(vocab, n, a)))
             .collect();
         // One entry per ancestor, a vouched link first.
@@ -664,4 +687,67 @@ fn series_title(vocab: &Vocab, ev: &Evidence, path: &[usize]) -> Option<String> 
             None => base,
         },
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{analyze::LevelSpec, catalog::Catalog, preset::Preset};
+
+    fn cand(level: usize, raw: &str, source: &str, conf: f64) -> Cand {
+        Cand {
+            level,
+            value: CandValue::Text,
+            conf,
+            source: source.into(),
+            raw: raw.into(),
+        }
+    }
+
+    fn comics_vocab(catalog: &Catalog) -> Vocab {
+        let preset = Preset::get("comics").unwrap();
+        Vocab::load(
+            catalog.conn(),
+            LevelSpec::from_schema(&preset.schema),
+            &preset.seed,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_place_of_proposed_nodes_only_is_never_confident() {
+        let catalog = Catalog::open_in_memory().unwrap();
+        let ev = |cands: Vec<Cand>| Evidence {
+            item_id: 1,
+            cands,
+            ..Evidence::default()
+        };
+        // Folders and file name agree on names nobody confirmed (review C2).
+        let mut vocab = comics_vocab(&catalog);
+        let guessed = resolve(
+            &mut vocab,
+            &ev(vec![
+                cand(0, "Acme Funnies", "path", 0.95),
+                cand(0, "Acme Funnies", "filename", 0.9),
+                cand(1, "Foo Bar", "path", 0.95),
+                cand(1, "Foo Bar", "filename", 0.9),
+            ]),
+        );
+        assert_eq!(guessed.path.len(), 2);
+        assert!(
+            guessed.confidence < crate::analyze::HIGH_CONFIDENCE,
+            "{}",
+            guessed.confidence
+        );
+        // What the file itself says for every level still can be.
+        let mut vocab = comics_vocab(&catalog);
+        let embedded = resolve(
+            &mut vocab,
+            &ev(vec![
+                cand(0, "Acme Funnies", "comicinfo", 0.95),
+                cand(1, "Foo Bar", "comicinfo", 0.95),
+            ]),
+        );
+        assert!(embedded.confidence >= crate::analyze::HIGH_CONFIDENCE);
+    }
 }

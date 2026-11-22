@@ -26,7 +26,8 @@ pub(crate) struct Hashed {
 /// Fails if the file changed while it was read (size or modification time differ
 /// afterwards), so a half-written file is never recorded; the next scan retries.
 pub(crate) fn hash_file(path: &Path) -> io::Result<Hashed> {
-    let mut file = File::open(path)?;
+    // Never download an online-only file to hash it (review C13).
+    let mut file = crate::cloud::open_local(path)?;
     let before = file.metadata()?;
     let mut head = vec![0u8; SNIFF_LEN];
     let head_len = read_up_to(&mut file, &mut head)?;

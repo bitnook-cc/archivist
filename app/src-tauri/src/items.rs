@@ -1,16 +1,9 @@
 //! Item listing for the browser: maps the frontend's `ItemQuery` onto the core catalog
 //! API and core `ItemDetail`s onto the frontend `Item` shape.
 //!
-//! The M1 core only lists items by title with a keyset cursor and has no count or
-//! aggregate columns, so some work happens here:
-//! - `total` is counted by paging through the filter (only on the first page; later
-//!   pages carry it inside the cursor);
-//! - per-row file count, size, duplicate and missing flags come from `item_get`;
-//! - the `duplicates` / `missing` lists and the `added` / `size` sorts load the whole
-//!   filtered list and paginate by offset.
-//!
-//! TODO(core): an `items_query` that returns aggregates, counts, and supports these
-//! lists/sorts in SQL would make all of this a single query.
+//! Filtering, the smart lists, sorting and counts are the catalog's (SQL, keyset
+//! pagination; S15). Per row, the page's items are looked up one by one for what the
+//! summary row lacks (which reader opens it, file types).
 
 use crate::dto::{FileEntry, Item, ItemPage, ItemQuery, ItemSummary, ItemTag, LibraryStats};
 use archivist_core::{
@@ -18,7 +11,7 @@ use archivist_core::{
     Catalog, ItemCursor, ItemFilter, SortKey,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::BTreeMap;
 
 type Res<T> = Result<T, String>;
 
@@ -33,10 +26,8 @@ pub fn db_err(e: archivist_core::Error) -> String {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "k", rename_all = "lowercase")]
 enum Cursor {
-    /// Keyset position in title order (core cursor).
-    Key { title: String, id: i64, total: u64 },
-    /// Offset into a list sorted or filtered in the shell.
-    Offset { offset: usize, total: u64 },
+    /// Keyset position (the core's cursor) and the list's total.
+    Key { key: SortKey, id: i64, total: u64 },
 }
 
 impl Cursor {
@@ -100,20 +91,9 @@ pub fn collect_all(catalog: &Catalog, filter: &ItemFilter) -> Res<Vec<CoreSummar
     }
 }
 
-/// Number of items matching `filter`.
+/// Number of items matching `filter` (one SQL count, S15).
 pub fn count(catalog: &Catalog, filter: &ItemFilter) -> Res<u64> {
-    let mut n = 0u64;
-    let mut after: Option<ItemCursor> = None;
-    loop {
-        let page = catalog
-            .items_query(filter, after.as_ref(), MAX_PAGE)
-            .map_err(db_err)?;
-        n += page.items.len() as u64;
-        match page.next {
-            Some(next) => after = Some(next),
-            None => return Ok(n),
-        }
-    }
+    catalog.items_count(filter).map_err(db_err)
 }
 
 fn detail(catalog: &Catalog, uid: &str) -> Res<ItemDetail> {
@@ -264,112 +244,45 @@ pub fn item_get(catalog: &Catalog, uid: &str) -> Res<Item> {
     detail(catalog, uid).map(|d| to_item(&d))
 }
 
+/// One page of the browser's list. Filtering (search, tags, smart lists), sorting and
+/// counting all happen in the catalog's SQL with keyset pagination; only the rows of
+/// this page are looked at one by one (S15).
 pub fn items_query(catalog: &Catalog, query: &ItemQuery) -> Res<ItemPage> {
     let limit = query.limit.unwrap_or(DEFAULT_PAGE).clamp(1, MAX_PAGE);
-    let list = query.list.as_deref().unwrap_or("all");
-    let sort = query.sort.as_deref().unwrap_or("title");
-    let cursor = match query.cursor.as_deref() {
-        None | Some("") => None,
-        Some(text) => {
-            Some(Cursor::decode(text).ok_or("This list is out of date. Please refresh.")?)
-        }
+    let filter = list_filter(query)?;
+    let stale = || "This list is out of date. Please refresh.".to_owned();
+    let (after, total) = match query.cursor.as_deref() {
+        None | Some("") => (None, count(catalog, &filter)?),
+        Some(text) => match Cursor::decode(text).ok_or_else(stale)? {
+            Cursor::Key { key, id, total } => (Some(ItemCursor { key, id }), total),
+        },
     };
-    let filter = base_filter(query);
-    let shell_filtered = matches!(list, "duplicates" | "missing");
-
-    if !shell_filtered && sort == "title" {
-        // Fast path: core keyset pagination.
-        let (after, total) = match cursor {
-            Some(Cursor::Key { title, id, total }) => (
-                Some(ItemCursor {
-                    key: SortKey::Text(title),
-                    id,
-                }),
-                total,
-            ),
-            None => (None, count(catalog, &filter)?),
-            Some(Cursor::Offset { .. }) => {
-                return Err("This list is out of date. Please refresh.".into())
-            }
-        };
-        let page = catalog
-            .items_query(&filter, after.as_ref(), limit)
-            .map_err(db_err)?;
-        let items = page
-            .items
-            .iter()
-            .map(|s| detail(catalog, &s.uid).map(|d| to_summary(&d)))
-            .collect::<Res<Vec<_>>>()?;
-        let next_cursor = page.next.map(|c| {
-            Cursor::Key {
-                title: match c.key {
-                    SortKey::Text(key) => key,
-                    SortKey::Int(n) => n.to_string(),
-                },
-                id: c.id,
-                total,
-            }
-            .encode()
-        });
-        return Ok(ItemPage {
-            items,
+    let page = catalog
+        .items_query(&filter, after.as_ref(), limit)
+        .map_err(|e| match e {
+            archivist_core::Error::Conflict(_) => stale(),
+            e => db_err(e),
+        })?;
+    // The rows are at hand: only their files are looked up (no second pass over the
+    // whole catalog per row), and their breadcrumbs come with them.
+    let items = page
+        .items
+        .into_iter()
+        .map(|row| {
+            let path = crumbs(&row.path);
+            let mut summary = to_summary(&catalog.item_detail(row).map_err(db_err)?);
+            summary.path = path;
+            Ok(summary)
+        })
+        .collect::<Res<Vec<_>>>()?;
+    let next_cursor = page.next.map(|c| {
+        Cursor::Key {
+            key: c.key,
+            id: c.id,
             total,
-            next_cursor,
-        });
-    }
-
-    // Slow path: whole filtered list, then filter/sort/offset here.
-    let offset = match cursor {
-        Some(Cursor::Offset { offset, .. }) => offset,
-        None => 0,
-        Some(Cursor::Key { .. }) => return Err("This list is out of date. Please refresh.".into()),
-    };
-    let mut rows = collect_all(catalog, &filter)?;
-    let mut details: HashMap<String, ItemDetail> = HashMap::new();
-    let load = |uid: &str, details: &mut HashMap<String, ItemDetail>| -> Res<()> {
-        if !details.contains_key(uid) {
-            details.insert(uid.to_owned(), detail(catalog, uid)?);
         }
-        Ok(())
-    };
-    match list {
-        "duplicates" => {
-            let uids = duplicate_uids(catalog)?;
-            rows.retain(|r| uids.contains(&r.uid));
-        }
-        "missing" => {
-            if has_missing_locations(catalog)? {
-                for r in &rows {
-                    load(&r.uid, &mut details)?;
-                }
-                rows.retain(|r| is_missing(&details[&r.uid]));
-            } else {
-                rows.clear();
-            }
-        }
-        _ => {}
-    }
-    match sort {
-        // Item ids grow with insertion order: newest first.
-        "added" => rows.sort_by_key(|r| std::cmp::Reverse(r.id)),
-        "size" => {
-            for r in &rows {
-                load(&r.uid, &mut details)?;
-            }
-            // Stable sort keeps title order for equal sizes.
-            rows.sort_by_key(|r| std::cmp::Reverse(total_size(&details[&r.uid])));
-        }
-        _ => {}
-    }
-    let total = rows.len() as u64;
-    let end = offset.saturating_add(limit).min(rows.len());
-    let page = rows.get(offset.min(rows.len())..end).unwrap_or_default();
-    let mut items = Vec::with_capacity(page.len());
-    for r in page {
-        load(&r.uid, &mut details)?;
-        items.push(to_summary(&details[&r.uid]));
-    }
-    let next_cursor = (end < rows.len()).then(|| Cursor::Offset { offset: end, total }.encode());
+        .encode()
+    });
     Ok(ItemPage {
         items,
         total,
@@ -377,45 +290,58 @@ pub fn items_query(catalog: &Catalog, query: &ItemQuery) -> Res<ItemPage> {
     })
 }
 
-fn duplicate_uids(catalog: &Catalog) -> Res<HashSet<String>> {
-    Ok(catalog
-        .duplicates()
-        .map_err(db_err)?
-        .into_iter()
-        .filter_map(|g| g.item_uid)
-        .collect())
+/// A core breadcrumb as the webview gets it.
+fn crumbs(path: &[archivist_core::ontology::PathNode]) -> Vec<crate::dto::NodeRef> {
+    path.iter()
+        .map(|n| crate::dto::NodeRef {
+            id: n.id,
+            kind: n.type_id.clone(),
+            name: n.name.clone(),
+        })
+        .collect()
 }
 
-fn has_missing_locations(catalog: &Catalog) -> Res<bool> {
-    Ok(catalog.stats().map_err(db_err)?.locations_missing > 0)
+/// The catalog filter for a query: its smart list and sort order included.
+fn list_filter(query: &ItemQuery) -> Res<ItemFilter> {
+    use archivist_core::catalog::query::{ItemList, ItemSort};
+    let list = match query.list.as_deref().unwrap_or("all") {
+        "duplicates" => ItemList::Duplicates,
+        "missing" => ItemList::Missing,
+        _ => ItemList::All,
+    };
+    let sort = match query.sort.as_deref().unwrap_or("title") {
+        "added" => ItemSort::Added,
+        "size" => ItemSort::Size,
+        "title" => ItemSort::Title,
+        other => return Err(format!("“{other}” isn't a way to sort the list.")),
+    };
+    Ok(ItemFilter {
+        list,
+        sort,
+        ..base_filter(query)
+    })
 }
 
+/// The sidebar counts: each one SQL count (S15).
 pub fn stats(catalog: &Catalog) -> Res<LibraryStats> {
+    use archivist_core::catalog::query::ItemList;
     let core = catalog.stats().map_err(db_err)?;
-    let review = count(
-        catalog,
-        &ItemFilter {
-            status: Some("proposed".into()),
-            ..ItemFilter::default()
-        },
-    )?;
-    let missing = if core.locations_missing > 0 {
-        let mut n = 0;
-        for r in collect_all(catalog, &ItemFilter::default())? {
-            if is_missing(&detail(catalog, &r.uid)?) {
-                n += 1;
-            }
-        }
-        n
-    } else {
-        0
+    let of = |list: ItemList, status: Option<&str>| {
+        count(
+            catalog,
+            &ItemFilter {
+                list,
+                status: status.map(str::to_owned),
+                ..ItemFilter::default()
+            },
+        )
     };
     Ok(LibraryStats {
         all: core.items,
-        review,
+        review: of(ItemList::All, Some("proposed"))?,
         unsorted: core.items_inbox,
-        duplicates: duplicate_uids(catalog)?.len() as u64,
-        missing,
+        duplicates: of(ItemList::Duplicates, None)?,
+        missing: of(ItemList::Missing, None)?,
         // Filled in by the caller from a filing plan (`organize::to_organize`).
         to_organize: 0,
     })
@@ -450,7 +376,7 @@ mod tests {
     fn cursor_round_trips() {
         archivist_core::home::isolate_for_tests();
         let c = Cursor::Key {
-            title: "Sága \"v1\"".into(),
+            key: SortKey::Text("Sága \"v1\"".into()),
             id: 7,
             total: 9,
         };

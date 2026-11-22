@@ -432,6 +432,27 @@ impl Vocab {
         self.rejected.contains(&(level, scope, key.to_owned()))
     }
 
+    /// Whether node `n` is known vocabulary: confirmed by the user or from the seed.
+    /// Nodes analysis proposed are guesses, not names to look for.
+    pub fn is_known(&self, n: usize) -> bool {
+        self.nodes[n].status == Status::Confirmed || self.nodes[n].seeded
+    }
+
+    /// Whether choosing node `n` would create a name the user rejected: it is not in
+    /// the catalog yet and one of its names is rejected under its parent. Checked
+    /// against the node, not the text that led to it, so another spelling of a
+    /// rejected seed name or a deeper name implying it does not bring it back
+    /// (review C31).
+    pub fn node_rejected(&self, n: usize) -> bool {
+        let node = &self.nodes[n];
+        node.db.is_none()
+            && node
+                .keys
+                .iter()
+                .chain(std::iter::once(&self.key(node.level, &node.name)))
+                .any(|k| self.is_rejected(node.level, node.parent, k))
+    }
+
     /// Match `text` against the children of `parent` at `level`: exact key, then
     /// templates, then fuzzy (not for editions). Existing nodes always match; a name the
     /// user rejected under this parent only stops a new node (template instance or
@@ -442,13 +463,23 @@ impl Vocab {
             return Match::None;
         }
         let result = self.match_key(level, parent, &key);
-        let creates = match result {
+        let rejected = match result {
             // A seed entry not in the catalog yet would be created, too.
-            Match::Node(n, _) => self.nodes[n].db.is_none(),
-            Match::Template(..) | Match::None => true,
+            Match::Node(n, _) => {
+                self.nodes[n].db.is_none()
+                    && (self.is_rejected(level, parent, &key) || self.node_rejected(n))
+            }
+            Match::Template(t, _) => {
+                self.is_rejected(level, parent, &key)
+                    || self.templates[t]
+                        .keys
+                        .iter()
+                        .any(|k| self.is_rejected(level, parent, k))
+            }
+            Match::None => self.is_rejected(level, parent, &key),
             Match::Rejected => false,
         };
-        if creates && self.is_rejected(level, parent, &key) {
+        if rejected {
             Match::Rejected
         } else {
             result
@@ -577,7 +608,9 @@ impl Vocab {
             let key = self.key(level, phrase);
             if self.distinct.contains(&(level, key.clone())) {
                 if let Some(&index) = self.by_level[level].get(&key).and_then(|v| v.first()) {
-                    return Some((level, Target::Node(index)));
+                    if !self.node_rejected(index) {
+                        return Some((level, Target::Node(index)));
+                    }
                 }
             }
         }
@@ -587,7 +620,10 @@ impl Vocab {
         candidates
             .iter()
             .copied()
-            .filter(|&i| self.nodes[i].status != Status::Seed || !self.is_rejected(0, None, &key))
+            // A node analysis only proposed (in this run or an earlier one) is no
+            // known name: spotting it would make the next round find its own guess
+            // again, at a higher confidence (review C2).
+            .filter(|&i| self.is_known(i) && !self.node_rejected(i))
             .max_by_key(|&i| {
                 (
                     self.nodes[i].status == Status::Confirmed,
@@ -654,6 +690,64 @@ mod tests {
         assert_eq!(spotted_names(&v, "Cyberpunk RED Core Rulebook"), ["RED"]);
         assert!(spotted_names(&v, "The Red Hand of Doom").is_empty());
         assert!(spotted_names(&v, "Twist of fate").is_empty());
+    }
+
+    #[test]
+    fn proposed_nodes_are_not_spotted() {
+        let catalog = Catalog::open_in_memory().unwrap();
+        catalog
+            .conn()
+            .execute_batch(
+                "INSERT INTO node_types(id, label, hierarchical) VALUES ('system', 'System', 1);
+                 INSERT INTO nodes(type_id, name, sort_name, status)
+                   VALUES ('system', 'Kingdoms of Ash', 'kingdoms of ash', 'proposed');",
+            )
+            .unwrap();
+        let text = "Kingdoms of Ash - Core Rulebook";
+        // Review C2: analysis's own guess is no known name for the next round.
+        assert!(spotted_names(&ttrpg_vocab_of(&catalog), text).is_empty());
+        catalog
+            .conn()
+            .execute("UPDATE nodes SET status = 'confirmed'", [])
+            .unwrap();
+        assert_eq!(
+            spotted_names(&ttrpg_vocab_of(&catalog), text),
+            ["Kingdoms of Ash"]
+        );
+    }
+
+    fn ttrpg_vocab_of(catalog: &Catalog) -> Vocab {
+        let preset = Preset::get("ttrpg").unwrap();
+        Vocab::load(
+            catalog.conn(),
+            LevelSpec::from_schema(&preset.schema),
+            &preset.seed,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_rejected_seed_name_is_rejected_in_every_spelling() {
+        let catalog = Catalog::open_in_memory().unwrap();
+        catalog
+            .conn()
+            .execute(
+                "INSERT INTO node_rejections(type_id, parent_id, alias) VALUES ('system', 0, ?1)",
+                [normalize_name("D&D")],
+            )
+            .unwrap();
+        let preset = Preset::get("ttrpg").unwrap();
+        let v = Vocab::load(
+            catalog.conn(),
+            LevelSpec::from_schema(&preset.schema),
+            &preset.seed,
+        )
+        .unwrap();
+        // Review C31: the text's key is not rejected, the node it leads to is.
+        assert_eq!(v.match_text(0, None, "Dungeons & Dragons"), Match::Rejected);
+        assert!(spotted_names(&v, "Dungeons and Dragons 5e Monster Manual").is_empty());
+        let dnd = v.find_anywhere(0, "D&D")[0];
+        assert!(v.node_rejected(dnd));
     }
 
     #[test]

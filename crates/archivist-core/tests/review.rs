@@ -192,8 +192,12 @@ fn c2_reanalysis_is_stable() {
         .suggestions
     {
         if s.confidence >= archivist_core::HIGH_CONFIDENCE {
+            // Second review: also within one run, where round two sees the nodes
+            // round one proposed. Categories are the only seeded names here.
             assert!(
-                s.path.len() > 1,
+                s.path
+                    .iter()
+                    .any(|n| n.status == "confirmed" || n.type_id == "category"),
                 "{} at {} with only proposed nodes",
                 path_names(&s),
                 s.confidence
@@ -290,6 +294,7 @@ fn c5_excluded_files_are_not_missing() {
     archivist_core::home::isolate_for_tests();
     let (dir, mut lib) = library("comics", &["A/one.cbz", "A/two.pdf", "B/three.cbz"]);
     scan(&mut lib);
+    let pdf = uid_of(&lib, "A/two.pdf");
     let mut lib = set_scan(
         &dir,
         lib,
@@ -300,7 +305,9 @@ fn c5_excluded_files_are_not_missing() {
     );
     let report = scan(&mut lib);
     assert_eq!((report.removed, report.excluded), (0, 1));
-    assert!(lib.catalog().location_get("A/two.pdf").unwrap().is_none());
+    // Kept, marked excluded (review C29), not missing.
+    let location = lib.catalog().location_get("A/two.pdf").unwrap().unwrap();
+    assert_eq!(location.state, "excluded");
     assert_eq!(lib.catalog().stats().unwrap().locations_missing, 0);
 
     // A new ignore glob, the same way.
@@ -319,7 +326,9 @@ fn c5_excluded_files_are_not_missing() {
     // Included again: back, and still the same item.
     let mut lib = set_scan(&dir, lib, ScanConfig::default());
     let report = scan(&mut lib);
-    assert_eq!(report.added, 2);
+    assert_eq!((report.added, report.excluded, report.removed), (0, 0, 0));
+    assert_eq!(uid_of(&lib, "A/two.pdf"), pdf);
+    assert_eq!(lib.catalog().stats().unwrap().items, 3);
 }
 
 #[test]
@@ -689,6 +698,11 @@ fn c10_cancel_takes_effect_within_an_extraction_batch() {
     }
     let mut lib = Library::create(dir.path(), "Books", "ttrpg").unwrap();
     scan(&mut lib);
+    // PDF details are read by the PDF helper (here the fake one).
+    lib.set_renderer(Some(archivist_core::RenderConfig::new(
+        env!("CARGO_BIN_EXE_archivist-fake-render"),
+        "pdfium",
+    )));
     let cancel = AtomicBool::new(false);
     let sink = |p: archivist_core::AnalysisProgress| {
         if p.phase == archivist_core::AnalysisPhase::Extracting {

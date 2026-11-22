@@ -14,7 +14,6 @@ pub mod pdf;
 pub use comic::ComicBook;
 pub use pdf::{PdfBook, PdfInfo, RenderedPage};
 
-use crate::extract::ByteBudget;
 use std::path::Path;
 
 /// What kind of reader a file opens in.
@@ -43,13 +42,13 @@ impl BookKind {
     }
 }
 
-/// Bytes being read or decoded for the reader at once, across open books (the
-/// extraction budget's size). Pages kept for later are bounded per book instead
+/// Bytes being read or decoded for the reader at once: the one process-wide budget
+/// shared with extraction and thumbnails. Pages kept for later are bounded per book instead
 /// ([`cache::PageCache`]).
-pub(crate) static BUDGET: ByteBudget = ByteBudget::new(256 * 1024 * 1024);
+pub(crate) use crate::extract::BUDGET;
 
-/// Largest EPUB handed to the webview (the PDF cap).
-pub const MAX_EPUB_BYTES: u64 = crate::extract::MAX_PDF_BYTES;
+/// Largest EPUB handed to the webview (read whole into memory).
+pub const MAX_EPUB_BYTES: u64 = 200 * 1024 * 1024;
 
 /// Why a page (or a book) cannot be shown.
 #[derive(Debug, thiserror::Error)]

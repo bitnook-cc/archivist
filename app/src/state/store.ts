@@ -1,9 +1,11 @@
 // UI state + a tiny state-based router.
 import { create } from "zustand";
 import type { LibraryInfo, LookupProgress, OpenOutcome, ScanProgress, SmartList } from "../api";
+import { setSession } from "../api/session";
 
 /** Opening a library hit something the user can resolve (another computer, a damaged catalog). */
-export type OpenProblem = { root: string; outcome: Exclude<OpenOutcome, { kind: "opened" }> };
+// `restoreId`: the problem came up while restoring that backup ("Restore anyway" then restores it).
+export type OpenProblem = { root: string; outcome: Exclude<OpenOutcome, { kind: "opened" } | { kind: "closed" }>; restoreId?: string };
 
 export type View =
   | { kind: "list"; list: SmartList }
@@ -70,6 +72,8 @@ interface UIState {
   /** Something about the last scan the user should know (unreadable files, many files gone). */
   scanNotice: ScanNotice | null;
   openProblem: OpenProblem | null;
+  /** Another library is being opened: the one on screen takes no input meanwhile (S13). */
+  switching: boolean;
   /** What the last finished scan left out (skip rules, empty files), for Settings › Skipped files. */
   lastSkipped: SkippedCounts | null;
   /** A look-up run in progress. */
@@ -109,6 +113,7 @@ interface UIState {
   lockSheet: (locked: boolean) => void;
   setScanNotice: (n: ScanNotice | null) => void;
   setOpenProblem: (p: OpenProblem | null) => void;
+  setSwitching: (v: boolean) => void;
   setLastSkipped: (c: SkippedCounts | null) => void;
   setLookup: (p: LookupProgress | null) => void;
   setLookupDone: (p: LookupProgress | null) => void;
@@ -139,6 +144,8 @@ export interface ScanNotice {
   unreadable: number;
   unreadablePaths: string[];
   detailsUnreadable: number;
+  /** Files that changed while Archivist was looking at them: scan again. */
+  changedSinceScan: number;
   vanished: number;
   suspiciousVanish: boolean;
   /** Files an interrupted organize left under a temporary name. */
@@ -188,6 +195,24 @@ export function onlineOnlyText(n: number): { title: string; text: string } {
   };
 }
 
+/** Files that changed while Archivist was looking at them (they weren't read). */
+export function changedText(n: number): { title: string; text: string } {
+  const one = n === 1;
+  return {
+    title: `${n.toLocaleString()} ${one ? "file" : "files"} changed while Archivist was looking`,
+    text: `Scan again to include ${one ? "it" : "them"}.`,
+  };
+}
+
+/** Files that were scanned but whose contents (title, series, pages…) couldn't be read (S3). */
+export function detailsUnreadableText(n: number): { title: string; text: string } {
+  const one = n === 1;
+  return {
+    title: `Archivist couldn’t look inside ${n.toLocaleString()} ${one ? "file" : "files"}`,
+    text: `${one ? "It is" : "They are"} in your library and can be organized as usual, but without details from inside ${one ? "it" : "them"}, like the title or page count. ${one ? "It" : "They"} may be damaged or password-protected.`,
+  };
+}
+
 /** The notice a finished scan deserves, if any. `root` is the library the scan was for. */
 export function noticeFor(p: ScanProgress, root?: string): ScanNotice | null {
   const cloud = p.onlineOnly ?? 0;
@@ -197,13 +222,14 @@ export function noticeFor(p: ScanProgress, root?: string): ScanNotice | null {
     unreadable: p.unreadable ?? 0,
     unreadablePaths: p.unreadablePaths ?? [],
     detailsUnreadable: p.detailsUnreadable ?? 0,
+    changedSinceScan: p.changedSinceScan ?? 0,
     vanished: p.vanished ?? 0,
     suspiciousVanish: !!p.suspiciousVanish,
     parked: p.parked ?? [],
     onlineOnly: cloud && dismissedOnlineOnly(root) !== cloud ? cloud : 0,
     onlineOnlyPaths: p.onlineOnlyPaths ?? [],
   };
-  return n.unreadable || n.suspiciousVanish || n.parked.length || n.onlineOnly ? n : null;
+  return n.unreadable || n.detailsUnreadable || n.changedSinceScan || n.suspiciousVanish || n.parked.length || n.onlineOnly ? n : null;
 }
 
 const initialMode = load<"grid" | "list">("viewMode", "grid");
@@ -230,6 +256,7 @@ export const useUI = create<UIState>((set, get) => ({
   sheetLocked: false,
   scanNotice: null,
   openProblem: null,
+  switching: false,
   lastSkipped: null,
   lookup: null,
   lookupDone: null,
@@ -238,7 +265,8 @@ export const useUI = create<UIState>((set, get) => ({
   filters: [],
   browseCollapsed: load<Record<string, boolean>>("browseCollapsed", {}),
 
-  openLibrary: (library, opts) =>
+  openLibrary: (library, opts) => {
+    setSession(library.session);
     set({
       library,
       view: { kind: "list", list: "all" },
@@ -256,10 +284,16 @@ export const useUI = create<UIState>((set, get) => ({
       lookupDone: null,
       filters: [],
       firstRun: !!opts?.firstRun,
-    }),
-  closeLibrary: () =>
-    set({ library: null, sheet: null, sheetLocked: false, scan: null, scanNotice: null, selectedUid: null, selection: [], anchorUid: null, firstRun: false, lookup: null, lookupDone: null, filters: [] }),
-  setLibrary: (library) => set({ library }),
+    });
+  },
+  closeLibrary: () => {
+    setSession(null);
+    set({ library: null, sheet: null, sheetLocked: false, scan: null, scanNotice: null, selectedUid: null, selection: [], anchorUid: null, firstRun: false, lookup: null, lookupDone: null, filters: [] });
+  },
+  setLibrary: (library) => {
+    setSession(library.session);
+    set({ library });
+  },
   go: (view) => set({ view, selectedUid: null, selection: [], anchorUid: null, filters: [] }),
   setViewMode: (viewMode) => {
     save("viewMode", viewMode);
@@ -311,6 +345,7 @@ export const useUI = create<UIState>((set, get) => ({
   lockSheet: (sheetLocked) => set({ sheetLocked }),
   setScanNotice: (scanNotice) => set({ scanNotice }),
   setOpenProblem: (openProblem) => set({ openProblem }),
+  setSwitching: (switching) => set({ switching }),
   setLastSkipped: (lastSkipped) => set({ lastSkipped }),
   setLookup: (lookup) => set({ lookup }),
   setLookupDone: (lookupDone) => set({ lookupDone }),

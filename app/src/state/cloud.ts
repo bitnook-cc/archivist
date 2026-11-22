@@ -5,6 +5,7 @@ import { useEffect } from "react";
 import { create } from "zustand";
 import { api, type CloudAction, type CloudProgress, type CloudScope } from "../api";
 import { invalidateLibrary } from "../api/queries";
+import { isCurrent } from "../api/session";
 import { resultText } from "../lib/cloud";
 import { toast } from "../ui/Toast";
 import { useUI } from "./store";
@@ -54,7 +55,8 @@ export const useInCloudRequest = (uid: string | undefined) => useCloud((s) => !!
 let terminalSeen = 0;
 
 export function handleCloudEvent(p: CloudProgress) {
-  if (!useUI.getState().library) return;
+  // Not for a library that was closed or replaced (S13, F4).
+  if (!useUI.getState().library || !isCurrent(p)) return;
   const s = useCloud.getState();
   if (p.phase === "running") {
     s.setProgress(p);

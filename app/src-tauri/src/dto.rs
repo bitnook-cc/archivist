@@ -18,6 +18,9 @@ pub struct LibraryInfo {
     /// What the user should know about this library (location, conflict copies, a
     /// taken-over or uncleanly closed session), found when it was opened.
     pub warnings: Vec<archivist_core::LibraryWarning>,
+    /// This opening of the library (S13): changes name it and are refused once another
+    /// library (or this one again) was opened; events carry it.
+    pub session: u64,
 }
 
 /// A catalog snapshot (`.archivist/backups/`).
@@ -50,9 +53,23 @@ pub enum OpenOutcome {
     CatalogDamaged {
         /// The catalog belongs to another library (rather than being damaged).
         wrong_library: bool,
+        /// The catalog is not there at all (deleted, or not synced yet; review C24).
+        missing: bool,
         /// The newest snapshot, if there is one.
         backup: Option<BackupRef>,
     },
+    /// `backup_restore` only: the library was closed and couldn't be opened again.
+    Closed {
+        message: String,
+    },
+}
+
+/// `backup_restore` result: where the library is now, and why the restore failed (if it did).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupRestored {
+    pub outcome: OpenOutcome,
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -80,6 +97,8 @@ pub struct LibraryStats {
 pub struct ScanProgress {
     /// walking | hashing | analyzing | done | cancelled | error
     pub phase: &'static str,
+    /// The library opening the scan belongs to (`LibraryInfo::session`).
+    pub session: u64,
     pub done: u64,
     pub total: u64,
     pub current_path: Option<String>,
@@ -100,6 +119,10 @@ pub struct ScanProgress {
     /// On `done`: files whose details (embedded metadata) could not be read.
     #[serde(skip_serializing_if = "is_zero")]
     pub details_unreadable: u64,
+    /// On `done`: files that changed while they were being looked at (not read; scan
+    /// again to include them).
+    #[serde(skip_serializing_if = "is_zero")]
+    pub changed_since_scan: u64,
     /// On `done`: known files not found by this scan.
     #[serde(skip_serializing_if = "is_zero")]
     pub vanished: u64,
@@ -135,6 +158,7 @@ impl ScanProgress {
     pub fn phase(phase: &'static str) -> Self {
         ScanProgress {
             phase,
+            session: 0,
             done: 0,
             total: 0,
             current_path: None,
@@ -145,6 +169,7 @@ impl ScanProgress {
             unreadable: 0,
             unreadable_paths: Vec::new(),
             details_unreadable: 0,
+            changed_since_scan: 0,
             vanished: 0,
             suspicious_vanish: false,
             excluded: 0,
@@ -464,6 +489,26 @@ pub struct NodeProposal {
 pub struct Proposals {
     pub items: Vec<ItemProposal>,
     pub nodes: Vec<NodeProposal>,
+    /// Late files of decided items (review C9).
+    pub attachments: Vec<AttachmentProposal>,
+}
+
+/// A file analysis added to a decided item (`state` `added`, with an undo) or offers
+/// to an item grouped by hand (`offered`).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AttachmentProposal {
+    /// `b3:` + hex.
+    pub hash: String,
+    pub path: String,
+    /// `added` | `offered`.
+    pub state: String,
+    /// `extra` | `alt-format`.
+    pub role: String,
+    pub item_uid: String,
+    pub item_title: String,
+    /// For an offered file: the item it belongs to meanwhile.
+    pub file_item_uid: Option<String>,
 }
 
 // ---- Organize ---------------------------------------------------------------------
@@ -575,6 +620,8 @@ pub struct FilingResult {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PlanProgress {
+    /// The library opening the run belongs to (`LibraryInfo::session`).
+    pub session: u64,
     pub plan_id: String,
     pub done: u64,
     pub total: u64,
@@ -633,13 +680,16 @@ pub struct Lookup {
     pub summary: String,
     /// What each request contains, one line each.
     pub sends: Vec<String>,
-    /// Command look-ups: the command line that runs in the library folder.
+    /// Command look-ups: the command line that runs (in a temporary folder of its own).
     pub runs: Option<String>,
     /// Web look-ups: the address requests go to.
     pub address: Option<String>,
-    /// Web look-ups: scheme, host and port (what a key is saved for).
+    /// Web look-ups: scheme, host and port.
     pub origin: Option<String>,
-    /// The address is on this computer (localhost).
+    /// Web look-ups with a key or login: the whole address (origin and path) it is saved
+    /// for and only ever sent to. Pass it back when saving or removing a key.
+    pub key_for: Option<String>,
+    /// The address is on this computer (localhost, or a loopback IP address).
     pub local: bool,
     /// AI models: the model name.
     pub model: Option<String>,
@@ -667,7 +717,8 @@ pub struct Lookup {
 #[serde(rename_all = "camelCase")]
 pub struct Lookups {
     pub lookups: Vec<Lookup>,
-    /// `[providers] auto`: ask the allowed look-ups after each scan.
+    /// Ask the allowed look-ups after each scan: the library asks for it (`[providers]
+    /// auto`) and this computer turned it on.
     pub auto: bool,
     /// A look-up run is going on: changes are refused until it is done.
     pub busy: bool,
@@ -840,6 +891,8 @@ pub struct CloudCurrent {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CloudProgress {
+    /// The library opening the request belongs to (`LibraryInfo::session`).
+    pub session: u64,
     pub action: archivist_core::cloud::CloudAction,
     /// running | done | cancelled | error
     pub phase: &'static str,

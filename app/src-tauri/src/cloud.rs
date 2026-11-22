@@ -20,7 +20,7 @@ use std::{
     collections::HashSet,
     panic::{catch_unwind, AssertUnwindSafe},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex,
     },
     time::{Duration, Instant},
@@ -64,6 +64,8 @@ pub struct CloudTask {
     detached: AtomicBool,
     action: Mutex<Option<CloudAction>>,
     last: Mutex<Option<CloudProgress>>,
+    /// The library opening its events belong to (S13).
+    session: AtomicU64,
 }
 
 impl CloudTask {
@@ -113,8 +115,8 @@ pub fn plan(
     scope: &CloudScope,
 ) -> Res<Planned> {
     let rows = match scope {
-        CloudScope::Items { uids } => open.reader.cloud_files(Some(uids)),
-        CloudScope::OnlineOnly => open.reader.cloud_files(None),
+        CloudScope::Items { uids } => open.read().cloud_files(Some(uids)),
+        CloudScope::OnlineOnly => open.read().cloud_files(None),
     }
     .map_err(items::db_err)?;
     let mut support = SupportCache::new(backend);
@@ -239,7 +241,9 @@ pub fn start<R: Runtime>(
     task.cancel.store(false, Ordering::Release);
     *lock(&task.action) = Some(action);
     let files = planned.files;
-    let first = progress_of(action, "running", &files, &start_progress(&files));
+    task.session.store(open.session, Ordering::Release);
+    let mut first = progress_of(action, "running", &files, &start_progress(&files));
+    first.session = open.session;
     *lock(&task.last) = Some(first.clone());
     let app = app.clone();
     let worker = task.clone();
@@ -278,6 +282,7 @@ fn progress_of(
         .map(|(f, _)| f.item_uid.clone())
         .collect();
     CloudProgress {
+        session: 0, // set by `emit`
         action,
         phase,
         files_total: p.files_total,
@@ -300,7 +305,8 @@ fn progress_of(
     }
 }
 
-fn emit<R: Runtime>(app: &AppHandle<R>, task: &CloudTask, p: CloudProgress) {
+fn emit<R: Runtime>(app: &AppHandle<R>, task: &CloudTask, mut p: CloudProgress) {
+    p.session = task.session.load(Ordering::Acquire);
     let terminal = p.phase != "running";
     *lock(&task.last) = (!terminal).then(|| p.clone());
     if !task.detached.load(Ordering::Acquire) {

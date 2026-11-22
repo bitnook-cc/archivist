@@ -2,7 +2,7 @@ import { Cloud, CloudOff, Copy, FileWarning, Info, MonitorSmartphone, Network, X
 import { useState } from "react";
 import { api, type LibraryWarning, type ScanProgress } from "../../api";
 import { plural, relativeTime } from "../../lib/format";
-import { dismissOnlineOnly, onlineOnlyText, useUI } from "../../state/store";
+import { changedText, detailsUnreadableText, dismissOnlineOnly, onlineOnlyText, useUI } from "../../state/store";
 import { Button, IconButton, ProgressBar, Spinner, toast } from "../../ui";
 import { LookupBanner } from "./LookupBanner";
 import { CloudBanner, DownloadAllButton } from "./CloudActions";
@@ -89,12 +89,13 @@ function ScanNoticeBanner() {
   const root = useUI((s) => s.library?.root);
   if (!notice) return null;
   // Dismissing another notice leaves the online-only one (it has its own memory).
-  const dismiss = () => setNotice(notice.onlineOnly ? { ...notice, unreadable: 0, unreadablePaths: [], parked: [], suspiciousVanish: false } : null);
+  const dismiss = () =>
+    setNotice(notice.onlineOnly ? { ...notice, unreadable: 0, unreadablePaths: [], detailsUnreadable: 0, changedSinceScan: 0, parked: [], suspiciousVanish: false } : null);
   // Remembered per library: it only comes back when the number of online-only files changes.
   const dismissCloud = () => {
     if (root) dismissOnlineOnly(root, notice.onlineOnly);
     const rest = { ...notice, onlineOnly: 0, onlineOnlyPaths: [] };
-    setNotice(rest.unreadable || rest.parked.length ? rest : null);
+    setNotice(rest.unreadable || rest.detailsUnreadable || rest.changedSinceScan || rest.parked.length ? rest : null);
   };
 
   if (notice.suspiciousVanish) {
@@ -148,6 +149,31 @@ function ScanNoticeBanner() {
           <IconButton label="Dismiss" icon={<X size={14} />} size="sm" onClick={dismiss} />
         </div>
       )}
+      {notice.changedSinceScan > 0 && (
+        <div className="notice" role="status">
+          <FileWarning size={16} className="notice__icon" aria-hidden />
+          <div className="notice__body">
+            <strong>{changedText(notice.changedSinceScan).title}</strong>
+            <p>{changedText(notice.changedSinceScan).text}</p>
+            <div className="notice__actions">
+              <Button size="sm" variant="secondary" onClick={() => (dismiss(), startScan())}>
+                Scan again
+              </Button>
+            </div>
+          </div>
+          <IconButton label="Dismiss" icon={<X size={14} />} size="sm" onClick={dismiss} />
+        </div>
+      )}
+      {notice.detailsUnreadable > 0 && (
+        <div className="notice" role="status">
+          <FileWarning size={16} className="notice__icon" aria-hidden />
+          <div className="notice__body">
+            <strong>{detailsUnreadableText(notice.detailsUnreadable).title}</strong>
+            <p>{detailsUnreadableText(notice.detailsUnreadable).text}</p>
+          </div>
+          <IconButton label="Dismiss" icon={<X size={14} />} size="sm" onClick={dismiss} />
+        </div>
+      )}
       {notice.parked.length > 0 && (
         <div className="notice" role="status">
           <FileWarning size={16} className="notice__icon" aria-hidden />
@@ -183,7 +209,7 @@ function PathList({ paths, all, label }: { paths: string[]; all: boolean; label?
   );
 }
 
-function warningText(w: LibraryWarning): { icon: JSX.Element; title: string; text: string } {
+export function warningText(w: LibraryWarning): { icon: JSX.Element; title: string; text: string } | null {
   const icon = (I: typeof CloudOff) => <I size={16} className="notice__icon" aria-hidden />;
   switch (w.kind) {
     case "sync-folder":
@@ -208,6 +234,17 @@ function warningText(w: LibraryWarning): { icon: JSX.Element; title: string; tex
       };
     case "not-closed-cleanly":
       return { icon: icon(Info), title: "Archivist didn’t close properly last time", text: "Nothing was lost. Archivist is checking your files to make sure everything is in order." };
+    case "snapshot-failed":
+      return {
+        icon: icon(Info),
+        title: "Archivist couldn’t make today’s backup of its records",
+        text: `Your library opened as usual; Archivist tries again next time. (${w.detail})`,
+      };
+    case "restore-recovered":
+      return { icon: icon(Info), title: "A backup restore was interrupted last time", text: "Archivist finished it or put things back as they were. Nothing was lost." };
+    default:
+      // A note this version doesn't know yet: say nothing rather than something wrong.
+      return null;
   }
 }
 
@@ -243,6 +280,7 @@ function WarningsBanner() {
     <>
       {shown.map((w) => {
         const t = warningText(w);
+        if (!t) return null;
         return (
           <div key={w.kind} className="notice" role="note">
             {t.icon}

@@ -342,25 +342,52 @@ fn load(catalog: &Catalog, scope: &PlanScope) -> Result<Vec<Loaded>> {
         .collect())
 }
 
-/// Longest common folder of relative paths (`""` when they share none).
-fn common_folder<'a>(paths: impl IntoIterator<Item = &'a str>) -> String {
-    let mut common: Option<Vec<&str>> = None;
-    for path in paths {
-        let folders: Vec<&str> = parent_of(path)
-            .split('/')
-            .filter(|s| !s.is_empty())
-            .collect();
-        common = Some(match common {
-            None => folders,
-            Some(prev) => prev
-                .iter()
-                .zip(&folders)
-                .take_while(|(a, b)| a == b)
-                .map(|(a, _)| *a)
-                .collect(),
-        });
+/// Whether the relative path `path` lies inside the folder `folder` (`""`: the root),
+/// compared by whole path components.
+fn under(folder: &str, path: &str) -> bool {
+    folder.is_empty()
+        || path
+            .strip_prefix(folder)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// `path` relative to `folder` when it lies inside it (by whole components), else its
+/// file name. Never slices one path by a length taken from another (review O1).
+fn relative_to<'a>(folder: &str, path: &'a str) -> &'a str {
+    if folder.is_empty() {
+        return path;
     }
-    common.unwrap_or_default().join("/")
+    match path.strip_prefix(folder).and_then(|r| r.strip_prefix('/')) {
+        Some(rest) if !rest.is_empty() => rest,
+        _ => file_name(path),
+    }
+}
+
+/// The deepest folder (`""`: the root) that holds a copy of every blob; ties go to the
+/// first in sort order.
+fn shared_folder(blobs: &[(&BlobRow, Vec<&Loc>)]) -> String {
+    let mut candidates: BTreeSet<&str> = BTreeSet::new();
+    for (_, locs) in blobs {
+        for loc in locs {
+            let mut dir = parent_of(&loc.path);
+            while !dir.is_empty() && candidates.insert(dir) {
+                dir = parent_of(dir);
+            }
+        }
+    }
+    candidates
+        .into_iter()
+        .filter(|dir| {
+            blobs
+                .iter()
+                .all(|(_, locs)| locs.iter().any(|l| under(dir, &l.path)))
+        })
+        .fold(None::<&str>, |best, dir| match best {
+            Some(b) if b.matches('/').count() >= dir.matches('/').count() => Some(b),
+            _ => Some(dir),
+        })
+        .unwrap_or_default()
+        .to_owned()
 }
 
 /// `{level}/…/{file}`: the folders of an item's place with its original file names,
@@ -510,21 +537,36 @@ pub fn plan_build(
             }
             chosen.push((blob, present));
         }
-        let common = common_folder(chosen.iter().map(|(_, locs)| locs[0].path.as_str()));
+        // The copy of each blob that moves (first in its list): for a multi-file item,
+        // the first one inside the deepest folder holding a copy of every file, so a
+        // stray duplicate elsewhere neither moves nor flattens the item's structure.
+        let common = if chosen.len() > 1 {
+            let common = shared_folder(&chosen);
+            for (_, locs) in &mut chosen {
+                let best = locs
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, l)| under(&common, &l.path))
+                    .min_by_key(|(_, l)| (l.path.matches('/').count(), l.path.as_str()))
+                    .map(|(i, _)| i);
+                if let Some(i) = best {
+                    let loc = locs.remove(i);
+                    locs.insert(0, loc);
+                }
+            }
+            common
+        } else {
+            String::new()
+        };
         let render = |template: &Template, loc: &Loc| {
-            let file = if common.is_empty() {
-                loc.path.clone()
+            let file = if chosen.len() == 1 {
+                file_name(&loc.path).to_owned()
             } else {
-                loc.path[common.len() + 1..].to_owned()
+                relative_to(&common, &loc.path).to_owned()
             };
             let original = match loc.path.strip_prefix(&format!("{fallback_prefix}/")) {
                 Some(rest) if !fallback_prefix.is_empty() => rest.to_owned(),
                 _ => loc.path.clone(),
-            };
-            let file = if chosen.len() == 1 {
-                file_name(&loc.path).to_owned()
-            } else {
-                file
             };
             template.render(&|name| values.get(name, &file, &original))
         };
@@ -617,11 +659,28 @@ pub fn plan_build(
         });
     }
 
+    // Targets the move must not reach (review O7, O9): through a link or junction (the
+    // file would leave the library), into a nested library or a folder the scan rules
+    // leave out (it would go missing), past a file in the way, or too long a path.
+    let filter = crate::scan::walk::Filter::new(&config.scan)?;
+    let mut unsafe_targets = TargetCheck::new(root, &filter);
+    let mut pre_blocked: HashSet<String> = HashSet::new();
+    for c in &candidates {
+        if let Some(reason) = unsafe_targets.problem(&c.mv.to) {
+            pre_blocked.insert(c.mv.item_uid.clone());
+            plan.collisions.push(Collision {
+                to: c.mv.to.clone(),
+                items: vec![c.mv.item_uid.clone()],
+                reason,
+            });
+        }
+    }
     let blocked = find_collisions(
         &candidates,
         &plan.unchanged,
         &plan.duplicates,
         &mut plan.collisions,
+        pre_blocked,
     );
     for item in &mut plan.items {
         item.blocked = blocked.contains(&item.uid);
@@ -737,6 +796,68 @@ impl<'a> FolderSpelling<'a> {
     }
 }
 
+/// Checks target paths against what is on disk (see [`TargetCheck::problem`]), caching
+/// per folder.
+struct TargetCheck<'a> {
+    root: &'a Path,
+    filter: &'a crate::scan::walk::Filter,
+    /// Relative folder → its problem, if any.
+    folders: HashMap<String, Option<String>>,
+}
+
+impl<'a> TargetCheck<'a> {
+    fn new(root: &'a Path, filter: &'a crate::scan::walk::Filter) -> TargetCheck<'a> {
+        TargetCheck {
+            root,
+            filter,
+            folders: HashMap::new(),
+        }
+    }
+
+    /// The existing folder `dir` (relative) is a link or junction, or a file.
+    fn folder_problem(&mut self, dir: &str) -> Option<String> {
+        if let Some(known) = self.folders.get(dir) {
+            return known.clone();
+        }
+        let problem =
+            match std::fs::symlink_metadata(fsops::long_path(&fsops::abs_path(self.root, dir))) {
+                Err(_) => None,
+                Ok(m) if m.file_type().is_symlink() => Some(format!(
+                    "{dir} is a link to another place; files moved there would leave the library"
+                )),
+                Ok(m) if !m.is_dir() => Some(format!("{dir} is a file, not a folder")),
+                Ok(_) => None,
+            };
+        self.folders.insert(dir.to_owned(), problem.clone());
+        problem
+    }
+
+    /// Why the file must not be moved to `to`, if it must not.
+    fn problem(&mut self, to: &str) -> Option<String> {
+        let mut dir = String::new();
+        for segment in parent_of(to).split('/').filter(|s| !s.is_empty()) {
+            if !dir.is_empty() {
+                dir.push('/');
+            }
+            dir.push_str(segment);
+            if let Some(problem) = self.folder_problem(&dir) {
+                return Some(problem);
+            }
+        }
+        if crate::scan::walk::excluded(self.root, self.filter, to) {
+            return Some(
+                "the scan settings leave this path out of the library (an ignored folder \
+                 or a library inside the library)"
+                    .into(),
+            );
+        }
+        if fsops::path_too_long(&fsops::abs_path(self.root, to)) {
+            return Some("the path would be too long for this computer".into());
+        }
+        None
+    }
+}
+
 /// Whether something already exists at `rel` on disk (case-insensitively on the usual
 /// filesystems, as the OS sees it).
 fn path_taken(root: &Path, rel: &str) -> bool {
@@ -750,8 +871,8 @@ fn find_collisions(
     unchanged: &[Placed],
     duplicates: &[Placed],
     collisions: &mut Vec<Collision>,
+    mut blocked: HashSet<String>,
 ) -> HashSet<String> {
-    let mut blocked: HashSet<String> = HashSet::new();
     let staying: HashMap<String, &str> = unchanged
         .iter()
         .chain(duplicates)
@@ -969,10 +1090,60 @@ mod tests {
         );
     }
 
+    fn blob(n: u8, paths: &[&str]) -> BlobRow {
+        BlobRow {
+            hash: ContentHash([n; 32]),
+            locations: paths
+                .iter()
+                .map(|p| Loc {
+                    path: (*p).into(),
+                    disk: None,
+                    state: "present".into(),
+                })
+                .collect(),
+        }
+    }
+
+    fn shared(blobs: &[BlobRow]) -> String {
+        let rows: Vec<(&BlobRow, Vec<&Loc>)> = blobs
+            .iter()
+            .map(|b| (b, b.locations.iter().collect()))
+            .collect();
+        shared_folder(&rows)
+    }
+
     #[test]
-    fn common_folders() {
-        assert_eq!(common_folder(["a/b/c.pdf", "a/b/Maps/m.png"]), "a/b");
-        assert_eq!(common_folder(["a/x.pdf", "b/y.pdf"]), "");
-        assert_eq!(common_folder(["x.pdf"]), "");
+    fn shared_folders() {
+        assert_eq!(
+            shared(&[blob(1, &["a/b/c.pdf"]), blob(2, &["a/b/Maps/m.png"])]),
+            "a/b"
+        );
+        assert_eq!(shared(&[blob(1, &["a/x.pdf"]), blob(2, &["b/y.pdf"])]), "");
+        // A stray copy above, beside or below does not pull the folder up.
+        assert_eq!(
+            shared(&[
+                blob(1, &["Flüche/Fluch.pdf"]),
+                blob(2, &["Ä.png", "Flüche/Karten/Ä.png", "Andere/Ä.png"]),
+            ]),
+            "Flüche"
+        );
+        // Whole components only: "ab" is not inside "a".
+        assert_eq!(shared(&[blob(1, &["a/x"]), blob(2, &["ab/y"])]), "");
+    }
+
+    #[test]
+    fn relative_paths_never_slice_across_paths() {
+        assert_eq!(
+            relative_to("Downloads/Comics", "Downloads/Comics/x.cbz"),
+            "x.cbz"
+        );
+        assert_eq!(relative_to("Downloads/Comics", "saga.cbz"), "saga.cbz");
+        assert_eq!(
+            relative_to("Downloads/Comics", "Downloads/Comicsy/é.cbz"),
+            "é.cbz"
+        );
+        assert_eq!(relative_to("Dö", "Dö/Ä/ü.png"), "Ä/ü.png");
+        assert_eq!(relative_to("", "a/b.pdf"), "a/b.pdf");
+        assert!(under("a", "a/b") && !under("a", "ab/c") && under("", "x"));
     }
 }

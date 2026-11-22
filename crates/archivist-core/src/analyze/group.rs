@@ -22,7 +22,6 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 #[derive(Debug, Clone)]
 pub(crate) struct FileRef {
     pub hash: ContentHash,
-    pub item: Option<i64>,
     pub path: String,
     /// Analysis may move this blob to another item.
     pub groupable: bool,
@@ -47,6 +46,9 @@ pub(crate) struct DirIndex {
     subdirs: HashMap<String, HashSet<String>>,
     /// Cache of product-folder decisions: dir → main file name.
     product: std::cell::RefCell<HashMap<String, Option<String>>>,
+    /// Cache of [`DirIndex::gatherable`] per folder (review C33: it was computed
+    /// again for every file of a folder).
+    gatherable: std::cell::RefCell<HashMap<String, bool>>,
 }
 
 /// Subfolder names that mark their parent as a product folder.
@@ -295,6 +297,15 @@ impl DirIndex {
 
     /// Whether a product folder above `dir` may gather the files in `dir`.
     fn gatherable(&self, dir: &str, is_classifier: &dyn Fn(&str) -> bool) -> bool {
+        if let Some(&cached) = self.gatherable.borrow().get(dir) {
+            return cached;
+        }
+        let decided = self.decide_gatherable(dir, is_classifier);
+        self.gatherable.borrow_mut().insert(dir.to_owned(), decided);
+        decided
+    }
+
+    fn decide_gatherable(&self, dir: &str, is_classifier: &dyn Fn(&str) -> bool) -> bool {
         let (_, name) = split_path(dir);
         if EXTRA_DIRS.contains(&normalize_text(name).as_str()) {
             return true;
@@ -362,7 +373,10 @@ pub(crate) fn plan(
                     (i, stem_key(name), is_main_type(name))
                 })
                 .collect();
-            let mut members: BTreeMap<usize, Vec<(usize, &'static str)>> = BTreeMap::new();
+            // Each file's direct owner; chains (`Big Book Maps Player.png` → `Big Book
+            // Maps.pdf` → `Big Book.pdf`) are resolved to their final owner below, so
+            // every file joins the surviving item once (review C18).
+            let mut owner: HashMap<usize, usize> = HashMap::new();
             for (i, stem, main_type) in &keyed {
                 // The longest main-type stem this file extends.
                 let parent = keyed
@@ -379,10 +393,26 @@ pub(crate) fn plan(
                     })
                     .max_by_key(|(_, s, _)| s.len());
                 if let Some((j, ..)) = parent {
-                    members.entry(*j).or_default().push((*i, "extra"));
+                    owner.insert(*i, *j);
                 }
             }
-            for (main, extras) in members {
+            let root = |mut i: usize| {
+                // Owners have strictly shorter (or, for non-documents, equal) stems, so
+                // chains end; the bound is only a guard.
+                for _ in 0..=keyed.len() {
+                    match owner.get(&i) {
+                        Some(&j) => i = j,
+                        None => break,
+                    }
+                }
+                i
+            };
+            let mut members: BTreeMap<usize, Vec<(usize, &'static str)>> = BTreeMap::new();
+            for &i in owner.keys() {
+                members.entry(root(i)).or_default().push((i, "extra"));
+            }
+            for (main, mut extras) in members {
+                extras.sort_unstable();
                 let mut group = vec![(main, "main")];
                 group.extend(extras);
                 grouped.extend(group.iter().map(|(i, _)| *i));
@@ -391,12 +421,25 @@ pub(crate) fn plan(
         }
     } else {
         // Alternative formats: same folder, same cleaned name, different extension.
-        let mut by_key: BTreeMap<(String, String), Vec<usize>> = BTreeMap::new();
+        // The volume, issue and year must agree too (or be absent on both): the
+        // cleaned name drops bracketed years, and `Batman 001 (2011)` is not
+        // `Batman 001 (2016)` (review C20).
+        let mut by_key: BTreeMap<AltKey, Vec<usize>> = BTreeMap::new();
         for (i, file) in files.iter().enumerate() {
             let (dir, name) = split_path(&file.path);
-            let key = stem_key(name);
+            let parsed = parse_filename(name);
+            let key = normalize_name(&parsed.cleaned);
             if !key.is_empty() {
-                by_key.entry((dir.to_owned(), key)).or_default().push(i);
+                by_key
+                    .entry((
+                        dir.to_owned(),
+                        key,
+                        parsed.volume,
+                        parsed.issue,
+                        parsed.year,
+                    ))
+                    .or_default()
+                    .push(i);
             }
         }
         for mut members in by_key.into_values() {
@@ -417,6 +460,10 @@ pub(crate) fn plan(
     groups
 }
 
+/// What alternative formats of one item share: folder, cleaned name, volume, issue
+/// and year.
+type AltKey = (String, String, Option<u32>, Option<String>, Option<u16>);
+
 /// Preferred main format, best first.
 fn format_rank(ext: &str) -> usize {
     ["cbz", "epub", "cbr", "cb7", "pdf", "mobi", "azw3"]
@@ -435,7 +482,6 @@ mod tests {
             .enumerate()
             .map(|(i, p)| FileRef {
                 hash: ContentHash([u8::try_from(i).unwrap(); 32]),
-                item: Some(i64::try_from(i).unwrap()),
                 path: (*p).to_owned(),
                 groupable: true,
                 attachable: false,

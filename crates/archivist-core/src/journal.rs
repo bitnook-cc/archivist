@@ -63,6 +63,28 @@ pub struct Entry {
     pub state: EntryState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// A cross-volume copy in progress: the partial copy this run is writing
+    /// (`…/.archivist-part-<random>.tmp`). Recorded before the file is created, so an
+    /// interrupted run can remove it (review O6).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub part: Option<String>,
+    /// A cross-volume copy this run published at this path (the move's destination,
+    /// in the direction being run) whose source is not deleted yet. Only with this
+    /// record may a resumed run delete the source of a destination that already holds
+    /// the content (review O4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copied_to: Option<String>,
+}
+
+impl Entry {
+    /// Every path the entry names (for validation).
+    fn paths(&self) -> impl Iterator<Item = &str> {
+        [Some(&self.from), self.from_disk.as_ref(), Some(&self.to)]
+            .into_iter()
+            .chain([self.part.as_ref(), self.copied_to.as_ref()])
+            .flatten()
+            .map(String::as_str)
+    }
 }
 
 /// An item touched by a journal.
@@ -98,6 +120,18 @@ pub struct Journal {
     pub removed_folders: Vec<String>,
     #[serde(default)]
     pub undone_at: Option<i64>,
+    /// Id of the library that wrote it (`library.toml` `id`); a journal of another
+    /// library is refused (review O2). Missing in journals of older versions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub library_id: Option<String>,
+    /// [`crate::stamp::machine_id`] of the computer that wrote it (or adopted it with
+    /// [`crate::Library::journal_adopt`]): resume and rollback of a journal written
+    /// elsewhere need the user's confirmation first ([`Error::JournalForeign`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine_id: Option<String>,
+    /// Name of that computer, for the confirmation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
 }
 
 /// One applied plan, for the history screen.
@@ -244,12 +278,49 @@ fn file_for(meta_dir: &Path, id: &str) -> Result<PathBuf> {
     Ok(dir(meta_dir).join(format!("{id}.json")))
 }
 
-/// Write (replace) a journal and sync it and its folder.
+/// Write (replace) a journal and sync it and its folder (and, when the journal folder
+/// is created, its parent).
 pub(crate) fn save(meta_dir: &Path, journal: &Journal) -> Result<()> {
     let folder = dir(meta_dir);
-    fs::create_dir_all(&folder)?;
+    if !folder.is_dir() {
+        fs::create_dir_all(&folder)?;
+        crate::filing::fsops::sync_dir(meta_dir);
+    }
     let text = serde_json::to_vec_pretty(journal).expect("journal serializes");
     write_atomic(&file_for(meta_dir, &journal.id)?, &text)
+}
+
+/// Parse and check a journal file's bytes; `name` is the file's id (its name without
+/// `.json`). Refused (review O2, O8): unparseable, a newer format, an inner id other
+/// than the file name, or any path that is not a plain path inside the library.
+fn parse(name: &str, text: &[u8]) -> Result<Journal> {
+    let journal: Journal = serde_json::from_slice(text)
+        .map_err(|e| Error::InvalidJournal(format!("{name}.json: {e}")))?;
+    if journal.format > JOURNAL_FORMAT {
+        return Err(Error::InvalidJournal(format!(
+            "{name}.json has format {} (this version supports {JOURNAL_FORMAT})",
+            journal.format
+        )));
+    }
+    if journal.id != name {
+        return Err(Error::InvalidJournal(format!(
+            "{name}.json holds the journal of plan {}",
+            journal.id
+        )));
+    }
+    let safe = crate::filing::fsops::is_safe_rel;
+    let bad = journal
+        .entries
+        .iter()
+        .flat_map(Entry::paths)
+        .chain(journal.removed_folders.iter().map(String::as_str))
+        .find(|p| !safe(p));
+    if let Some(bad) = bad {
+        return Err(Error::InvalidJournal(format!(
+            "{name}.json names the path {bad:?}, which is not inside the library"
+        )));
+    }
+    Ok(journal)
 }
 
 pub(crate) fn load(meta_dir: &Path, id: &str) -> Result<Journal> {
@@ -261,15 +332,7 @@ pub(crate) fn load(meta_dir: &Path, id: &str) -> Result<Journal> {
         }
         Err(e) => return Err(e.into()),
     };
-    let journal: Journal =
-        serde_json::from_slice(&text).map_err(|e| Error::InvalidJournal(format!("{id}: {e}")))?;
-    if journal.format > JOURNAL_FORMAT {
-        return Err(Error::InvalidJournal(format!(
-            "{id} has format {} (this version supports {JOURNAL_FORMAT})",
-            journal.format
-        )));
-    }
-    Ok(journal)
+    parse(id, &text)
 }
 
 /// The next journal sequence number.
@@ -277,30 +340,127 @@ pub(crate) fn next_seq(meta_dir: &Path) -> Result<u64> {
     Ok(load_all(meta_dir)?.first().map_or(0, |j| j.seq) + 1)
 }
 
-/// All readable journals, newest first. Unreadable files are skipped with a log line.
-pub(crate) fn load_all(meta_dir: &Path) -> Result<Vec<Journal>> {
+/// A journal file that cannot be used.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Unreadable {
+    /// File name in `.archivist/journal/`.
+    pub file: String,
+    pub error: String,
+}
+
+impl Unreadable {
+    /// Why work is blocked, for the user.
+    pub fn message(&self) -> String {
+        format!(
+            "the Organize record .archivist/journal/{} can't be used ({}); it may belong to \
+             an interrupted Organize run. Move it out of that folder to continue",
+            self.file, self.error
+        )
+    }
+}
+
+/// The journal folder's contents.
+#[derive(Debug, Default)]
+pub(crate) struct Listing {
+    /// Readable journals, newest first.
+    pub journals: Vec<Journal>,
+    /// Files that cannot be read, parsed or trusted. They may be an interrupted run:
+    /// work waits until the user deals with them (review O8).
+    pub unreadable: Vec<Unreadable>,
+    /// Copies of a journal under another name (a sync client's conflict copy): ignored,
+    /// but reported.
+    pub strays: Vec<String>,
+}
+
+/// Read the journal folder (see [`Listing`]).
+pub(crate) fn list(meta_dir: &Path) -> Result<Listing> {
     let entries = match fs::read_dir(dir(meta_dir)) {
         Ok(entries) => entries,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Listing::default()),
         Err(e) => return Err(e.into()),
     };
-    let mut journals = Vec::new();
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let Some(id) = name.strip_suffix(".json") else {
+    let mut out = Listing::default();
+    for entry in entries {
+        let entry = entry?;
+        let file = entry.file_name().to_string_lossy().into_owned();
+        let Some(name) = file.strip_suffix(".json") else {
             continue;
         };
-        match load(meta_dir, id) {
-            Ok(journal) => journals.push(journal),
-            Err(e) => tracing::warn!(%name, error = %e, "skipping unreadable journal"),
+        if !entry.file_type().is_ok_and(|t| t.is_file()) {
+            continue;
+        }
+        let parsed = fs::read(entry.path())
+            .map_err(Error::from)
+            .and_then(|text| parse(name, &text));
+        match parsed {
+            Ok(journal) => out.journals.push(journal),
+            Err(e) => {
+                // A readable copy of another journal under a different name: a sync
+                // client's conflict copy. The real file is authoritative.
+                let inner = fs::read(entry.path())
+                    .ok()
+                    .and_then(|t| serde_json::from_slice::<Journal>(&t).ok())
+                    .filter(|j| j.id != name && j.format <= JOURNAL_FORMAT);
+                if inner.is_some() {
+                    tracing::warn!(%file, "ignoring a copy of a journal under another name");
+                    out.strays.push(file);
+                } else {
+                    tracing::warn!(%file, error = %e, "unreadable journal");
+                    let error = match e {
+                        Error::InvalidJournal(msg) => msg,
+                        other => other.to_string(),
+                    };
+                    out.unreadable.push(Unreadable { file, error });
+                }
+            }
         }
     }
-    journals.sort_by(|a, b| {
+    out.journals.sort_by(|a, b| {
         (b.seq, b.created)
             .cmp(&(a.seq, a.created))
             .then(b.id.cmp(&a.id))
     });
-    Ok(journals)
+    out.unreadable.sort_by(|a, b| a.file.cmp(&b.file));
+    out.strays.sort();
+    Ok(out)
+}
+
+/// All readable journals, newest first (see [`list`] for the others).
+pub(crate) fn load_all(meta_dir: &Path) -> Result<Vec<Journal>> {
+    Ok(list(meta_dir)?.journals)
+}
+
+/// What must be dealt with before Organize, a scan or an assignment may go ahead.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Blocker {
+    /// An interrupted apply or undo (journal id).
+    Pending(String),
+    /// A journal file that cannot be used; the message names it.
+    Unreadable(String),
+}
+
+impl Blocker {
+    pub fn into_error(self) -> Error {
+        match self {
+            Blocker::Pending(id) => Error::OrganizePending { id },
+            Blocker::Unreadable(message) => Error::InvalidJournal(message),
+        }
+    }
+}
+
+/// The first blocker in `listing`, ignoring the journal `except`.
+pub(crate) fn blocker(listing: &Listing, except: Option<&str>) -> Option<Blocker> {
+    listing
+        .journals
+        .iter()
+        .find(|j| j.is_pending() && Some(j.id.as_str()) != except)
+        .map(|j| Blocker::Pending(j.id.clone()))
+        .or_else(|| {
+            listing
+                .unreadable
+                .first()
+                .map(|u| Blocker::Unreadable(u.message()))
+        })
 }
 
 /// The filing history of the library at `root`, newest first, read from its journals
