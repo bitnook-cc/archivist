@@ -1136,7 +1136,7 @@ pub(crate) fn config_write_lock() -> std::sync::MutexGuard<'static, ()> {
 
 /// What blocks work in the library at `meta` (an interrupted run, an unusable journal
 /// file, or a journal folder that cannot be read at all).
-fn journal_blocker(meta: &Path) -> Option<journal::Blocker> {
+pub(crate) fn journal_blocker(meta: &Path) -> Option<journal::Blocker> {
     match journal::list(meta) {
         Ok(listing) => journal::blocker(&listing, None),
         Err(e) => Some(journal::Blocker::Unreadable(format!(

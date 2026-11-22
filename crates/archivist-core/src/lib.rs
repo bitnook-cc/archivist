@@ -27,6 +27,7 @@ pub(crate) mod attempt;
 pub mod backup;
 pub mod catalog;
 pub mod cloud;
+pub mod delete;
 pub mod extract;
 pub mod filing;
 pub mod format;
@@ -60,6 +61,7 @@ pub use backup::BackupInfo;
 pub use catalog::{
     Catalog, ContentFilter, ContentState, ItemCursor, ItemFilter, ItemList, ItemSort, SortKey,
 };
+pub use delete::DeleteReport;
 pub use extract::unpack;
 pub use filing::{FilingProgress, FilingReport, FilingSink};
 pub use hash::ContentHash;
@@ -192,6 +194,26 @@ pub enum Error {
     /// new plans and undos wait until then.
     #[error("an Organize run (plan {id}) was interrupted; resume it or roll it back first")]
     OrganizePending { id: String },
+    /// Deleting the library was refused: an Organize run (apply or undo) was
+    /// interrupted, or a journal file cannot be read. Deleting `.archivist/` would lose
+    /// the record of half-moved files ([`Library::delete`]).
+    #[error("an Organize run was interrupted ({detail}); finish or undo the interrupted Organize first, so the record of half-moved files is not lost")]
+    DeleteOrganizePending { detail: String },
+    /// Deleting the library was refused: another computer has it open (its stamp is in
+    /// `.archivist/open-on.json` with a recent heartbeat) ([`Library::delete`]).
+    #[error(
+        "this library is open on {host} (last active {}); close it there before deleting the library",
+        describe_time(*since)
+    )]
+    DeleteOpenElsewhere { host: String, since: i64 },
+    /// `.archivist/` could not be moved aside, so the folder is still a library (a
+    /// program holds a file in it). Nothing of the library was deleted except its search
+    /// index on this computer ([`Library::delete`]).
+    #[error("{} could not be removed ({detail}); close any program using it (a sync client, an open window) and try again", path.display())]
+    DeleteFailed {
+        path: std::path::PathBuf,
+        detail: String,
+    },
     #[error("no filing journal {0}")]
     JournalNotFound(String),
     #[error("invalid journal {0}")]
