@@ -388,8 +388,9 @@ not synced: the folder is disposable (`Thumbs::clear`, CLI `archivist thumbs --c
   at most 2048 px a side) and writes a PNG; exit 0 = written, 3 no pages, 4 needs a
   password, 5 PDFium cannot read it, 6 over `--max-bytes`, 7 its own watchdog fired
   (it exits after `--timeout` even if nobody waits), 8 PDFium not loadable, 2 bad
-  arguments (`--version` says `protocol 4`: version 2 added the reader's long-lived
-  `--serve` mode, §9.1, version 3 `--info`, §6.5, version 4 `--text`, below). Core checks the render cap before
+  arguments (`--version` says `protocol 5`: version 2 added the reader's long-lived
+  `--serve` mode, §9.1, version 3 `--info`, §6.5, version 4 `--text`, below, version 5
+  the `--serve` request `find`, §9.1). Core checks the render cap before
   starting it (`thumbs::render::MAX_RENDER_PDF_BYTES`, 4 GiB, `RenderConfig::max_bytes`;
   PDFium reads lazily and runs out of process with a time limit, so 4 GiB is only a
   sanity bound beyond real books and scans). There is no pre-scan of the file: a helper
@@ -1884,10 +1885,20 @@ pass (`extract::archive::read_run`, still capped at 256 MB skipped) and keeps th
 paging forward re-reads the archive once per run, not once per page.
 
 **PDF pages** (`reader::PdfBook`): one long-lived `archivist-render --serve` helper per
-open PDF (protocol 3, `crates/archivist-render/src/serve.rs`): it loads PDFium and the
+open PDF (protocol 5, `crates/archivist-render/src/serve.rs`): it loads PDFium and the
 document once and answers line-delimited JSON on stdin — `{"op":"render","page":i,
 "width":w}` → a header line `{"ok":true,"width":W,"height":H,"len":L}` and `L` bytes of
-JPEG (quality 88) on stdout; `{"op":"count"}`; `{"op":"quit"}` / end of stdin.
+JPEG (quality 88) on stdout; `{"op":"find","page":i,"terms":[…]}` (protocol 5) → the
+terms' places on that page by PDFium's own text search (`FPDFText_FindStart` /
+`FindNext`, case-insensitive, whole words when a term is made of words, anywhere as a
+fallback for a term of four or more characters):
+`{"ok":true,"page":i,"matches":[{"term":k,"rects":[[l,t,r,b],…]}],"truncated":false}`,
+matches in reading order, rectangles as fractions of the page as drawn (corners mapped
+with `FPDF_PageToDevice` on the render's own configuration, so rotation and crop box are
+applied). At most 16 terms of 100 characters (more is a bad request; `PdfBook::find`
+cleans and caps them first), 256 matches, 16 rectangles a match and 3 s of searching a
+page (then `truncated`), under the same per-request watchdog and crash handling as a
+page; `{"op":"count"}`; `{"op":"quit"}` / end of stdin.
 Out-of-range pages and bad requests get `{"ok":false,"error":…}` and the helper carries
 on. Before it starts: the render cap (4 GiB, §3 "Rendering"; no PDF is parsed in the app, §6.5);
 over it, `ReaderError::TooLarge` and "This PDF is too large to show here. Open it in your
@@ -1915,6 +1926,29 @@ crash: it fails with a timed-out I/O error ("try again"), the helper is restarte
 the page is drawn on the next request with the longer limit; timeouts never disable
 the document. An idle exit restarts quietly.
 Drawn pages are kept in a 64 MB LRU per (page, width).
+
+**Opening a search hit or a citation** (indexing design §6.4). `reader_open_content(hash,
+at)` opens a present file *of that content* — a hit in a map supplement opens the
+supplement, not the item's preferred file as `reader_open` does — through the same choice
+of location (`reader::pick`), checks, token and errors, and it checks the library session
+(S13). `at` is a physical page index (PDF, comic) or, for an EPUB, a spine index and a
+character offset into that spine document's text content (text nodes under `<body>` in
+document order, script and style left out: what foliate's search walks). A hash with no
+file here follows `blobs.supersedes` forward (`Catalog::newer_versions`, newest first, at
+most 64) to the newest version that is here and opens the same page index (clamped); the
+reader then says "Opened the newer version of this file; the page may have moved."
+Online-only content answers `online-only` and the reader offers the usual download
+confirmation (never a silent download); otherwise "That file is missing…". The reader
+then finds the hit's words again **in that page's own text**: a PDF page with the
+helper's `find` (`reader_find`), drawn as marks placed in fractions of the page so they
+follow zoom and layout; an EPUB section with foliate's search matcher over the rendered
+section, drawn with its overlayer, the first match at or after the hit's offset being the
+current one. Up / Down (and Enter / Shift+Enter) step between the matches on that page,
+Left / Right still turn pages, and a small bar says "2 of 5". When nothing is found
+(normalisation differences, a comic) the page still opens and the bar shows the hit's
+snippet. The pure helpers are in `app/src/screens/reader/find.ts`; until the search UI
+exists, development builds offer `archivist.sampleHits()` / `archivist.openHit()` in the
+console (`app/src/dev/hits.ts`).
 
 **EPUB sandboxing.** The EPUB file is fetched whole through its token and unpacked by
 foliate-js in the webview (zip.js without workers); its chapters render in iframes from
