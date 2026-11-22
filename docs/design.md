@@ -172,7 +172,8 @@ Decisions:
   `Library::warnings()` reports a sync-folder or network-share location, conflict
   copies of the catalog left by a sync client (`catalog (conflicted copy …).sqlite3`,
   `catalog-HOST.sqlite3`, `catalog (1).sqlite3`), a taken-over stamp and an unclean last
-  close; `archivist info` prints them. In a sync folder the WAL is checkpointed
+  close. `archivist info` reads without opening for writing (below), so it prints those
+  that do not depend on opening: the location and conflict copies. In a sync folder the WAL is checkpointed
   (`TRUNCATE`) on close, so a closed library is one consistent file for the sync client.
 - **Acceptance rule: every catalog writer takes the same ownership** (review D6.2). Open,
   restore, every long CLI job (scan, analyze, organize, look-ups, resume) and the
@@ -187,6 +188,26 @@ Decisions:
 - **The catalog belongs to its library.** `meta.library_id` must equal the `id` in
   `library.toml`; a catalog copied in from another library is refused
   (`Error::WrongCatalog`), checked before it is snapshotted or migrated (review C26).
+- **Reading while the library is open** (indexing §5.5). `ReadOnlyLibrary`
+  (`Library::open_read_only`) reads `library.toml` and opens the catalog with
+  `Catalog::open_readonly`, and nothing else: no lock, no machine stamp, no snapshot,
+  no migration, no journal or restore recovery, and it never creates a catalog. So any
+  number of readers work next to the one writer, in any process (WAL: each query sees
+  what was committed before it; on a network share the rollback journal makes a query
+  wait while a write commits). It is a separate type so it cannot write by
+  construction: no `&mut` methods, the `Catalog` is not handed out, only read queries
+  (items by filter, items and locations by content hash, stats, duplicates, tree,
+  suggestions, history), and the SQLite connection itself is read-only. It refuses
+  what only a writing open may fix: a missing catalog (`Error::CatalogMissing`), an
+  interrupted restore (`Error::RestorePending`, "finish the restore by opening the
+  library in the app"), a catalog at an older schema (`Error::CatalogNeedsUpgrade`,
+  "open this library in the app, or with a writing command, first"; a newer one is
+  `Error::UnsupportedCatalog`), and another library's catalog (`Error::WrongCatalog`).
+  The CLI's `info`, `ls`, `stats`, `dups`, `tree`, `suggestions` and `history` use it,
+  and so will `search` and the index worker; when the library is free, a refusal that a
+  writing open fixes (older schema, interrupted restore, `--new-catalog`) is fixed by
+  opening for writing once first, as these commands always did. Every other command
+  keeps the lock.
 - **Nested libraries:** a scan stops at any subfolder containing `.archivist/`.
 - **Ignored paths:** `.archivist/`, dotfiles, OS junk (`Thumbs.db`, `.DS_Store`), plus
   user globs in `library.toml`.
@@ -1686,8 +1707,9 @@ journal_resume, journal_rollback, history_list, save_config}`.
   has `items.sort_title`, `locations.disk_path`, `item_redirects` (uids of items joined
   into others resolve to the survivor) and a partial unique index on top-level node
   names.
-  `Catalog::open_readonly` opens a query connection without migrations; catalogs on
-  UNC paths use the rollback journal instead of WAL (`Library::location_warning`).
+  `Catalog::open_readonly` opens a query connection without migrations (also behind
+  `ReadOnlyLibrary`, §3); catalogs on UNC paths use the rollback journal instead of WAL
+  (`Library::location_warning`, `ReadOnlyLibrary::location_warning`).
 - **Unsafe code:** the workspace lint is `deny` (was `forbid`) so the two FFI calls in
   `filing/fsops.rs` can be allowed locally.
 

@@ -66,6 +66,10 @@ archivist info                                 # configuration and location warn
 `--force-open` opens a library that another computer seems to have open (only if that
 computer is off or crashed, or the sync is behind).
 
+Commands that only read (`info`, `ls`, `stats`, `dups`, `tree`, `suggestions`,
+`history`) also work while the app has the library open; the others need it
+closed first.
+
 ## Where settings live
 
 - **Per library:** `.archivist/library.toml` (schema, filing, skip rules, look-up
