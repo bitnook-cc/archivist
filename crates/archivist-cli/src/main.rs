@@ -22,10 +22,16 @@ struct Cli {
     /// that computer is off or crashed, or the sync is behind).
     #[arg(long, global = true)]
     force_open: bool,
+    /// When the library's catalog is missing, start a new, empty one instead of
+    /// stopping (only if no snapshot will do: see `backups` and `restore`).
+    #[arg(long, global = true)]
+    new_catalog: bool,
 }
 
 /// `--force-open` was given.
 static FORCE_OPEN: AtomicBool = AtomicBool::new(false);
+/// `--new-catalog` was given.
+static NEW_CATALOG: AtomicBool = AtomicBool::new(false);
 
 #[derive(Subcommand)]
 enum Command {
@@ -298,7 +304,12 @@ fn open_library(dir: Option<PathBuf>) -> Result<Library> {
     let options = OpenOptions {
         force: FORCE_OPEN.load(Ordering::Relaxed),
     };
-    let library = Library::open_with(library_root(dir)?, options)?;
+    let root = library_root(dir)?;
+    let library = if NEW_CATALOG.load(Ordering::Relaxed) {
+        Library::open_new_catalog(root, options)?
+    } else {
+        Library::open_with(root, options)?
+    };
     remember(&library);
     Ok(library)
 }
@@ -335,6 +346,7 @@ fn main() -> Result<()> {
     quiet_broken_pipe();
     let cli = Cli::parse();
     FORCE_OPEN.store(cli.force_open, Ordering::Relaxed);
+    NEW_CATALOG.store(cli.new_catalog, Ordering::Relaxed);
     match cli.command {
         Command::Init { dir, name, kind } => {
             let name = match name {
@@ -415,8 +427,8 @@ fn main() -> Result<()> {
                 .map(|(_, hash)| hash)
                 .collect();
             let progress = output::StderrProgress::new();
-            let cancel = AtomicBool::new(false);
-            let report = library.thumbnails_generate(&hashes, &progress, &cancel)?;
+            let cancel = archivist_core::interrupt::cancel_on_ctrl_c();
+            let report = library.thumbnails_generate(&hashes, &progress, cancel)?;
             progress.clear();
             if json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
@@ -464,8 +476,8 @@ fn main() -> Result<()> {
             let started = Instant::now();
             let progress = output::StderrProgress::new();
             // TODO: wire Ctrl-C to this flag.
-            let cancel = AtomicBool::new(false);
-            let report = library.scan(&progress, &cancel)?;
+            let cancel = archivist_core::interrupt::cancel_on_ctrl_c();
+            let report = library.scan(&progress, cancel)?;
             progress.clear();
             if json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
@@ -475,7 +487,7 @@ fn main() -> Result<()> {
             // `[providers] auto = true`: ask the providers this computer approved.
             if providers::auto(&library) {
                 let progress = output::StderrProgress::new();
-                let report = library.providers_run(&ProviderScope::Inbox, &progress, &cancel)?;
+                let report = library.providers_run(&ProviderScope::Inbox, &progress, cancel)?;
                 progress.clear();
                 if !json && !report.providers.is_empty() {
                     output::print_provider_report(&report);
@@ -548,8 +560,8 @@ fn main() -> Result<()> {
             let started = Instant::now();
             let progress = output::StderrProgress::new();
             // TODO: wire Ctrl-C to this flag.
-            let cancel = AtomicBool::new(false);
-            let report = library.analyze(&progress, &cancel)?;
+            let cancel = archivist_core::interrupt::cancel_on_ctrl_c();
+            let report = library.analyze(&progress, cancel)?;
             progress.clear();
             if json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
@@ -704,7 +716,10 @@ fn main() -> Result<()> {
                 (false, [id]) => id.clone(),
                 _ => anyhow::bail!("usage: archivist restore [dir] <snapshot> | --latest"),
             };
-            backup::restore(&root, &id)?;
+            let options = OpenOptions {
+                force: FORCE_OPEN.load(Ordering::Relaxed),
+            };
+            backup::restore_with(&root, &id, options)?;
             println!(
                 "Restored snapshot {id}; the replaced catalog was kept in .archivist/{}/. \
                  Run `archivist scan` to reconcile the files.",
@@ -750,8 +765,8 @@ fn main() -> Result<()> {
                 }
             }
             let progress = output::StderrProgress::new();
-            let cancel = AtomicBool::new(false);
-            let report = library.apply(&plan, &progress, &cancel)?;
+            let cancel = archivist_core::interrupt::cancel_on_ctrl_c();
+            let report = library.apply(&plan, &progress, cancel)?;
             progress.clear();
             if json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
@@ -770,7 +785,11 @@ fn main() -> Result<()> {
                 _ => anyhow::bail!("usage: archivist undo [dir] <plan-id> | --last"),
             };
             let progress = output::StderrProgress::new();
-            let report = library.undo(&id, &progress, &AtomicBool::new(false))?;
+            let report = library.undo(
+                &id,
+                &progress,
+                archivist_core::interrupt::cancel_on_ctrl_c(),
+            )?;
             progress.clear();
             output::print_filing_report("Undid", &report);
         }
@@ -797,12 +816,12 @@ fn main() -> Result<()> {
             }
             for journal in pending {
                 let progress = output::StderrProgress::new();
-                let cancel = AtomicBool::new(false);
+                let cancel = archivist_core::interrupt::cancel_on_ctrl_c();
                 let finish = |library: &mut Library| {
                     if rollback {
-                        library.journal_rollback(&journal.id, &progress, &cancel)
+                        library.journal_rollback(&journal.id, &progress, cancel)
                     } else {
-                        library.journal_resume(&journal.id, &progress, &cancel)
+                        library.journal_resume(&journal.id, &progress, cancel)
                     }
                 };
                 let report = match finish(&mut library) {
@@ -1128,8 +1147,8 @@ fn providers_command(mut args: Vec<String>, yes: bool, all: bool, json: bool) ->
             };
             let progress = output::StderrProgress::new();
             // TODO: wire Ctrl-C to this flag.
-            let cancel = AtomicBool::new(false);
-            let report = library.providers_run(&scope, &progress, &cancel)?;
+            let cancel = archivist_core::interrupt::cancel_on_ctrl_c();
+            let report = library.providers_run(&scope, &progress, cancel)?;
             progress.clear();
             if json {
                 println!("{}", serde_json::to_string_pretty(&report)?);

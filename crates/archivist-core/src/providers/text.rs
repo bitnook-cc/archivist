@@ -17,11 +17,13 @@ pub(crate) fn excerpt(path: &Path, media_type: &str, chars: usize) -> Option<Str
     if chars == 0 {
         return None;
     }
+    // Never download an evicted file for an excerpt (review C13).
+    crate::cloud::ensure_local(path).ok()?;
     let raw = match media_type {
         "application/pdf" => pdf_text(path)?,
         "text/plain" | "text/markdown" => {
             let mut bytes = Vec::new();
-            std::fs::File::open(path)
+            crate::cloud::open_local(path)
                 .ok()?
                 .take(chars as u64 * 4)
                 .read_to_end(&mut bytes)

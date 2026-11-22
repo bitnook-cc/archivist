@@ -121,6 +121,62 @@ pub fn icloud_stub(path: &Path) -> Option<PathBuf> {
     Some(path.with_file_name(format!(".{name}.icloud")))
 }
 
+// ---- Reading only what is here (review C13) ------------------------------------------
+
+/// The error inside the [`io::Error`] that [`open_local`] returns for a file whose
+/// content is not on this computer: only a cloud placeholder (or an iCloud stub) is
+/// here, and reading it would download it. Test for it with [`is_not_local`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotLocal {
+    pub path: PathBuf,
+}
+
+impl std::fmt::Display for NotLocal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} is online-only (not on this computer); download it first",
+            self.path.display()
+        )
+    }
+}
+
+impl std::error::Error for NotLocal {}
+
+/// Whether `error` came from [`open_local`] or [`ensure_local`] refusing a file that is
+/// not on this computer (as opposed to a missing or unreadable one).
+pub fn is_not_local(error: &io::Error) -> bool {
+    error.get_ref().is_some_and(|inner| inner.is::<NotLocal>())
+}
+
+/// `Ok` if the content of `path` is on this computer right now; an [`io::Error`]
+/// wrapping [`NotLocal`] if only a placeholder is. Checks the file's placeholder state
+/// (Windows attributes, macOS `SF_DATALESS`, an iCloud stub) without opening it, so it
+/// never downloads anything. For readers that open the file themselves: call it right
+/// before handing them the path.
+pub fn ensure_local(path: &Path) -> io::Result<()> {
+    match SystemCloud.state(path) {
+        LocalState::OnlineOnly => Err(io::Error::other(NotLocal {
+            path: path.to_owned(),
+        })),
+        LocalState::Local | LocalState::Missing => Ok(()),
+    }
+}
+
+/// Open `path` for reading only if its content is still on this computer: the one
+/// helper every background reader uses (scan hashing and therefore filing's verify,
+/// extraction, covers, look-up excerpts). The catalog's `present` is only what the last
+/// scan saw, and a cloud client may have evicted the file since; reading it then would
+/// download it without the user asking (design §3, "Online-only files"). The state is
+/// re-checked immediately before the open; a file that is not local fails with an
+/// [`io::Error`] wrapping [`NotLocal`] ([`is_not_local`]), which callers treat as
+/// "skip for now" (never as a permanent failure): the next scan records the file as
+/// online-only.
+pub fn open_local(path: &Path) -> io::Result<std::fs::File> {
+    ensure_local(path)?;
+    std::fs::File::open(path)
+}
+
 /// [`CloudBackend::fetch`] for files the system downloads when they are read: read the
 /// file once, start to end, and throw the bytes away. When only an iCloud stub is there
 /// (there is nothing to read), wait until the cloud app replaced it.
@@ -979,6 +1035,25 @@ mod tests {
         assert!(seen.windows(2).all(|w| w[0].1 <= w[1].1));
         let calls = fake.calls.lock().unwrap();
         assert_eq!(calls.iter().filter(|c| c.0 == "keep").count(), 2);
+    }
+
+    /// C13: the shared helper opens local files and refuses placeholders.
+    #[test]
+    fn c13_open_local_refuses_online_only_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let here = dir.path().join("here.pdf");
+        std::fs::write(&here, b"content").unwrap();
+        assert!(open_local(&here).is_ok());
+        // An iCloud stub stands for an online-only file on every platform.
+        let away = dir.path().join("away.pdf");
+        std::fs::write(icloud_stub(&away).unwrap(), b"x").unwrap();
+        let err = open_local(&away).unwrap_err();
+        assert!(is_not_local(&err), "{err}");
+        assert!(err.to_string().contains("online-only"));
+        // A plain missing file is an ordinary error.
+        let gone = open_local(&dir.path().join("gone.pdf")).unwrap_err();
+        assert!(!is_not_local(&gone));
+        assert_eq!(gone.kind(), io::ErrorKind::NotFound);
     }
 
     #[test]

@@ -109,7 +109,9 @@ pub struct ScanReport {
     /// Known files not found in this scan (whether marked missing or not).
     pub vanished: usize,
     /// Known paths the current `[scan]` rules no longer include (narrowed extensions,
-    /// a new ignore glob): their location rows were dropped, they are not missing.
+    /// a new ignore glob): marked excluded, not missing. Their items keep every
+    /// decision; an item with excluded paths only is hidden from lists and counts until
+    /// the rule is removed (review C29).
     pub excluded: usize,
     /// Zero-length files found and left out of the catalog.
     pub skipped_empty: usize,
@@ -143,7 +145,11 @@ impl MovedIndex {
         let mut vanished: HashMap<(u64, i64), Vec<Vanished>> = HashMap::new();
         let mut vanished_placeholders: HashMap<(u64, i64), Vec<(String, i64)>> = HashMap::new();
         for (path, cached) in &recorder.cache {
-            if recorder.on_disk.contains(path) || recorder.under_unreadable(path) {
+            // Excluded paths are never walked: they did not vanish (review C29).
+            if recorder.on_disk.contains(path)
+                || recorder.under_unreadable(path)
+                || cached.state == record::EXCLUDED
+            {
                 continue;
             }
             if let (None, Some(item)) = (cached.hash, cached.item_id) {
@@ -365,6 +371,8 @@ pub fn scan(
     }
 
     if cancel.load(Ordering::Relaxed) {
+        // Held-back content changes are not recorded: their stat no longer matches, so
+        // the next scan hashes them again.
         recorder.report.cancelled = true;
         return Ok(report);
     }
@@ -376,6 +384,7 @@ pub fn scan(
         current_path: None,
     });
     let tx = catalog.conn_mut().transaction()?;
+    recorder.record_deferred(&tx)?;
     recorder.mark_missing(&tx, allow_vanish, &|rel| walk::excluded(root, &filter, rel))?;
     recorder.flush_fts(&tx)?;
     tx.commit()?;

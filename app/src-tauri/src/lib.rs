@@ -182,9 +182,10 @@ fn open_root<R: Runtime>(
                 since: recent::iso_from_unix(u64::try_from(since).unwrap_or(0)),
             })
         }
-        Err(e @ (E::CatalogDamaged { .. } | E::WrongCatalog { .. })) => {
+        Err(e @ (E::CatalogDamaged { .. } | E::WrongCatalog { .. } | E::CatalogMissing { .. })) => {
             return Ok(OpenOutcome::CatalogDamaged {
                 wrong_library: matches!(e, E::WrongCatalog { .. }),
+                missing: matches!(e, E::CatalogMissing { .. }),
                 backup: latest_backup(&root),
             })
         }
@@ -251,6 +252,12 @@ fn restore_backup(root: &Path, id: &str) -> CmdResult<()> {
         }
         archivist_core::Error::Locked(_) => {
             "This library is open in another Archivist window.".to_owned()
+        }
+        archivist_core::Error::OpenElsewhere { host, .. } => {
+            format!("This library is open on {host}. Close it there before restoring a backup.")
+        }
+        archivist_core::Error::WrongCatalog { .. } => {
+            "That backup belongs to another library.".to_owned()
         }
         other => format!("The backup couldn't be restored ({other})."),
     })

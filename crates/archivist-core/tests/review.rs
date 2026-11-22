@@ -290,6 +290,7 @@ fn c5_excluded_files_are_not_missing() {
     archivist_core::home::isolate_for_tests();
     let (dir, mut lib) = library("comics", &["A/one.cbz", "A/two.pdf", "B/three.cbz"]);
     scan(&mut lib);
+    let pdf = uid_of(&lib, "A/two.pdf");
     let mut lib = set_scan(
         &dir,
         lib,
@@ -300,7 +301,9 @@ fn c5_excluded_files_are_not_missing() {
     );
     let report = scan(&mut lib);
     assert_eq!((report.removed, report.excluded), (0, 1));
-    assert!(lib.catalog().location_get("A/two.pdf").unwrap().is_none());
+    // Kept, marked excluded (review C29), not missing.
+    let location = lib.catalog().location_get("A/two.pdf").unwrap().unwrap();
+    assert_eq!(location.state, "excluded");
     assert_eq!(lib.catalog().stats().unwrap().locations_missing, 0);
 
     // A new ignore glob, the same way.
@@ -319,7 +322,9 @@ fn c5_excluded_files_are_not_missing() {
     // Included again: back, and still the same item.
     let mut lib = set_scan(&dir, lib, ScanConfig::default());
     let report = scan(&mut lib);
-    assert_eq!(report.added, 2);
+    assert_eq!((report.added, report.excluded, report.removed), (0, 0, 0));
+    assert_eq!(uid_of(&lib, "A/two.pdf"), pdf);
+    assert_eq!(lib.catalog().stats().unwrap().items, 3);
 }
 
 #[test]

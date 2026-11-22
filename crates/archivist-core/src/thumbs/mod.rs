@@ -296,8 +296,9 @@ impl Thumbs {
         source: &ThumbSource,
         budget: Option<&ByteBudget>,
     ) -> Result<Generated> {
-        // Transient problems (gone, locked, offline) must not be cached as "no cover".
-        fs::File::open(&source.path)?;
+        // Transient problems (gone, locked, offline, evicted to the cloud since the last
+        // scan: review C13) must not be cached as "no cover".
+        crate::cloud::open_local(&source.path)?;
         let marker = self.attempt_marker(&source.hash);
         let attempt = match crate::attempt::begin(&marker, i64::from(THUMB_VERSION)) {
             crate::attempt::Begin::Go(attempt) => attempt,
@@ -827,13 +828,24 @@ mod tests {
         assert_eq!(thumbs.generate(&src).unwrap(), Generated::NoCover);
         assert!(!thumbs.attempt_marker(&src.hash).exists());
 
-        // A marker left by a process that died while reading the file: no cover, and
-        // not retried until THUMB_VERSION changes.
+        // A marker left by a process that died while reading this file among others
+        // is only a suspect (C28): the file is tried again, alone, and is fine.
         let img = encoded(50, 50, [1, 2, 3], ImageFormat::Png);
         let cbz = zip_bytes(&[("p.png", &img)]);
         let src = source(dir.path(), "a.cbz", &cbz, "application/vnd.comicbook+zip");
         fs::create_dir_all(thumbs.shard(&src.hash)).unwrap();
         fs::write(thumbs.attempt_marker(&src.hash), THUMB_VERSION.to_string()).unwrap();
+        assert_eq!(thumbs.generate(&src).unwrap(), Generated::Written);
+        assert!(!thumbs.attempt_marker(&src.hash).exists());
+        thumbs.clear().unwrap();
+        // A marker left by a process that died while reading the file alone: no cover,
+        // and not retried until THUMB_VERSION changes.
+        fs::create_dir_all(thumbs.shard(&src.hash)).unwrap();
+        fs::write(
+            thumbs.attempt_marker(&src.hash),
+            format!("{THUMB_VERSION} solo"),
+        )
+        .unwrap();
         assert_eq!(thumbs.generate(&src).unwrap(), Generated::NoCover);
         assert!(!thumbs.attempt_marker(&src.hash).exists());
         assert_eq!(thumbs.lookup(&src.hash, ThumbSize::Small), Cached::NoCover);

@@ -91,6 +91,11 @@ pub enum LibraryWarning {
     TookOver { host: String, since: i64 },
     /// The previous session on this machine did not close cleanly.
     NotClosedCleanly,
+    /// The snapshot taken on open failed (full disk, a sync client holding a file);
+    /// the library opened anyway.
+    SnapshotFailed { detail: String },
+    /// A restore was interrupted last time and has been finished or undone.
+    RestoreRecovered,
 }
 
 impl std::fmt::Display for LibraryWarning {
@@ -115,6 +120,13 @@ impl std::fmt::Display for LibraryWarning {
             ),
             LibraryWarning::NotClosedCleanly => {
                 f.write_str("the library was not closed cleanly last time")
+            }
+            LibraryWarning::SnapshotFailed { detail } => write!(
+                f,
+                "the automatic catalog snapshot could not be taken ({detail})"
+            ),
+            LibraryWarning::RestoreRecovered => {
+                f.write_str("a restore was interrupted last time; it has been completed or undone")
             }
         }
     }
@@ -263,7 +275,81 @@ impl Drop for Library {
 }
 
 /// `meta` table key holding the library id the catalog belongs to.
-const META_LIBRARY_ID: &str = "library_id";
+pub(crate) const META_LIBRARY_ID: &str = "library_id";
+
+/// Read and parse `library.toml` of the library at `root`.
+fn read_config(root: &Path) -> Result<LibraryConfig> {
+    let path = root.join(META_DIR).join(CONFIG_FILE);
+    let text = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(Error::NotLibrary(root.to_owned()))
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let config: LibraryConfig = toml::from_str(&text)?;
+    if config.format > FORMAT {
+        return Err(Error::UnsupportedFormat {
+            found: config.format,
+            supported: FORMAT,
+        });
+    }
+    Ok(config)
+}
+
+/// The library id in `library.toml` of the library at `root`.
+pub(crate) fn read_library_id(root: &Path) -> Result<String> {
+    read_config(root).map(|c| c.id)
+}
+
+/// What [`claim_stamp`] found and holds.
+#[derive(Debug)]
+pub(crate) struct Claim {
+    pub guard: StampGuard,
+    pub warnings: Vec<LibraryWarning>,
+    /// Our own stamp was there: the last session on this machine did not close cleanly.
+    pub unclean: bool,
+}
+
+/// Check the machine stamp in `meta` and put ours in its place (with the library lock
+/// held): another machine's fresh stamp refuses with [`Error::OpenElsewhere`] unless
+/// `options.force`. Shared by opening and restoring (review C25), so every catalog
+/// writer takes the same ownership.
+pub(crate) fn claim_stamp(meta: &Path, options: OpenOptions) -> Result<Claim> {
+    let now = journal::unix_now();
+    let mut warnings = Vec::new();
+    let mut unclean = false;
+    if let Some(stamp) = stamp::read(meta) {
+        if stamp.is_this_machine() {
+            unclean = true;
+            warnings.push(LibraryWarning::NotClosedCleanly);
+        } else if stamp.is_fresh(now) && !options.force {
+            return Err(Error::OpenElsewhere {
+                host: stamp.host,
+                since: stamp.heartbeat,
+            });
+        } else {
+            warnings.push(LibraryWarning::TookOver {
+                host: stamp.host,
+                since: stamp.heartbeat,
+            });
+        }
+    }
+    Ok(Claim {
+        guard: StampGuard::new(meta, now)?,
+        warnings,
+        unclean,
+    })
+}
+
+/// How [`Library::finish_open`] treats a missing catalog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MissingCatalog {
+    /// [`Error::CatalogMissing`] (a plain open).
+    Refuse,
+    /// Create an empty one ([`Library::create`], [`Library::open_new_catalog`]).
+    Create,
+}
 
 impl Library {
     /// Turn `root` (an existing directory) into a new library of type `preset`.
@@ -300,12 +386,20 @@ impl Library {
             text.push_str(&toml::to_string(&section).expect("providers serialize"));
         }
         write_atomic(&meta.join(CONFIG_FILE), text.as_bytes())?;
-        Self::finish_open(root, config, lock, OpenOptions::default())
+        Self::finish_open(
+            root,
+            config,
+            lock,
+            OpenOptions::default(),
+            MissingCatalog::Create,
+        )
     }
 
     /// Open the library rooted at `root`. Fails with [`Error::OpenElsewhere`] while
-    /// another machine has it open, and with [`Error::CatalogDamaged`] when the catalog
-    /// fails its integrity check (offer [`crate::backup::restore`]).
+    /// another machine has it open, with [`Error::CatalogDamaged`] when the catalog
+    /// fails its integrity check, and with [`Error::CatalogMissing`] when it is not
+    /// there (offer [`crate::backup::restore`] for both). Opening never creates a
+    /// catalog: only [`Library::create`] and [`Library::open_new_catalog`] do.
     pub fn open(root: impl AsRef<Path>) -> Result<Library> {
         Self::open_with(root, OpenOptions::default())
     }
@@ -313,65 +407,74 @@ impl Library {
     /// [`Library::open`] with options (e.g. `force` to override another machine's
     /// stamp).
     pub fn open_with(root: impl AsRef<Path>, options: OpenOptions) -> Result<Library> {
-        let root = root.as_ref();
-        let path = root.join(META_DIR).join(CONFIG_FILE);
-        let text = match fs::read_to_string(&path) {
-            Ok(text) => text,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Err(Error::NotLibrary(root.to_owned()))
-            }
-            Err(e) => return Err(e.into()),
-        };
-        let config: LibraryConfig = toml::from_str(&text)?;
-        if config.format > FORMAT {
-            return Err(Error::UnsupportedFormat {
-                found: config.format,
-                supported: FORMAT,
-            });
-        }
-        let lock = LibraryLock::acquire(&root.join(META_DIR))?;
-        Self::finish_open(root, config, lock, options)
+        Self::open_inner(root.as_ref(), options, MissingCatalog::Refuse)
     }
 
-    /// Once the lock is held: check and take over the machine stamp, snapshot and
-    /// check the catalog, then open (creating or migrating) it.
+    /// Open the library at `root`, starting a new, empty catalog if it has none: what
+    /// the user chooses after [`Error::CatalogMissing`] when no snapshot will do. The
+    /// new catalog gets its own lineage, so the old snapshots are never pruned by it.
+    pub fn open_new_catalog(root: impl AsRef<Path>, options: OpenOptions) -> Result<Library> {
+        Self::open_inner(root.as_ref(), options, MissingCatalog::Create)
+    }
+
+    fn open_inner(root: &Path, options: OpenOptions, missing: MissingCatalog) -> Result<Library> {
+        let config = read_config(root)?;
+        let lock = LibraryLock::acquire(&root.join(META_DIR))?;
+        Self::finish_open(root, config, lock, options, missing)
+    }
+
+    /// Once the lock is held: check and take over the machine stamp, finish an
+    /// interrupted restore, check the catalog and which library it belongs to, snapshot
+    /// it, then open (migrating) it. A missing catalog is created only when `missing`
+    /// says so.
     fn finish_open(
         root: &Path,
         config: LibraryConfig,
         lock: LibraryLock,
         options: OpenOptions,
+        missing: MissingCatalog,
     ) -> Result<Library> {
         let meta = root.join(META_DIR);
-        let now = journal::unix_now();
-        let mut warnings = Vec::new();
-        let mut unclean = false;
-        if let Some(stamp) = stamp::read(&meta) {
-            if stamp.machine_id == stamp::machine_id() {
-                unclean = true;
-                warnings.push(LibraryWarning::NotClosedCleanly);
-            } else if stamp.is_fresh(now) && !options.force {
-                return Err(Error::OpenElsewhere {
-                    host: stamp.host,
-                    since: stamp.heartbeat,
-                });
-            } else {
-                warnings.push(LibraryWarning::TookOver {
-                    host: stamp.host,
-                    since: stamp.heartbeat,
-                });
+        let Claim {
+            guard: stamp,
+            mut warnings,
+            unclean,
+        } = claim_stamp(&meta, options)?;
+        if crate::backup::finish_interrupted(&meta)? {
+            warnings.push(LibraryWarning::RestoreRecovered);
+        }
+        let catalog_path = meta.join(CATALOG_FILE);
+        let created = !catalog_path.exists();
+        let mut snapshot = None;
+        if created {
+            if missing == MissingCatalog::Refuse {
+                return Err(Error::CatalogMissing { path: catalog_path });
+            }
+        } else {
+            let facts = crate::backup::inspect(&catalog_path)?;
+            if facts.library_id.is_some_and(|id| id != config.id) {
+                return Err(Error::WrongCatalog { path: catalog_path });
+            }
+            match crate::backup::snapshot(&meta, config.backups.keep, unclean) {
+                Ok(taken) => snapshot = taken,
+                Err(e) => {
+                    tracing::warn!(%e, "could not snapshot the catalog");
+                    warnings.push(LibraryWarning::SnapshotFailed {
+                        detail: e.to_string(),
+                    });
+                }
             }
         }
-        let stamp = StampGuard::new(&meta, now)?;
-        let snapshot = crate::backup::on_open(&meta, config.backups.keep, unclean)?;
-        let mut catalog = Catalog::open(&meta.join(CATALOG_FILE))?;
-        match catalog.meta_get(META_LIBRARY_ID)? {
-            None => catalog.meta_set(META_LIBRARY_ID, &config.id)?,
-            Some(id) if id != config.id => {
-                return Err(Error::WrongCatalog {
-                    path: meta.join(CATALOG_FILE),
-                })
+        let mut catalog = Catalog::open(&catalog_path)?;
+        if catalog.meta_get(META_LIBRARY_ID)?.is_none() {
+            catalog.meta_set(META_LIBRARY_ID, &config.id)?;
+        }
+        if catalog.meta_get(crate::backup::META_LINEAGE)?.is_none() {
+            let lineage = uuid::Uuid::new_v4().simple().to_string();
+            catalog.meta_set(crate::backup::META_LINEAGE, &lineage[..12])?;
+            if !created {
+                catalog.meta_set(crate::backup::META_LINEAGE_LEGACY, "1")?;
             }
-            Some(_) => {}
         }
         catalog.sync_node_types(&config.schema.node_levels())?;
         if let Ok(preset) = Preset::get(&config.kind) {
@@ -410,16 +513,23 @@ impl Library {
         })
     }
 
-    /// Refresh this machine's stamp (see [`crate::stamp`]). The app calls this on a
-    /// timer, about every [`crate::stamp::HEARTBEAT_EVERY`]; without it, another
-    /// machine may take the library over after [`crate::stamp::STALE_AFTER_SECS`].
+    /// Refresh this machine's stamp now (see [`crate::stamp`]). The core already does
+    /// this on its own thread every [`crate::stamp::HEARTBEAT_EVERY`] while the library
+    /// is open. Fails with [`Error::TakenOver`] once another machine took it over.
     pub fn heartbeat(&mut self) -> Result<()> {
         self.stamp.handle().heartbeat()
     }
 
-    /// A handle that refreshes this machine's stamp without the library: keep it on the
-    /// app's heartbeat timer so the stamp stays fresh while a long scan, analysis or
-    /// filing holds the `Library` (see [`StampHandle`]).
+    /// [`Error::TakenOver`] once another machine has taken this library over (review
+    /// C27); every write operation of `Library` checks this first. Callers that write
+    /// through [`Library::catalog_mut`] should check it too.
+    pub fn ensure_owner(&self) -> Result<()> {
+        self.stamp.handle().ensure_owner()
+    }
+
+    /// A handle to this machine's stamp that needs no library lock: to refresh it on
+    /// an app's own timer, or to check ownership, while a long scan, analysis or filing
+    /// holds the `Library` (see [`StampHandle`]).
     pub fn stamp_handle(&self) -> StampHandle {
         self.stamp.handle()
     }
@@ -455,11 +565,19 @@ impl Library {
     /// Walk up from `path` (relative paths are taken from the current directory) to
     /// the nearest enclosing library, if any.
     pub fn find(path: impl AsRef<Path>) -> Option<PathBuf> {
-        // `components` drops `.` segments (`absolute` keeps them on Unix).
-        let path: PathBuf = std::path::absolute(path.as_ref())
-            .ok()?
-            .components()
-            .collect();
+        // `absolute` keeps `.` and `..` on Unix: resolve them lexically, so
+        // `organize ../Other` run inside a library never means that library (C33/C11).
+        let input = std::path::absolute(path.as_ref()).ok()?;
+        let mut path = PathBuf::new();
+        for part in input.components() {
+            match part {
+                std::path::Component::CurDir => {}
+                std::path::Component::ParentDir => {
+                    path.pop();
+                }
+                other => path.push(other),
+            }
+        }
         path.ancestors()
             .find(|dir| dir.join(META_DIR).join(CONFIG_FILE).is_file())
             .map(Path::to_owned)
@@ -499,6 +617,7 @@ impl Library {
     /// (keeping unknown keys, comments and formatting of the file), then use it. The
     /// library id and format cannot change. Node types follow the new levels.
     pub fn save_config(&mut self, mut config: LibraryConfig) -> Result<()> {
+        self.ensure_owner()?;
         config.id.clone_from(&self.config.id);
         config.format = self.config.format;
         if config.schema.node_levels().is_empty() || config.schema.template.trim().is_empty() {
@@ -531,7 +650,13 @@ impl Library {
 
         let path = self.meta_dir().join(CONFIG_FILE);
         let _guard = config_write_lock();
-        let current = fs::read_to_string(&path).unwrap_or_default();
+        // Never replace a file we cannot read or parse: it may hold look-up
+        // definitions and comments a half-finished hand edit broke (review C32).
+        let current = fs::read_to_string(&path).map_err(|e| {
+            Error::Conflict(format!(
+                "library.toml cannot be read ({e}); the settings were not saved"
+            ))
+        })?;
         let text = merge_toml(&current, &config)?;
         // Never write what we could not read back.
         let parsed: LibraryConfig = toml::from_str(&text)?;
@@ -602,6 +727,7 @@ impl Library {
         progress: &dyn FilingSink,
         cancel: &AtomicBool,
     ) -> Result<FilingReport> {
+        self.ensure_owner()?;
         let result = filing::apply(self, plan, progress, cancel);
         self.refresh_organize_pending();
         result
@@ -614,6 +740,7 @@ impl Library {
         progress: &dyn FilingSink,
         cancel: &AtomicBool,
     ) -> Result<FilingReport> {
+        self.ensure_owner()?;
         let result = filing::undo(self, id, progress, cancel);
         self.refresh_organize_pending();
         result
@@ -625,6 +752,7 @@ impl Library {
     /// A journal file that cannot be read or trusted blocks the same way, with
     /// [`Error::InvalidJournal`] naming the file (review O8).
     pub fn ensure_no_pending_organize(&self) -> Result<()> {
+        self.ensure_owner()?;
         match &self.organize_pending {
             Some(blocker) => Err(blocker.clone().into_error()),
             None => Ok(()),
@@ -691,6 +819,7 @@ impl Library {
         progress: &dyn FilingSink,
         cancel: &AtomicBool,
     ) -> Result<FilingReport> {
+        self.ensure_owner()?;
         let result = filing::resume(self, id, progress, cancel);
         self.refresh_organize_pending();
         result
@@ -703,6 +832,7 @@ impl Library {
         progress: &dyn FilingSink,
         cancel: &AtomicBool,
     ) -> Result<FilingReport> {
+        self.ensure_owner()?;
         let result = filing::rollback(self, id, progress, cancel);
         self.refresh_organize_pending();
         result
@@ -808,6 +938,7 @@ impl Library {
         progress: &dyn AnalysisSink,
         cancel: &AtomicBool,
     ) -> Result<AnalyzeReport> {
+        self.ensure_owner()?;
         let seed = self.seed();
         let mut report = analyze::analyze(
             &mut self.catalog,
@@ -827,12 +958,14 @@ impl Library {
     /// [`crate::tags`]): the user's own tags and removals are kept. Analysis does this
     /// itself.
     pub fn tags_refresh(&mut self) -> Result<crate::tags::TagSyncReport> {
+        self.ensure_owner()?;
         let seed = self.seed();
         self.catalog.tags_sync(&seed)
     }
 
     /// Add a tag to item `uid` as the user (see [`Catalog::item_tag_add`]).
     pub fn item_tag_add(&mut self, uid: &str, facet: &str, name: &str) -> Result<crate::ItemTag> {
+        self.ensure_owner()?;
         let seed = self.seed();
         self.catalog.item_tag_add(uid, facet, name, &seed)
     }
@@ -844,6 +977,7 @@ impl Library {
 
     /// Remove tag group `id` and its tags (see [`Catalog::facet_remove`]).
     pub fn facet_remove(&mut self, id: &str) -> Result<usize> {
+        self.ensure_owner()?;
         let tag_levels = self.config.schema.tag_levels.clone();
         self.catalog.facet_remove(id, &tag_levels)
     }
@@ -853,6 +987,7 @@ impl Library {
     /// it after accepting suggestions or placing items through the [`Catalog`], so items
     /// like the one just placed follow it.
     pub fn refresh_suggestions(&mut self) -> Result<AnalyzeReport> {
+        self.ensure_owner()?;
         let seed = self.seed();
         analyze::refresh(&mut self.catalog, &self.config.schema, &seed)
     }
@@ -889,6 +1024,7 @@ impl Library {
         progress: &dyn ProviderSink,
         cancel: &AtomicBool,
     ) -> Result<ProviderReport> {
+        self.ensure_owner()?;
         crate::providers::run_providers(self, env, scope, progress, cancel)
     }
 
@@ -981,9 +1117,12 @@ fn merge_toml(current: &str, config: &LibraryConfig) -> Result<String> {
         .expect("config serializes")
         .parse()
         .expect("serialized config parses");
-    let Ok(mut doc) = current.parse::<DocumentMut>() else {
-        return Ok(fresh.to_string());
-    };
+    let mut doc = current.parse::<DocumentMut>().map_err(|e| {
+        Error::Conflict(format!(
+            "library.toml is not valid TOML; fix it first, the settings were not saved ({})",
+            e.to_string().trim()
+        ))
+    })?;
     fn same(a: &Item, b: &Item) -> bool {
         // Compare values, not formatting.
         let strip = |item: &Item| {
