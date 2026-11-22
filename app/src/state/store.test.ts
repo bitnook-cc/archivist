@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { detailsUnreadableText, dismissOnlineOnly, noticeFor, onlineOnlyText, useUI } from "./store";
+import { changedText, detailsUnreadableText, dismissOnlineOnly, noticeFor, onlineOnlyText, useUI } from "./store";
 
 describe("UI store", () => {
   it("a locked sheet can't be replaced (F5)", () => {
@@ -24,6 +24,9 @@ describe("UI store", () => {
     expect(noticeFor({ ...base, parked: ["Image/.archivist-x-1.tmp"] })?.parked).toEqual(["Image/.archivist-x-1.tmp"]);
     // Files whose contents couldn't be read get a notice of their own (it reached the store and stopped there).
     expect(noticeFor({ ...base, detailsUnreadable: 3 })?.detailsUnreadable).toBe(3);
+    // Files that changed meanwhile only need a rescan (review C21).
+    expect(noticeFor({ ...base, changedSinceScan: 2 })?.changedSinceScan).toBe(2);
+    expect(changedText(2).title).toBe("2 files changed while Archivist was looking");
     expect(detailsUnreadableText(3).title).toBe("Archivist couldn’t look inside 3 files");
     expect(detailsUnreadableText(1).text).toMatch(/^It is in your library/);
   });

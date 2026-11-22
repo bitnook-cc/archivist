@@ -987,7 +987,14 @@ impl<R: Runtime> ScanJob<R> {
                 .take(ERROR_PATHS)
                 .map(|(p, _)| p.clone())
                 .collect(),
-            details_unreadable: analysis.extract.errors.len() as u64,
+            // Files that changed since the scan were not read: not "unreadable", just
+            // worth a rescan.
+            details_unreadable: analysis
+                .extract
+                .errors
+                .len()
+                .saturating_sub(analysis.extract.changed) as u64,
+            changed_since_scan: analysis.extract.changed as u64,
             vanished: report.vanished as u64,
             suspicious_vanish: report.suspicious_vanish,
             excluded: report.excluded as u64,

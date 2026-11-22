@@ -144,6 +144,8 @@ export interface ScanNotice {
   unreadable: number;
   unreadablePaths: string[];
   detailsUnreadable: number;
+  /** Files that changed while Archivist was looking at them: scan again. */
+  changedSinceScan: number;
   vanished: number;
   suspiciousVanish: boolean;
   /** Files an interrupted organize left under a temporary name. */
@@ -193,6 +195,15 @@ export function onlineOnlyText(n: number): { title: string; text: string } {
   };
 }
 
+/** Files that changed while Archivist was looking at them (they weren't read). */
+export function changedText(n: number): { title: string; text: string } {
+  const one = n === 1;
+  return {
+    title: `${n.toLocaleString()} ${one ? "file" : "files"} changed while Archivist was looking`,
+    text: `Scan again to include ${one ? "it" : "them"}.`,
+  };
+}
+
 /** Files that were scanned but whose contents (title, series, pages…) couldn't be read (S3). */
 export function detailsUnreadableText(n: number): { title: string; text: string } {
   const one = n === 1;
@@ -211,13 +222,14 @@ export function noticeFor(p: ScanProgress, root?: string): ScanNotice | null {
     unreadable: p.unreadable ?? 0,
     unreadablePaths: p.unreadablePaths ?? [],
     detailsUnreadable: p.detailsUnreadable ?? 0,
+    changedSinceScan: p.changedSinceScan ?? 0,
     vanished: p.vanished ?? 0,
     suspiciousVanish: !!p.suspiciousVanish,
     parked: p.parked ?? [],
     onlineOnly: cloud && dismissedOnlineOnly(root) !== cloud ? cloud : 0,
     onlineOnlyPaths: p.onlineOnlyPaths ?? [],
   };
-  return n.unreadable || n.detailsUnreadable || n.suspiciousVanish || n.parked.length || n.onlineOnly ? n : null;
+  return n.unreadable || n.detailsUnreadable || n.changedSinceScan || n.suspiciousVanish || n.parked.length || n.onlineOnly ? n : null;
 }
 
 const initialMode = load<"grid" | "list">("viewMode", "grid");

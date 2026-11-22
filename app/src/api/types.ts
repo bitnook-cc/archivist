@@ -567,6 +567,8 @@ export interface ScanProgress {
   unreadablePaths?: string[];
   /** On "done": files whose details couldn't be read. */
   detailsUnreadable?: number;
+  /** On "done": files that changed while they were being looked at; scan again to include them. */
+  changedSinceScan?: number;
   /** On "done": known files not found by this scan. */
   vanished?: number;
   /** On "done": most of the library vanished at once (drive not connected?), so nothing was marked missing. */

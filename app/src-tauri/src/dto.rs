@@ -119,6 +119,10 @@ pub struct ScanProgress {
     /// On `done`: files whose details (embedded metadata) could not be read.
     #[serde(skip_serializing_if = "is_zero")]
     pub details_unreadable: u64,
+    /// On `done`: files that changed while they were being looked at (not read; scan
+    /// again to include them).
+    #[serde(skip_serializing_if = "is_zero")]
+    pub changed_since_scan: u64,
     /// On `done`: known files not found by this scan.
     #[serde(skip_serializing_if = "is_zero")]
     pub vanished: u64,
@@ -165,6 +169,7 @@ impl ScanProgress {
             unreadable: 0,
             unreadable_paths: Vec::new(),
             details_unreadable: 0,
+            changed_since_scan: 0,
             vanished: 0,
             suspicious_vanish: false,
             excluded: 0,
