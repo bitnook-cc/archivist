@@ -1,5 +1,8 @@
 # Review findings — design and implementation
 
+> A second review of merged `main` (2026-11-22, `b3327d1`) starts at
+> "Second review" further down. It holds the open work; everything before it is ticked.
+
 > **Resolved; Library Desk import later removed (no backwards compatibility for 1.0).**
 
 Reviewed 2026-11-21 on branch `tauri-rewrite`. Every finding below was checked against
@@ -881,3 +884,1293 @@ filed. Zero-length files are the degenerate case (C14).
 - All 30 registered commands and their DTOs match the TypeScript side.
 - The three Tauri event listeners clean up correctly; infinite-query cursors and
   virtualizer keys are fine; there is no `any`.
+
+---
+---
+
+# Second review — 2026-11-22, `main` at `b3327d1`
+
+Everything above is the first review and is ticked. This part is new: it re-checks those
+findings on the merged code and lists what the merge added. Line numbers refer to
+`b3327d1`.
+
+## How to use this part
+
+- Same conventions as above. Verification labels:
+  - **Reproduced** — I ran it against the built code (a scratch harness on
+    `archivist-core`, or the CLI in a temporary library) and saw the wrong result.
+  - **Read** — I confirmed the cited code myself; not executed.
+  - **Reported** — found by one of seven reviewer subagents by reading; I did not re-read
+    every cited line.
+- New ID families: `O` organize and filing, `P` look-up providers, `X` reading file
+  content, `I` the indexing plan. `C`, `S` and `F` continue their numbering.
+- Each finding says how to fix it. Add a regression test for every **Reproduced**
+  finding; the repro is written so it can become one.
+- Not executed anywhere in this review: the desktop app itself, macOS code paths, live
+  cloud clients, and anything needing two computers.
+
+Build state: 406 Rust tests pass (4 ignored); `cargo fmt --check` and
+`cargo clippy -D warnings` are clean; `tsc`, `eslint` and all 76 Vitest tests pass.
+
+## Fix first
+
+| ID | What |
+|----|------|
+| C17, C18 | One odd file stops analysis for the whole library |
+| O1 | `plan`, `organize` and the app's stats crash on a duplicate copy |
+| C24, C25 | A missing catalog opens as an empty library; restore ignores another computer's stamp |
+| O2, O3 | Journals can move files outside the library; a crash during a swap loses Undo |
+| C21, C22 | Extracted details and cloud downloads can attach to the wrong book |
+| X1, X2 | A small crafted `.cb7` or PDF aborts the app |
+| F10 | The EPUB sanitiser can be skipped |
+| P1, P2 | Look-ups touch paths, and can run a program, outside what was approved |
+
+## Earlier findings: status
+
+31 of 42 are fixed, 11 partly, none ignored. I re-ran C1, C3–C9, C11, C12 and C14.
+
+| ID | Status now | What remains and how to fix it |
+|----|-----------|--------------------------------|
+| C2 | Partly | Runs are now stable, but round two of the same run spots the nodes round one proposed (`evidence.rs:344`, `:351`; `vocab.rs:590`), so the inflation moved inside one run. Fix: a node proposed in this run or still `proposed` must not count as a known name for spotting or for the 0.85 folder match; cap any suggestion whose path has no confirmed or seeded node above the top level below 0.8. `c2_reanalysis_is_stable` should assert that, not only run-to-run equality. `MAX_ROUNDS = 4` (`mod.rs:272`) commits silently when hit: report it. |
+| C9 | Partly | Hand-placed items (`grouping = 'user'`) never receive late files and nothing is offered. Any non-document file in a product folder now joins an accepted item without review. Fix: offer late files for user-grouped items as a suggestion; show attached files in Review as "added to …" with an undo. |
+| C10 | Partly | Only file bytes are budgeted (`extract/mod.rs:428`). lopdf's own allocations are not (see X2), and the budgets of extraction, thumbnails and the reader are separate 256 MB pools. PDFs over 200 MB are recorded as done and never retried. Fix: one shared budget; see X2 for the real fix (move lopdf out of process or drop it for PDFium). |
+| C13 | Partly | `SF_DATALESS` and the Windows attributes are checked in the scan walk and `cloud.rs` only. Extraction (`extract/mod.rs:363`, `:442`), thumbnails (`thumbs/mod.rs:300`) and look-up text (`providers/run.rs:561`, `providers/text.rs:24`) trust the last scan's `present` and will download a file the cloud client has evicted since. Fix: one helper, "open for reading if still local", that re-checks the placeholder state immediately before every open and skips or queues otherwise. Filing's `verify` needs the same guard. |
+| S3 | Partly | `details_unreadable` reaches the store (`app/src/state/store.ts:199`) but nothing renders it; no test for the unreadable counts. Fix: show it next to the other scan notices. |
+| S4 | Partly | A finished scan thread is still joined under the state mutex (`state.rs:605-607`); `ScanTask::stop` has no timeout (`state.rs:136-138`); `shutdown` takes the guard on the main thread before its timer starts (`state.rs:958`). Fix: take the task out under the mutex and join outside it, with a bound. |
+| F1 | Partly | `<summary>` is not in `CONTROLS` (`app/src/lib/keys.ts:4-23`), and Review renders the scan banner, whose notices are `<details><summary>`: Enter on "Show them" accepts every sure item. `[role=listbox]` is in `CONTROLS`, and the grid and table are listboxes, so Space no longer opens the preview from the list. Fix: add `summary` and `details`; for the list, check the key against what a listbox actually uses instead of excluding it wholesale. Add tests for both. |
+| F4 | Partly | `useReader.target` is never cleared (`app/src/state/reader.ts:20-24`), so the next library mounts the reader with the old item. Scan, look-up, cloud and thumbnail events carry no library id. `openFlow.ts:11` refetches A's keys against B. Fix: reset the reader store with the others; put the library root (or a session id, see S13) in every event and drop mismatches. |
+| F8 | Partly | Tests and lint exist, but CI is `workflow_dispatch` only and the release workflow runs neither. Fix: run `npm test`, lint and `cargo test` in the release workflow before building. |
+| D1 | Partly | Consent, hashing and key binding are in place. Gaps are P1–P5 and P8. |
+| D2 | Partly | See C27. |
+
+---
+
+## Core
+
+### C17 — A value with no letters or digits stops analysis for the whole library (High, Reproduced)
+
+- [ ] Fixed in: 
+
+**Where:** `Vocab::match_text` (`analyze/vocab.rs:441`), `target_of`
+(`analyze/resolve.rs:259`), the write loop (`analyze/mod.rs:411`).
+
+**What happens:** a level value whose normalised key is empty (`?`, `!!!`, `-`, `…`)
+matches nothing, so round one proposes a node with no alias. Round two cannot match that
+node either, proposes it again, and the insert fails with `a series named '!!!' already
+exists there`. The whole run rolls back, every time, for every item.
+
+**Repro:** comics library with `Image/!!!.cbz` and `Image/Saga/Saga v01.cbz`; scan,
+analyze. Or one CBZ whose `ComicInfo.xml` has `<Publisher>?</Publisher>`.
+
+**Fix:** drop candidates whose key is empty before they reach `target_of` (in
+`Builder::push` and in `resolve_user_path`, which should return the same error
+`node_create` gives). As a second line, an insert conflict for one node must skip that
+item's suggestion, not abort the run.
+
+**Done when:** both repros analyze cleanly and the odd file simply has no suggestion.
+
+### C18 — Chained supplements stop analysis with a foreign-key error (High, Reproduced)
+
+- [ ] Fixed in: 
+
+Found by the other review (`docs/reviews/2026-11-22-app-and-indexing.md`); confirmed.
+
+**Where:** `group::plan` (`analyze/group.rs:368`, `:385`), `apply_group`
+(`analyze/mod.rs:509`).
+
+**What happens:** `Big_Book.pdf`, `Big_Book_Maps.pdf` and `Big_Book_Maps_Player.png` in
+one folder. The middle file is an extra of the first and the parent of the third. The
+second join refers to an item the first join already deleted: `catalog error: FOREIGN KEY
+constraint failed`, and no item in the library gets analyzed.
+
+**Fix:** resolve group chains to their final owner before applying (union-find over the
+planned groups), so every member joins the surviving item once.
+
+**Done when:** the repro yields one item with three files, in either processing order.
+
+### C19 — The fuzzy-match cap is bypassed (Medium, Reproduced)
+
+- [ ] Fixed in: 
+
+**Where:** `resolve` adds the raw value of a fuzzy match as an alias while the node is
+unsaved (`analyze/resolve.rs:398-407`); `similarity` returns 1.0 for reordered words
+(`ontology/normalize.rs:143`).
+
+**What happens:** `Marvel/Wolverine/Wolverine v01.cbz`, `v02`, and
+`Marvel/Wolverines/Wolverines v01.cbz`. Round one caps the fuzzy match at 0.7 but stores
+`wolverines` as an alias; round two is then an exact match. Result: "Wolverines v01" is
+suggested under `Wolverine` at 0.946 and retitled "Wolverine v01", above the bulk-accept
+threshold. Design §6.5 says fuzzy matches are never bulk-accepted. `Superman Batman` and
+`Batman Superman` are also treated as the same name at full quality.
+
+**Fix:** never store an alias from a fuzzy match; remember per item that a level was
+matched fuzzily and keep its cap through later rounds. Score reordered words below 1.0
+so they are fuzzy too. `resolve_user_path` should treat only exact matches as existing.
+
+**Done when:** the repro keeps "Wolverines v01" below 0.8, and
+`fuzzy_matches_are_never_bulk_accepted` covers an unsaved node.
+
+### C20 — Alt-format grouping ignores the year in brackets (Medium, Reproduced)
+
+- [ ] Fixed in: 
+
+**Where:** `group::plan` keys on `stem_key(name)` (`analyze/group.rs:397`), which drops
+bracket groups.
+
+**What happens:** `DC/Batman/Batman 001 (2011).cbz` and `Batman 001 (2016).cbr` become
+one item with the 2016 issue as an "alt-format". Since C9 this also applies to accepted
+and filed items.
+
+**Fix:** include the parsed year (and volume and issue) in the key; group only when they
+agree or are absent on both.
+
+### C21 — Extracted details are bound to a path, not to verified content (High, Reproduced)
+
+- [ ] Fixed in: 
+
+Found by the other review; confirmed.
+
+**Where:** `extract::run` reads `root.join(path)` and writes the signals and
+`content_ver` under the catalog's hash for that path (`extract/mod.rs:442`, `:479-484`).
+Thumbnails and look-up text read the same way.
+
+**What happens:** scan a CBZ whose series is "Original"; replace the file with another
+comic; analyze; restore the original; scan and analyze again. The item still says
+"Replacement": the wrong comic's details were stored under the original's hash and
+marked done, so they are never re-read.
+
+**Fix:** before reading, compare the file's size and mtime with the location row; after
+reading, compare again. On any difference, discard the result and leave the blob
+unextracted so the next scan re-queues it. The same contract belongs in thumbnails,
+look-up text and the planned text index (see I2).
+
+**Done when:** the repro reports "Original" at the end, and a file replaced between scan
+and analyze is reported as "changed, scan again" instead of being read.
+
+### C22 — A downloaded cloud file can merge two different books (High, Reproduced)
+
+- [ ] Fixed in: 
+
+Found by the other review; confirmed.
+
+**Where:** placeholder handling in `scan/record.rs:169-172`, `:333-335`, `:593`, `:659`.
+
+**Repro:** `x/A1.cbz` and `y/A2.cbz` with the same content, `z/B.cbz` different. Scan.
+Replace `x/A1.cbz` with a stub `x/.A1.cbz.icloud`; scan. Replace the stub with a real
+`x/A1.cbz` holding B's bytes; scan. The catalog goes from two items to one: A's item is
+gone and A's untouched copy `y/A2.cbz` now belongs to B's item.
+
+**Fix:** when a placeholder path turns out to hold other content, re-attach only that
+location. Merge a whole item into another only if the item consists of that placeholder
+alone. Never move blobs that still have their own present locations.
+
+**Done when:** the repro ends with two items, A owning `y/A2.cbz` and B owning both of
+its paths.
+
+### C23 — Copy, then edit, gives two files one identity depending on file names (Medium, Reproduced)
+
+- [ ] Fixed in: 
+
+Found by the other review; confirmed.
+
+**Where:** `Recorder::record_hashed` (`scan/record.rs:240-257`) asks whether the old
+content "still lives at another path" using locations already in the catalog.
+
+**What happens:** scan `A.pdf`; copy it to `Z.pdf`; edit `A.pdf`; scan. `A.pdf` is
+processed first, `Z.pdf` is not in the catalog yet, so the edit supersedes and both
+contents end up in one item. With the names the other way round the result is correct
+(two items), as design §4.1 intends.
+
+**Fix:** decide supersession after all files of the scan are hashed: first record which
+old hashes still have a live path in this scan (old or newly found), then assign.
+
+**Done when:** both name orders give two items.
+
+### C24 — A missing catalog opens as a new, empty library (High, Reproduced)
+
+- [ ] Fixed in: 
+
+**Where:** `backup::on_open` returns early when there is no catalog (`backup.rs:131`);
+`Catalog::open` then creates one (`catalog/mod.rs:38`).
+
+**What happens:** with three snapshots in `.archivist/backups`, delete
+`catalog.sqlite3` (or let a sync client deliver `library.toml` first) and run any
+command: exit 0, zero items, no warning. Later sessions snapshot the empty lineage and
+rotate the good snapshots out.
+
+**Fix:** separate "create" from "open". `Library::open` on a library whose
+`library.toml` exists but whose catalog does not must return a distinct error
+(`CatalogMissing`), and the app and CLI must offer the latest snapshot, exactly as for
+`CatalogDamaged`. Only `Library::create` may create a catalog. Never prune snapshots of a
+different lineage (store the library id and a lineage marker in each snapshot's name or
+metadata).
+
+**Done when:** the repro refuses to open and offers the newest snapshot.
+
+### C25 — Restore ignores the other-computer stamp, and has unsafe steps (High, Reproduced)
+
+- [ ] Fixed in: 
+
+Found by the other review; confirmed.
+
+**Where:** `backup::restore` takes only the OS lock (`backup.rs:214-240`).
+
+**What happens:** with a fresh stamp from another machine, `archivist info` refuses, but
+`archivist restore <snapshot>` succeeds without `--force-open`, replaces the catalog and
+leaves the stamp. Also: the staged copy is not fsynced, the `-journal` file of a
+rollback-mode catalog is not handled, and between moving the old catalog aside and
+renaming the new one in there is no catalog (which C24 then turns into an empty one).
+
+**Fix:** restore must go through the same ownership check as open (lock, stamp, force
+flag) and hold it for the whole replacement. Fsync the staged file; handle `-journal`;
+leave a small marker file during the swap so an interrupted restore is finished or
+undone on the next open.
+
+### C26 — A failed snapshot blocks opening; a foreign catalog is snapshotted first (Medium, Read)
+
+- [ ] Fixed in: 
+
+**Where:** `library.rs:364-368`: `backup::on_open(…)?` runs before `Catalog::open` and
+before the library-id check.
+
+**What happens:** a full disk at `VACUUM INTO`, or a snapshot file the sync client holds
+while `prune` deletes it, makes the library unopenable; the only way out is editing
+`keep = 0` by hand. A catalog from another library is snapshotted (evicting a real one)
+and migrated before `WrongCatalog` is returned; the app then offers that foreign
+snapshot as "latest".
+
+**Fix:** a snapshot failure is a warning on the open result, not an error. Check the
+library id on a read-only connection before snapshotting or migrating. Clean up `.tmp`
+leftovers.
+
+### C27 — The machine stamp does not stop two writers (Medium, Read)
+
+- [ ] Fixed in: 
+
+Remaining part of D2.
+
+**Where:** `StampHandle::heartbeat_at` writes without reading (`stamp.rs:156-162`); the
+CLI never calls it; freshness compares two machines' clocks (`stamp.rs:57`).
+
+**What happens:** machine A sleeps for eleven minutes, or runs a long `archivist scan`
+(no heartbeat at all in the CLI). B sees a stale stamp and takes over with a warning. A
+wakes, overwrites B's stamp and both write the catalog. A clock ten minutes ahead sees
+a live stamp as stale. `machine-id` lives in roaming `%APPDATA%`, so two machines of one
+user can share it.
+
+**Fix:**
+- Read the stamp before every heartbeat; if it names another machine, stop writing and
+  tell the user (`TakenOver`).
+- Start a heartbeat thread for every writable session in core, so the CLI gets it too.
+- Re-check ownership after a long gap between heartbeats (sleep).
+- Add tolerance for clock skew, and treat a heartbeat from the future as fresh only up
+  to a bound.
+- Keep `machine-id` in the local (non-roaming) data folder and compare the host name too.
+
+### C28 — After a crash or Ctrl-C, innocent files are marked as the cause (Medium, Read)
+
+- [ ] Fixed in: 
+
+**Where:** `attempt::begin` (`attempt.rs:51-53`); used by extraction
+(`extract/mod.rs:438-441`) and covers (`thumbs/mod.rs:302-308`). The CLI has no Ctrl-C
+handling (`archivist-cli/src/main.rs:466`, `:550`).
+
+**What happens:** when the process dies for any reason, every worker's current file has
+a marker. On the next run all of them are recorded as "stopped Archivist last time" at
+the current version: no metadata, or a permanent "no cover", until a version bump.
+
+**Fix:** after an unclean exit, retry the marked files one at a time (in a child
+process, or serially with a fresh marker each); only a file that dies again alone is
+recorded. Wire Ctrl-C to the cancel flag in the CLI and clear markers on a clean cancel.
+
+### C29 — Excluding files deletes online-only items, and leaves empty ones behind (Medium, Read and Reproduced)
+
+- [ ] Fixed in: 
+
+**Where:** `Recorder::mark_missing` (`scan/record.rs:461`, `:480-494`).
+
+**What happens:** adding `*.pdf` to the ignore list and scanning deletes the items of
+online-only PDFs together with their placement, tags and reading state
+(`record.rs:488-492`). Local files that become excluded keep their item, which is then
+listed and counted in the inbox with no files (reproduced: narrowing `extensions` to
+`cbz` leaves the PDF's item in `archivist ls`).
+
+**Fix:** treat both the same way: keep the item and its decisions, mark it excluded
+(hidden from lists and counts), and bring it back when the rule is removed.
+
+### C30 — The mass-vanish guard miscounts online-only files (Medium, Reproduced)
+
+- [ ] Fixed in: 
+
+Found by the other review; confirmed.
+
+**Where:** `scan/record.rs:463`, `:497-498`: `gone` includes `pending` rows, `known`
+counts only `present`.
+
+**Repro:** 1,000 `.icloud` stubs, scan, delete 20, scan:
+`suspicious_vanish = true`, nothing marked.
+
+**Fix:** use the same population (previously live and in scope, present plus pending) on
+both sides of the ratio. Add a test for the guard together with exclusions (C5).
+
+### C31 — Rejections: three leaks (Low, Reported)
+
+- [ ] Fixed in: 
+
+- `node_rejections.parent_id` has no foreign key and node ids are reused
+  (`catalog/schema.rs:109-114`, `:87`), so a rejection can attach to a later node or be
+  forgotten when its parent is pruned. Fix: `ON DELETE CASCADE`, and `AUTOINCREMENT` on
+  `nodes.id`.
+- A rejected seed name comes back through the implied-ancestor branch
+  (`resolve.rs:299-316`) and through a different spelling (`vocab.rs:451` checks the
+  text's key, not the node). Fix: check rejections against the target node in every
+  branch.
+- Rejecting a tag value does not stick: `tags::Resolver::node` (`tags.rs:345-365`) never
+  reads rejections, so the next sync recreates it as confirmed.
+
+### C32 — Saving settings over an unreadable `library.toml` drops look-ups and comments (Medium, Reproduced)
+
+- [ ] Fixed in: 
+
+Found by the other review; confirmed.
+
+**Where:** `Library::save_config` (`library.rs:541-546`) uses
+`read_to_string(..).unwrap_or_default()`; `merge_toml` (`library.rs:948-949`) falls back
+to the freshly serialised known fields when the current text does not parse.
+
+**Repro:** add a `[providers.my-script]` table and a comment; make the file invalid TOML
+(as a half-typed edit would); call `save_config`. It succeeds, and the table and comment
+are gone.
+
+**Fix:** return an error, without writing, when the existing file cannot be read or
+parsed.
+
+### C33 — Smaller core items (Low, Reported)
+
+- [ ] Fixed in: 
+
+- `item_assign_path_with` commits `resolve_user_path` (new confirmed nodes, cleared
+  rejections) before the assignment; a refused `teach` value leaves those nodes behind
+  (`library.rs:898-904`). Do both in one transaction.
+- Rename shortcut without a file key: files that were ever online-only have no stored
+  key, so they match on size and mtime alone (`scan/mod.rs:220`; `record_unchanged`
+  never rewrites the key). Store the key when a placeholder becomes local.
+- `gatherable` rescans the whole folder for every file in it (`group.rs:302-306`):
+  quadratic for a folder of thousands of images. Cache per folder.
+- `refresh_fts_under` rebuilds one row per item under a node in the same transaction,
+  unbounded (C8's fix). Batch it.
+- `item_unplace` clears `user` signals but not `placeholder_signals`
+  (`review.rs:663-668`); the item is re-suggested at its old place.
+- Items with no present file keep an old suggestion row and `proposed` status, and
+  `accept_all` accepts them.
+- C7: `й`/`и` and `ї`/`і` still merge (U+0306 and U+0308 are in the stripped range), and
+  aliases stored before the change are not re-normalised.
+- C11 on Unix: `std::path::absolute` keeps `..`, so `archivist organize ../Other` run
+  inside a library acts on that library.
+
+---
+
+## Organize and filing
+
+This code was reviewed for the first time. Solid: the Windows and macOS no-replace
+renames, the source check before every move, journal durability before the first move,
+temporary names, undo order, the sanitizer's handling of `..`, drive and UNC prefixes,
+streams and reserved names, and the cleanup's refusal to delete non-junk files.
+
+### O1 — `plan` panics when a duplicate lies outside the item's folder (High, Reproduced)
+
+- [ ] Fixed in: 
+
+**Where:** `plan_build` (`plan.rs:513-518`, `:547-550`): `common` is computed from the
+first copy of each blob, then `loc.path[common.len() + 1..]` is taken for every copy.
+
+**Repro:** `Downloads/Comics/saga.cbz` and an identical `saga.cbz` in the root; assign
+the item; `archivist plan` panics with `start byte index 17 is out of bounds`. The same
+code runs for `organize`, the app's plan and the sidebar's "to organize" count
+(`app/src-tauri/src/lib.rs:315`), so the app's stats fail until the copy is removed.
+
+**Fix:** render only the copy that will move; for the others use `strip_prefix` on path
+components and fall back to the file name. Never slice a path by a length taken from
+another path.
+
+**Done when:** the repro plans the move and lists the root copy as a duplicate left in
+place; a test covers a duplicate above, beside and below the common folder, with
+non-ASCII names.
+
+### O2 — Journal paths are not validated (High, Read)
+
+- [ ] Fixed in: 
+
+**Where:** `journal::load` checks only `format` (`journal.rs:264`); `fsops::abs_path`
+pushes every part of `from`, `to` and `from_disk` (`filing/fsops.rs:28-33`).
+
+**What happens:** `..` escapes the root on macOS and Linux; on Windows a part that is an
+absolute path replaces the root. A library folder received from someone else can carry a
+journal in state `applying` whose `to` is outside the library; `archivist resume` (no
+confirmation, `archivist-cli/src/main.rs:798`) or the app's "finish" prompt then moves a
+file there, creating folders on the way.
+
+**Fix:** validate every journal path on load with the same rules as `files::resolve`
+(relative, no `..`, no absolute or prefixed component, not under `.archivist/`), and
+reject the journal otherwise. Make `abs_path` refuse such parts for every caller. Check
+that the journal's library id matches (add it to the journal), and ask before resuming a
+journal this machine did not write.
+
+### O3 — A crash during dependent moves loses Undo (High, Reproduced by simulation)
+
+- [ ] Fixed in: 
+
+Found by the other review and, independently, by my filing reviewer; confirmed.
+
+**Where:** reconcile (`filing/mod.rs:343`) accepts an entry as done only when
+`!exists(src) && exists(dst) && verify(dst)`.
+
+**What happens:** in a swap or a chain (`v02→v03`, `v01→v02`) the source name exists
+again after the next move. Simulated crash state for a two-file swap (all three renames
+on disk, journal still all `pending`): `archivist resume` reports three failures
+("changed since the last scan"), marks the journal complete and leaves the files
+swapped; `archivist undo --last` then moves nothing. For a chain, rollback reverses only
+the last move and reports success.
+
+**Fix:** reconcile by expected content, not by absence of the source: an entry is done
+if the destination holds the entry's hash, whatever is at the source now. Process
+entries in order and track which hash each path should hold after each step. Flush the
+journal before a move whose source path a later entry will reuse.
+
+**Done when:** a test interrupts after every rename of a swap and of a three-step chain
+and asserts file names and hashes after resume, after rollback and after undo.
+
+### O4 — Resume deletes the source when an identical file is already at the target (Medium, Reproduced)
+
+- [ ] Fixed in: 
+
+Found by the other review; confirmed.
+
+**Where:** `filing/mod.rs:270-276`: when resuming, a target that verifies is taken as
+"our cross-volume copy finished" and the source is removed.
+
+**Repro:** interrupted journal with `Downloads/Saga v01.cbz → Image/Saga/Saga v01.cbz`
+still pending; an identical file appears at the target (a sync client, a second
+download); `archivist resume` deletes the source and reports one file moved. No content
+is lost, but a file Archivist did not create was adopted and another was deleted.
+
+**Fix:** record in the journal that this run published the target (entry state
+`copied`) before the source may be removed. Without that record, keep both and report
+the conflict.
+
+### O5 — The fallback rename is check-then-replace (Medium, Read)
+
+- [ ] Fixed in: 
+
+**Where:** `checked_rename` (`filing/fsops.rs:157-165`), reached on macOS for
+`ENOTSUP`/`EINVAL` and elsewhere when `link` is unsupported: exFAT and SMB volumes.
+
+**What happens:** a file created at the target between the check and `fs::rename` is
+replaced, and the journal records a clean move.
+
+**Fix:** claim the name first with `create_new`, then rename over that placeholder; or
+refuse to file on volumes without an atomic no-replace rename and say so.
+
+### O6 — Cross-volume moves: cleanup and leftovers (Medium, Read)
+
+- [ ] Fixed in: 
+
+**Where:** `copy_verified` (`filing/fsops.rs:225-236`, `:263-265`).
+
+**What happens:** the error handler removes `<to>.archivist-part` whenever anything
+failed, including when `create_new` failed because that file already existed, or when
+opening the source failed: it can delete a file this call did not create. A crash
+mid-copy leaves the part file; nothing reports or removes it, and a library with
+`extensions = []` catalogs it. If the source cannot be deleted after the copy, the
+verified copy stays at the target, unknown to journal and catalog.
+
+**Fix:** use a unique temporary name per run and remove it only if this call created it.
+Record `copied` in the journal (as in O4). On resume and in scans, recognise and report
+leftover part files.
+
+### O7 — Targets are not checked for links, nested libraries or ignore rules (Medium, Read)
+
+- [ ] Fixed in: 
+
+**Where:** `plan.rs:685`, `filing/fsops.rs:209` (`create_dir_all` on the target's
+parent).
+
+**What happens:** if `Marvel` inside the library is a junction or symlink to another
+drive, an item rendering to `Marvel/X-Men/…` is copied there and deleted from the
+library; the scanner does not follow links, so the item goes missing. The same applies
+to a target inside a nested library or under an ignored folder.
+
+**Fix:** while planning, walk each target's existing ancestors and block the item if any
+is a link, a nested library or matched by `[scan] ignore`.
+
+### O8 — Journal file name and inner id; unreadable journals (Medium, Read)
+
+- [ ] Fixed in: 
+
+**Where:** `journal.rs:289-296`, `filing/mod.rs:797`.
+
+**What happens:** a sync client's conflict copy of a journal file is listed as pending
+under its inner id; resume and rollback load the real file and answer "not
+interrupted", while scans, assignments and apply refuse until the copy is deleted by
+hand. A pending journal that fails to parse, or has a newer format, is only logged, so
+work proceeds over an interrupted run.
+
+**Fix:** require file name and inner id to agree and ignore (but report) files that do
+not. Treat an unreadable journal as pending: block, and tell the user which file.
+
+### O9 — Smaller filing items (Low, Reported)
+
+- [ ] Fixed in: 
+
+- Undoing an older plan resets the status of items that plan did not move
+  (`filing/mod.rs:657-662`).
+- `link` + `unlink` (`fsops.rs:139-140`): if `unlink` fails both names exist and the
+  entry is `failed`.
+- Sanitizer (`schema.rs`): `COM0`/`LPT0` are not reserved (`:343`); bidi and zero-width
+  characters pass (`:354`); total path length is never checked (macOS 1024), so the
+  failure comes at apply instead of as a plan error.
+- Cleanup (`fsops.rs:323-339`): the configured inbox folder is removed when emptied;
+  junk files are deleted before `remove_dir` is known to succeed.
+- Windows FFI (`fsops.rs:116-122`): an interior NUL is not rejected.
+- The first creation of `journal/` is not fsynced in its parent.
+
+### O10 — Filing test gaps (Low, Reported)
+
+- [ ] Fixed in: 
+
+Crash injection has one injection point and at most six moves. Not covered: the 32-entry
+flush boundary, a crash between catalog commit and flush, a crash in `finish`, during
+rollback or a second time on resume, chained moves (O3), duplicates outside the common
+folder (O1), a real cross-volume move, `checked_rename`, link targets, journal
+validation, undoing an older plan, and locked-file retries.
+
+---
+
+## Look-up providers
+
+Reviewed for the first time, against decision D1. Honoured: core never treats
+`enabled` as permission (`providers/run.rs:202-206`), only command providers get an
+absolute path, the cache key includes the config hash, keys live in the OS keychain and
+are never logged or returned, redirects are not followed, commands run without a shell
+and are killed as a tree on timeout.
+
+### P1 — Listing look-ups touches any path named in `library.toml`, before consent (High, Read)
+
+- [ ] Fixed in: 
+
+**Where:** `config::library_path` (`providers/config.rs:567-584`): an absolute candidate
+is used as is and `path.exists()` is called on it. Reached for every command argument
+and `files` entry from `entries()`, which runs when Settings › Look-ups opens, after
+every scan with `auto = true`, and for `archivist providers list`.
+
+**What happens:** a library received from someone else has
+`command = ["\\\\some.host\\share\\x.exe"]`. Opening it, or its look-up settings, makes
+Windows contact that host and offer the user's NTLM credentials. Nothing was approved.
+
+**Fix:** never touch the file system for an absolute, UNC or drive-prefixed argument;
+classify such arguments by syntax only. Resolve and hash only relative paths that stay
+inside the library after normalising, and do that only when the user opens the approval
+dialog for that provider.
+
+### P2 — On Windows the program that runs can be outside the approved hash (High, Read)
+
+- [ ] Fixed in: 
+
+**Where:** `CommandProvider::program` (`providers/command.rs:73-83`) and the hashing in
+`config.rs:376-477`.
+
+**What happens:** `command = ["tools/tag"]` names no existing file, so nothing is
+hashed; Windows then runs `tools\tag.exe`. A sync partner can replace that file after
+approval and it runs without re-asking. Likewise `.\run.bat` with `files = ["run.bat"]`
+hashes the batch file while `run.bat.exe` is tried first.
+
+**Fix:** resolve the program to the exact file that will be executed (apply the
+platform's extension rules yourself, then pass the full path), require it to exist, hash
+that file, and refuse otherwise.
+
+### P3 — The consent text can mislead (Medium, Read)
+
+- [ ] Fixed in: 
+
+- `is_loopback` accepts any host starting with `127.` (`providers/secrets.rs:131-137`;
+  the same test in `app/src-tauri/src/lookups.rs:277`), so
+  `http://127.0.0.1.example.com/v1` is shown as "on this computer" and skips proxy and
+  rate limits. Fix: parse the host as an IP address; one shared classifier for core and
+  shell.
+- The CLI prints the provider summary raw (`archivist-cli/src/main.rs:1051`); control
+  characters in `library.toml` can rewrite the line being approved. Fix: strip control
+  characters in `command_line` (`config.rs:633-644`).
+- The summary says a command runs "in the library folder" (`providers/mod.rs:441`); it
+  runs in a temporary folder.
+
+### P4 — Approval can be given by the page alone (Medium, Read)
+
+- [ ] Fixed in: 
+
+**Where:** `provider_allow(id, configHash)` then `providers_run`
+(`app/src-tauri/src/lib.rs:951-962`, `:1079-1088`).
+
+**What happens:** there is no native confirmation, including for command look-ups,
+which run a program. Any script running in the main frame (see F10) can approve and run
+one.
+
+**Fix:** show the approval for command and non-loopback look-ups in a native dialog from
+Rust, with the text built in Rust.
+
+### P5 — A key is bound to an origin, not an endpoint, and plain HTTP is allowed (Medium, Read)
+
+- [ ] Fixed in: 
+
+**Where:** `providers/secrets.rs:93-128`; the summary shows only the origin
+(`providers/mod.rs:462`).
+
+**What happens:** a key saved for `https://gateway.example/v1/me/…` is sent to
+`https://gateway.example/v1/someone-else/…` defined by another library once that is
+approved; the prompt names only the origin the user already trusts. Non-loopback
+`http://` endpoints receive the key with no warning.
+
+**Fix:** store the key per full endpoint (scheme, host, port, path prefix) and show the
+full endpoint in the prompt. Refuse a key over plain HTTP to a non-loopback host, or
+require an explicit override.
+
+### P6 — Answers are trusted more than the design says (Medium, Read)
+
+- [ ] Fixed in: 
+
+- A suggestion can reach "Sure" on provider output alone when every level names a
+  confirmed or seeded node (`analyze/resolve.rs:153-162`; `tests/providers.rs:269-270`
+  asserts it for a file named `0001.cbz`). An LLM is given `library.known`, so text it
+  echoes can steer a file into any existing folder at bulk-accept confidence. Fix: cap
+  any level whose only evidence is a provider below 0.8.
+- Tags skip review: a tag or field with confidence ≥ 0.5 creates a **confirmed** node
+  and is applied (`tags.rs:363`, `:557`). Fix: create provider-sourced tag values as
+  `proposed` and show them in Review.
+- Bounds (`providers/mod.rs:167-194`) limit tags to 100 and values to 300 characters,
+  but not the number of fields or the length of `type` and field keys. Bound them.
+
+### P7 — More leaves the computer than the consent lists (Medium, Read)
+
+- [ ] Fixed in: 
+
+**Where:** request building in `providers/mod.rs:62` and `providers/run.rs:579-580`;
+consent text at `providers/mod.rs:408-411`.
+
+**What happens:** LLM and command requests also carry the content hash, media type,
+library type and levels, and all non-provider signals including the user's own
+corrections. The text lists only name, path, metadata, text and known names. In the
+other direction, the Metron and ComicVine text promises "year and publisher", which are
+never sent.
+
+**Fix:** generate the consent text from the same structure that builds the request, and
+test that every field sent is named.
+
+### P8 — `auto` is controlled by the library and covered by no approval (Medium, Read)
+
+- [ ] Fixed in: 
+
+**Where:** `providers/config.rs:243`; `archivist-cli/src/main.rs:476-478`;
+`app/src-tauri/src/lookups.rs:426-429`.
+
+**What happens:** a synced `library.toml` that flips `auto = true` makes every later
+scan send new items to already-approved providers without asking.
+
+**Fix:** make "run automatically after a scan" part of the per-machine approval.
+
+### P9 — Smaller provider items (Low, Reported)
+
+- [ ] Fixed in: 
+
+- Cancel is checked only between files (`run.rs:346`); a timeout can be 3,600 s; one LLM
+  file can make four requests; the app holds the library lock throughout. Add a stop
+  after repeated timeouts and a cancel that interrupts a request.
+- A huge `Retry-After` overflows `Instant::now() + delay` (`limit.rs:114`) and panics.
+  Clamp it.
+- The cache key has no request inputs: a comic look-up uses the series and issue parsed
+  from the file name (`comics.rs:85`) but is cached by content and config
+  (`run.rs:445`), so correcting the name keeps returning the old answer; empty answers
+  are cached forever. Hash the normalised request, and add a refresh.
+- The Windows job object is attached after spawn (`command.rs:315`), so an early
+  grandchild can escape.
+- `PYTHONSAFEPATH=1` (`command.rs:299`) stops `tools/tag.py` importing a sibling module
+  on Python 3.11+, the shape the design documents.
+- A copy of a library with the same id and config inherits the approval.
+
+---
+
+## Reading file content
+
+Reviewed for the first time. Files in a library come from downloads and bundles, so they
+are treated as hostile. Solid: nothing is extracted to disk; ZIP entry sizes are capped;
+image dimensions are checked before allocation; the PDFium helper is a separate process
+with capped bitmaps and a pinned, checksummed download; the page scheme serves only
+image types with `nosniff`.
+
+### X1 — A tiny `.cb7` aborts the app (High, Read)
+
+- [ ] Fixed in: 
+
+**Where:** `sevenz::open` (`extract/archive.rs:386-392`) calls `Archive::read` and only
+then checks the entry count; `sevenz-rust2` allocates `vec![…; num_files]` from the
+header (`reader.rs:468`) and `buf.resize(buf_size, 0)` from an encoded header's size
+(`:364`).
+
+**What happens:** a file of about 50 bytes with a header claiming billions of entries
+makes the allocation fail, and Rust aborts the process. It is reached from analysis,
+thumbnails and every reader open. `catch_unwind` does not help.
+
+**Fix:** parse 7z (and RAR, see X4) in a helper process like PDFium, with a memory limit
+on the process; or pre-validate the header's counts and unpack sizes against the file
+size before calling the library. Set an LZMA dictionary limit.
+
+### X2 — A small PDF aborts the app through lopdf (High, Read)
+
+- [ ] Fixed in: 
+
+**Where:** `pdfsafe::load_filtered` and `guard_object_stream`
+(`extract/pdfsafe.rs:314-326`); lopdf `parser_aux.rs:287`
+(`vec![0_u8; field_widths[0] as usize]`) and unbounded inflation in
+`decompressed_content`.
+
+**What happens:** a PDF of a few hundred bytes with `/W [1099511627776 0 0]` in its xref
+stream allocates a terabyte before any filter runs. A compressed object stream of 1 MB
+can inflate to tens of GB, once in the guard and again in lopdf. The byte budget charges
+file size only.
+
+**Fix:** stop parsing PDFs in-process. Get title, author and page count from the PDFium
+helper, which already has limits, timeouts and crash isolation, and drop lopdf; or run
+lopdf in the same helper. This also closes C10 and X3.
+
+### X3 — The nesting pre-scan can be bypassed (Medium, Read)
+
+- [ ] Fixed in: 
+
+**Where:** `extract/pdfsafe.rs:129`, `:173-178`, `:188-193`. The scanner reads the file
+linearly; lopdf parses wherever the xref points and recurses without limit.
+
+**What happens:** deeply nested arrays hidden in a comment, an unterminated string or a
+stream body are not counted, and an xref entry pointing at them overflows the stack.
+Extraction skips the file next run thanks to its marker, but look-up text
+(`providers/text.rs:50-52`) has no marker, so the app dies on every look-up that asks
+for text.
+
+**Fix:** as X2. Until then, give `providers/text.rs` the same marker.
+
+### X4 — unRAR parses hostile archives inside the app process (Medium, Read)
+
+- [ ] Fixed in: 
+
+**Where:** `extract/archive.rs:211-213`, `:273`. The design keeps PDFium out of process
+for this reason (`docs/design.md:304-306`). A RAR5 dictionary of up to 4 GB is allocated
+per read outside the byte budget, and `unrar` 0.5.8 unwraps an unknown error code
+(`open_archive.rs:556`), which kills a reader page thread. The RAR fixtures are
+stored-only, so no test exercises decompression.
+
+**Fix:** move RAR (and 7z) reading into a helper process; add a compressed RAR fixture.
+
+### X5 — Comic pages stored with backslash names cannot be read (Medium, Read)
+
+- [ ] Fixed in: 
+
+Also reported, with a real ZIP, by the other review.
+
+**Where:** `archive::list` stores `entry.name().replace('\\', "/")`
+(`extract/archive.rs:92`); `archive::read` looks the name up verbatim (`:116`).
+
+**What happens:** a CBZ written on Windows with `Saga\p01.jpg` shows a cover and the
+right page count, and every page fails.
+
+**Fix:** keep the entry index (or raw name) next to the display name and read by that.
+
+### X6 — A slow file is recorded as a crashing one (Medium, Read)
+
+- [ ] Fixed in: 
+
+**Where:** `thumbs/mod.rs:264-271`; `reader/pdf.rs:466-467`.
+
+**What happens:** a cover render that misses its 17 s limit for any reason (network
+drive, busy machine) writes a "cannot render" marker and, without an embedded image, a
+permanent "no cover". In the reader, three slow pages disable the document for the
+session.
+
+**Fix:** distinguish timeout from crash; retry timeouts later with a longer limit and
+never make them permanent.
+
+### X7 — Smaller parsing items (Low, Reported)
+
+- [ ] Fixed in: 
+
+- The ZIP entry-count check looks only at the last end-of-directory record
+  (`extract/mod.rs:265-268`); the `zip` crate can fall back to an earlier one.
+- In solid archives, pages after the first 256 MB cannot be shown, and each run of pages
+  re-decodes from the start (`archive.rs:328-336`, `reader/comic.rs:180-189`).
+- The reader trusts the helper's stream: unbounded channel, and the `page` of an answer
+  is not compared with the request (`reader/pdf.rs:143`, `:292-300`, `:432-436`).
+- Serve mode has no watchdog until after the hello line
+  (`archivist-render/src/main.rs:250`).
+- Thumbnails ignore EXIF orientation (`thumbs/cover.rs:103`).
+- `scripts/fetch-pdfium.sh:100` runs `rm -rf "$dest"` on a user-supplied `PDFIUM_DIR`.
+
+---
+
+## Tauri shell
+
+S1, S2 and S5–S12 are fixed and mostly tested. The page scheme, capabilities, key
+handling and the command contract are clean.
+
+### S13 — During a library switch, commands act on the wrong library (Medium, Read)
+
+- [ ] Fixed in: 
+
+Found by my shell reviewer and by the other review.
+
+**Where:** `AppState::install` (`app/src-tauri/src/state.rs:941-946`),
+`library_open` (`lib.rs:195-199`), `app/src/state/openFlow.ts:10-13`.
+
+**What happens:** B is installed, then the command blocks while A is dropped (at least
+250 ms, up to 13 s with a look-up in flight). The screen still shows A and B accepts
+writes. "Accept all" pressed in that window runs on B; `proposal_accept {ids}` and the
+`node_*` commands carry plain integer ids that also exist in B.
+
+**Fix:** give each open library a session id; every mutating command carries it and is
+refused on mismatch. Disable the old view as soon as a switch starts.
+
+### S14 — Nothing restricts navigation, and the asset scope is wide (Medium, Read)
+
+- [ ] Fixed in: 
+
+**Where:** `tauri.conf.json:21` (`dragDropEnabled: false`), `:28`
+(`"scope": ["**/.archivist/thumbs/**"]`); no `on_navigation` in `lib.rs:1195-1217`; no
+global `dragover`/`drop` handler in the frontend.
+
+**What happens:** a file dropped on the window is likely to make the webview navigate to
+it; the UI is gone until restart (not run). The static scope serves any file under any
+folder of that name on disk with a sniffed type, and Tauri treats documents from
+registered schemes as local, so an HTML file planted in a library's thumbs folder and
+navigated to could call every command.
+
+**Fix:** add an `on_navigation` handler that allows only the app's own origin; prevent
+default on `dragover` and `drop` at window level; remove the static glob and rely on
+`allow_directory` for the open library, revoked on close; serve thumbnails with an
+explicit image type.
+
+### S15 — The state mutex is held across catalog-wide work (Medium, Read)
+
+- [ ] Fixed in: 
+
+Also reported by the other review, with timings.
+
+**Where:** `library_stats` builds a full filing plan on every call
+(`lib.rs:304-318`); `items_query` counts the whole list and then calls `item_get` per
+row (`items.rs:290-302`); sorting by size loads details for every row (`items.rs:355`);
+counting missing items walks all items (`items.rs:402`).
+
+**What happens:** every other command waits, including `scan_cancel`, `plan_cancel` and
+reader page requests. On a 5,000-item catalog the other review measured about 0.4 s for
+50 summaries.
+
+**Fix:** use the core's set-wise queries (`items_count`, size keyset pagination, the
+missing predicate) and compute "to organize" with a count query, not a plan. Hold the
+state mutex only to clone a handle to the read connection.
+
+**Done when:** a shell-level test on a catalog of several thousand items, with some
+missing and some online-only files, measures the first page, the next page sorted by
+size, and the sidebar counts, and each stays within a stated budget.
+
+### S16 — `backup_restore` closes the library first (Low, Read)
+
+- [ ] Fixed in: 
+
+**Where:** `lib.rs:279-284`. If the reopen fails, the UI keeps showing the library and
+every command answers "No library is open" (the S1 shape again). Reopen on failure, or
+return a result the UI treats as "closed".
+
+### S17 — The release workflow rebuilds the draft on every push (Medium, Read)
+
+- [ ] Fixed in: 
+
+**Where:** `.github/workflows/release.yml:45` checks for tag `v<version>`; the build
+creates a draft release (`:172`), which has no tag.
+
+**What happens:** each later merge rebuilds and overwrites the draft's installers;
+publishing then tags one commit with binaries from another. `docs/RELEASING.md` says
+otherwise. Actions are pinned by mutable tag in the job that holds the signing keys.
+
+**Fix:** check for an existing release (draft included) with that name; add a
+`concurrency` group; pin actions by commit SHA.
+
+### S18 — Smaller shell items (Low, Reported)
+
+- [ ] Fixed in: 
+
+- On Windows the updater's `install()` exits the process directly
+  (`app/src/api/tauri.ts:156-157`), so `shutdown` never runs: a scan or look-up is
+  killed. Call the shutdown path first.
+- A worker panic poisons the library mutex; `try_lock` then always fails
+  (`state.rs:352`, `:378`, `:170`) and reading progress is dropped at close. Recover the
+  poisoned lock as elsewhere.
+- Reading-status changes queued during a scan are not flushed when the scan ends, and
+  `scan_status` returns nothing once a scan has finished, so a fast first scan's result
+  can be missed (`state.rs:350`, `:521`). Keep the last terminal outcome per session,
+  and flush the queued reading writes when the worker releases the library.
+- During a switch, the old library's look-up events still arrive (`state.rs:145`,
+  `:152`). See S13.
+- After Organize moves an open book, an uncached page can fail: the handler relocates
+  only on an I/O error (`reader.rs:563`), and the RAR and PDF backends report a missing
+  file differently. Relocate on "not found" from any backend.
+- `open_path` launches any catalogued file type (`lib.rs:439-441`); with
+  `extensions = []` that includes executables. Restrict to known document types or ask.
+
+---
+
+## Frontend
+
+F2, F3, F5, F6, F7 and F9 are fixed. Secrets handling, listener clean-up and reader
+navigation bounds are clean.
+
+### F10 — The EPUB sanitiser can be skipped (High, Read)
+
+- [ ] Fixed in: 
+
+**Where:** `EpubReader.tsx:113-120` cleans only when the data is a string and the type
+is not SVG. foliate-js passes a string only when the manifest type is exactly one of
+four constants (`foliate-js/epub.js:777-783`); book frames use
+`sandbox="allow-same-origin allow-scripts"` on a `blob:` URL of the app's origin
+(`paginator.js:234`, `fixed-layout.js:87`).
+
+**What happens:** a chapter declared `application/xhtml+xml;charset=utf-8`, `TEXT/HTML`
+or `application/xml` is rendered with no sanitising, and SVG chapters are skipped on
+purpose. Inline `<style>` and `style=` never reach `cleanCss`. `isOutside`
+(`sanitize.ts:11-16`) misses URLs the browser normalises (`h&#9;ttps://…`). Only the
+CSP's `script-src 'self'` then stands between book markup and
+`parent.__TAURI_INTERNALS__`, and it has not been checked that every webview applies the
+app's CSP inside `blob:` frames.
+
+**Fix:**
+- Normalise the media type (lower-case, strip parameters) and sanitise every document
+  type, including SVG and `application/xml`; convert Blobs to text first.
+- Sanitise by building the output DOM from an allow-list instead of re-serialising a
+  string; pass inline styles through `cleanCss`.
+- Remove `allow-scripts` from the frames if foliate can run without it; otherwise patch
+  foliate to drop `allow-same-origin`.
+- Add tests with non-exact types, SVG, and the `<noscript>` mutation case.
+
+### F11 — After stopping an Undo, the recovery buttons do the opposite (Medium, Read)
+
+- [ ] Fixed in: 
+
+Found by the other review; confirmed.
+
+**Where:** `OrganizeSheet.tsx:86`, `:99-100`, `:156-168`.
+
+**What happens:** in the "stopped" state the sheet always shows "Put everything back"
+(calls rollback) and "Finish organizing" (calls resume). After a stopped Undo, rollback
+re-applies the moves and resume finishes putting files back, so each button does the
+reverse of its label. The completion screen follows the button pressed, not the journal.
+
+**Fix:** reuse `pendingText(h)` from `PendingPrompt.tsx`, which already has
+direction-aware labels, and take the final state from the journal entry returned.
+
+### F12 — EPUBs cannot open on older macOS (Medium, Reported)
+
+- [ ] Fixed in: 
+
+`foliate-js/epub.js:180` calls `Object.groupBy` (Safari 17.4) and `paginator.js:648`
+uses a lookbehind (Safari 16.4), while `vite.config.ts:15` targets `safari15` and
+`tauri.conf.json:50` allows macOS 11. Polyfill and transpile, or raise the minimum
+macOS version.
+
+### F13 — A sheet opened while reading is hidden behind the reader (Medium, Reported)
+
+- [ ] Fixed in: 
+
+`.reader` is `z-index: 60` (`reader.css:10`), dialogs are 50/51
+(`components.css:584`, `:595`), and `useMenuEvents.ts:47-48` has no reader check. The
+Settings accelerator opens an invisible sheet that traps focus and disables the mouse
+until Esc. Close the reader first, or raise the sheets above it.
+
+### F14 — One-click irreversible actions (Medium, Reported)
+
+- [ ] Fixed in: 
+
+"Use X instead", the merge menu and "Not a real name" in `NewTags.tsx:47-50`, `:93`
+merge or reject at once; bulk accept (`ReviewScreen.tsx:128-135`) has no undo and is
+reachable through F1; "Remove key" (`LookupsPane.tsx:241`) deletes the keychain entry
+immediately. Add an undo toast for the first two and a confirmation for the key.
+
+### F15 — Smaller frontend items (Low, Reported)
+
+- [ ] Fixed in: 
+
+- Esc in a text field closes the whole sheet (`TagsPane.tsx:106-110`, `ui/Field.tsx:103-110`):
+  Radix listens on `document` in capture, so React's `stopPropagation` is too late.
+- Per-call `mutate` callbacks do not fire after the caller unmounts
+  (`HistoryScreen.tsx:134`, `NewTags.tsx:48`, `TagsPane.tsx:132`): a failed undo says
+  nothing if the user switched view. Use mutation-level callbacks.
+- `EpubReader.tsx:187-191` never destroys the book object; the vertical strip in
+  `PagedReader.tsx:327` is not virtualised; comic thumbnails fetch full-size pages.
+- The reader is `aria-modal` with no focus trap (`Reader.tsx:137`).
+- `STATUS[item.status].tone` (`ItemTable.tsx:85`, `Inspector.tsx:52`) crashes to the
+  error boundary on an unknown status.
+- `api.planCancel()` has no catch and no "Stopping…" state.
+
+---
+
+## Design document
+
+### D6 — Acceptance rules to add to `docs/design.md` (Medium, doc)
+
+- [ ] Fixed in: 
+
+Proposed by the other review; I agree with all four. They state, as design rules, what
+the fixes above implement, so the same classes of bug are caught by tests next time.
+
+1. **Recovery keeps only what the app can prove** (§8). For every step of a swap, a
+   chain and a cross-volume move, say what evidence allows deleting the source and from
+   which state Undo can continue. A file with the same content that the run did not
+   create is a separate location. Covers O3, O4, O6.
+2. **Every catalog writer takes the same ownership** (§3). Restore, long CLI jobs and
+   the desktop app all go through the lock and the machine stamp. Say what happens when
+   the catalog is absent while the config, snapshots or a staged restore remain. Covers
+   C24, C25, C27.
+3. **Derived results belong to verified content** (§4.1). Say when a worker checks that
+   the file it opened is the one its job's hash names; test a replacement between scan
+   and extraction and between queueing and running. Covers C21, C22, I2.
+4. **Test the desktop entry point at library scale** (§9). Covers S15.
+
+---
+
+## Indexing plan (`docs/indexing.md`)
+
+Reviewed as a plan, in the version with §4.3 "Where the index lives" and §10
+"Decisions". The direction is right: opt-in per library, keyed by content hash, lexical
+first, citations instead of answers. These parts will not work as written. Items marked
+**Decision** need Martin's call.
+
+### I1 — Catalog facts copied into the search index go stale (High)
+
+- [ ] Plan updated in: 
+
+**Where:** §4.2, "Keeping facets in step": `place`, `tags`, `title` and `file_type` are
+stored in Tantivy, and "the indexer gets the same change list" as the catalog's own
+search rows.
+
+**Problem:** that change list does not exist. `refresh_fts` is called synchronously with
+item ids and nothing is persisted. The index is per computer (§4.3), so a rename, merge
+or re-file done by the CLI, on another computer, or undone by a restore while the app
+was closed can never be replayed. The body is not stored in Tantivy, so correcting one
+top-level name means re-tokenising every passage under it. This is the sidecar problem
+(C16) again: a second copy of catalog facts.
+
+**Fix:** keep the index content-only. Resolve every filter in the catalog to a set of
+file hashes (a few thousand at most, even for 300k pages) and restrict the search to
+those hashes. Drop `place`, `tags`, `title` and `file_type` from the index schema.
+
+### I2 — Indexed text must be bound to verified content (High)
+
+- [ ] Plan updated in: 
+
+**Where:** §5, steps 1–4: a queued hash is read from the file's current path.
+
+**Problem:** a queue entry does not prove the file still holds that content. Today's
+metadata extractor has exactly this bug (C21, reproduced). With an index it would put
+the wrong book's text under a hash, and every citation to it would be wrong.
+
+**Fix:** compare the file's size and mtime with the catalog before and after reading;
+re-check that the file is still local immediately before opening (C13); on any mismatch
+discard and re-queue.
+
+### I3 — The two stores have no rule for replacing a document (High)
+
+- [ ] Plan updated in: 
+
+**Where:** §4.1 (`units.id`, `passages.id` are row ids and the Tantivy key), §5 step 4.
+
+**Problem:** SQLite is committed before Tantivy. Row ids are reused after a delete, so
+an old search hit for passage 1 returns the replacement's text as soon as SQLite
+commits (the other review demonstrated this with the draft DDL). A crash after the
+Tantivy commit and before the queue entry is removed adds the same passages twice.
+`docs.state` has no value for "written, not yet searchable". The `hash` field is
+declared `fast` only; `delete_term` needs it indexed.
+
+**Fix:** give each extraction of a hash a generation number. Search documents carry
+`(hash, generation, unit number)`, not row ids. To replace: write the new generation to
+SQLite, add it to Tantivy with `delete_term(hash)` in the same commit, mark it current,
+then delete the old rows. Search joins only on the current generation. Test by killing
+the worker on both sides of each commit.
+
+### I4 — The clean-up rule never fires (Medium)
+
+- [ ] Plan updated in: 
+
+**Where:** §5 step 6: "blobs that disappear from the catalog are removed".
+
+**Problem:** the catalog never deletes blobs; superseded versions and missing files
+stay. The index would grow with every updated PDF, and search could return files that
+are gone.
+
+**Fix:** define what is searchable and what is openable for present, online-only,
+missing, excluded and superseded content. With I1 the filter comes from the catalog at
+query time; purge text for content with no location after a retention period.
+
+### I5 — The CLI and MCP server cannot run while the app is open (High for phase 4)
+
+- [ ] Plan updated in: 
+
+**Where:** §4.2 ("One writer (the app); the CLI opens the index read-only"), §5 step 2
+("a background worker in the app shell"), §7.1.
+
+**Problem:** the CLI always takes the exclusive library lock
+(`archivist-cli/src/main.rs:297-304`); there is no read-only way to open a library,
+only `Catalog::open_readonly`. `archivist search --json` and `archivist mcp` would fail
+exactly when the user has the app open. Putting the indexer in the shell also breaks
+the design's rule that the CLI can do everything the app can.
+
+**Fix:** add a read-only library handle (no lock, no stamp, read-only catalog) for
+`search`, `page` and `mcp`. Put the indexing worker in the core with an
+`archivist index` command; the shell only schedules it.
+
+### I6 — Passages cannot hold what the text promises (Medium)
+
+- [ ] Plan updated in: 
+
+**Where:** §4.1: a passage has one `unit_id` and offsets into that unit, yet may
+"continue on the next page"; windows overlap; §2.2 requires all words to match.
+
+**Problem:** a passage cannot cross a page in this schema; overlapping windows count
+the same match twice; "all words" within 1,500 characters misses words spread over a
+page. A top-N passage limit applied before grouping and catalog filtering can hide
+books.
+
+**Fix:** in phase 1 make the page (or EPUB section) the search document. Derive
+passages later for embeddings from the stored page text. Decide whether the result
+limit counts books or passages and keep retrieving until it is met.
+
+### I7 — Locators and highlights (Medium)
+
+- [ ] Plan updated in: 
+
+**Where:** §2.2, §3, §6, §7.1.
+
+**Problem:** offsets into normalised text are not PDFium character positions.
+Generating EPUB CFIs in Rust has to match foliate's DOM exactly, and a section number
+changes when the splitting changes. The reader opens an item's preferred file
+(`app/src-tauri/src/reader.rs:161-179`), so a hit in a supplement would open the main
+book. A short hash prefix in a citation can become ambiguous as the library grows.
+
+**Fix:** cite the full hash plus the physical page index (PDF) or spine item plus
+character offset (EPUB). Add a reader entry point that opens an exact file. Highlight by
+having the reader search the page for the matched words, not by mapping offsets. Follow
+`supersedes` so a citation survives an updated file.
+
+### I8 — Where the index lives (Medium)
+
+- [ ] Plan updated in: 
+
+**Where:** §4.3, decided: `%APPDATA%\Archivist\indexes\<library id>\`.
+
+**Problem:** `%APPDATA%` is the roaming folder (as is `home::dir()` today), so
+gigabytes of rebuildable text would follow a roaming profile, against "on this
+computer". A copied library folder keeps its id, so two folders would share one index
+and one deletion target. The on/off switch has no stated home; `library.toml` is shared
+between machines.
+
+**Fix:** use `%LOCALAPPDATA%` (and the caches folder on macOS). Record the library root
+in the index and rebuild, or key by id plus root, when it differs. Keep the switch per
+computer, like look-up approvals.
+
+### I9 — Size estimates (Low)
+
+- [ ] Plan updated in: 
+
+Measured read-only on the `ttrpg-indexer` database the plan cites: 318,174 pages,
+1.69 GB of page text (about 5.3 KB per page), a 505 MB FTS5 index (30% of the text).
+Its 4.6 GB comes from storing the text twice (the FTS content copy is another 1.76 GB).
+Expect about 2.2 GB for that library uncompressed. The Settings example (14,800 pages,
+180 MB) is roughly twice what these numbers give. Compress page text, and base the
+estimate on measurements.
+
+### I10 — Tantivy is asserted, not measured (Medium, Decision)
+
+- [ ] Decided: 
+
+SQLite FTS5 with an external-content table would be one store with transactions and
+plain joins to the catalog, which removes I1 and I3 outright. Tantivy adds stemmers for
+other languages, fuzzy matching and better compression, at the cost of a second engine
+and the consistency work above. Measure index size, build time and query latency for
+both on the 318k-page corpus before committing, and move the evaluation set (§8) into
+phase 1.
+
+### I11 — Text quality (Medium)
+
+- [ ] Plan updated in: 
+
+- Not addressed: reading order in multi-column layouts, hyphenation at line ends,
+  ligatures, repeated headers and footers, text layers that are present but garbage.
+- `needs_ocr` is per document in the schema and per page in the prose; mixed PDFs need
+  it per page.
+- Storefront watermarks put the buyer's name and order number on every page. Strip them
+  before indexing; otherwise they are sent to a model with every page read in phase 4.
+- Stemming per library (§10, decision 5) is wrong for mixed-language libraries. Index an
+  unstemmed field always and a stemmed field chosen per book.
+- Add an index version separate from `TEXT_VERSION`, so a change of analyzer does not
+  require re-reading files.
+
+### I12 — AI access (Medium, phase 4)
+
+- [ ] Plan updated in: 
+
+- "Whole files never leave the computer" cannot be enforced for the CLI or MCP: an agent
+  can call `read_pages` in a loop. Say so, or add a per-session budget.
+- Book text is untrusted input to an agent that may have other tools. Mark tool results
+  as untrusted content, and give the in-app loop no tools with side effects.
+- MCP enablement must be per computer (as D1), not in `library.toml`.
+
+### I13 — First milestone (Low)
+
+- [ ] Plan updated in: 
+
+Phase 1 as listed is large. A smaller first step, proposed by the other review and
+worth adopting: index one rulebook and one supplement, search a phrase unique to the
+supplement, open the exact highlighted place; repeat after a rename, a tag edit from the
+CLI, a content replacement and an interrupted re-index.
+
+---
+
+## Cross-check of `docs/reviews/2026-11-22-app-and-indexing.md`
+
+A separate review of the same commit. I validated each of its findings independently.
+None was refuted. "Reproduced" means I reproduced it myself.
+
+| Its finding | Verdict | Here |
+|---|---|---|
+| 1. Interrupted swaps can lose Undo | Reproduced, by simulating the crash state | O3 |
+| 2. Resume can delete an independently created copy | Reproduced. The content survives at the target; the source is deleted | O4 |
+| 3. Failed cross-volume moves can delete a pre-existing temporary file | Confirmed by reading | O6 |
+| 4. Restore bypasses the other-computer guard | Reproduced | C25 |
+| 5. Opening an existing library can create an empty catalog | Reproduced | C24 |
+| 6. A changed cloud file can merge unrelated books | Reproduced | C22 |
+| 7. Extracted metadata can stay attached to the wrong content | Reproduced | C21 |
+| 8. Copy and edit between scans gives two files one identity | Reproduced; depends on file-name order | C23 |
+| 9. Long CLI jobs lose cross-machine exclusion | Confirmed by reading | C27 |
+| Duplicate paths can crash Organize preview | Reproduced | O1 |
+| Nested supplements can stop analysis | Reproduced | C18 |
+| Stopping Undo reverses the recovery buttons | Confirmed by reading | F11 |
+| A library switch can apply an action to the wrong catalog | Confirmed by reading | S13 |
+| Large libraries do catalog-wide work per page | Confirmed by reading; timings not re-measured | S15 |
+| The consent dialog can mislabel a remote service as local | Confirmed by reading | P3 |
+| Saving Settings can discard custom look-up definitions | Reproduced | C32 |
+| Online-only disappearance warning | Reproduced | C30 |
+| Comic page reads with backslash names | Confirmed by reading | X5 |
+| Reading across a move | Partly: relocation only on an I/O error is confirmed; how each backend reports a missing file was not traced | S18 |
+| First-run scan events and reading status | Partly: `scan_status` dropping the terminal result and the unflushed queue are confirmed by reading; not traced end to end | S18 |
+| Look-ups can ignore changed inputs | Confirmed by reading | P9 |
+| A look-up can download an evicted file | Confirmed by reading | C13 (status table) |
+| Indexing: store disagreement on passage ids | Agree | I3 |
+| Indexing: queue entry does not prove content; purge rule | Agree | I2, I4 |
+| Indexing: no catalog change feed | Agree | I1 |
+| Indexing: locators | Agree | I6, I7 |
+| Indexing: roaming `%APPDATA%`, shared library id | Agree | I8 |
+| Indexing: result limits, hash field not indexed | Agree | I3, I6 |
+
+Its test run reported 10 failing provider tests because its environment refused local
+sockets. Here all 406 Rust tests pass.
