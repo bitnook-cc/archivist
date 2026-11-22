@@ -7,14 +7,20 @@
 //!   file, the rest are `extra`.
 //! - **Alternative formats** (other presets): files in one folder with the same cleaned
 //!   name but different extensions (`Saga v01.cbz` + `Saga v01.pdf`) → `alt-format`.
+//! - **Folders of images** (every preset, after the rules above): the images no other
+//!   group took are gathered per direct folder; two or more in one folder make one
+//!   item. The image named like a cover (`cover`, `folder`, `front`) is the `main`
+//!   file, else the first in natural order; the others are `page`s.
 //!
 //! Only items analysis may touch are joined (auto grouping, not assigned); joining
 //! never splits, so re-running is idempotent.
 
 use crate::{
+    catalog::natural_sort_key,
     extract::parse_filename,
     hash::ContentHash,
     ontology::normalize::{normalize_name, normalize_text},
+    thumbs::cover::is_image_name,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -28,6 +34,8 @@ pub(crate) struct FileRef {
     /// The blob's item takes new files from analysis although it is decided (accepted
     /// or filed with `grouping = 'auto'`): late additions to a product (review C9).
     pub attachable: bool,
+    /// The item the blob belongs to now.
+    pub item: Option<i64>,
 }
 
 /// Blobs that belong to one item: `members[0]` is the main file.
@@ -35,6 +43,57 @@ pub(crate) struct FileRef {
 pub(crate) struct Group {
     /// `(index into files, role)`.
     pub members: Vec<(usize, &'static str)>,
+    /// The member whose item takes the others, when it is not the main file's: a
+    /// folder of images that is one item already keeps that item (and a decided one
+    /// takes late images), whichever image is its main file now.
+    pub anchor: Option<usize>,
+    /// A folder of images: the item is named after its folder.
+    pub images: bool,
+}
+
+impl Group {
+    fn of(members: Vec<(usize, &'static str)>) -> Group {
+        Group {
+            members,
+            anchor: None,
+            images: false,
+        }
+    }
+}
+
+/// Role of the images of a folder item other than its main one.
+pub(crate) const PAGE: &str = "page";
+
+/// Words that make an image the cover of its folder (`cover.jpg`, `00 - Front.png`,
+/// `folder.jpg`, `cover2.jpg`).
+const COVER_WORDS: &[&str] = &["cover", "folder", "front"];
+
+/// Whether the image file `name` says it is its folder's cover.
+pub(crate) fn is_cover_image(name: &str) -> bool {
+    let stem = name.rsplit_once('.').map_or(name, |(stem, _)| stem);
+    stem.split(|c: char| !c.is_alphanumeric()).any(|word| {
+        let word = word.to_lowercase();
+        COVER_WORDS.iter().any(|cover| {
+            word.strip_prefix(cover)
+                .is_some_and(|rest| rest.chars().all(|c| c.is_ascii_digit()))
+        })
+    })
+}
+
+/// The title of an item that is a folder of images: the folder's name with `_` and
+/// `.` as spaces (like a file name's title, but nothing is an extension).
+pub(crate) fn folder_title(dir: &str) -> String {
+    let name = dir.rsplit('/').next().unwrap_or(dir);
+    let cleaned = name
+        .replace(['_', '.'], " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if cleaned.is_empty() {
+        name.to_owned()
+    } else {
+        cleaned
+    }
 }
 
 /// Folder contents of the whole library (present files).
@@ -354,7 +413,7 @@ pub(crate) fn plan(
             );
             grouped.extend(members);
             if group.len() > 1 {
-                groups.push(Group { members: group });
+                groups.push(Group::of(group));
             }
         }
 
@@ -416,7 +475,7 @@ pub(crate) fn plan(
                 let mut group = vec![(main, "main")];
                 group.extend(extras);
                 grouped.extend(group.iter().map(|(i, _)| *i));
-                groups.push(Group { members: group });
+                groups.push(Group::of(group));
             }
         }
     } else {
@@ -454,8 +513,67 @@ pub(crate) fn plan(
             members.sort_by_key(|&i| format_rank(&extension(&files[i].path)));
             let mut group = vec![(members[0], "main")];
             group.extend(members[1..].iter().map(|&i| (i, "alt-format")));
-            groups.push(Group { members: group });
+            grouped.extend(group.iter().map(|(i, _)| *i));
+            groups.push(Group::of(group));
         }
+    }
+    groups.extend(gather_images(files, &grouped));
+    groups
+}
+
+/// Folders of images: the images not in `claimed` (taken by a product, a shared
+/// stem or alternative formats), per direct folder; two or more make one item. Images
+/// right in the library folder are left alone (that folder is the library, not an
+/// item), and so is an image whose item is decided or grouped by hand unless that
+/// item holds other images of the folder too (it is the folder's item then).
+fn gather_images(files: &[FileRef], claimed: &HashSet<usize>) -> Vec<Group> {
+    let mut by_dir: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+    for (i, file) in files.iter().enumerate() {
+        if claimed.contains(&i) {
+            continue;
+        }
+        let (dir, name) = split_path(&file.path);
+        if !dir.is_empty() && !name.starts_with('.') && is_image_name(name) {
+            by_dir.entry(dir).or_default().push(i);
+        }
+    }
+    let name = |i: usize| split_path(&files[i].path).1;
+    let mut groups = Vec::new();
+    for mut images in by_dir.into_values() {
+        let mut per_item: HashMap<i64, usize> = HashMap::new();
+        for &i in &images {
+            if let Some(item) = files[i].item {
+                *per_item.entry(item).or_default() += 1;
+            }
+        }
+        let shared = |i: usize| files[i].item.is_some_and(|item| per_item[&item] >= 2);
+        images.retain(|&i| files[i].groupable || shared(i));
+        if images.len() < 2 {
+            continue;
+        }
+        images.sort_by_cached_key(|&i| (natural_sort_key(name(i)), name(i).to_owned()));
+        let main = images
+            .iter()
+            .copied()
+            .find(|&i| is_cover_image(name(i)))
+            .unwrap_or(images[0]);
+        // The item that already holds several of these images keeps them: a decided
+        // one first (it takes the others as late files), else the one holding most.
+        let anchor = images
+            .iter()
+            .copied()
+            .filter(|&i| shared(i))
+            .min_by_key(|&i| {
+                let item = files[i].item.unwrap_or_default();
+                (files[i].groupable, std::cmp::Reverse(per_item[&item]), item)
+            });
+        let mut members = vec![(main, "main")];
+        members.extend(images.iter().filter(|&&i| i != main).map(|&i| (i, PAGE)));
+        groups.push(Group {
+            members,
+            anchor: anchor.filter(|&a| files[a].item != files[main].item),
+            images: true,
+        });
     }
     groups
 }
@@ -485,6 +603,7 @@ mod tests {
                 path: (*p).to_owned(),
                 groupable: true,
                 attachable: false,
+                item: Some(i64::try_from(i).unwrap()),
             })
             .collect()
     }
@@ -601,5 +720,177 @@ mod tests {
                 ),
             ]]
         );
+    }
+
+    fn images(paths: &[&str], products: bool) -> Vec<Vec<(String, &'static str)>> {
+        let f = files(paths);
+        let dirs = DirIndex::new(f.iter().map(|f| f.path.as_str()));
+        names(&f, &plan(&f, &dirs, products, &no_classifier))
+    }
+
+    fn owned(group: &[(&str, &'static str)]) -> Vec<(String, &'static str)> {
+        group.iter().map(|(p, r)| ((*p).to_owned(), *r)).collect()
+    }
+
+    #[test]
+    fn a_folder_of_pages_is_one_item_in_natural_order() {
+        let got = images(
+            &[
+                "Comics/Saga v01/page10.jpg",
+                "Comics/Saga v01/page2.png",
+                "Comics/Saga v01/page1.jpeg",
+                "Comics/Saga v01/notes.txt",
+            ],
+            false,
+        );
+        assert_eq!(
+            got,
+            vec![owned(&[
+                ("Comics/Saga v01/page1.jpeg", "main"),
+                ("Comics/Saga v01/page2.png", PAGE),
+                ("Comics/Saga v01/page10.jpg", PAGE),
+            ])]
+        );
+    }
+
+    #[test]
+    fn images_next_to_other_files_form_their_own_item() {
+        let got = images(
+            &["X/Saga 001.cbz", "X/b.gif", "X/a.webp", "X/Saga 001.pdf"],
+            false,
+        );
+        assert_eq!(
+            got,
+            vec![
+                owned(&[("X/Saga 001.cbz", "main"), ("X/Saga 001.pdf", "alt-format")]),
+                owned(&[("X/a.webp", "main"), ("X/b.gif", PAGE)]),
+            ]
+        );
+    }
+
+    #[test]
+    fn single_images_root_images_and_claimed_images_stay_alone() {
+        // One image in its folder, images right in the library folder, and an image
+        // that is another format of a comic.
+        let got = images(
+            &[
+                "Maps/world.png",
+                "a.jpg",
+                "b.jpg",
+                "Saga/Saga v01.cbz",
+                "Saga/Saga v01.jpg",
+                "Saga/poster.jpg",
+            ],
+            false,
+        );
+        assert_eq!(
+            got,
+            vec![owned(&[
+                ("Saga/Saga v01.cbz", "main"),
+                ("Saga/Saga v01.jpg", "alt-format"),
+            ])]
+        );
+    }
+
+    #[test]
+    fn subfolders_are_items_of_their_own() {
+        let got = images(
+            &[
+                "Art/a.png",
+                "Art/b.png",
+                "Art/Sketches/c.png",
+                "Art/Sketches/d.png",
+                "Art/Sketches/Old/e.png",
+            ],
+            false,
+        );
+        assert_eq!(
+            got,
+            vec![
+                owned(&[("Art/a.png", "main"), ("Art/b.png", PAGE)]),
+                owned(&[("Art/Sketches/c.png", "main"), ("Art/Sketches/d.png", PAGE)]),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_image_named_cover_is_the_main_file() {
+        let got = images(
+            &["F/01.jpg", "F/02.jpg", "F/Cover.JPG", "F/back.jpg"],
+            false,
+        );
+        assert_eq!(got[0][0], ("F/Cover.JPG".to_owned(), "main"));
+        assert_eq!(got[0].len(), 4);
+        for (name, cover) in [
+            ("cover.jpg", true),
+            ("00 - Front.png", true),
+            ("folder.jpg", true),
+            ("cover2.jpg", true),
+            ("Saga_cover.jpg", true),
+            ("Frontier.jpg", false),
+            ("discovery.jpg", false),
+            ("page01.jpg", false),
+        ] {
+            assert_eq!(is_cover_image(name), cover, "{name}");
+        }
+        assert_eq!(folder_title("A/Saga_v01.5"), "Saga v01 5");
+        assert_eq!(folder_title("Moebius Art"), "Moebius Art");
+    }
+
+    #[test]
+    fn product_folders_still_win_for_ttrpg() {
+        let got = images(
+            &[
+                "Frobnitz RPG/Frobnitz RPG.pdf",
+                "Frobnitz RPG/Maps/a.png",
+                "Frobnitz RPG/Maps/b.png",
+                "Loose Art/x.png",
+                "Loose Art/y.png",
+            ],
+            true,
+        );
+        assert_eq!(
+            got,
+            vec![
+                owned(&[
+                    ("Frobnitz RPG/Frobnitz RPG.pdf", "main"),
+                    ("Frobnitz RPG/Maps/a.png", "extra"),
+                    ("Frobnitz RPG/Maps/b.png", "extra"),
+                ]),
+                owned(&[("Loose Art/x.png", "main"), ("Loose Art/y.png", PAGE)]),
+            ]
+        );
+    }
+
+    #[test]
+    fn decided_items_keep_their_images() {
+        // A decided single image stays alone; the rest of its folder is gathered.
+        let mut f = files(&["F/1.jpg", "F/2.jpg", "F/3.jpg"]);
+        f[0].groupable = false;
+        let dirs = DirIndex::new(f.iter().map(|f| f.path.as_str()));
+        let got = plan(&f, &dirs, false, &no_classifier);
+        assert_eq!(
+            names(&f, &got),
+            vec![owned(&[("F/2.jpg", "main"), ("F/3.jpg", PAGE)])]
+        );
+        assert_eq!(got[0].anchor, None);
+        assert!(got[0].images);
+
+        // A decided folder item takes a late image, even one that sorts first.
+        let mut f = files(&["F/0.jpg", "F/1.jpg", "F/2.jpg"]);
+        for file in &mut f[1..] {
+            file.groupable = false;
+            file.item = Some(7);
+        }
+        let dirs = DirIndex::new(f.iter().map(|f| f.path.as_str()));
+        let got = plan(&f, &dirs, false, &no_classifier);
+        assert_eq!(got[0].members[0], (0, "main"));
+        assert_eq!(got[0].anchor, Some(1));
+
+        // Already one item: the anchor is the main file's item, so none is named.
+        let mut f = files(&["F/1.jpg", "F/2.jpg"]);
+        f[1].item = f[0].item;
+        let dirs = DirIndex::new(f.iter().map(|f| f.path.as_str()));
+        assert_eq!(plan(&f, &dirs, false, &no_classifier)[0].anchor, None);
     }
 }
