@@ -261,7 +261,9 @@ pub(crate) fn open_zip(path: &Path) -> Result<zip::ZipArchive<File>, ReadError> 
 
 /// `(entries, bytes)` of the central directory, from the end-of-central-directory
 /// record (and its ZIP64 version). `(0, 0)` when there is none: the zip crate then
-/// reports the archive as invalid.
+/// reports the archive as invalid. The zip crate falls back to an earlier end record
+/// when the last one does not work out, so every end record in the tail counts and
+/// the largest claim wins (review X7).
 fn zip_directory_size(file: &mut File) -> std::io::Result<(u64, u64)> {
     use std::io::{Seek, SeekFrom};
     const EOCD: &[u8] = b"PK\x05\x06";
@@ -270,13 +272,35 @@ fn zip_directory_size(file: &mut File) -> std::io::Result<(u64, u64)> {
     file.seek(SeekFrom::Start(len - tail_len))?;
     let mut tail = Vec::with_capacity(tail_len as usize);
     file.by_ref().take(tail_len).read_to_end(&mut tail)?;
-    let Some(at) = tail
+    let mut found = (0, 0);
+    let candidates: Vec<usize> = tail
         .windows(4)
-        .rposition(|w| w == EOCD)
-        .filter(|&at| at + 22 <= tail.len())
-    else {
-        return Ok((0, 0));
-    };
+        .enumerate()
+        .filter(|(at, w)| *w == EOCD && at + 22 <= tail.len())
+        .map(|(at, _)| at)
+        .collect();
+    for (n, &at) in candidates.iter().rev().enumerate() {
+        let claim = match end_record_size(file, &tail, at, len - tail_len) {
+            Ok(claim) => claim,
+            // The last record decides whether the archive is damaged; an earlier one
+            // that does not parse is one the zip crate cannot use either.
+            Err(e) if n == 0 => return Err(e),
+            Err(_) => continue,
+        };
+        found = (found.0.max(claim.0), found.1.max(claim.1));
+    }
+    Ok(found)
+}
+
+/// `(entries, bytes)` claimed by the end record at `at` in `tail` (which starts at
+/// file offset `base`).
+fn end_record_size(
+    file: &mut File,
+    tail: &[u8],
+    at: usize,
+    base: u64,
+) -> std::io::Result<(u64, u64)> {
+    use std::io::{Seek, SeekFrom};
     let u16_at = |i: usize| u64::from(u16::from_le_bytes([tail[at + i], tail[at + i + 1]]));
     let u32_at = |i: usize| {
         u64::from(u32::from_le_bytes([
@@ -291,7 +315,7 @@ fn zip_directory_size(file: &mut File) -> std::io::Result<(u64, u64)> {
         return Ok((entries, size));
     }
     // ZIP64: the locator sits right before the record and points at the ZIP64 record.
-    let locator = (len - tail_len) + at as u64;
+    let locator = base + at as u64;
     if locator < 20 {
         return Ok((entries, size));
     }
@@ -756,6 +780,15 @@ mod tests {
         let err = open_zip(&path).unwrap_err().to_string();
         assert!(err.contains("200000 entries"), "{err}");
         assert!(content_signals(&path, "application/vnd.comicbook+zip").is_err());
+
+        // Review X7: an earlier end record claiming a 40 MiB directory, behind a
+        // harmless-looking last one, counts too: the zip crate may fall back to it.
+        let mut hidden = big.clone();
+        hidden.extend(b"PK\x05\x06");
+        hidden.extend([0u8; 18]);
+        std::fs::write(&path, &hidden).unwrap();
+        let err = open_zip(&path).unwrap_err().to_string();
+        assert!(err.contains("directory"), "{err}");
     }
 
     #[test]

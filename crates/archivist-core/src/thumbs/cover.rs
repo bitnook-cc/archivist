@@ -9,7 +9,7 @@ use crate::extract::{
     archive::{self, Container},
     xml, ByteBudget, Permit, ReadError, COMIC_7Z, COMIC_RAR, COMIC_ZIP, RAR, SEVEN_Z,
 };
-use image::{DynamicImage, ImageFormat, ImageReader, Limits};
+use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits};
 use std::{
     fs::File,
     io::{Cursor, Read},
@@ -100,7 +100,18 @@ pub(crate) fn decode(bytes: &[u8], format: Option<ImageFormat>) -> Result<Dynami
     limits.max_image_height = Some(MAX_SIDE);
     limits.max_alloc = Some(MAX_DECODE_BYTES);
     reader.limits(limits);
-    reader.decode().map_err(|e| e.to_string())
+    let mut decoder = reader.into_decoder().map_err(|e| e.to_string())?;
+    let (w, h) = decoder.dimensions();
+    if w > MAX_SIDE || h > MAX_SIDE || decoder.total_bytes() > MAX_DECODE_BYTES {
+        return Err(format!("image of {w}×{h} pixels is too large"));
+    }
+    // Phone photos and scans are often stored sideways with an EXIF orientation.
+    let orientation = decoder
+        .orientation()
+        .unwrap_or(image::metadata::Orientation::NoTransforms);
+    let mut image = DynamicImage::from_decoder(decoder).map_err(|e| e.to_string())?;
+    image.apply_orientation(orientation);
+    Ok(image)
 }
 
 pub(crate) fn is_image_name(name: &str) -> bool {
@@ -400,6 +411,27 @@ fn epub_cover(path: &Path, budget: Option<&ByteBudget>) -> Result<Option<Dynamic
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exif_orientation_is_applied() {
+        // Review X7: a 40×20 JPEG whose EXIF says "rotate 90°" is a 20×40 cover.
+        let mut jpeg = Vec::new();
+        image::RgbImage::from_pixel(40, 20, image::Rgb([9, 9, 9]))
+            .write_to(&mut Cursor::new(&mut jpeg), ImageFormat::Jpeg)
+            .unwrap();
+        let mut exif = b"Exif\0\0II*\0\x08\0\0\0\x01\0".to_vec();
+        exif.extend([0x12, 0x01, 3, 0, 1, 0, 0, 0, 6, 0, 0, 0]); // Orientation = 6
+        exif.extend([0, 0, 0, 0]); // no next IFD
+        let mut with_exif = jpeg[..2].to_vec(); // SOI
+        with_exif.extend([0xFF, 0xE1]);
+        with_exif.extend(((exif.len() + 2) as u16).to_be_bytes());
+        with_exif.extend(&exif);
+        with_exif.extend(&jpeg[2..]);
+        let plain = decode(&jpeg, None).unwrap();
+        assert_eq!((plain.width(), plain.height()), (40, 20));
+        let turned = decode(&with_exif, None).unwrap();
+        assert_eq!((turned.width(), turned.height()), (20, 40));
+    }
 
     #[test]
     fn zip_cover_prefers_cover_then_natural_order() {
