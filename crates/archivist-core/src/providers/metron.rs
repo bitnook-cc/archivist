@@ -269,6 +269,10 @@ impl TagProvider for Metron {
         }
     }
 
+    fn cache_input(&self, req: &TagRequest) -> Option<String> {
+        Some(comics::cache_input(req))
+    }
+
     fn tag(&self, req: &TagRequest) -> Result<TagResponse> {
         comics::tag(self, &self.memo, req)
     }

@@ -45,8 +45,8 @@ pub use ontology::{NodeInfo, PathNode, TreeNode};
 pub use plan::{Collision, Move, Plan, PlanScope};
 pub use preset::{Preset, SeedNode};
 pub use providers::{
-    ProviderEnv, ProviderInfo, ProviderPhase, ProviderProgress, ProviderReport, ProviderScope,
-    ProviderSink, TagProvider, TagRequest, TagResponse,
+    ProviderEnv, ProviderInfo, ProviderOptions, ProviderPhase, ProviderProgress, ProviderReport,
+    ProviderScope, ProviderSink, TagProvider, TagRequest, TagResponse,
 };
 pub use recent::{RecentLibrary, RecentList};
 pub use review::{

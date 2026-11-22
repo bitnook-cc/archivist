@@ -2,15 +2,20 @@
 //!
 //! For each enabled provider that this machine approved (in `[providers] enabled`
 //! order) and each item's main file it accepts: the answer is taken from
-//! `provider_cache` by (hash, provider id, version, config hash), or asked for (a
-//! limited number of files at a time, each with the provider's timeout). Answers
-//! replace the item's `provider:<id>` signals. A failure is counted and reported, never
-//! aborts the run. Afterwards analysis runs again, so the new signals reach the
-//! suggestions; nothing is assigned directly.
+//! `provider_cache` by (hash, provider id, version, config hash + a hash of the
+//! request's inputs), or asked for (a limited number of files at a time, each with the
+//! provider's timeout). The request inputs are part of the key (review P9), so a
+//! corrected file name or ComicInfo asks again; "don't know" answers are kept for
+//! [`EMPTY_ANSWER_DAYS`] only, and [`ProviderOptions::refresh`] ignores the cache.
+//! Answers replace the item's `provider:<id>` signals. A failure is counted and
+//! reported, never aborts the run; after [`MAX_TIMEOUTS_IN_A_ROW`] timeouts a provider
+//! is not asked again in that run. Cancel stops a running command at once. Afterwards
+//! analysis runs again, so the new signals reach the suggestions; nothing is assigned
+//! directly.
 
 use super::{
     build, entries, text, LibraryHint, ProviderEnv, RequestSignal, TagProvider, TagRequest,
-    TagResponse,
+    TagResponse, Wants,
 };
 use crate::{
     analyze::{AnalysisProgress, AnalysisSink, AnalyzeReport},
@@ -42,6 +47,21 @@ pub enum ProviderScope {
     /// Every item.
     All,
 }
+
+/// How to run.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderOptions {
+    /// Ask again even when an answer is saved (and replace it).
+    #[serde(default)]
+    pub refresh: bool,
+}
+
+/// "Don't know" answers are asked again after this many days.
+pub const EMPTY_ANSWER_DAYS: i64 = 30;
+/// A provider is not asked again in a run after this many timeouts in a row.
+pub const MAX_TIMEOUTS_IN_A_ROW: usize = 3;
+/// The message of a request stopped because the run is stopping.
+pub(crate) const STOPPED: &str = "stopped (cancelled)";
 
 /// Stage of a provider run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -94,6 +114,9 @@ pub struct ProviderRunStats {
     pub skipped: usize,
     /// Tags received (asked and cached).
     pub tags: usize,
+    /// Why it was not asked about the remaining files (repeated timeouts).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stopped: Option<String>,
 }
 
 /// One failed file.
@@ -135,7 +158,7 @@ pub struct ProviderReport {
 }
 
 /// An item's main file.
-struct Target {
+pub(crate) struct Target {
     hash: ContentHash,
     media_type: String,
     /// Library-relative, NFC, `/`-separated.
@@ -178,6 +201,7 @@ pub(crate) fn run(
     library: &mut Library,
     env: &ProviderEnv,
     scope: &ProviderScope,
+    options: &ProviderOptions,
     sink: &dyn ProviderSink,
     cancel: &AtomicBool,
 ) -> Result<ProviderReport> {
@@ -185,6 +209,7 @@ pub(crate) fn run(
     let root = library.root().to_owned();
     let (_, all) = entries(&root)?;
     let library_id = library.config().id.clone();
+    let root_key = super::root_key(&root);
     let kind = library.config().kind.clone();
     let levels = library.config().schema.node_levels();
 
@@ -201,7 +226,7 @@ pub(crate) fn run(
         };
         if !env
             .approvals
-            .is_approved(&library_id, &entry.id, &entry.config_hash)?
+            .is_approved(&library_id, &entry.id, &root_key, &entry.config_hash)?
         {
             report.not_approved.push(entry.id.clone());
             continue;
@@ -250,6 +275,7 @@ pub(crate) fn run(
             &targets,
             &hint,
             &levels,
+            options.refresh,
             sink,
             cancel,
             &mut report.failures,
@@ -284,6 +310,54 @@ fn has_answer(response: &TagResponse) -> bool {
     !response.tags.is_empty() || !response.fields.is_empty()
 }
 
+/// The request about `target`, without its text (added by the worker that sends it:
+/// reading the file is the expensive part, and the text follows from the content the
+/// cache is keyed by anyway).
+pub(crate) fn request_for(target: &Target, hint: &LibraryHint, wants: Wants) -> TagRequest {
+    let name = target
+        .path
+        .rsplit('/')
+        .next()
+        .unwrap_or(&target.path)
+        .to_owned();
+    TagRequest {
+        hash: target.hash.to_string(),
+        path: if wants.absolute_path {
+            target.abs.to_string_lossy().into_owned()
+        } else {
+            target.path.clone()
+        },
+        name,
+        media_type: target.media_type.clone(),
+        library: LibraryHint {
+            known: if wants.known {
+                hint.known.clone()
+            } else {
+                BTreeMap::new()
+            },
+            ..hint.clone()
+        },
+        signals: target.signals.clone(),
+        text: None,
+    }
+}
+
+/// The cache key's request part (review P9): what the answer depends on besides the
+/// content. By default the request with its library-relative path, without
+/// `library.known` (it changes with every new name and only steers spelling) and
+/// without the text (it follows from the content).
+fn request_key(provider: &dyn TagProvider, request: &TagRequest, rel_path: &str) -> String {
+    let input = provider.cache_input(request).unwrap_or_else(|| {
+        let mut plain = request.clone();
+        plain.path = rel_path.to_owned();
+        plain.library.known.clear();
+        plain.text = None;
+        serde_json::to_string(&plain).expect("request serializes")
+    });
+    let hash = blake3::hash(input.as_bytes()).to_hex();
+    format!("r:{}", &hash[..32])
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_one(
     conn: &mut Connection,
@@ -293,6 +367,7 @@ fn run_one(
     targets: &[Target],
     hint: &LibraryHint,
     levels: &[String],
+    refresh: bool,
     sink: &dyn ProviderSink,
     cancel: &AtomicBool,
     failures: &mut Vec<ProviderFailure>,
@@ -305,7 +380,9 @@ fn run_one(
         ..ProviderRunStats::default()
     };
     let source = format!("{}{id}", crate::analyze::PROVIDER_PREFIX);
-    let mut todo: Vec<&Target> = Vec::new();
+    let wants = provider.wants();
+    // (target, request without text, cache key)
+    let mut todo: Vec<(&Target, TagRequest, String)> = Vec::new();
     // Duplicate content is asked once.
     let mut seen: HashSet<ContentHash> = HashSet::new();
     for target in targets {
@@ -316,7 +393,17 @@ fn run_one(
         if !seen.insert(target.hash) {
             continue;
         }
-        match cached(conn, target.hash, &id, provider.version(), config_hash)? {
+        let request = request_for(target, hint, wants);
+        let key = format!(
+            "{config_hash}|{}",
+            request_key(provider, &request, &target.path)
+        );
+        let hit = if refresh {
+            None
+        } else {
+            cached(conn, target.hash, &id, provider.version(), &key)?
+        };
+        match hit {
             Some(response) => {
                 stats.cached += 1;
                 stats.tags += response.tags.len();
@@ -327,57 +414,36 @@ fn run_one(
                     touched.insert(target.hash);
                 }
             }
-            None => todo.push(target),
+            None => todo.push((target, request, key)),
         }
     }
     let total = todo.len() as u64;
     if todo.is_empty() {
         return Ok(stats);
     }
-    let wants = provider.wants();
     let workers = limit.clamp(1, todo.len());
     let next = AtomicUsize::new(0);
+    // Set on cancel or after repeated timeouts: workers take no new file, and a running
+    // command is stopped.
+    let halt = AtomicBool::new(false);
     let (tx, rx) = mpsc::channel::<(usize, Result<TagResponse>)>();
     std::thread::scope(|scope| -> Result<()> {
         for _ in 0..workers {
             let tx = tx.clone();
-            let (next, todo) = (&next, &todo);
+            let (next, todo, halt) = (&next, &todo, &halt);
             scope.spawn(move || loop {
-                if cancel.load(Ordering::Relaxed) {
+                if halt.load(Ordering::Relaxed) || cancel.load(Ordering::Relaxed) {
                     return;
                 }
                 let index = next.fetch_add(1, Ordering::Relaxed);
-                let Some(target) = todo.get(index) else {
+                let Some((target, request, _)) = todo.get(index) else {
                     return;
                 };
-                let name = target
-                    .path
-                    .rsplit('/')
-                    .next()
-                    .unwrap_or(&target.path)
-                    .to_owned();
-                let request = TagRequest {
-                    hash: target.hash.to_string(),
-                    path: if wants.absolute_path {
-                        target.abs.to_string_lossy().into_owned()
-                    } else {
-                        target.path.clone()
-                    },
-                    name,
-                    media_type: target.media_type.clone(),
-                    library: LibraryHint {
-                        known: if wants.known {
-                            hint.known.clone()
-                        } else {
-                            BTreeMap::new()
-                        },
-                        ..hint.clone()
-                    },
-                    signals: target.signals.clone(),
-                    text: text::excerpt(&target.abs, &target.media_type, wants.text_chars),
-                };
+                let mut request = request.clone();
+                // The one place a look-up reads the file's bytes.
+                request.text = text::excerpt(&target.abs, &target.media_type, wants.text_chars);
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    provider.tag(&request)
+                    provider.tag_until(&request, halt)
                 }))
                 .unwrap_or_else(|_| Err(crate::Error::Provider("the provider panicked".into())));
                 if tx.send((index, result)).is_err() {
@@ -386,8 +452,21 @@ fn run_one(
             });
         }
         drop(tx);
-        for (done, (index, result)) in (1u64..).zip(rx) {
-            let target = todo[index];
+        let mut done = 0u64;
+        let mut timeouts_in_a_row = 0usize;
+        loop {
+            let (index, result) = match rx.recv_timeout(std::time::Duration::from_millis(100)) {
+                Ok(message) => message,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if cancel.load(Ordering::Relaxed) {
+                        halt.store(true, Ordering::Relaxed);
+                    }
+                    continue;
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            };
+            done += 1;
+            let (target, _, key) = &todo[index];
             sink.progress(ProviderProgress {
                 phase: ProviderPhase::Asking,
                 provider: id.clone(),
@@ -397,26 +476,28 @@ fn run_one(
             });
             match result {
                 Ok(response) => {
+                    timeouts_in_a_row = 0;
                     stats.asked += 1;
                     stats.tags += response.tags.len();
                     if has_answer(&response) {
                         answered.insert(target.hash);
                     }
-                    store(
-                        conn,
-                        target.hash,
-                        &id,
-                        provider.version(),
-                        config_hash,
-                        &response,
-                    )?;
+                    store(conn, target.hash, &id, provider.version(), key, &response)?;
                     if apply(conn, target.hash, &source, &response, levels)? {
                         touched.insert(target.hash);
                     }
                 }
+                // Stopped on purpose (cancel, or after repeated timeouts): not a failure
+                // of this file, which is simply asked next time.
+                Err(e) if halt.load(Ordering::Relaxed) && e.to_string().contains(STOPPED) => {}
                 Err(e) => {
                     stats.asked += 1;
                     stats.failed += 1;
+                    if super::is_timeout(&e) {
+                        timeouts_in_a_row += 1;
+                    } else {
+                        timeouts_in_a_row = 0;
+                    }
                     tracing::debug!(provider = %id, path = %target.path, %e, "provider failed");
                     if failures.len() < MAX_REPORTED_FAILURES {
                         failures.push(ProviderFailure {
@@ -424,6 +505,23 @@ fn run_one(
                             path: target.path.clone(),
                             message: e.to_string(),
                         });
+                    }
+                    if timeouts_in_a_row >= MAX_TIMEOUTS_IN_A_ROW
+                        && stats.stopped.is_none()
+                        && !cancel.load(Ordering::Relaxed)
+                    {
+                        let why = format!(
+                            "stopped asking after {MAX_TIMEOUTS_IN_A_ROW} timeouts in a row"
+                        );
+                        if failures.len() < MAX_REPORTED_FAILURES {
+                            failures.push(ProviderFailure {
+                                provider: id.clone(),
+                                path: String::new(),
+                                message: why.clone(),
+                            });
+                        }
+                        stats.stopped = Some(why);
+                        halt.store(true, Ordering::Relaxed);
                     }
                 }
             }
@@ -433,30 +531,46 @@ fn run_one(
     Ok(stats)
 }
 
+/// A saved answer for the cache key `key`; a "don't know" answer older than
+/// [`EMPTY_ANSWER_DAYS`] counts as none (asked again).
 fn cached(
     conn: &Connection,
     hash: ContentHash,
     provider: &str,
     version: &str,
-    config_hash: &str,
+    key: &str,
 ) -> Result<Option<TagResponse>> {
-    let text: Option<String> = conn
+    let row: Option<(String, i64)> = conn
         .prepare_cached(
-            "SELECT response FROM provider_cache
+            "SELECT response, created FROM provider_cache
              WHERE hash = ?1 AND provider = ?2 AND version = ?3 AND config = ?4",
         )?
-        .query_row(params![hash, provider, version, config_hash], |r| r.get(0))
+        .query_row(params![hash, provider, version, key], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
         .optional()?;
+    let Some((text, created)) = row else {
+        return Ok(None);
+    };
     // An unreadable cached answer is asked again.
-    Ok(text.and_then(|t| TagResponse::from_json(&t).ok()))
+    let Ok(response) = TagResponse::from_json(&text) else {
+        return Ok(None);
+    };
+    let stale = crate::journal::unix_now() - created > EMPTY_ANSWER_DAYS * 24 * 60 * 60;
+    if !has_answer(&response) && stale {
+        return Ok(None);
+    }
+    Ok(Some(response))
 }
 
+/// Save an answer under the cache key `key` (config hash and request inputs, stored in
+/// the `config` column).
 fn store(
     conn: &Connection,
     hash: ContentHash,
     provider: &str,
     version: &str,
-    config_hash: &str,
+    key: &str,
     response: &TagResponse,
 ) -> Result<()> {
     let text = serde_json::to_string(response).expect("response serializes");
@@ -470,7 +584,7 @@ fn store(
         hash,
         provider,
         version,
-        config_hash,
+        key,
         text,
         crate::journal::unix_now()
     ])?;
@@ -655,6 +769,60 @@ fn known_names(
 mod tests {
     use super::*;
     use crate::providers::Tag;
+
+    /// Review P7: everything a request carries is named in the consent text, and the
+    /// consent text names nothing that is not sent.
+    #[test]
+    fn consent_text_names_every_field_sent() {
+        use crate::providers::{field_text, request_fields};
+        let target = Target {
+            hash: ContentHash([7; 32]),
+            media_type: "application/pdf".into(),
+            path: "Downloads/a.pdf".into(),
+            abs: PathBuf::from("/lib/Downloads/a.pdf"),
+            signals: vec![RequestSignal {
+                key: "title".into(),
+                value: "A".into(),
+                source: "user".into(),
+            }],
+        };
+        let hint = LibraryHint {
+            kind: "books".into(),
+            levels: vec!["author".into()],
+            known: [("author".to_owned(), vec!["Someone".to_owned()])].into(),
+        };
+        for wants in [
+            Wants {
+                absolute_path: true,
+                text_chars: 4000,
+                known: true,
+            },
+            Wants::default(),
+        ] {
+            let mut request = request_for(&target, &hint, wants);
+            if wants.text_chars > 0 {
+                request.text = Some("text".into()); // the worker adds it
+            }
+            let json = serde_json::to_value(&request).unwrap();
+            let mut sent: Vec<String> = Vec::new();
+            for (key, value) in json.as_object().unwrap() {
+                match (key.as_str(), value) {
+                    ("library", serde_json::Value::Object(inner)) => {
+                        sent.extend(inner.keys().map(|k| format!("library.{k}")));
+                    }
+                    _ => sent.push(key.clone()),
+                }
+            }
+            let named = request_fields(wants);
+            sent.sort();
+            let mut listed: Vec<String> = named.iter().map(|s| (*s).to_owned()).collect();
+            listed.sort();
+            assert_eq!(sent, listed, "{wants:?}");
+            for field in named {
+                assert!(field_text(field, wants).is_some(), "{field}");
+            }
+        }
+    }
 
     #[test]
     fn parents_and_fields_become_signals() {

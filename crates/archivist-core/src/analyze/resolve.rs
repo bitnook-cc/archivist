@@ -33,6 +33,12 @@ const FUZZY_CAP: f64 = 0.7;
 /// node. With one level at 0.7, the overall confidence (`0.7 min + 0.3 mean`) stays
 /// below [`super::HIGH_CONFIDENCE`].
 pub(crate) const PROVIDER_CAP: f64 = 0.7;
+/// Highest confidence of a level only look-ups name even when it names a confirmed or
+/// seeded node (review P6): an LLM is given the library's known names, so echoing one
+/// must not file an item at bulk-accept confidence. With such a level at 0.72, the
+/// overall confidence stays below [`super::HIGH_CONFIDENCE`] for any realistic number
+/// of levels, even when every other level is certain.
+pub(crate) const PROVIDER_KNOWN_CAP: f64 = 0.72;
 /// Signal source prefix of tag providers (`provider:<id>`).
 pub(crate) const PROVIDER_PREFIX: &str = "provider:";
 
@@ -126,17 +132,20 @@ impl Option_ {
     /// (design §7.1). Ranking uses the uncapped [`Option_::score`].
     fn ceiling(&self, vocab: &Vocab) -> f64 {
         let score = self.score_with(vocab, true);
-        if self.vouched(vocab) {
-            return score;
-        }
         // Only look-ups (and what they imply) name this level: however many agree,
-        // the level stays at the cap (design §7.1).
+        // the level stays at the cap (design §7.1); a known node gets a little more,
+        // still never enough for a bulk-acceptable suggestion (review P6).
         let from_providers = self
             .by_source
             .keys()
             .any(|s| s.starts_with(PROVIDER_PREFIX));
         if from_providers && !self.independent() {
-            score.min(PROVIDER_CAP)
+            let cap = if self.vouched(vocab) {
+                PROVIDER_KNOWN_CAP
+            } else {
+                PROVIDER_CAP
+            };
+            score.min(cap)
         } else {
             score
         }

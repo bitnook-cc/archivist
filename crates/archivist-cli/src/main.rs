@@ -259,8 +259,10 @@ enum Command {
     /// `providers [dir] approve <id>` / `revoke <id>` grant or withdraw this computer's
     /// consent; `set-key <id>` / `clear-key <id>` keep an API key in the OS keychain
     /// (read from stdin), `set-login <id> <user>` a user name and password (Metron);
+    /// `auto on|off` runs the approved providers after each scan on this computer
+    /// (sets `[providers] auto` and this computer's consent);
     /// `run [uid…]` asks the approved providers about the inbox (or
-    /// the given items, or `--all`).
+    /// the given items, or `--all`; `--refresh` ignores saved answers).
     Providers {
         /// Optional library folder, then an action and its arguments.
         args: Vec<String>,
@@ -270,6 +272,9 @@ enum Command {
         /// `run`: ask about every item, not only the inbox.
         #[arg(long)]
         all: bool,
+        /// `run`: ask again instead of using saved answers.
+        #[arg(long)]
+        refresh: bool,
         /// Print JSON instead of text.
         #[arg(long)]
         json: bool,
@@ -787,8 +792,9 @@ fn main() -> Result<()> {
             args,
             yes,
             all,
+            refresh,
             json,
-        } => providers_command(args, yes, all, json)?,
+        } => providers_command(args, yes, all, refresh, json)?,
         Command::Resume { dir, rollback } => {
             let mut library = open_library(dir)?;
             let pending = library.pending_journals()?;
@@ -1007,12 +1013,20 @@ const PROVIDER_ACTIONS: &[&str] = &[
     "set-key",
     "set-login",
     "clear-key",
+    "auto",
     "run",
 ];
 
-fn providers_command(mut args: Vec<String>, yes: bool, all: bool, json: bool) -> Result<()> {
+fn providers_command(
+    mut args: Vec<String>,
+    yes: bool,
+    all: bool,
+    refresh: bool,
+    json: bool,
+) -> Result<()> {
     let usage = "usage: archivist providers [dir] [list | approve <id> | revoke <id> | \
-                 set-key <id> | set-login <id> <user> | clear-key <id> | run [uid…] [--all]]";
+                 set-key <id> | set-login <id> <user> | clear-key <id> | auto on|off | \
+                 run [uid…] [--all] [--refresh]]";
     let is_action = |a: &String| PROVIDER_ACTIONS.contains(&a.as_str());
     let dir = match args.first() {
         Some(first) if !is_action(first) => Some(PathBuf::from(args.remove(0))),
@@ -1063,10 +1077,28 @@ fn providers_command(mut args: Vec<String>, yes: bool, all: bool, json: bool) ->
                 println!("'{id}' was not approved on this computer.");
             }
         }
+        ("auto", [switch]) => {
+            let on = match switch.as_str() {
+                "on" => true,
+                "off" => false,
+                _ => anyhow::bail!(usage),
+            };
+            let env = archivist_core::ProviderEnv::system()?;
+            let id = library.config().id.clone();
+            providers::set_auto_here(library.root(), &id, &env, on)?;
+            println!(
+                "{}",
+                if on {
+                    "Approved providers now run after each scan on this computer."
+                } else {
+                    "Providers no longer run after scans on this computer."
+                }
+            );
+        }
         ("set-key" | "clear-key", [id]) => {
             let info = find(&library, id)?;
-            let (Some(endpoint), Some(origin)) = (&info.endpoint, &info.origin) else {
-                anyhow::bail!("provider '{id}' does not use an HTTP endpoint");
+            let (Some(endpoint), Some(origin)) = (&info.endpoint, &info.key_for) else {
+                anyhow::bail!("provider '{id}' does not use a key");
             };
             if action == "clear-key" {
                 providers::clear_key(endpoint)?;
@@ -1079,8 +1111,8 @@ fn providers_command(mut args: Vec<String>, yes: bool, all: bool, json: bool) ->
         }
         ("set-login", [id, user]) => {
             let info = find(&library, id)?;
-            let (Some(endpoint), Some(origin)) = (&info.endpoint, &info.origin) else {
-                anyhow::bail!("provider '{id}' does not use an HTTP endpoint");
+            let (Some(endpoint), Some(origin)) = (&info.endpoint, &info.key_for) else {
+                anyhow::bail!("provider '{id}' does not use a login");
             };
             let password = read_secret(&format!(
                 "Password of {user} at {origin} (only ever sent there): "
@@ -1103,7 +1135,10 @@ fn providers_command(mut args: Vec<String>, yes: bool, all: bool, json: bool) ->
             let progress = output::StderrProgress::new();
             // TODO: wire Ctrl-C to this flag.
             let cancel = AtomicBool::new(false);
-            let report = library.providers_run(&scope, &progress, &cancel)?;
+            let env = archivist_core::ProviderEnv::system()?;
+            let options = archivist_core::ProviderOptions { refresh };
+            let report =
+                library.providers_run_options(&env, &scope, &options, &progress, &cancel)?;
             progress.clear();
             if json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
