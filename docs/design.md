@@ -174,6 +174,16 @@ Decisions:
   `catalog-HOST.sqlite3`, `catalog (1).sqlite3`), a taken-over stamp and an unclean last
   close; `archivist info` prints them. In a sync folder the WAL is checkpointed
   (`TRUNCATE`) on close, so a closed library is one consistent file for the sync client.
+- **Acceptance rule: every catalog writer takes the same ownership** (review D6.2). Open,
+  restore, every long CLI job (scan, analyze, organize, look-ups, resume) and the
+  desktop app all hold the lock for as long as they write and keep the machine stamp
+  fresh; every write method checks ownership first (`Library::ensure_owner`) and fails
+  with `Error::TakenOver` once another machine has taken over. Partial states never
+  create a catalog silently: no catalog but a config means `Error::CatalogMissing`
+  (snapshot or a deliberate `open_new_catalog`); snapshots of another library are
+  refused; a staged restore (`restore-pending.json`) is finished or undone on the next
+  open before anything else touches the catalog. A new writer gets a test that opens the
+  library elsewhere (or takes the stamp) while it runs and checks it stops writing.
 - **The catalog belongs to its library.** `meta.library_id` must equal the `id` in
   `library.toml`; a catalog copied in from another library is refused
   (`Error::WrongCatalog`), checked before it is snapshotted or migrated (review C26).
@@ -891,6 +901,15 @@ signals (`dir`)
   a file evicted to the cloud since the scan is skipped and retried before any helper
   opens it (`cloud::ensure_local`, C13). Thumbnails, look-up text and the planned
   text index need the same contract (owned elsewhere).
+- **Acceptance rule: derived results belong to verified content** (review D6.3). A
+  worker that stores anything derived from a file (details, signals, text, covers,
+  look-up input, index entries) checks that the file it opened is the one its job's
+  hash names: size and modification time equal the scan's location row before and
+  after the read (or a rehash equals the hash), and an online-only file is never
+  downloaded by the worker. On a mismatch nothing is stored and the hash stays pending.
+  A downloaded placeholder joins an item only by content (C22). Every such worker gets
+  tests that replace the file between scan and extraction and between queueing and
+  running, and check that nothing attaches to the wrong book.
 - **Hostile files are parsed out of process.** A failed allocation or a stack overflow
   aborts a Rust process, and `catch_unwind` does not help, so the parsers that allocate
   or recurse on what a file says run in helper processes, never in the app:
@@ -1630,6 +1649,15 @@ journal_resume, journal_rollback, history_list, save_config}`.
   and inside `finish`; a hook forcing the cross-volume path) interrupt swaps and chains
   after every rename, also with the journal's progress lost, and check names, contents,
   undo and catalog consistency.
+- **Acceptance rule: recovery keeps only what the app can prove** (review D6.1). A source
+  is deleted only on evidence that this run put the same content at the destination:
+  the next move of the same file happened, or the destination holds the entry's hash
+  under exactly its name while the source does not, or the journal records a verified
+  copy this run published (`copied_to`). For every step of a swap, a chain and a
+  cross-volume move (before and after each rename, copy, verify, publish, delete and
+  catalog commit) the crash tests say which state Undo continues from and check it. A
+  file with the same content that the run did not create is a separate location: it is
+  never adopted, and both files stay.
 - **History:** `history_list()` (or `journal::history_at(root)`, which needs no open
   library and no lock, for an app that wants the history without the library mutex)
   reads the journals: id, created, finished, state,
@@ -1714,6 +1742,14 @@ backdrop and fit the window with 24 px margins. Placing an item says "Placed in
 Image › Black Cloak" with Undo (`item_unplace`); the review queue then shows next an
 item that now has the same suggested place. Organize's preview heading counts only the
 ticked files and their folders.
+
+**Acceptance rule: test the desktop entry point at library scale** (review D6.4). The
+Tauri commands the main screen calls (first page, next page under another sort, the
+missing list, sidebar counts) are tested through the IPC layer on a library of
+thousands of items against a time budget (`a_large_library_answers_quickly` in
+`app/src-tauri/tests/ipc.rs`: 4,000 items, 1.5 s per call in a debug build). Queries
+run outside the app's state lock, so a slow one never blocks cancel or writes. A command
+that lists or counts gets a case there.
 
 **File types.** Each item shows what its files are (module `format`): a calm upper-case
 badge on the cover in the grid, bottom left (10 px, white on a 36 % black chip, above the
