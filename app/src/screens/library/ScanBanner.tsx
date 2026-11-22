@@ -194,7 +194,7 @@ function PathList({ paths, all, label }: { paths: string[]; all: boolean; label?
   );
 }
 
-function warningText(w: LibraryWarning): { icon: JSX.Element; title: string; text: string } {
+export function warningText(w: LibraryWarning): { icon: JSX.Element; title: string; text: string } | null {
   const icon = (I: typeof CloudOff) => <I size={16} className="notice__icon" aria-hidden />;
   switch (w.kind) {
     case "sync-folder":
@@ -219,6 +219,17 @@ function warningText(w: LibraryWarning): { icon: JSX.Element; title: string; tex
       };
     case "not-closed-cleanly":
       return { icon: icon(Info), title: "Archivist didn’t close properly last time", text: "Nothing was lost. Archivist is checking your files to make sure everything is in order." };
+    case "snapshot-failed":
+      return {
+        icon: icon(Info),
+        title: "Archivist couldn’t make today’s backup of its records",
+        text: `Your library opened as usual; Archivist tries again next time. (${w.detail})`,
+      };
+    case "restore-recovered":
+      return { icon: icon(Info), title: "A backup restore was interrupted last time", text: "Archivist finished it or put things back as they were. Nothing was lost." };
+    default:
+      // A note this version doesn't know yet: say nothing rather than something wrong.
+      return null;
   }
 }
 
@@ -254,6 +265,7 @@ function WarningsBanner() {
     <>
       {shown.map((w) => {
         const t = warningText(w);
+        if (!t) return null;
         return (
           <div key={w.kind} className="notice" role="note">
             {t.icon}

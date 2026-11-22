@@ -856,7 +856,8 @@ export const mockBackend: Backend = {
   async libraryOpen(root, force) {
     await delay(250);
     if (DEMO.has("elsewhere") && !force) return { kind: "open-elsewhere", host: "STUDIO-PC", since: new Date(Date.now() - 6e5).toISOString() };
-    if (DEMO.has("damaged")) return { kind: "catalog-damaged", wrongLibrary: false, backup: backupsFor()[0] };
+    if (DEMO.has("damaged")) return { kind: "catalog-damaged", wrongLibrary: false, missing: false, backup: backupsFor()[0] };
+    if (DEMO.has("missing")) return { kind: "catalog-damaged", wrongLibrary: false, missing: true, backup: backupsFor()[0] };
     if (force) DEMO.add("took-over");
     const known = recent.find((r) => r.root === root);
     const kind = known?.kind ?? (/rpg|tabletop/i.test(root) ? "ttrpg" : "comics");
@@ -874,7 +875,17 @@ export const mockBackend: Backend = {
   async libraryRestoreBackup(root) {
     await delay(600);
     DEMO.delete("damaged");
+    DEMO.delete("missing");
     return mockBackend.libraryOpen(root);
+  },
+  async libraryNewCatalog(root) {
+    await delay(400);
+    DEMO.delete("missing");
+    return mockBackend.libraryOpen(root);
+  },
+  async onTakenOver() {
+    // One computer in the browser.
+    return () => undefined;
   },
   async libraryClose() {
     if (filing) throw new Error("Archivist is organizing your files right now. Please wait until it's finished.");

@@ -1,6 +1,7 @@
 import type {
   BackupRef,
   BackupRestored,
+  TakenOver,
   CloudAction,
   CloudPlan,
   CloudProgress,
@@ -53,7 +54,12 @@ export interface Backend {
   /** `force`: open even though another computer seems to have it open. */
   libraryOpen(root: string, force?: boolean): Promise<OpenOutcome>;
   /** Restore the newest-or-chosen backup of a library that couldn't be opened, then open it. */
-  libraryRestoreBackup(root: string, id: string): Promise<OpenOutcome>;
+  /** `force`: restore even though another computer seems to have the library open ("Restore anyway"). */
+  libraryRestoreBackup(root: string, id: string, force?: boolean): Promise<OpenOutcome>;
+  /** Open a library whose records are missing with new, empty ones ("Start new, empty records"). */
+  libraryNewCatalog(root: string, force?: boolean): Promise<OpenOutcome>;
+  /** Another computer took the open library over; it was closed here. */
+  onTakenOver(cb: (e: TakenOver) => void): Promise<Unlisten>;
   /** Release the open library (stops a running scan). */
   libraryClose(): Promise<void>;
   libraryRecent(): Promise<RecentLibrary[]>;

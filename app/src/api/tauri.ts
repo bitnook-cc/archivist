@@ -7,6 +7,7 @@ import type { Backend, MenuId } from "./backend";
 import type {
   BackupRef,
   BackupRestored,
+  TakenOver,
   CloudPlan,
   CloudProgress,
   Facet,
@@ -71,7 +72,9 @@ export const tauriBackend: Backend = {
 
   libraryCreate: (root, name, kind) => invoke<LibraryInfo>("library_create", { root, name, kind }),
   libraryOpen: (root, force) => invoke<OpenOutcome>("library_open", { root, force: force ?? null }),
-  libraryRestoreBackup: (root, id) => invoke<OpenOutcome>("library_restore_backup", { root, id }),
+  libraryRestoreBackup: (root, id, force) => invoke<OpenOutcome>("library_restore_backup", { root, id, force: force ?? null }),
+  libraryNewCatalog: (root, force) => invoke<OpenOutcome>("library_new_catalog", { root, force: force ?? null }),
+  onTakenOver: (cb) => listen<TakenOver>("library://taken-over", (e) => cb(e.payload)),
   libraryClose: () => invoke<void>("library_close"),
   libraryRecent: () => invoke<RecentLibrary[]>("library_recent"),
   libraryRecentRemove: (root) => invoke<void>("library_recent_remove", { root }),

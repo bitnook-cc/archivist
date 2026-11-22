@@ -247,17 +247,40 @@ impl ReadingOp {
     }
 }
 
+/// Told the host of the computer that took the library over.
+type OnLost = Arc<Mutex<Option<Box<dyn Fn(String) + Send>>>>;
+
 struct Heartbeat {
     stop: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
+    stamp: StampHandle,
+    on_lost: OnLost,
+}
+
+/// One heartbeat. `true` when the library was taken over by another computer: the
+/// heartbeat stops and `on_lost` hears about it (once).
+fn beat(stamp: &StampHandle, on_lost: &OnLost) -> bool {
+    match stamp.heartbeat() {
+        Err(archivist_core::Error::TakenOver { host }) => {
+            if let Some(tell) = lock(on_lost).take() {
+                tell(host);
+            }
+            true
+        }
+        // A failed write (disk busy, share offline) is retried next minute.
+        _ => false,
+    }
 }
 
 /// Refresh the machine stamp about every `HEARTBEAT_EVERY` (D2) through a
 /// `StampHandle`, which needs no library lock: it keeps going while a long scan or
-/// Organize run holds the library. Stops with the library.
+/// Organize run holds the library. Stops with the library, or once another computer
+/// took the library over.
 fn start_heartbeat(stamp: StampHandle) -> Option<Heartbeat> {
     let stop = Arc::new(AtomicBool::new(false));
+    let on_lost: OnLost = Arc::default();
     let flag = stop.clone();
+    let (beating, told) = (stamp.clone(), on_lost.clone());
     let handle = std::thread::Builder::new()
         .name("archivist-heartbeat".into())
         .spawn(move || {
@@ -268,11 +291,9 @@ fn start_heartbeat(stamp: StampHandle) -> Option<Heartbeat> {
                 if last.elapsed() < every {
                     continue;
                 }
-                if !stamp.is_open() {
+                if !beating.is_open() || beat(&beating, &told) {
                     break;
                 }
-                // A failed write (disk busy, share offline) is retried next minute.
-                let _ = stamp.heartbeat();
                 last = Instant::now();
             }
         })
@@ -280,7 +301,30 @@ fn start_heartbeat(stamp: StampHandle) -> Option<Heartbeat> {
     Some(Heartbeat {
         stop,
         handle: Some(handle),
+        stamp,
+        on_lost,
     })
+}
+
+pub const TAKEN_OVER_EVENT: &str = "library://taken-over";
+
+/// Payload of [`TAKEN_OVER_EVENT`].
+#[derive(Clone, serde::Serialize)]
+pub struct TakenOver {
+    pub session: u64,
+    pub host: String,
+}
+
+/// Another computer took library `session` over: say so and close it here (on another
+/// thread: closing joins the heartbeat thread this is called from).
+fn taken_over<R: Runtime>(app: &AppHandle<R>, session: u64, host: String) {
+    let _ = app.emit(TAKEN_OVER_EVENT, TakenOver { session, host });
+    let app = app.clone();
+    std::thread::spawn(move || {
+        if app.state::<AppState>().close_session(session) {
+            crate::menu::set_library_open(&app, false);
+        }
+    });
 }
 
 /// Turn core errors from opening/creating into plain sentences.
@@ -472,6 +516,23 @@ impl OpenLibrary {
             template: self.config.schema.template.clone(),
             warnings: self.warnings.clone(),
             session: self.session,
+        }
+    }
+
+    /// When another computer takes this library over (its stamp replaced ours), tell the
+    /// webview (`library://taken-over`) and close the library here.
+    pub fn watch_takeover<R: Runtime>(&self, app: &AppHandle<R>) {
+        let Some(hb) = &self.heartbeat else {
+            return;
+        };
+        let (app, session) = (app.clone(), self.session);
+        *lock(&hb.on_lost) = Some(Box::new(move |host| taken_over(&app, session, host)));
+    }
+
+    /// Check the stamp now instead of at the next heartbeat (tests).
+    pub fn heartbeat_now(&self) {
+        if let Some(hb) = &self.heartbeat {
+            beat(&hb.stamp, &hb.on_lost);
         }
     }
 
@@ -1039,6 +1100,23 @@ impl AppState {
             guard.take()
         };
         Ok(old.map(|o| o.root.clone()))
+    }
+
+    /// Close the open library if it is opening `session` (even while organizing: another
+    /// computer has it now, so nothing here can go on). Whether it was closed.
+    pub fn close_session(&self, session: u64) -> bool {
+        let old = {
+            let mut guard = self.guard();
+            if guard.as_ref().is_none_or(|o| o.session != session) {
+                return false;
+            }
+            if let Some(old) = guard.as_ref() {
+                old.detach_events();
+            }
+            guard.take()
+        };
+        drop(old);
+        true
     }
 
     /// Run `f` on the open library if it is the opening `session` names (S13).

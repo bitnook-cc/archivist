@@ -6,7 +6,7 @@ import { toast } from "../ui";
 import { useUI } from "./store";
 
 /** Act on an open outcome. Resolves to true when a library is now open. */
-export async function handleOutcome(root: string, outcome: OpenOutcome): Promise<boolean> {
+export async function handleOutcome(root: string, outcome: OpenOutcome, restoreId?: string): Promise<boolean> {
   const s = useUI.getState();
   if (outcome.kind === "opened") {
     const was = s.library?.root;
@@ -24,7 +24,7 @@ export async function handleOutcome(root: string, outcome: OpenOutcome): Promise
     toast({ tone: "error", title: "The library couldn’t be opened again", description: outcome.message, duration: 0 });
     return false;
   }
-  s.setOpenProblem({ root, outcome });
+  s.setOpenProblem({ root, outcome, restoreId });
   return false;
 }
 

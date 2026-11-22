@@ -209,7 +209,8 @@ pub fn read_kind(detail: &ItemDetail) -> Option<String> {
     let from_blobs = blobs.into_iter().find_map(|b| {
         b.locations
             .iter()
-            .filter(|l| l.state != "missing")
+            // Neither missing files nor ones the skip rules now leave out ("excluded").
+            .filter(|l| !matches!(l.state.as_str(), "missing" | "excluded"))
             .find_map(|l| BookKind::of(Path::new(&l.path), &b.media_type))
     });
     let from_placeholders = || {

@@ -32,7 +32,17 @@ export type LibraryWarning =
   | { kind: "network-share" }
   | { kind: "conflict-copy"; file: string }
   | { kind: "took-over"; host: string; since: number }
-  | { kind: "not-closed-cleanly" };
+  | { kind: "not-closed-cleanly" }
+  /** The backup taken on open failed (full disk, a sync client holding a file); the library opened anyway. */
+  | { kind: "snapshot-failed"; detail: string }
+  /** A restore was interrupted last time and has been finished or undone. */
+  | { kind: "restore-recovered" };
+
+/** `library://taken-over`: another computer took the library (opening `session`) over; it was closed here. */
+export interface TakenOver {
+  session: number;
+  host: string;
+}
 
 /** A catalog snapshot. */
 export interface BackupRef {
@@ -48,7 +58,7 @@ export type OpenOutcome =
   /** Another computer has it open. Retry with `force` ("Open anyway"). */
   | { kind: "open-elsewhere"; host: string; since: string }
   /** The catalog can't be used; `backup` is the newest snapshot, if any. */
-  | { kind: "catalog-damaged"; wrongLibrary: boolean; backup: BackupRef | null }
+  | { kind: "catalog-damaged"; wrongLibrary: boolean; /** The records aren't there at all. */ missing: boolean; backup: BackupRef | null }
   /** `backup_restore` only: the library was closed and couldn't be opened again. */
   | { kind: "closed"; message: string };
 

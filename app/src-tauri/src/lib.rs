@@ -143,7 +143,10 @@ fn library_create<R: Runtime>(
     let info = state.install(new);
     opened(&app, &info, Some(0));
     // The first scan starts right away; this is the only place that starts it.
-    state.with(|open| open.start_first_scan(&app))?;
+    state.with(|open| {
+        open.watch_takeover(&app);
+        open.start_first_scan(&app)
+    })?;
     Ok(info)
 }
 
@@ -172,6 +175,18 @@ fn open_root<R: Runtime>(
     root: PathBuf,
     force: bool,
 ) -> CmdResult<OpenOutcome> {
+    open_root_with(app, state, root, force, false)
+}
+
+/// [`open_root`]; with `new_catalog`, a library whose records are missing starts new,
+/// empty ones (the user chose it).
+fn open_root_with<R: Runtime>(
+    app: &AppHandle<R>,
+    state: &AppState,
+    root: PathBuf,
+    force: bool,
+    new_catalog: bool,
+) -> CmdResult<OpenOutcome> {
     // Opening the library that is already open just returns it.
     if let Some(info) = state.open_at(&root) {
         return Ok(OpenOutcome::Opened { info });
@@ -182,7 +197,13 @@ fn open_root<R: Runtime>(
     }
     use archivist_core::Error as E;
     // Open the new library first; the old one stays open if this fails (S1).
-    let library = match Library::open_with(&root, archivist_core::OpenOptions { force }) {
+    let options = archivist_core::OpenOptions { force };
+    let opening = if new_catalog {
+        Library::open_new_catalog(&root, options)
+    } else {
+        Library::open_with(&root, options)
+    };
+    let library = match opening {
         Ok(library) => library,
         Err(E::OpenElsewhere { host, since }) => {
             return Ok(OpenOutcome::OpenElsewhere {
@@ -205,7 +226,10 @@ fn open_root<R: Runtime>(
     opened(app, &info, count);
     // Pick up changes made while the library was closed (fast with a warm stat
     // cache), and sort anything new. Held back while an organize was interrupted.
-    state.with(|open| open.start_first_scan(app))?;
+    state.with(|open| {
+        open.watch_takeover(app);
+        open.start_first_scan(app)
+    })?;
     Ok(OpenOutcome::Opened { info })
 }
 
@@ -244,17 +268,46 @@ fn library_restore_backup<R: Runtime>(
     state: State<'_, AppState>,
     root: PathBuf,
     id: String,
+    force: Option<bool>,
 ) -> CmdResult<OpenOutcome> {
     let root = allowed_root(&app, &state, root)?;
     if state.open_at(&root).is_some() {
         return Err("Please close this library first.".into());
     }
-    restore_backup(&root, &id)?;
-    open_root(&app, &state, root, false)
+    let force = force.unwrap_or(false);
+    // Another computer seems to have it open: the same choice as when opening ("Restore
+    // anyway" calls this again with `force`).
+    match archivist_core::backup::restore_with(&root, &id, archivist_core::OpenOptions { force }) {
+        Err(archivist_core::Error::OpenElsewhere { host, since }) => {
+            return Ok(OpenOutcome::OpenElsewhere {
+                host,
+                since: recent::iso_from_unix(u64::try_from(since).unwrap_or(0)),
+            })
+        }
+        other => other.map_err(restore_err)?,
+    }
+    open_root(&app, &state, root, force)
+}
+
+/// Open a library whose records are missing with new, empty ones (the user chose "Start
+/// new, empty records"; offered with `catalog-damaged` and `missing`).
+#[tauri::command(async)]
+fn library_new_catalog<R: Runtime>(
+    app: AppHandle<R>,
+    state: State<'_, AppState>,
+    root: PathBuf,
+    force: Option<bool>,
+) -> CmdResult<OpenOutcome> {
+    let root = allowed_root(&app, &state, root)?;
+    open_root_with(&app, &state, root, force.unwrap_or(false), true)
 }
 
 fn restore_backup(root: &Path, id: &str) -> CmdResult<()> {
-    archivist_core::backup::restore(root, id).map_err(|e| match e {
+    archivist_core::backup::restore(root, id).map_err(restore_err)
+}
+
+fn restore_err(e: archivist_core::Error) -> String {
+    match e {
         archivist_core::Error::BackupNotFound(_) => {
             "That backup no longer exists. Try refreshing.".to_owned()
         }
@@ -268,7 +321,7 @@ fn restore_backup(root: &Path, id: &str) -> CmdResult<()> {
             "That backup belongs to another library.".to_owned()
         }
         other => format!("The backup couldn't be restored ({other})."),
-    })
+    }
 }
 
 /// Catalog snapshots of the open library, newest first.
@@ -443,8 +496,12 @@ fn catalogued_path(state: &AppState, path: &str) -> CmdResult<PathBuf> {
             .map_err(items::db_err)?
             .filter(|l| l.item_uid.is_some())
             .ok_or(files::REFUSED)?;
-        if loc.state == "missing" {
-            return Err("That file can't be found. It may have been moved or deleted.".into());
+        match loc.state.as_str() {
+            "missing" => {
+                return Err("That file can't be found. It may have been moved or deleted.".into())
+            }
+            "excluded" => return Err("Your skip rules leave this file out.".into()),
+            _ => {}
         }
         files::resolve(&open.root, &loc.disk_path)
     })
@@ -1234,6 +1291,7 @@ fn with_commands<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
             library_create,
             library_open,
             library_restore_backup,
+            library_new_catalog,
             library_close,
             library_recent,
             library_recent_remove,
@@ -1363,7 +1421,7 @@ pub mod testing {
     pub use crate::lookups::PROGRESS_EVENT as PROVIDERS_EVENT;
     pub use crate::organize::PLAN_EVENT;
     pub use crate::recent::RecentStore;
-    pub use crate::state::{open_error, SCAN_EVENT};
+    pub use crate::state::{open_error, SCAN_EVENT, TAKEN_OVER_EVENT};
     pub use crate::thumbs::{PROGRESS_EVENT as THUMBS_PROGRESS, READY_EVENT as THUMBS_READY};
     use std::{path::PathBuf, sync::Mutex};
 
@@ -1402,6 +1460,15 @@ pub mod testing {
             .unwrap_or_default()
             .to_owned();
         (response.status().as_u16(), mime, response.into_body())
+    }
+
+    /// Check the open library's stamp now instead of at the next heartbeat.
+    pub fn heartbeat_now<R: tauri::Runtime>(app: &tauri::App<R>) {
+        use tauri::Manager;
+        let _ = app.state::<crate::state::AppState>().with(|open| {
+            open.heartbeat_now();
+            Ok(())
+        });
     }
 
     /// Whether the window may show `url` (the navigation guard).

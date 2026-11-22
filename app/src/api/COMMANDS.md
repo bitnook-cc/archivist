@@ -40,7 +40,8 @@ Status today: ✅ = implemented in `src-tauri/src/lib.rs`.
 | `folder_pick` | `{ title: string }` | `string \| null` — native folder dialog, shown by the core | ✅ |
 | `library_create` | `{ root: string, name: string, kind: string }` (`root` from `folder_pick`) | `LibraryInfo` `{ root, name, kind, levels: string[], tagLevels: string[], template, warnings: LibraryWarning[], session: number }` | ✅ |
 | `library_open` | `{ root: string, force?: boolean }` (any folder inside the library; picked or on the recent list) | `OpenOutcome` | ✅ |
-| `library_restore_backup` | `{ root: string, id: string }` (library not open) | `OpenOutcome` — restores that snapshot, then opens | ✅ |
+| `library_restore_backup` | `{ root: string, id: string, force?: boolean }` (library not open) | `OpenOutcome` — restores that snapshot, then opens. `open-elsewhere` when another computer seems to have it open: the UI offers "Restore anyway" (`force: true`) | ✅ |
+| `library_new_catalog` | `{ root: string, force?: boolean }` | `OpenOutcome` — opens a library whose records are missing (`catalog-damaged` with `missing`) with new, empty ones ("Start new, empty records") | ✅ |
 | `library_close` | – | `null` (stops a running scan, releases the library lock); refused while organizing | ✅ |
 | `library_recent` | – | `RecentLibrary[]` `{ root, name, kind, openedAt: ISO string, itemCount?: number, available: boolean }`, most recent first | ✅ |
 | `library_recent_remove` | `{ root: string }` | `null` | ✅ |
@@ -61,12 +62,14 @@ put back that run.
 // OpenOutcome
 { "kind": "opened", "info": LibraryInfo }
 { "kind": "open-elsewhere", "host": "STUDIO-PC", "since": "ISO" }   // another computer has it open → offer "Open anyway" (force: true)
-{ "kind": "catalog-damaged", "wrongLibrary": false,
+{ "kind": "catalog-damaged", "wrongLibrary": false, "missing": false, // missing: the records aren't there at all → also offer library_new_catalog
   "backup": { "id": "…", "createdAt": "ISO", "size": 123 } | null } // offer "Restore the latest backup" (library_restore_backup)
 { "kind": "closed", "message": "…" }  // backup_restore only: closed, and it couldn't be opened again
 
 // LibraryWarning (LibraryInfo.warnings), found when the library was opened
 { "kind": "sync-folder" } | { "kind": "network-share" } | { "kind": "conflict-copy", "file": "…" }
+| { "kind": "took-over", "host": "…", "since": 0 } | { "kind": "not-closed-cleanly" }
+| { "kind": "snapshot-failed", "detail": "…" } | { "kind": "restore-recovered" }   // kinds the UI doesn't know are not shown
 | { "kind": "took-over", "host": "…", "since": 1795239572 /* unix s */ } | { "kind": "not-closed-cleanly" }
 ```
 
@@ -90,6 +93,10 @@ Smart-list definitions used by `library_stats` and `items_query.list`:
   copy (a deleted duplicate copy does not make an item missing)
 - `toOrganize`: `status = "filed"` items whose files are not at their rendered template path (0 in
   catalog-only mode); "ready to organize" in the UI is `accepted + toOrganize`
+
+Event **`library://taken-over`**, payload `{ "session": 4, "host": "STUDIO-PC" }`: another computer
+opened the library while it was open here (its stamp replaced ours, noticed by the heartbeat). The
+shell closes it here; the UI leaves it and says so calmly.
 
 ## Scanning
 

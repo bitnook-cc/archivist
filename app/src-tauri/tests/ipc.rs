@@ -2,9 +2,9 @@
 //! arguments, JSON shapes and `scan://progress` events, as the webview sees them.
 
 use archivist_app_lib::testing::{
-    allow, hold_scans, navigation_allowed, open_error, provider_env, reader_get, thumb_get,
-    with_commands, OpenLog, RecentStore, PLAN_EVENT, PROVIDERS_EVENT, SCAN_EVENT, THUMBS_PROGRESS,
-    THUMBS_READY,
+    allow, heartbeat_now, hold_scans, navigation_allowed, open_error, provider_env, reader_get,
+    thumb_get, with_commands, OpenLog, RecentStore, PLAN_EVENT, PROVIDERS_EVENT, SCAN_EVENT,
+    TAKEN_OVER_EVENT, THUMBS_PROGRESS, THUMBS_READY,
 };
 use serde_json::{json, Value};
 use std::{
@@ -1217,13 +1217,66 @@ fn open_elsewhere_and_damaged_catalog_can_be_resolved() {
     assert!(!backups.as_array().unwrap().is_empty(), "{backups}");
     let id = out["backup"]["id"].clone();
     assert!(out["backup"]["createdAt"].as_str().unwrap().ends_with('Z'));
+    assert_eq!(out["missing"], false);
+    // Restoring while another computer seems to have it open: the same choice as opening.
+    fs::write(meta.join("open-on.json"), stamp.to_string()).unwrap();
     let out = h.ok(
         "library_restore_backup",
         json!({ "root": root_s, "id": id }),
     );
+    assert_eq!(out["kind"], "open-elsewhere", "{out}");
+    assert_eq!(out["host"], "STUDIO-PC");
+    let out = h.ok(
+        "library_restore_backup",
+        json!({ "root": root_s, "id": id, "force": true }),
+    );
     assert_eq!(out["kind"], "opened", "{out}");
     assert_eq!(h.ok("library_stats", json!({}))["all"], 24);
     h.wait_scan();
+
+    // Another computer takes it over while it is open here: the app is told, calmly, and
+    // the library is closed here.
+    let (tx, rx) = mpsc::channel();
+    let tx = Mutex::new(tx);
+    h.app.listen_any(TAKEN_OVER_EVENT, move |e| {
+        let _ = tx
+            .lock()
+            .unwrap()
+            .send(serde_json::from_str::<Value>(e.payload()).unwrap());
+    });
+    let session = out["info"]["session"].clone();
+    fs::write(meta.join("open-on.json"), stamp.to_string()).unwrap();
+    heartbeat_now(&h.app);
+    let told = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(told, json!({ "session": session, "host": "STUDIO-PC" }));
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while h.call("library_stats", json!({})).is_ok() {
+        assert!(std::time::Instant::now() < deadline, "closed here");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        h.call("library_stats", json!({})).unwrap_err(),
+        json!("No library is open")
+    );
+    let _ = fs::remove_file(meta.join("open-on.json"));
+
+    // The records are missing altogether: say so, and offer new, empty ones. (Closing
+    // finishes on its own thread: wait until the files are let go.)
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while catalog.exists() {
+        for ext in ["", "-wal", "-shm"] {
+            let _ = fs::remove_file(format!("{}{ext}", catalog.display()));
+        }
+        assert!(std::time::Instant::now() < deadline, "catalog let go");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let out = h.ok("library_open", json!({ "root": root_s }));
+    assert_eq!(out["kind"], "catalog-damaged", "{out}");
+    assert_eq!(out["missing"], true);
+    let out = h.ok("library_new_catalog", json!({ "root": root_s }));
+    assert_eq!(out["kind"], "opened", "{out}");
+    h.wait_scan();
+    assert_eq!(h.ok("library_stats", json!({}))["all"], 24, "found again");
 }
 
 // ---- Thumbnails (M6) ---------------------------------------------------------------

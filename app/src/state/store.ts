@@ -4,7 +4,8 @@ import type { LibraryInfo, LookupProgress, OpenOutcome, ScanProgress, SmartList 
 import { setSession } from "../api/session";
 
 /** Opening a library hit something the user can resolve (another computer, a damaged catalog). */
-export type OpenProblem = { root: string; outcome: Exclude<OpenOutcome, { kind: "opened" } | { kind: "closed" }> };
+// `restoreId`: the problem came up while restoring that backup ("Restore anyway" then restores it).
+export type OpenProblem = { root: string; outcome: Exclude<OpenOutcome, { kind: "opened" } | { kind: "closed" }>; restoreId?: string };
 
 export type View =
   | { kind: "list"; list: SmartList }
