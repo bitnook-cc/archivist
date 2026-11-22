@@ -209,6 +209,41 @@ export interface ReaderBook {
   path: string;
 }
 
+/**
+ * Where `reader_open_content` opens a file: a physical page index (PDF, comic), or an EPUB spine
+ * item and a character offset into that spine document's text content (text nodes under `<body>`
+ * in document order, script and style left out).
+ */
+export type ContentAt = { page: number } | { spine: number; offset: number };
+
+/** `reader_open_content`: the book opened at `at`, or why it can't be opened right away. */
+export type ReaderContent =
+  | {
+      state: "open";
+      book: ReaderBook;
+      /** Where to show it (a page is clamped to the book's pages). */
+      at: ContentAt;
+      /** The content was replaced at its path: this is the newest version that is here, and the page may have moved. */
+      newerVersion: boolean;
+    }
+  /** Online-only: offer the usual download (with consent), never download silently. */
+  | { state: "online-only"; uid: string; title: string };
+
+/** One place a term was found on a PDF page. */
+export interface PageMatch {
+  /** Index into the terms that were searched for. */
+  term: number;
+  /** [left, top, right, bottom] as fractions (0..1) of the page as drawn, from its top-left corner. */
+  rects: [number, number, number, number][];
+}
+
+/** `reader_find`: matches on one page, in reading order. */
+export interface PageFind {
+  matches: PageMatch[];
+  /** The search stopped early (too many matches, or out of time on the page). */
+  truncated: boolean;
+}
+
 /** `reader_progress`: where the reader is. */
 export interface ReaderPosition {
   /** Page index as text, or an EPUB CFI. */

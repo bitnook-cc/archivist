@@ -24,7 +24,10 @@ import type {
   PlanProgress,
   PresetInfo,
   Proposals,
+  ContentAt,
+  PageFind,
   ReaderBook,
+  ReaderContent,
   ReaderPosition,
   ReadingStatus,
   RecentLibrary,
@@ -201,6 +204,14 @@ export interface Backend {
 
   /** Open an item in the reader (marks an unmarked item "Reading"). Rejects with a plain sentence when it can't be shown. */
   readerOpen(uid: string): Promise<ReaderBook>;
+  /**
+   * Open a file *of content `hash`* (a search hit or a citation) at `at`: not the item's preferred
+   * file. A replaced file opens its newest version (`newerVersion`); online-only content answers
+   * `online-only` so the reader can offer the download. Rejects with a plain sentence otherwise.
+   */
+  readerOpenContent(hash: string, at: ContentAt): Promise<ReaderContent>;
+  /** Where `terms` are on page `page` of an open PDF (no matches for other books). */
+  readerFind(token: string, page: number, terms: string[]): Promise<PageFind>;
   /** Close a book: its page URLs stop working. */
   readerClose(token: string): Promise<void>;
   /** Remember where the reader is; reaching the end marks the item "Read" (never taken back automatically). */

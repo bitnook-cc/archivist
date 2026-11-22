@@ -31,6 +31,8 @@ import type {
   PlanPreview,
   PlanProgress,
   PresetInfo,
+  ContentAt,
+  FileEntry,
   ReaderBook,
   ReadingStatus,
   RecentLibrary,
@@ -38,7 +40,7 @@ import type {
   ThumbReady,
 } from "../types";
 import { coverArt } from "./covers";
-import { demoComicPage, demoEpub, demoPdfPage, kindOf } from "./reader";
+import { demoComicPage, demoEpub, demoPdfFind, demoPdfPage, kindOf } from "./reader";
 import { buildComics, buildTtrpg, emptyLibrary, fakeHash, markFreshNodes, rng, type MItem, type MLibrary } from "./data";
 import { applied, decorate, DECADE, facetCounts, itemDecade, matchesTags } from "./tags";
 
@@ -559,6 +561,32 @@ const books = new Map<string, { uid: string; title: string; kind: ReaderBook["ki
 let epubUrl: string | null = null;
 const COMIC_PAGES = 24;
 const PDF_PAGES = 14;
+/** Open `file` of `it` under a fresh token (as the shell's `open_chosen`). */
+function openBook(it: MItem, file: FileEntry): ReaderBook {
+  const kind = kindOf(file.path)!;
+  if (kind === "pdf" && DEMO.has("norender")) throw new Error("PDF pages can't be shown on this computer. Open it in your PDF app instead.");
+  if (kind === "pdf" && DEMO.has("bigpdf")) throw new Error("This PDF is too large to show here. Open it in your PDF app.");
+  const token = Math.random().toString(16).slice(2).padEnd(16, "0") + Math.random().toString(16).slice(2).padEnd(16, "0");
+  const pages = kind === "comic" ? COMIC_PAGES : kind === "pdf" ? PDF_PAGES : kind === "image" ? 1 : 0;
+  // A supplement is its own document: its title says which file it is.
+  const title = file.role === "main" || file.preferred ? it.title : `${it.title} (${file.path.split("/").pop()})`;
+  books.set(token, { uid: it.uid, title, kind, pages });
+  it.reading = forward(it.reading ?? "unmarked", "reading");
+  const series = it.leaf ?? it.uid;
+  return {
+    token,
+    uid: it.uid,
+    kind,
+    title,
+    pages,
+    sizes: kind === "pdf" ? Array.from({ length: pages }, (): [number, number] => [595, 842]) : [],
+    position: it.position ?? null,
+    reading: it.reading,
+    rtl: rtlSeries.has(series),
+    path: file.path,
+  };
+}
+
 const rank = (r: ReadingStatus) => (r === "read" ? 2 : r === "reading" ? 1 : 0);
 const forward = (from: ReadingStatus, to: ReadingStatus) => (rank(to) > rank(from) ? to : from);
 
@@ -1653,26 +1681,32 @@ export const mockBackend: Backend = {
     const file = readFile(it);
     if (it.onlineOnly || file?.state === "pending") throw new Error("Make it available offline to read it.");
     if (!file) throw new Error("Archivist can't show this kind of file. Use Open to read it in another app.");
-    const kind = kindOf(file.path)!;
-    if (kind === "pdf" && DEMO.has("norender")) throw new Error("PDF pages can't be shown on this computer. Open it in your PDF app instead.");
-    if (kind === "pdf" && DEMO.has("bigpdf")) throw new Error("This PDF is too large to show here. Open it in your PDF app.");
-    const token = Math.random().toString(16).slice(2).padEnd(16, "0") + Math.random().toString(16).slice(2).padEnd(16, "0");
-    const pages = kind === "comic" ? COMIC_PAGES : kind === "pdf" ? PDF_PAGES : kind === "image" ? 1 : 0;
-    books.set(token, { uid, title: it.title, kind, pages });
-    it.reading = forward(it.reading ?? "unmarked", "reading");
-    const series = it.leaf ?? it.uid;
-    return {
-      token,
-      uid,
-      kind,
-      title: it.title,
-      pages,
-      sizes: kind === "pdf" ? Array.from({ length: pages }, (): [number, number] => [595, 842]) : [],
-      position: it.position ?? null,
-      reading: it.reading,
-      rtl: rtlSeries.has(series),
-      path: file.path,
-    };
+    return openBook(it, file);
+  },
+  async readerOpenContent(hash, at) {
+    await delay(DEMO.has("slowbook") ? 1200 : 160);
+    if (!/^(b3:)?[0-9a-f]{64}$/i.test(hash)) throw new Error("That isn't a full content hash.");
+    const { lib } = need();
+    const it = lib.items.find((i) => i.files.some((f) => f.hash === hash));
+    const file = it?.files.find((f) => f.hash === hash);
+    if (!it || !file) throw new Error("That file isn't in this library.");
+    if (file.state === "pending") return { state: "online-only", uid: it.uid, title: it.title };
+    if (file.state === "missing") throw new Error("That file is missing. It is no longer in the library, or it can't be found.");
+    if (!kindOf(file.path)) throw new Error("Archivist can't show this kind of file. Use Open to read it in another app.");
+    const book = openBook(it, file);
+    const where: ContentAt =
+      book.kind === "epub"
+        ? { spine: "spine" in at ? at.spine : 0, offset: "spine" in at ? at.offset : 0 }
+        : { page: Math.max(0, Math.min(book.pages - 1, "page" in at ? at.page : 0)) };
+    // ?demo=newer: the hit's file was replaced; this is "the newer version".
+    return { state: "open", book, at: where, newerVersion: DEMO.has("newer") };
+  },
+  async readerFind(token, page, terms) {
+    await delay(80);
+    const book = books.get(token);
+    if (!book) throw new Error("This book was closed. Please open it again.");
+    if (book.kind !== "pdf") return { matches: [], truncated: false };
+    return demoPdfFind(book.title, page, terms);
   },
   async readerClose(token) {
     books.delete(token);

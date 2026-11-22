@@ -27,7 +27,9 @@ import type {
   PlanProgress,
   PresetInfo,
   Proposals,
+  PageFind,
   ReaderBook,
+  ReaderContent,
   ReadingStatus,
   RecentLibrary,
   ScanProgress,
@@ -193,6 +195,8 @@ export const tauriBackend: Backend = {
   onCloudProgress: (cb) => listen<CloudProgress>("cloud://progress", (e) => cb(e.payload)),
 
   readerOpen: (uid) => invoke<ReaderBook>("reader_open", { uid }),
+  readerOpenContent: (hash, at) => invoke<ReaderContent>("reader_open_content", { hash, at }),
+  readerFind: (token, page, terms) => invoke<PageFind>("reader_find", { token, page, terms }),
   readerClose: (token) => invoke<void>("reader_close", { token }),
   readerProgress: (token, position) => invoke<{ reading: ReadingStatus }>("reader_progress", { token, position }),
   readerSetRtl: (token, rtl) => invoke<void>("reader_set_rtl", { token, rtl }),

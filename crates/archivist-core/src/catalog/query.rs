@@ -9,6 +9,8 @@ use std::collections::HashMap;
 
 /// Largest page [`Catalog::items_query`] returns, whatever `limit` asks for.
 pub const MAX_PAGE: usize = 1000;
+/// Later versions [`Catalog::newer_versions`] follows at most.
+pub const MAX_VERSIONS: usize = 64;
 
 /// Which items to list. All criteria are combined with AND; `None` means "any".
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -898,6 +900,36 @@ impl Catalog {
     pub fn locations_by_hash(&self, hash: &ContentHash) -> Result<Vec<LocationInfo>> {
         let uid = self.item_uid_by_hash(hash)?;
         self.blob_locations(hash, uid.as_deref())
+    }
+
+    /// Every later version of blob `hash`: the blobs that replaced it at its path
+    /// (`blobs.supersedes`), the ones that replaced those, and so on, newest first (by
+    /// when the content was first seen). At most [`MAX_VERSIONS`] are followed, so a
+    /// damaged catalog with a cycle cannot loop. Empty for a blob nothing replaced
+    /// (or an unknown one).
+    pub fn newer_versions(&self, hash: &ContentHash) -> Result<Vec<ContentHash>> {
+        let mut stmt = self
+            .conn()
+            .prepare_cached("SELECT hash, first_seen FROM blobs WHERE supersedes = ?1")?;
+        let mut seen = std::collections::HashSet::from([*hash]);
+        let mut found: Vec<(i64, ContentHash)> = Vec::new();
+        let mut queue = std::collections::VecDeque::from([*hash]);
+        while let Some(at) = queue.pop_front() {
+            let rows = stmt
+                .query_map([at], |r| {
+                    Ok((r.get::<_, ContentHash>(0)?, r.get::<_, i64>(1)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            for (newer, first_seen) in rows {
+                if found.len() >= MAX_VERSIONS || !seen.insert(newer) {
+                    continue;
+                }
+                found.push((first_seen, newer));
+                queue.push_back(newer);
+            }
+        }
+        found.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        Ok(found.into_iter().map(|(_, h)| h).collect())
     }
 
     /// The catalog row of one path (relative, `/`-separated; NFC-normalized here): an
