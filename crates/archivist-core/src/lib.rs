@@ -4,6 +4,7 @@
 //! See `docs/design.md` for the overall design and milestones.
 
 pub mod analyze;
+pub mod attach;
 pub(crate) mod attempt;
 pub mod backup;
 pub mod catalog;
@@ -32,6 +33,7 @@ pub mod thumbs;
 pub use analyze::{
     AnalysisPhase, AnalysisProgress, AnalysisSink, AnalyzeReport, Reason, HIGH_CONFIDENCE,
 };
+pub use attach::Attachment;
 pub use backup::BackupInfo;
 pub use catalog::{Catalog, ItemCursor, ItemFilter, ItemList, ItemSort, SortKey};
 pub use filing::{FilingProgress, FilingReport, FilingSink};

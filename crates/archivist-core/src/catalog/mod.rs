@@ -456,6 +456,7 @@ mod tests {
         assert_eq!(
             names("table"),
             [
+                "attachments",
                 "blobs",
                 "extract_state",
                 "item_redirects",
@@ -479,6 +480,7 @@ mod tests {
         assert_eq!(
             names("index"),
             [
+                "attachments_item",
                 "blobs_item",
                 "blobs_one_preferred",
                 "blobs_supersedes",

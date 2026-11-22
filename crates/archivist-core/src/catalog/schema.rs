@@ -12,7 +12,20 @@ pub const MIGRATIONS: &[&str] = &[V1, V2, V3, V4, V5, V_ANALYSIS];
 ///   deleted with the node, so it cannot attach to a later node that reuses the id;
 ///   rejections already orphaned are dropped. (`parent_id` 0 means the top level, so
 ///   this is a trigger rather than a foreign key.)
+/// - `attachments`: late files of decided items waiting in review (review C9, see
+///   `attach`). `state` is `added` (analysis joined the file to an item grouped
+///   automatically; review offers an undo) or `offered` (the item was grouped by hand;
+///   review asks before joining). `item_id` is the item it was added to or is offered
+///   for, `created` unix seconds.
 const V_ANALYSIS: &str = r#"
+CREATE TABLE attachments (
+  hash    BLOB PRIMARY KEY REFERENCES blobs ON DELETE CASCADE,
+  item_id INTEGER NOT NULL REFERENCES items ON DELETE CASCADE,
+  role    TEXT NOT NULL,
+  state   TEXT NOT NULL,
+  created INTEGER NOT NULL
+) WITHOUT ROWID;
+CREATE INDEX attachments_item ON attachments(item_id);
 DELETE FROM node_rejections
  WHERE parent_id <> 0 AND parent_id NOT IN (SELECT id FROM nodes);
 CREATE TRIGGER nodes_delete_rejections AFTER DELETE ON nodes BEGIN

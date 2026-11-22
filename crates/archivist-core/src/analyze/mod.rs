@@ -320,6 +320,7 @@ fn analyze_round(
     for g in &groups {
         round.joined += apply_group(tx, &files, g)?;
     }
+    crate::attach::prune(tx)?;
     drop(vocab);
     if cancel.load(Ordering::Relaxed) {
         return Ok(None);
@@ -568,8 +569,9 @@ fn load_files(conn: &Connection) -> Result<Vec<group::FileRef>> {
 
 /// Join the members of a planned group into the main file's item. When that item is
 /// already decided (accepted or filed) but auto-grouped, undecided files are still
-/// attached to it, leaving its assignment and preferred file alone (review C9). Items
-/// grouped by hand (`grouping = 'user'`) are never changed.
+/// attached to it, leaving its assignment and preferred file alone, and review shows
+/// them as added, with an undo (review C9). Items grouped by hand (`grouping = 'user'`)
+/// are never changed: their late files are offered in review instead.
 fn apply_group(conn: &Connection, files: &[group::FileRef], g: &group::Group) -> Result<usize> {
     let Some(&(main, _)) = g.members.first() else {
         return Ok(0);
@@ -587,10 +589,8 @@ fn apply_group(conn: &Connection, files: &[group::FileRef], g: &group::Group) ->
     let Some(target) = item_of(&main_file.hash)? else {
         return Ok(0);
     };
-    if !main_file.groupable && !main_file.attachable {
-        return Ok(0);
-    }
     let attach_only = !main_file.groupable;
+    let offer_only = !main_file.groupable && !main_file.attachable;
     let mut roles: HashMap<ContentHash, &str> = HashMap::new();
     let mut sources: Vec<i64> = Vec::new();
     for &(index, role) in &g.members {
@@ -600,13 +600,26 @@ fn apply_group(conn: &Connection, files: &[group::FileRef], g: &group::Group) ->
         }
         roles.insert(file.hash, role);
         if let Some(item) = item_of(&file.hash)?.filter(|&i| i != target) {
+            if offer_only {
+                crate::attach::record_offered(conn, file.hash, target, role)?;
+            } else if attach_only {
+                // Every file of the joining item is added (an undecided item may
+                // hold more than this one).
+                let mut hashes =
+                    conn.prepare_cached("SELECT hash FROM blobs WHERE item_id = ?1")?;
+                for hash in hashes.query_map([item], |r| r.get::<_, ContentHash>(0))? {
+                    let hash = hash?;
+                    let role = roles.get(&hash).copied().unwrap_or("extra");
+                    crate::attach::record_added(conn, hash, target, role)?;
+                }
+            }
             if !sources.contains(&item) {
                 sources.push(item);
             }
         }
     }
     drop(current);
-    if sources.is_empty() {
+    if sources.is_empty() || offer_only {
         return Ok(0);
     }
     // A decided item keeps its preferred file; one without any gets the main file.

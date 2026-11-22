@@ -469,3 +469,119 @@ fn c33_items_without_files_lose_their_suggestion() {
         "inbox"
     );
 }
+
+fn blob_count(lib: &Library, uid: &str) -> usize {
+    lib.catalog().item_get(uid).unwrap().unwrap().blobs.len()
+}
+
+const STRAHD: &str = "D&D/5e/Adventures/Curse of Strahd";
+
+#[test]
+fn c9_files_added_to_an_accepted_product_can_be_undone() {
+    archivist_core::home::isolate_for_tests();
+    let main = format!("{STRAHD}/Curse of Strahd.pdf");
+    let (dir, mut lib) = library("ttrpg", &[&main]);
+    scan(&mut lib);
+    analyze(&mut lib);
+    assert_eq!(lib.catalog_mut().accept_all(0.0).unwrap(), 1);
+    let product = uid_of(&lib, &main);
+    write(dir.path(), &format!("{STRAHD}/Maps/castle.jpg"), b"castle");
+    write(
+        dir.path(),
+        &format!("{STRAHD}/Maps/village.jpg"),
+        b"village",
+    );
+    scan(&mut lib);
+    analyze(&mut lib);
+    assert_eq!(blob_count(&lib, &product), 3);
+    let added = lib.catalog().attachments_list().unwrap();
+    assert_eq!(added.len(), 2, "{added:?}");
+    assert!(added
+        .iter()
+        .all(|a| a.state == "added" && a.item_uid == product && a.item_title == "Curse of Strahd"));
+
+    // Keep one, undo the other: it becomes an item of its own and stays one.
+    let castle = added
+        .iter()
+        .find(|a| a.path.ends_with("castle.jpg"))
+        .unwrap();
+    let village = added
+        .iter()
+        .find(|a| a.path.ends_with("village.jpg"))
+        .unwrap();
+    assert_eq!(
+        lib.catalog_mut()
+            .attachment_decide(&castle.hash, true)
+            .unwrap(),
+        product
+    );
+    let own = lib
+        .catalog_mut()
+        .attachment_decide(&village.hash, false)
+        .unwrap();
+    assert_ne!(own, product);
+    assert_eq!(blob_count(&lib, &product), 2);
+    analyze(&mut lib);
+    assert_eq!(blob_count(&lib, &product), 2);
+    assert_eq!(uid_of(&lib, &format!("{STRAHD}/Maps/village.jpg")), own);
+    assert!(lib.catalog().attachments_list().unwrap().is_empty());
+    let item = lib.catalog().item_get(&product).unwrap().unwrap();
+    assert_eq!(item.item.status, "accepted");
+    assert!(item.blobs[0].preferred && item.blobs[0].role == "main");
+}
+
+#[test]
+fn c9_late_files_of_a_hand_grouped_product_are_offered() {
+    archivist_core::home::isolate_for_tests();
+    let main = format!("{STRAHD}/Curse of Strahd.pdf");
+    let castle = format!("{STRAHD}/Maps/castle.jpg");
+    let (dir, mut lib) = library("ttrpg", &[&main, &castle]);
+    scan(&mut lib);
+    analyze(&mut lib);
+    let product = uid_of(&lib, &main);
+    assert_eq!(uid_of(&lib, &castle), product);
+    // Grouped by hand from now on: the castle map is its own item.
+    let castle_hash = lib
+        .catalog()
+        .location_get(&castle)
+        .unwrap()
+        .unwrap()
+        .hash
+        .unwrap();
+    lib.catalog_mut()
+        .item_split(&product, &[castle_hash])
+        .unwrap();
+
+    let village = format!("{STRAHD}/Maps/village.jpg");
+    let handout = format!("{STRAHD}/Handouts/letter.png");
+    write(dir.path(), &village, b"village");
+    write(dir.path(), &handout, b"letter");
+    scan(&mut lib);
+    analyze(&mut lib);
+    // Not joined behind the user's back, but offered.
+    assert_eq!(blob_count(&lib, &product), 1);
+    let offered = lib.catalog().attachments_list().unwrap();
+    let mut paths: Vec<&str> = offered.iter().map(|a| a.path.as_str()).collect();
+    paths.sort_unstable();
+    assert_eq!(paths, [handout.as_str(), village.as_str()], "{offered:?}");
+    assert!(offered
+        .iter()
+        .all(|a| a.state == "offered" && a.item_uid == product && a.file_item_uid.is_some()));
+
+    let find = |path: &str| offered.iter().find(|a| a.path == path).unwrap().clone();
+    let v = find(&village);
+    assert_eq!(
+        lib.catalog_mut().attachment_decide(&v.hash, true).unwrap(),
+        product
+    );
+    assert_eq!(uid_of(&lib, &village), product);
+    let h = find(&handout);
+    let own = lib.catalog_mut().attachment_decide(&h.hash, false).unwrap();
+    assert_eq!(Some(own.clone()), h.file_item_uid);
+    analyze(&mut lib);
+    assert!(lib.catalog().attachments_list().unwrap().is_empty());
+    assert_eq!(uid_of(&lib, &handout), own);
+    assert_eq!(blob_count(&lib, &product), 2);
+    // A decision is made once.
+    assert!(lib.catalog_mut().attachment_decide(&h.hash, true).is_err());
+}
