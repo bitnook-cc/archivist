@@ -30,6 +30,7 @@ import type {
   PageFind,
   ReaderBook,
   ReaderContent,
+  InsideResults,
   ReadingStatus,
   RecentLibrary,
   ScanProgress,
@@ -196,6 +197,7 @@ export const tauriBackend: Backend = {
 
   readerOpen: (uid) => invoke<ReaderBook>("reader_open", { uid }),
   readerOpenContent: (hash, at) => invoke<ReaderContent>("reader_open_content", { hash, at }),
+  searchInside: (query) => invoke<InsideResults>("search_inside", { query }),
   readerFind: (token, page, terms) => invoke<PageFind>("reader_find", { token, page, terms }),
   readerClose: (token) => invoke<void>("reader_close", { token }),
   readerProgress: (token, position) => invoke<{ reading: ReadingStatus }>("reader_progress", { token, position }),

@@ -1,7 +1,7 @@
-import { ChevronDown, ChevronUp, Info, Search, X } from "lucide-react";
+import { ChevronDown, ChevronLeft, ChevronRight, ChevronUp, Info, Search, X } from "lucide-react";
 import type { PageMatch } from "../../api";
 import { IconButton } from "../../ui";
-import { findSummary, NEWER_VERSION, rectStyle } from "./find";
+import { findSummary, hitPagesSummary, NEWER_VERSION, rectStyle } from "./find";
 
 export type FindStatus = "searching" | "done" | "failed";
 
@@ -19,6 +19,7 @@ export function FindBar({
   searched,
   onStep,
   onClose,
+  pages,
 }: {
   status: FindStatus;
   count: number;
@@ -29,6 +30,8 @@ export function FindBar({
   searched: boolean;
   onStep: (dir: 1 | -1) => void;
   onClose: () => void;
+  /** The book's other matching pages: where this one is among them, and the moves between them. */
+  pages?: { index: number; count: number; hasPrev: boolean; hasNext: boolean; onStep: (dir: 1 | -1) => void };
 }) {
   const none = searched && status !== "searching" && count === 0;
   return (
@@ -48,6 +51,13 @@ export function FindBar({
               <IconButton size="sm" label="Next match" shortcut="↓" icon={<ChevronDown size={15} />} onClick={() => onStep(1)} />
             </>
           )}
+        </div>
+      )}
+      {pages && pages.count > 1 && (
+        <div className="reader__find-row">
+          <span className="reader__find-count">{hitPagesSummary(pages.index, pages.count)}</span>
+          <IconButton size="sm" label="Previous page with matches" icon={<ChevronLeft size={15} />} disabled={!pages.hasPrev} onClick={() => pages.onStep(-1)} />
+          <IconButton size="sm" label="Next page with matches" icon={<ChevronRight size={15} />} disabled={!pages.hasNext} onClick={() => pages.onStep(1)} />
         </div>
       )}
       {none && snippet && <blockquote className="reader__find-snippet">{snippet}</blockquote>}

@@ -1154,8 +1154,8 @@ signals (`dir`)
 ### 6.6 Search inside books (phase 1a)
 
 Module `index` in `archivist-core`; the full plan is `docs/indexing.md` (kept outside
-the repository). Phase 1a builds the core and the CLI; the app's switch, background
-scheduling and "Inside books" search are phase 1b.
+the repository). Phase 1a builds the core and the CLI; phase 1b adds the app's
+"Inside books" search (below and §9), the switch and background scheduling.
 
 - **Content only, keyed by hash.** The index stores what is a property of a file's
   bytes: the cleaned text of every PDF page (zstd-compressed), page labels, the outline.
@@ -1218,14 +1218,25 @@ scheduling and "Inside books" search are phase 1b.
   200 pages fetched, doubling while books are missing), hits grouped by item, the same
   content at several paths is one hash; each page carries a snippet (~300 characters of
   stored text around the matches, with highlight ranges), its heading, a present path
-  of that exact file, and a citation (`b3:<full hash>#p=<physical page>`, label
-  alongside). `index::page` returns a cited page's stored text.
+  of that exact file, a citation (`b3:<full hash>#p=<physical page>`, label
+  alongside), the number of matched words on the page, the media type and how many
+  locations share the content; each book carries its assigned place. `index::page`
+  returns a cited page's stored text.
 - **CLI.** `archivist index [dir] [--on|--off] [--status] [--json]` (a pass with
   progress; refuses while indexing is off on this computer), `archivist search [dir]
   <query> [--place D&D/5e] [--tag group=name] [--type PDF] [--reading read] [--status …]
   [--item <uid>] [--books N] [--pages N] [--json]`, `archivist page [dir] <hash> <page>`
   or `<citation>` `[--json]`. All three use the read-only handle, so they work while
-  the app has the library open.
+  the app has the library open. `search --json` gives what the app's "Inside books"
+  gets, plus an `indexing` note (`{indexed, eligible}`) while files still wait for
+  their text.
+- **App** (`search_inside`, `app/src-tauri/src/search.rs`): reads the root under the
+  state lock, then opens the library and the index read-only and searches outside it.
+  Filters are the browser's view (smart list, place with what is under it), its tag
+  filters (incl. `f:<type>`) and a reading status, never the title search; "more in this
+  book" is the same query with one item. It answers `off` while search inside files is
+  off on this computer, and results with an `indexing` note while files are still being
+  read (files with no readable text count as done).
 - **Tests.** The conformance suite and interrupted-write cases with simulated crashes
   before, inside and after the document transaction (unit tests); the phase 1a
   acceptance list with the fake helper (`tests/index.rs`: supplement citation, rename
@@ -1869,7 +1880,8 @@ ticked files and their folders.
 Tauri commands the main screen calls (first page, next page under another sort, the
 missing list, sidebar counts) are tested through the IPC layer on a library of
 thousands of items against a time budget (`a_large_library_answers_quickly` in
-`app/src-tauri/tests/ipc.rs`: 4,000 items, 1.5 s per call in a debug build). Queries
+`app/src-tauri/tests/ipc.rs`: 4,000 items, 1.5 s per call in a debug build; search inside
+books, with part of the files indexed by the fake PDF helper, 2.5 s). Queries
 run outside the app's state lock, so a slow one never blocks cancel or writes. A command
 that lists or counts gets a case there.
 
@@ -1889,6 +1901,21 @@ each once ("CBZ · PDF"; the grid and list show two, then "+1"); extras and supp
 derived like Decade (`f:PDF` filter keys; SQL function `archivist_format(media_type, path)`
 registered on every catalog connection, the same Rust rule): shown only when the current
 list has two types or more (or one is chosen), not in Settings › Tags, never a folder level.
+
+**Search inside books** (indexing design §2.2). The search box has a scope switch,
+**Titles | Inside books** (remembered). Titles filters the list as you type, as before.
+Inside books searches on Enter, within the view and tag filters on screen, and shows
+pages grouped by book instead of the grid: the title, the place ("D&D › 5e › Core
+Rules"), and per page "p. 195" (the printed page number) or "page 197", "3 matches", the
+heading, and the snippet with the matched words in bold; the file name when one book
+matched in several files, "online-only", and "also in N other places" for duplicates. A
+reading-status menu narrows it further. "More in this book" lists that book's other
+matching pages in place. Notes say "Searched for “grapple” instead of “grappel”." and
+"Still reading the text of your books (240 of 312 files). Some pages can’t be found yet."
+When search inside files is off the screen says so with **Open Settings** (the
+`search` section). Down in the search box moves into the results, Up / Down / Home / End
+move between hits, Enter opens one in the reader at that file and page. The list and the
+"Browse by" counts are not filtered by the typed words while Inside books is on.
 
 Platform polish: one instance per user (`tauri-plugin-single-instance`: launching Archivist again unminimizes and focuses the open window and exits), native menus and shortcuts, drag files in from Finder/Explorer,
 "Reveal in Finder/Explorer", open in default app, Quick Look (macOS) on space.
@@ -2030,9 +2057,18 @@ section, drawn with its overlayer, the first match at or after the hit's offset 
 current one. Up / Down (and Enter / Shift+Enter) step between the matches on that page,
 Left / Right still turn pages, and a small bar says "2 of 5". When nothing is found
 (normalisation differences, a comic) the page still opens and the bar shows the hit's
-snippet. The pure helpers are in `app/src/screens/reader/find.ts`; until the search UI
-exists, development builds offer `archivist.sampleHits()` / `archivist.openHit()` in the
-console (`app/src/dev/hits.ts`).
+snippet. A hit from "Inside books" also fetches the file's other matching pages (the
+same search, that book only): Up / Down go on past the page's last match to the next
+matching page and back to the previous one's last match, and the bar says "Page 2 of 6
+with matches" with buttons to move between them. The pure helpers are in
+`app/src/screens/reader/find.ts`; development builds also offer `archivist.sampleHits()` /
+`archivist.openHit()` in the console (`app/src/dev/hits.ts`).
+
+**Opening a hit is a look-up, not reading** (decided by the owner, indexing design §6.4).
+A book opened by `reader_open_content` is marked `lookup`: opening it does not mark an
+unmarked item "Reading", and `reader_progress` for it saves no position and no status
+(reaching its last page does not mark it read); the reader sends none. Only opening the
+book normally (from the library or Details) records reading.
 
 **EPUB sandboxing.** The EPUB file is fetched whole through its token and unpacked by
 foliate-js in the webview (zip.js without workers); its chapters render in iframes from

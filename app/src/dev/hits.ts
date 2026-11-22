@@ -1,5 +1,6 @@
-// Development only: open a search hit from the browser console, before the search UI exists
-// (indexing phase 1b). `npm run dev`, open a library, then in the console:
+// Development only: open a search hit from the browser console, without going through the
+// "Inside books" search (to try a particular file or position). `npm run dev`, open a library,
+// then in the console:
 //
 //   const hits = await archivist.sampleHits()   // a supplement PDF, a main PDF, an EPUB
 //   archivist.openHit(hits[0])

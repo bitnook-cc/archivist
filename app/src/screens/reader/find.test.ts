@@ -4,7 +4,10 @@ import {
   collectMatches,
   findSummary,
   firstMatchFrom,
+  hitPagesFrom,
+  hitPagesSummary,
   matchKey,
+  nextHitPage,
   MAX_TERM_CHARS,
   MAX_TERMS,
   NOT_FOUND,
@@ -157,5 +160,48 @@ describe("terms", () => {
     // "drum" (four characters) falls back to anywhere and finds "drummed".
     const drum = collectMatches(["drum"], search);
     expect(drum.map((r) => r.toString())).toEqual(["drum"]);
+  });
+});
+
+describe("the book's other matching pages", () => {
+  const hash = "b3:" + "a".repeat(64);
+  const other = "b3:" + "b".repeat(64);
+  const p = (h: string, page: number) => ({
+    citation: { hash: h, page, label: null, cite: `${h}#p=${page}` },
+    at: { page },
+    heading: null,
+    snippet: `page ${page}`,
+    highlights: [] as [number, number][],
+    matches: 1,
+    path: null,
+    fileType: "PDF",
+    onlineOnly: false,
+    copies: 1,
+  });
+
+  it("are the pages of the same file, in page order, each once", () => {
+    const results = {
+      state: "results" as const,
+      query: "grapple",
+      books: [{ itemUid: "itm_1", title: "Core", place: [], onlineOnly: false, matchedPages: 4, morePages: false, pages: [p(hash, 9), p(other, 2), p(hash, 3), p(hash, 9)] }],
+      moreBooks: false,
+      corrections: [],
+      searched: 2,
+      indexing: null,
+    };
+    const pages = hitPagesFrom(results, hash, () => ["grapple"]);
+    expect(pages.map((x) => x.at)).toEqual([{ page: 3 }, { page: 9 }]);
+    expect(pages[0].highlight).toEqual(["grapple"]);
+    expect(hitPagesFrom({ state: "off" }, hash, () => [])).toEqual([]);
+  });
+
+  it("are stepped through from the page on screen, without going round", () => {
+    expect(nextHitPage([3, 9, 12], 3, 1)).toBe(9);
+    expect(nextHitPage([3, 9, 12], 5, 1)).toBe(9);
+    expect(nextHitPage([3, 9, 12], 12, 1)).toBeNull();
+    expect(nextHitPage([3, 9, 12], 9, -1)).toBe(3);
+    expect(nextHitPage([3, 9, 12], 3, -1)).toBeNull();
+    expect(hitPagesSummary(1, 3)).toBe("Page 2 of 3 with matches");
+    expect(hitPagesSummary(-1, 3)).toBe("3 pages with matches");
   });
 });

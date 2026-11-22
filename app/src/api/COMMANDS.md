@@ -622,6 +622,7 @@ Foundation and File Provider files (Dropbox, OneDrive) are downloaded by reading
 | `reader_set_rtl` | `{ token: string, rtl: boolean }` | `null` — kept for the book's series | ✅ |
 | `reader_open_content` | `{ session?: number, hash: string, at: ContentAt }` | `ReaderContent` — opens a file *of that content*, not the item's preferred one | ✅ |
 | `reader_find` | `{ token: string, page: number, terms: string[] }` | `PageFind` — where the words are on one PDF page | ✅ |
+| `search_inside` | `{ session?: number, query: InsideQuery }` | `InsideResults` — pages with the words, grouped by book | ✅ |
 | `item_set_reading` | `{ uid: string, reading: "unmarked" \| "reading" \| "read" }` | `{ "reading": … }` | ✅ |
 
 ```jsonc
@@ -631,7 +632,8 @@ Foundation and File Provider files (Dropbox, OneDrive) are downloaded by reading
   "sizes": [[595, 842], …],                      // PDF page sizes in points; [] otherwise
   "position": "12" | "epubcfi(/6/4!/4/2/1:0)" | null,   // where the reader left off
   "reading": "reading", "rtl": false,
-  "path": "Image/Saga/Saga v01.cbz" }            // for "Open in your PDF app" (open_path)
+  "path": "Image/Saga/Saga v01.cbz",             // for "Open in your PDF app" (open_path)
+  "lookup": false }                              // true: opened by reader_open_content (below)
 
 // ReaderPosition
 { "position": "12", "page": 12, "pages": 180, "fraction": 0.07, "finished": false }
@@ -696,9 +698,56 @@ shown"), `503` = no PDF renderer, `422` = the page can't be read. Responses carr
 token is the secret; nothing but the webview can reach the scheme).
 
 Reading status moves forward by itself only: opening an unmarked item → `reading`, a position with
-`finished: true` → `read`; nothing automatic takes `read` back (`item_set_reading` can). While a
+`finished: true` → `read`; nothing automatic takes `read` back (`item_set_reading` can).
+**A book opened by `reader_open_content` is a look-up** (`lookup: true`; indexing design §6.4,
+decided by the owner): opening it changes neither the reading status nor the saved position, and
+`reader_progress` for its token saves nothing (it answers the status as it is). The reader sends no
+progress for it either. Only opening the book normally (`reader_open`) records reading. While a
 scan, Organize or look-up holds the library, progress waits in memory and is written when it is
 free (at the latest when the library closes); the returned `reading` is what it will be.
+
+### Search inside books (indexing design §2.2, §6)
+
+`search_inside` opens the library and this computer's index read-only and searches **outside the
+state lock** (it works while a scan or Organize writes). The filters are the browser's: the smart
+list, the place (with everything under it), the tag filters (`f:<type>` is the file type) and a
+reading status; the title search is not applied. "More in this book" is the same query with
+`itemUid` (and a larger `pagesPerBook`); the reader uses it to move between a book's matching pages.
+
+```jsonc
+// InsideQuery (all but text optional)
+{ "text": "grapple", "list": "all", "nodeId": 12, "tags": ["t:41", "f:PDF"],
+  "reading": "unmarked" | "reading" | "read", "itemUid": "itm_…",
+  "books": 50,             // books returned (1–200)
+  "pagesPerBook": 3 }      // best pages per book (1–500)
+
+// InsideResults
+{ "state": "off" }         // search inside files is off for this library on this computer
+| { "state": "results",
+    "query": "grapple",     // as understood, corrections applied
+    "books": [{ "itemUid": "itm_…", "title": "Player's Handbook",
+                "place": ["D&D", "5e", "Core Rules"], "onlineOnly": false,
+                "matchedPages": 12, "morePages": true,
+                "pages": [{ "citation": { "hash": "b3:…(64 hex)", "page": 196, "label": "195",
+                                          "cite": "b3:…#p=196" },
+                            "at": { "page": 196 },        // for reader_open_content
+                            "heading": "Chapter 9: Combat › Grappling" | null,
+                            "snippet": "…a special melee attack, a grapple…",
+                            "highlights": [[27, 34]],     // character ranges of matched words
+                            "matches": 3,                 // matched words on the page
+                            "path": "D&D/5e/Player's Handbook.pdf" | null,
+                            "fileType": "PDF", "onlineOnly": false,
+                            "copies": 1 }] }],            // >1: the same content at several places
+    "moreBooks": false,
+    "corrections": [{ "from": "grappel", "to": "grapple" }],
+    "searched": 312,        // files the filters allowed
+    "indexing": { "indexed": 240, "eligible": 312 } | null }   // still reading: partial results
+```
+
+Turned on but nothing indexed yet answers `results` with no books and `indexing` set. A bad reading
+status is refused (`"That isn't a reading status."`); an unreadable index is `"The search index
+could not be read (…)."`. The CLI's `archivist search --json` and `archivist page --json` give the
+same facts (snake_case, plus the score and the stored text's generation).
 
 ## Menu events
 

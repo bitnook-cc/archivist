@@ -5,7 +5,8 @@ import { askCloud } from "../../state/cloud";
 import { applyReading, useReader, type ReaderTarget } from "../../state/reader";
 import { Button, IconButton, Spinner, toast } from "../../ui";
 import { EpubReader } from "./EpubReader";
-import type { Hit } from "./find";
+import { hitPagesFrom, type Hit } from "./find";
+import { hitWords } from "../library/inside";
 import { PagedReader } from "./PagedReader";
 import "./reader.css";
 
@@ -72,7 +73,8 @@ function ReaderOverlay({ target }: { target: ReaderTarget }) {
     const book = bookRef.current;
     const pos = pending.current;
     pending.current = null;
-    if (!book || !pos) return Promise.resolve();
+    // Opened from a search hit: looking something up is not reading, nothing is saved (§6.4).
+    if (!book || !pos || book.lookup) return Promise.resolve();
     return api
       .readerProgress(book.token, pos)
       .then(({ reading }) => applyReading(book.uid, { reading, progress: pos.finished ? 1 : pos.fraction }))
@@ -111,8 +113,18 @@ function ReaderOverlay({ target }: { target: ReaderTarget }) {
           return;
         }
         bookRef.current = book;
-        applyReading(book.uid, { reading: book.reading });
+        if (!book.lookup) applyReading(book.uid, { reading: book.reading });
         setLoad({ state: "ready", book, hit });
+        // From "Inside books": the file's other matching pages, to move between them.
+        const search = content?.search;
+        if (search && hit && !hit.newerVersion && content)
+          api
+            .searchInside({ text: search.text, itemUid: search.uid, books: 1, pagesPerBook: 500 })
+            .then((r) => {
+              const pages = hitPagesFrom(r, content.hash, hitWords);
+              if (!gone && pages.length > 1) setLoad((l) => (l.state === "ready" && l.hit ? { ...l, hit: { ...l.hit, pages } } : l));
+            })
+            .catch(() => undefined); // the hit's own page is enough
       })
       .catch(async (e) => {
         const message = String(e).replace(/^Error: /, "");

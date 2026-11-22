@@ -14,6 +14,11 @@ export interface ContentTarget {
   highlight?: string[];
   /** The hit's snippet, shown when the words can't be found on the page. */
   snippet?: string;
+  /**
+   * The search the hit came from ("Inside books"): the reader asks for the book's other matching
+   * pages, to move between them.
+   */
+  search?: { text: string; uid: string };
 }
 
 export interface ReaderTarget {

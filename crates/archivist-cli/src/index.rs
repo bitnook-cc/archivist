@@ -215,7 +215,10 @@ pub fn search_command(library: &ReadOnlyLibrary, args: SearchArgs) -> Result<()>
         },
     )?;
     if args.json {
-        println!("{}", serde_json::to_string_pretty(&results)?);
+        // What the app's "Inside books" gets, plus whether files are still being read.
+        let mut out = serde_json::to_value(&results)?;
+        out["indexing"] = indexing_note(library)?;
+        println!("{}", serde_json::to_string_pretty(&out)?);
         return Ok(());
     }
     for c in &results.corrections {
@@ -226,8 +229,13 @@ pub fn search_command(library: &ReadOnlyLibrary, args: SearchArgs) -> Result<()>
         return Ok(());
     }
     for book in &results.books {
+        let place = if book.place.is_empty() {
+            String::new()
+        } else {
+            format!(" · {}", book.place.join(" › "))
+        };
         println!(
-            "{}  [{}]",
+            "{}{place}  [{}]",
             book.title,
             &book.item_uid[..book.item_uid.len().min(8)]
         );
@@ -238,7 +246,11 @@ pub fn search_command(library: &ReadOnlyLibrary, args: SearchArgs) -> Result<()>
             } else {
                 "not on this computer"
             });
-            println!("  {label} · {place}");
+            let matches = match page.matches {
+                1 => "1 match".to_owned(),
+                n => format!("{n} matches"),
+            };
+            println!("  {label} · {matches} · {place}");
             if let Some(heading) = &page.heading {
                 println!("    {heading}");
             }
@@ -253,6 +265,18 @@ pub fn search_command(library: &ReadOnlyLibrary, args: SearchArgs) -> Result<()>
         println!("(more books; raise --books to see them)");
     }
     Ok(())
+}
+
+/// `{ indexed, eligible }` while some files still wait for their text (files with no
+/// readable text count as done), else `null`: the results are partial.
+fn indexing_note(library: &ReadOnlyLibrary) -> Result<serde_json::Value> {
+    let status = index::status(library)?;
+    let settled = status.indexed + status.outcomes.values().sum::<u64>();
+    Ok(if !status.exists || settled < status.eligible {
+        serde_json::json!({ "indexed": status.indexed, "eligible": status.eligible })
+    } else {
+        serde_json::Value::Null
+    })
 }
 
 /// "p. 195 (page 197)", "page 3", or "spine 4, character 1830" for an EPUB section.

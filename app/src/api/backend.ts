@@ -28,6 +28,8 @@ import type {
   PageFind,
   ReaderBook,
   ReaderContent,
+  InsideQuery,
+  InsideResults,
   ReaderPosition,
   ReadingStatus,
   RecentLibrary,
@@ -210,6 +212,11 @@ export interface Backend {
    * `online-only` so the reader can offer the download. Rejects with a plain sentence otherwise.
    */
   readerOpenContent(hash: string, at: ContentAt): Promise<ReaderContent>;
+  /**
+   * Search inside the books (the "Inside books" scope): pages grouped by book, best first. Resolves to
+   * `off` when search inside files is off for this library on this computer.
+   */
+  searchInside(query: InsideQuery): Promise<InsideResults>;
   /** Where `terms` are on page `page` of an open PDF (no matches for other books). */
   readerFind(token: string, page: number, terms: string[]): Promise<PageFind>;
   /** Close a book: its page URLs stop working. */

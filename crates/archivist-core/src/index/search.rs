@@ -157,7 +157,14 @@ pub struct PageHit {
     pub snippet: String,
     /// `[start, end)` character offsets of matched words in `snippet`.
     pub highlights: Vec<[usize; 2]>,
+    /// Matched words on the whole page ("3 matches").
+    pub matches: usize,
     pub score: f64,
+    /// Media type of the content (`application/pdf`, `application/epub+zip`).
+    pub media_type: String,
+    /// Locations of this content on this computer or online-only: more than one means
+    /// duplicates, shown once.
+    pub copies: u32,
     /// A present location of this content (catalog path), to open that exact file.
     pub path: Option<String>,
     /// No location of this content is on this computer (opening offers a download).
@@ -169,6 +176,8 @@ pub struct PageHit {
 pub struct BookHit {
     pub item_uid: String,
     pub title: String,
+    /// The item's place in the hierarchy, outermost first (empty when it has none).
+    pub place: Vec<String>,
     pub pages: Vec<PageHit>,
     /// Matching pages found in this book (among those fetched).
     pub matched_pages: usize,
@@ -277,7 +286,7 @@ pub fn search(
             };
             // From the searched text: a running head is not what matched.
             let searched = super::clean::strip_running(&unit.text, &unit.running);
-            let (snippet, highlights) = snippet(&searched, &query, SNIPPET_CHARS);
+            let (snippet, highlights, matches) = snippet_counted(&searched, &query, SNIPPET_CHARS);
             let state = &states[&hit.hash];
             pages.push(PageHit {
                 citation: Citation::new(hit.hash, Locator::of(&unit), unit.label.clone()),
@@ -285,7 +294,10 @@ pub fn search(
                 heading: unit.heading,
                 snippet,
                 highlights,
+                matches,
                 score: hit.score,
+                media_type: state.media_type.clone(),
+                copies: state.present + state.pending,
                 path: present_path(library, &hit.hash)?,
                 online_only: state.present == 0,
             });
@@ -294,6 +306,7 @@ pub fn search(
         results.books.push(BookHit {
             item_uid: uid.to_owned(),
             title,
+            place: place_of(library, uid)?,
             matched_pages: group.len(),
             more_pages: group.len() > pages.len(),
             pages,
@@ -301,6 +314,16 @@ pub fn search(
     }
     drop(tx);
     Ok(results)
+}
+
+/// The names of item `uid`'s assigned place, outermost first (not a suggested one).
+fn place_of(library: &ReadOnlyLibrary, uid: &str) -> Result<Vec<String>> {
+    Ok(match library.item_get(uid)? {
+        Some(detail) if !detail.item.path_suggested => {
+            detail.item.path.into_iter().map(|n| n.name).collect()
+        }
+        _ => Vec::new(),
+    })
 }
 
 /// The first present location of `hash` (catalog path).
@@ -362,6 +385,16 @@ fn token_matches(token: &str, word: &str, stemmed: bool) -> bool {
 /// The best window of about `width` characters of `text` around the query's words,
 /// whitespace collapsed, with the matched words' character ranges in it.
 pub fn snippet(text: &str, query: &Query, width: usize) -> (String, Vec<[usize; 2]>) {
+    let (snippet, highlights, _) = snippet_counted(text, query, width);
+    (snippet, highlights)
+}
+
+/// [`snippet`], plus how many words of the whole `text` match.
+pub fn snippet_counted(
+    text: &str,
+    query: &Query,
+    width: usize,
+) -> (String, Vec<[usize; 2]>, usize) {
     let chars: Vec<char> = text.chars().collect();
     let words: Vec<(String, bool, usize)> = query
         .positive_terms()
@@ -465,7 +498,7 @@ pub fn snippet(text: &str, query: &Query, width: usize) -> (String, Vec<[usize; 
     if to < chars.len() {
         out.push('…');
     }
-    (out, highlights)
+    (out, highlights, matches.len())
 }
 
 #[cfg(test)]
@@ -487,6 +520,7 @@ mod tests {
             .map(|[a, b]| s.chars().skip(*a).take(b - a).collect())
             .collect();
         assert_eq!(marked, ["grapple", "grappling", "rules"]);
+        assert_eq!(snippet_counted(&text, &parse("grappling rules"), 120).2, 3);
         assert!(!s.contains('\n'));
         // No match: the start of the page.
         let (s, h) = snippet("Short page.", &parse("dragon"), 300);

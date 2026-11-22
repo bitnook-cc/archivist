@@ -14,6 +14,7 @@ mod organize;
 mod reader;
 mod recent;
 mod review;
+mod search;
 mod settings;
 mod smoke;
 mod state;
@@ -618,6 +619,17 @@ fn reader_open_content(
     at: dto::ContentAt,
 ) -> CmdResult<dto::ReaderContent> {
     reader::open_content(&state, session, &hash, at)
+}
+
+/// Search inside the books of the open library (indexing design §2.2): pages grouped
+/// by book, with the browser's filters; runs outside the state lock.
+#[tauri::command(async)]
+fn search_inside(
+    state: State<'_, AppState>,
+    session: Option<u64>,
+    query: dto::InsideQuery,
+) -> CmdResult<dto::InsideResults> {
+    search::search_inside(&state, session, query)
 }
 
 /// Where `terms` are on page `page` of an open book (PDFs only).
@@ -1431,6 +1443,7 @@ fn with_commands<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
             cloud_status,
             reader_open,
             reader_open_content,
+            search_inside,
             reader_find,
             reader_outline,
             reader_close,

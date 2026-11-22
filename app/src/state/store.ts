@@ -1,6 +1,6 @@
 // UI state + a tiny state-based router.
 import { create } from "zustand";
-import type { LibraryInfo, LookupProgress, OpenOutcome, ScanProgress, SmartList } from "../api";
+import type { LibraryInfo, LookupProgress, OpenOutcome, ReadingStatus, ScanProgress, SmartList } from "../api";
 import { setSession } from "../api/session";
 
 /** Opening a library hit something the user can resolve (another computer, a damaged catalog). */
@@ -25,6 +25,9 @@ export interface ActiveFilter {
 }
 
 export type Sheet = null | "create" | "organize" | "settings" | "preview";
+
+/** What the search box searches: titles (the item list) or the text inside the books. */
+export type SearchScope = "titles" | "inside";
 
 const load = <T,>(key: string, fallback: T): T => {
   try {
@@ -62,6 +65,12 @@ interface UIState {
   /** Where a Shift-click range starts. */
   anchorUid: string | null;
   search: string;
+  /** Titles (the list filters as you type) or Inside books (searched on Enter). Remembered. */
+  searchScope: SearchScope;
+  /** The text last searched inside the books (Enter), or "" before the first search. */
+  insideQuery: string;
+  /** "Inside books": only books with this reading status. */
+  insideReading: ReadingStatus | null;
   sheet: Sheet;
   expanded: Record<number, boolean>;
   scan: ScanProgress | null;
@@ -104,6 +113,10 @@ interface UIState {
   /** Ctrl/⌘+A: select all of `uids`. */
   selectAll: (uids: string[]) => void;
   setSearch: (s: string) => void;
+  setSearchScope: (scope: SearchScope) => void;
+  /** Search inside the books for `text` (Enter in the search box). */
+  searchInside: (text: string) => void;
+  setInsideReading: (r: ReadingStatus | null) => void;
   openSheet: (s: Sheet) => void;
   /** Open the settings sheet at `section` (e.g. "lookups"), optionally at one look-up's login or key. */
   openSettings: (section: string, lookup?: string) => void;
@@ -249,6 +262,9 @@ export const useUI = create<UIState>((set, get) => ({
   selection: [],
   anchorUid: null,
   search: "",
+  searchScope: load<SearchScope>("searchScope", "titles") === "inside" ? "inside" : "titles",
+  insideQuery: "",
+  insideReading: null,
   sheet: null,
   expanded: {},
   scan: null,
@@ -274,6 +290,8 @@ export const useUI = create<UIState>((set, get) => ({
       selection: [],
       anchorUid: null,
       search: "",
+      insideQuery: "",
+      insideReading: null,
       expanded: {},
       sheet: null,
       sheetLocked: false,
@@ -330,6 +348,13 @@ export const useUI = create<UIState>((set, get) => ({
     set({ selection: uids.length > 1 ? uids : [], selectedUid: shown });
   },
   setSearch: (search) => set({ search }),
+  setSearchScope: (searchScope) => {
+    save("searchScope", searchScope);
+    // Switching to Inside books searches what is typed (if anything) straight away.
+    set(searchScope === "inside" ? { searchScope, insideQuery: get().search.trim() } : { searchScope });
+  },
+  searchInside: (text) => set({ insideQuery: text.trim() }),
+  setInsideReading: (insideReading) => set({ insideReading }),
   openSheet: (sheet) => {
     // A locked sheet (files being moved) stays until it unlocks itself (F5).
     if (get().sheetLocked && sheet !== get().sheet) return;
