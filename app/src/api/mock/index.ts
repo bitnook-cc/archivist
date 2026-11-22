@@ -80,6 +80,8 @@ const TYPE_LABELS: Record<string, string> = {
  * - lowspace: little free space on the library's drive (the download confirmation says so)
  * - elsewhere: opening a library finds it open on another computer ("Open anyway")
  * - damaged: opening a library finds its catalog damaged ("Restore the latest backup")
+ * - missing: opening a library finds its records missing (backup, or "Start new, empty records")
+ * - strays: History mentions a copy of an organize record under another name
  * - update: a newer version is available ("Restart to update"; the daily check runs 8 s after start)
  * - lookups: the library defines look-ups, so "Ask …" and Settings › Look-ups can be tried. A comics
  *   library lists Metron (allowed, but its login isn't saved: a run skips it) and ComicVine (allowed,

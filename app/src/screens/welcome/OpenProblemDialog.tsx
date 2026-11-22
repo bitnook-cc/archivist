@@ -50,17 +50,19 @@ export function damagedText(outcome: Extract<OpenOutcome, { kind: "catalog-damag
 export function OpenProblemDialog() {
   const problem = useUI((s) => s.openProblem);
   const setProblem = useUI((s) => s.setOpenProblem);
-  const [working, setWorking] = useState(false);
+  // Which button is at work ("open", "restore", "new"), if any.
+  const [busy, setBusy] = useState<string | null>(null);
+  const working = busy !== null;
   if (!problem) return null;
   const { root, outcome, restoreId } = problem;
   const close = () => !working && setProblem(null);
 
-  const run = async (fn: () => Promise<unknown>) => {
-    setWorking(true);
+  const run = async (which: string, fn: () => Promise<unknown>) => {
+    setBusy(which);
     try {
       await fn();
     } finally {
-      setWorking(false);
+      setBusy(null);
     }
   };
 
@@ -79,7 +81,7 @@ export function OpenProblemDialog() {
               Cancel
             </Button>
             <div className="spacer" />
-            <Button variant="primary" loading={working} onClick={() => run(() => (restoreId ? restore(root, restoreId, true) : openLibraryAt(root, true)))}>
+            <Button variant="primary" loading={working} onClick={() => run("open", () => (restoreId ? restore(root, restoreId, true) : openLibraryAt(root, true)))}>
               {restoreId ? "Restore anyway" : "Open anyway"}
             </Button>
           </>
@@ -99,7 +101,8 @@ export function OpenProblemDialog() {
     <Dialog
       open
       onOpenChange={(o) => !o && close()}
-      size="sm"
+      // Room for three buttons when both ways out are offered.
+      size={outcome.missing && b ? "md" : "sm"}
       locked={working}
       title={t.title}
       description="These records are where Archivist remembers your decisions: places, names and what you’ve organized. Your files themselves are safe."
@@ -110,12 +113,12 @@ export function OpenProblemDialog() {
           </Button>
           <div className="spacer" />
           {outcome.missing && (
-            <Button variant={b ? "secondary" : "primary"} autoFocus={!b} loading={working && !b} disabled={working} onClick={() => run(() => startNew(root))}>
+            <Button variant={b ? "secondary" : "primary"} autoFocus={!b} loading={busy === "new"} disabled={working} onClick={() => run("new", () => startNew(root))}>
               Start new, empty records
             </Button>
           )}
           {b && (
-            <Button variant="primary" autoFocus loading={working} onClick={() => run(() => restore(root, b.id))}>
+            <Button variant="primary" autoFocus loading={busy === "restore"} disabled={working} onClick={() => run("restore", () => restore(root, b.id))}>
               Restore the latest backup
             </Button>
           )}
