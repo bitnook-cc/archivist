@@ -2,8 +2,9 @@
 //! arguments, JSON shapes and `scan://progress` events, as the webview sees them.
 
 use archivist_app_lib::testing::{
-    allow, hold_scans, open_error, provider_env, reader_get, with_commands, OpenLog, RecentStore,
-    PLAN_EVENT, PROVIDERS_EVENT, SCAN_EVENT, THUMBS_PROGRESS, THUMBS_READY,
+    allow, hold_scans, navigation_allowed, open_error, provider_env, reader_get, thumb_get,
+    with_commands, OpenLog, RecentStore, PLAN_EVENT, PROVIDERS_EVENT, SCAN_EVENT, THUMBS_PROGRESS,
+    THUMBS_READY,
 };
 use serde_json::{json, Value};
 use std::{
@@ -1289,6 +1290,51 @@ fn covers_are_generated_in_the_background_and_listed_as_paths() {
         .to_string_lossy()
         .replace('\\', "/");
     assert!(rel.starts_with(".archivist/thumbs/"), "{rel}");
+
+    // S14: covers come on their own scheme, only from this library's thumbs folder and
+    // always as images; a document planted there, or any other file, is not served.
+    let thumb_url = |path: &str| {
+        let encoded: String = path
+            .bytes()
+            .map(|b| match b {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' => {
+                    (b as char).to_string()
+                }
+                _ => format!("%{b:02X}"),
+            })
+            .collect();
+        format!("http://archivist-thumb.localhost/{encoded}")
+    };
+    let (status, mime, body) = thumb_get(&h.app, &thumb_url(&small));
+    assert_eq!((status, mime.as_str()), (200, "image/jpeg"));
+    assert_eq!(body, fs::read(&small).unwrap());
+    let thumbs_dir = std::path::Path::new(&small).parent().unwrap().to_owned();
+    fs::write(thumbs_dir.join("evil.html"), "<script>x()</script>").unwrap();
+    fs::write(thumbs_dir.join("evil.jpg.html"), "<script>x()</script>").unwrap();
+    let outside = std::path::absolute(root.join("Image/Saga/Saga v01.cbz")).unwrap();
+    let elsewhere = tmp.path().join("elsewhere.jpg");
+    fs::write(&elsewhere, b"jpeg?").unwrap();
+    for path in [
+        thumbs_dir.join("evil.html"),
+        thumbs_dir.join("evil.jpg.html"),
+        outside,
+        std::path::absolute(&elsewhere).unwrap(),
+        thumbs_dir.join("..").join("..").join("library.toml"),
+    ] {
+        let url = thumb_url(&path.to_string_lossy());
+        assert_eq!(thumb_get(&h.app, &url).0, 404, "{url}");
+    }
+    assert!(navigation_allowed("http://tauri.localhost/index.html"));
+    assert!(navigation_allowed("tauri://localhost/"));
+    assert!(navigation_allowed("blob:http://tauri.localhost/1234"));
+    for url in [
+        "file:///C:/Users/me/Downloads/book.html",
+        "https://example.com/",
+        "http://archivist-thumb.localhost/x.jpg",
+        "javascript:alert(1)",
+    ] {
+        assert!(!navigation_allowed(url), "{url}");
+    }
 
     // Item rows (and the inspector) carry the cached paths.
     let page = h.ok("items_query", json!({ "query": {} }));

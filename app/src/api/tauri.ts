@@ -41,8 +41,11 @@ import type { Update } from "@tauri-apps/plugin-updater";
 /** The reader's page scheme (`reader.rs` in the shell). */
 const PAGE_SCHEME = "archivist-page";
 
-/** The core sends cover thumbnails as file paths; the webview loads them through the asset protocol. */
-const url = (path: string | null) => (path ? convertFileSrc(path) : null);
+/** Cover thumbnails come on their own scheme (`thumbs.rs`): only the open library's, always as images (S14). */
+const THUMB_SCHEME = "archivist-thumb";
+
+/** The core sends cover thumbnails as file paths; the webview loads them through the cover scheme. */
+const url = (path: string | null) => (path ? convertFileSrc(path, THUMB_SCHEME) : null);
 function withCovers<T extends { thumb: string | null; thumbLarge: string | null }>(it: T): T {
   return { ...it, thumb: url(it.thumb), thumbLarge: url(it.thumbLarge) };
 }
@@ -88,7 +91,7 @@ export const tauriBackend: Backend = {
   itemGet: async (uid) => withCovers(await invoke<Item>("item_get", { uid })),
   onThumbsReady: (cb) =>
     listen<{ items: ThumbReady[] }>("thumbs://ready", (e) =>
-      cb(e.payload.items.map((t) => ({ uid: t.uid, thumb: convertFileSrc(t.thumb), thumbLarge: url(t.thumbLarge) }))),
+      cb(e.payload.items.map((t) => ({ uid: t.uid, thumb: convertFileSrc(t.thumb, THUMB_SCHEME), thumbLarge: url(t.thumbLarge) }))),
     ),
 
   ontologyTree: () => invoke<OntologyTree>("ontology_tree"),

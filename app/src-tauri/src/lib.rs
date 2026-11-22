@@ -98,14 +98,22 @@ fn opened<R: Runtime>(app: &AppHandle<R>, info: &LibraryInfo, item_count: Option
     app.state::<RecentStore>()
         .touch(&info.root, &info.name, &info.kind, item_count);
     menu::set_library_open(app, true);
-    // The webview may load this library's cover thumbnails (and nothing else of it).
-    // The static scope in tauri.conf.json already allows `**/.archivist/thumbs/**`;
-    // this also covers roots the glob can't match (e.g. below a hidden folder).
-    let thumbs = thumbs::cache(&info.root);
-    let _ = std::fs::create_dir_all(thumbs.dir());
-    let _ = app
-        .asset_protocol_scope()
-        .allow_directory(thumbs.dir(), true);
+    // Covers are served on `archivist-thumb`, from the open library's thumbs folder only.
+    let _ = std::fs::create_dir_all(thumbs::cache(&info.root).dir());
+}
+
+/// Only the app's own pages are ever shown in the window (S14): a file dropped on it, or a
+/// link in a book, never replaces the app. Book pages are `blob:` frames.
+fn navigation_allowed(url: &tauri::Url) -> bool {
+    match url.scheme() {
+        "tauri" | "blob" | "about" => true,
+        "http" | "https" => {
+            let host = url.host_str().unwrap_or_default();
+            host == "tauri.localhost"
+                || (cfg!(debug_assertions) && matches!(host, "localhost" | "127.0.0.1"))
+        }
+        _ => false,
+    }
 }
 
 #[tauri::command(async)]
@@ -1211,7 +1219,7 @@ fn providers_status(state: State<'_, AppState>) -> Option<LookupProgress> {
 
 /// Commands and state, shared by the app and the IPC tests.
 fn with_commands<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
-    reader::register(builder)
+    reader::register(thumbs::register(builder))
         .manage(AppState::default())
         .invoke_handler(tauri::generate_handler![
             core_version,
@@ -1309,6 +1317,11 @@ pub fn run() {
                 let _ = window.set_focus();
             }
         }))
+        .plugin(
+            tauri::plugin::Builder::<tauri::Wry, ()>::new("navigation-guard")
+                .on_navigation(|_webview, url| navigation_allowed(url))
+                .build(),
+        )
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_window_state::Builder::default().build())
@@ -1366,6 +1379,27 @@ pub mod testing {
     pub fn provider_env<R: tauri::Runtime>(app: &tauri::App<R>, env: archivist_core::ProviderEnv) {
         use tauri::Manager;
         app.manage(crate::lookups::TestEnv(env));
+    }
+
+    /// Answer a request on the cover scheme (`archivist-thumb`): `(status, content type, body)`.
+    pub fn thumb_get<R: tauri::Runtime>(app: &tauri::App<R>, uri: &str) -> (u16, String, Vec<u8>) {
+        let request = tauri::http::Request::builder()
+            .uri(uri)
+            .body(Vec::new())
+            .unwrap();
+        let response = crate::thumbs::respond(app.handle(), &request);
+        let mime = response
+            .headers()
+            .get(tauri::http::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_owned();
+        (response.status().as_u16(), mime, response.into_body())
+    }
+
+    /// Whether the window may show `url` (the navigation guard).
+    pub fn navigation_allowed(url: &str) -> bool {
+        crate::navigation_allowed(&url.parse().unwrap())
     }
 
     /// Answer a request on the reader's page scheme (`archivist-page`) as the webview

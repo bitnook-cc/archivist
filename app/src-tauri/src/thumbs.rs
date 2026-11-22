@@ -263,3 +263,82 @@ fn work<R: Runtime>(app: &AppHandle<R>, job: ThumbJob, cancel: &AtomicBool) {
         }),
     );
 }
+
+// ---- The thumbnail scheme (S14) --------------------------------------------------------
+
+/// Covers are served on their own URI scheme rather than the asset protocol: only image
+/// files inside the open library's thumbnail folder, always with an image type (never a
+/// document a planted file could turn into).
+pub const SCHEME: &str = "archivist-thumb";
+
+/// Answer one request on the [`SCHEME`]: the URL's path is the thumbnail's absolute path
+/// (`convertFileSrc(path, "archivist-thumb")`).
+pub fn respond<R: Runtime>(
+    app: &AppHandle<R>,
+    request: &tauri::http::Request<Vec<u8>>,
+) -> tauri::http::Response<Vec<u8>> {
+    use crate::reader::{decode, plain};
+    use tauri::http::{header, Response, StatusCode};
+    use tauri::Manager;
+    if request.method() != tauri::http::Method::GET {
+        return plain(StatusCode::METHOD_NOT_ALLOWED, "Only GET.");
+    }
+    let not_found = || plain(StatusCode::NOT_FOUND, "No such cover.");
+    let path = PathBuf::from(decode(request.uri().path().trim_start_matches('/')));
+    let mime = match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("png") => "image/png",
+        Some("webp") => "image/webp",
+        _ => return not_found(),
+    };
+    let dir = app
+        .state::<crate::state::AppState>()
+        .with(|open| Ok(cache(&open.root).dir().to_owned()));
+    let (Ok(dir), Ok(real)) = (dir, path.canonicalize()) else {
+        return not_found();
+    };
+    let Ok(real_dir) = dir.canonicalize() else {
+        return not_found();
+    };
+    if !real.starts_with(&real_dir) {
+        return not_found();
+    }
+    let Ok(bytes) = std::fs::read(&real) else {
+        return not_found();
+    };
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, mime)
+        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+        .header("X-Content-Type-Options", "nosniff")
+        .header("Content-Security-Policy", "default-src 'none'; sandbox")
+        .header(header::CACHE_CONTROL, "private, max-age=3600")
+        .body(bytes)
+        .expect("valid response")
+}
+
+/// Register the [`SCHEME`] on `builder` (main window only).
+pub fn register<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
+    use tauri::http::StatusCode;
+    builder.register_asynchronous_uri_scheme_protocol(SCHEME, |ctx, request, responder| {
+        if ctx.webview_label() != "main" {
+            responder.respond(crate::reader::plain(
+                StatusCode::FORBIDDEN,
+                "Not for this window.",
+            ));
+            return;
+        }
+        let app = ctx.app_handle().clone();
+        let spawned = std::thread::Builder::new()
+            .name("archivist-thumb".into())
+            .spawn(move || responder.respond(respond(&app, &request)));
+        if spawned.is_err() {
+            eprintln!("archivist: could not start a cover thread");
+        }
+    })
+}

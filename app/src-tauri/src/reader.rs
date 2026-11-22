@@ -424,7 +424,7 @@ pub fn set_reading(state: &AppState, uid: &str, reading: &str) -> Result<ReaderS
 
 // ---- The URI scheme ----------------------------------------------------------------
 
-fn plain(status: StatusCode, message: &str) -> Response<Vec<u8>> {
+pub(crate) fn plain(status: StatusCode, message: &str) -> Response<Vec<u8>> {
     Response::builder()
         .status(status)
         .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
@@ -450,7 +450,7 @@ fn bytes(mime: &str, body: Vec<u8>) -> Response<Vec<u8>> {
 }
 
 /// `%xx`-decode a path segment (the webview encodes the `/` between token and page).
-fn decode(text: &str) -> String {
+pub(crate) fn decode(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
