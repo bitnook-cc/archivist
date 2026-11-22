@@ -4,9 +4,20 @@ import { Count } from "./Display";
 import { Truncate } from "./Tooltip";
 
 /** sidebar | content | optional inspector */
-export function SplitView({ sidebar, children, inspector }: { sidebar: ReactNode; children: ReactNode; inspector?: ReactNode }) {
+export function SplitView({
+  sidebar,
+  children,
+  inspector,
+  inspectorCollapsed = false,
+}: {
+  sidebar: ReactNode;
+  children: ReactNode;
+  inspector?: ReactNode;
+  /** The inspector is collapsed to a thin strip (always beside the content, never floating). */
+  inspectorCollapsed?: boolean;
+}) {
   return (
-    <div className={["split", inspector ? "split--with-inspector" : ""].join(" ")}>
+    <div className={["split", inspector ? (inspectorCollapsed ? "split--inspector-collapsed" : "split--with-inspector") : ""].filter(Boolean).join(" ")}>
       <aside className="split__sidebar">{sidebar}</aside>
       <main className="split__content">{children}</main>
       {inspector && <aside className="split__inspector" aria-label="Details">{inspector}</aside>}

@@ -1,10 +1,10 @@
-import { BookOpen, ChevronRight, Cloud, CloudDownload, FileText, HelpCircle, PanelRightClose, Pencil, TriangleAlert } from "lucide-react";
+import { BookOpen, ChevronRight, Cloud, CloudDownload, FileText, HelpCircle, PanelRightClose, PanelRightOpen, Pencil, TriangleAlert } from "lucide-react";
 import { useState } from "react";
 import { api, type CoverChoice, type Item, type ReadingStatus } from "../../api";
 import { applyReading, useReader } from "../../state/reader";
 import { invalidateLibrary, useAssignPath, useItem } from "../../api/queries";
 import { clueStrength, clueText, coverSeed, fieldLabel, itemSubtitle, sourceLabel, statusOf } from "../../lib/format";
-import { BUSY_HINT, useBusy, useUI } from "../../state/store";
+import { BUSY_HINT, mod, useBusy, useUI } from "../../state/store";
 import { Badge, Button, Cover, EmptyState, IconButton, Loading, Segmented, toast } from "../../ui";
 import { HierarchyPicker } from "../review/HierarchyPicker";
 import { askCloud, useDownloadFraction } from "../../state/cloud";
@@ -22,7 +22,7 @@ export function Inspector() {
     <div className="inspector">
       <div className="inspector__bar">
         <span className="inspector__bar-title">Details</span>
-        <IconButton label="Hide details" icon={<PanelRightClose size={16} />} size="sm" onClick={() => toggle(false)} />
+        <IconButton label="Collapse details" shortcut={`${mod}I`} icon={<PanelRightClose size={16} />} size="sm" onClick={() => toggle(false)} />
       </div>
       <div className="inspector__scroll">
         {!uid ? (
@@ -39,6 +39,16 @@ export function Inspector() {
           <InspectorBody item={item.data} />
         ) : null}
       </div>
+    </div>
+  );
+}
+
+/** The Details panel collapsed: a thin strip on the right with the button that expands it. */
+export function InspectorStrip() {
+  const toggle = useUI((s) => s.toggleInspector);
+  return (
+    <div className="inspector-strip">
+      <IconButton label="Show details" shortcut={`${mod}I`} icon={<PanelRightOpen size={16} />} size="sm" onClick={() => toggle(true)} />
     </div>
   );
 }

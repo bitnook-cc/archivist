@@ -421,11 +421,23 @@
   display: flex;
   flex-direction: column;
 }
+/* Collapsed Details: a thin strip beside the content at every width, with the expand button
+   at the top (in line with the toolbar). */
+.split--inspector-collapsed {
+  grid-template-columns: var(--sidebar-w) minmax(0, 1fr) var(--inspector-strip-w, 40px);
+}
+.inspector-strip {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  height: var(--toolbar-h);
+  border-bottom: 1px solid var(--border);
+}
 @media (max-width: 1099px) {
   .split--with-inspector {
     grid-template-columns: var(--sidebar-w) minmax(0, 1fr);
   }
-  .split__inspector {
+  .split--with-inspector .split__inspector {
     position: fixed;
     top: var(--toolbar-h);
     border-top: 1px solid var(--border);

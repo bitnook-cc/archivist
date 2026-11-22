@@ -2065,7 +2065,14 @@ Screens:
 1. **Welcome:** create library (pick folder → pick preset → name), open recent.
 2. **Library:** left sidebar = ontology tree (by level) + free tags + smart lists
    (Inbox, Unsorted, Duplicates, Missing); main = virtualized cover grid / table toggle;
-   right = item inspector (fields, files, signals "why", reading status).
+   right = item inspector (fields, files, signals "why", reading status). The library
+   name at the top of the sidebar is the **library switcher**: the recent libraries (this
+   one ticked, unreachable ones greyed out "Not connected"), then Open Library… and New
+   Library…. Rescanning is the toolbar's refresh button; Library Settings, Close and
+   Delete are in the File menu (and Settings in the sidebar footer). The inspector
+   collapses to a thin strip on the right with an expand button at its top (Ctrl/Cmd+I or
+   View › Show or Hide Inspector toggles it; remembered per view mode); the toolbar has
+   no toggle for it.
 3. **Analyze:** progress, then ontology review and item review (§6.4).
 4. **Plan:** before/after tree diff, errors, apply, with progress and cancel.
 5. **History:** applied plans with undo.

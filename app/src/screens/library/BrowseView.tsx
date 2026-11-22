@@ -1,4 +1,4 @@
-import { CheckCircle2, Copy, FileQuestion, FolderOpen, FolderSearch, LayoutGrid, List, PanelRight, RefreshCw, SearchX, Sparkles, Tags, TriangleAlert, Wand2, X } from "lucide-react";
+import { CheckCircle2, Copy, FileQuestion, FolderOpen, FolderSearch, LayoutGrid, List, RefreshCw, SearchX, Sparkles, Tags, TriangleAlert, Wand2, X } from "lucide-react";
 import { forwardRef, useCallback, useMemo } from "react";
 import { api, type ItemSummary } from "../../api";
 import { useStats, useTree } from "../../api/queries";
@@ -34,8 +34,6 @@ export const BrowseView = forwardRef<HTMLInputElement>(function BrowseView(_prop
   const view = useUI((s) => s.view);
   const viewMode = useUI((s) => s.viewMode);
   const setViewMode = useUI((s) => s.setViewMode);
-  const inspectorOpen = useUI((s) => s.inspectorOpen);
-  const toggleInspector = useUI((s) => s.toggleInspector);
   const search = useUI((s) => s.search);
   const setSearch = useUI((s) => s.setSearch);
   const scope = useUI((s) => s.searchScope);
@@ -157,7 +155,6 @@ export const BrowseView = forwardRef<HTMLInputElement>(function BrowseView(_prop
             ]}
           />
         )}
-        <IconButton label={inspectorOpen ? "Hide details" : "Show details"} icon={<PanelRight size={17} />} active={inspectorOpen} onClick={() => toggleInspector()} shortcut={`${mod}I`} />
         {/* History and Settings live in the sidebar; only the one action that belongs here stays. */}
         <IconButton
           label={scan ? "Checking for changes…" : "Scan for changes"}
