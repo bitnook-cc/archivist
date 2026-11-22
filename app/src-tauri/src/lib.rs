@@ -746,6 +746,20 @@ fn item_assign_path(
     state.with(|open| open.write(|lib| review::item_assign_path(lib, &uid, &names, &teach)))
 }
 
+/// Decide on a late file of a decided item (`Proposals.attachments`): `keep` leaves
+/// an added file in its item or joins an offered one; otherwise the file becomes (or
+/// stays) an item of its own. Returns the uid of the item it belongs to afterwards.
+#[tauri::command(async)]
+fn attachment_decide(state: State<'_, AppState>, hash: String, keep: bool) -> CmdResult<String> {
+    state.with(|open| {
+        open.write(|lib| {
+            let uid = review::attachment_decide(lib.catalog_mut(), &hash, keep)?;
+            review::refresh_suggestions(lib)?;
+            Ok(uid)
+        })
+    })
+}
+
 /// Take back a placement that waits for Organize (the toast's "Undo"); the item gets a
 /// suggestion again.
 #[tauri::command(async)]
@@ -1139,6 +1153,7 @@ fn with_commands<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
             proposal_reject,
             item_assign_path,
             item_unplace,
+            attachment_decide,
             facets_list,
             facet_add,
             facet_rename,

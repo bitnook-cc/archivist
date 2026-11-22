@@ -416,9 +416,23 @@ export interface NodeProposal {
   similar: NodeRef[];
 }
 
+/** A file analysis added to a decided item ("added", can be undone) or offers to an item grouped by hand ("offered"). */
+export interface AttachmentProposal {
+  hash: string;
+  path: string;
+  state: "added" | "offered";
+  role: string;
+  itemUid: string;
+  itemTitle: string;
+  /** For an offered file: the item it belongs to meanwhile. */
+  fileItemUid: string | null;
+}
+
 export interface Proposals {
   items: ItemProposal[];
   nodes: NodeProposal[];
+  /** Late files of decided items. */
+  attachments: AttachmentProposal[];
 }
 
 export interface PlanMove {

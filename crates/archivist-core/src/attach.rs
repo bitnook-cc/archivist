@@ -79,38 +79,46 @@ pub(crate) fn record_offered(
     Ok(())
 }
 
-/// Drop rows that no longer apply: an added file that left its item, an offered one
-/// that joined it, was decided on its own or was grouped by hand meanwhile.
+/// Rows (alias `a`, with the file's blob `b` and its item `i`) that no longer apply:
+/// an added file that left its item, an offered one that joined it, was decided on its
+/// own or was grouped by hand meanwhile.
+const STALE: &str = "b.item_id IS NULL
+    OR (a.state = 'added' AND b.item_id <> a.item_id)
+    OR (a.state = 'offered' AND (b.item_id = a.item_id
+          OR i.grouping <> 'auto' OR i.status NOT IN ('inbox', 'proposed')
+          OR i.assigned_by IS NOT NULL))";
+
+/// Drop the rows that no longer apply (see [`STALE`]).
 pub(crate) fn prune(conn: &Connection) -> Result<usize> {
     Ok(conn.execute(
-        "DELETE FROM attachments WHERE hash IN (
-           SELECT a.hash FROM attachments a
-           LEFT JOIN blobs b ON b.hash = a.hash
-           LEFT JOIN items i ON i.id = b.item_id
-           WHERE b.item_id IS NULL
-              OR (a.state = 'added' AND b.item_id <> a.item_id)
-              OR (a.state = 'offered' AND (b.item_id = a.item_id
-                    OR i.grouping <> 'auto' OR i.status NOT IN ('inbox', 'proposed')
-                    OR i.assigned_by IS NOT NULL)))",
+        &format!(
+            "DELETE FROM attachments WHERE hash IN (
+               SELECT a.hash FROM attachments a
+               LEFT JOIN blobs b ON b.hash = a.hash
+               LEFT JOIN items i ON i.id = b.item_id
+               WHERE {STALE})"
+        ),
         [],
     )?)
 }
 
 impl Catalog {
-    /// Late files waiting in review, oldest first.
+    /// Late files waiting in review, oldest first. Reads only (the app lists them
+    /// on its read-only connection): rows that no longer apply are skipped here and
+    /// dropped by the next analysis or decision.
     pub fn attachments_list(&self) -> Result<Vec<Attachment>> {
-        prune(self.conn())?;
-        let mut stmt = self.conn().prepare(
+        let mut stmt = self.conn().prepare(&format!(
             "SELECT a.hash, (SELECT min(path) FROM locations l WHERE l.hash = a.hash
                              AND l.state = 'present'),
                     a.state, a.role, t.uid, t.title,
-                    CASE WHEN a.state = 'offered' THEN f.uid END
+                    CASE WHEN a.state = 'offered' THEN i.uid END
              FROM attachments a
              JOIN items t ON t.id = a.item_id
-             JOIN blobs b ON b.hash = a.hash
-             LEFT JOIN items f ON f.id = b.item_id
-             ORDER BY a.created, a.hash",
-        )?;
+             LEFT JOIN blobs b ON b.hash = a.hash
+             LEFT JOIN items i ON i.id = b.item_id
+             WHERE NOT ({STALE})
+             ORDER BY a.created, a.hash"
+        ))?;
         let rows = stmt.query_map([], |r| {
             Ok(Attachment {
                 hash: r.get(0)?,

@@ -94,6 +94,8 @@ export interface Backend {
   itemAssignPath(uid: string, names: string[], teach?: string[]): Promise<number | null>;
   /** Take back a placement that waits for Organize; the item gets a suggestion again. */
   itemUnplace(uid: string): Promise<void>;
+  /** Keep a late file in (or add it to) its item, or make it an item of its own. Resolves to the item it belongs to. */
+  attachmentDecide(hash: string, keep: boolean): Promise<string>;
 
   /** All tag groups, also empty ones, in display order (Decade last: derived, not editable). */
   facetsList(): Promise<Facet[]>;

@@ -738,10 +738,10 @@ fn scan_analyze_review() {
     let marvel = node(&tree, "Marvel").unwrap();
     assert_eq!(
         marvel["count"].as_u64().unwrap() + marvel["pending"].as_u64().unwrap(),
-        // Daredevil, Moonward, and Tidewater: left unsorted under "Sprocket Press
-        // Comics", it was suggested under the then confirmed Sprocket Press once
-        // suggestions were refreshed after the next placement.
-        5 + 3 + 1
+        // Daredevil and Moonward. Moonward was never bulk-accepted: its place was made
+        // of names analysis proposed itself (review C2), so Sprocket Press stayed
+        // unconfirmed and Tidewater, left unsorted, gets no suggestion under it.
+        5 + 3
     );
     assert_eq!(
         h.call("node_confirm", json!({ "id": 99_999 })).unwrap_err(),
