@@ -285,7 +285,7 @@ fn print_status(status: &index::IndexStatus) {
         return;
     }
     println!(
-        "Indexed:  {} of {} PDFs ({} pages, {})",
+        "Indexed:  {} of {} files ({} pages, {})",
         status.indexed,
         status.eligible,
         status.pages,
