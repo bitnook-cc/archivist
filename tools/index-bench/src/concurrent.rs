@@ -21,7 +21,7 @@ use crate::tant;
 pub const SUBSET_EVERY: usize = 20;
 const BOOKS_PER_COMMIT: usize = 10;
 
-pub fn run(paths: &Paths, engine: &str, seconds: u64) -> Result<Value> {
+pub fn run(paths: &Paths, engine: &str, seconds: u64, reload_ms: u64) -> Result<Value> {
     let target = match engine {
         "tantivy" => paths.data.join("conc-tantivy"),
         _ => paths.data.join("conc-fts.sqlite3"),
@@ -40,6 +40,7 @@ pub fn run(paths: &Paths, engine: &str, seconds: u64) -> Result<Value> {
         .args(["--data", &paths.data.display().to_string(), "conc-reader"])
         .args(["--engine", engine, "--path", &target.display().to_string()])
         .args(["--seconds", &(seconds + 5).to_string()])
+        .args(["--reload-ms", &reload_ms.to_string()])
         .args(["--expected-pages", &expected_pages.to_string()])
         .args(["--out", &out.display().to_string()])
         .spawn()
@@ -67,7 +68,7 @@ pub fn run(paths: &Paths, engine: &str, seconds: u64) -> Result<Value> {
         json!(null)
     };
     let res = json!({
-        "engine": engine, "seconds": seconds, "subset_books": built["books"], "subset_pages": expected_pages,
+        "engine": engine, "seconds": seconds, "reader_reload_ms": reload_ms, "subset_books": built["books"], "subset_pages": expected_pages,
         "writer": writer, "reader": reader, "reader_exit_ok": status.success(), "gc_after_reader_exit": after,
     });
     remove(&target)?;
@@ -97,26 +98,50 @@ fn tantivy_writer(paths: &Paths, dir: &Path, seconds: u64) -> Result<Value> {
     let mut rng = Rng::new(7);
     let deadline = Instant::now() + Duration::from_secs(seconds);
     let (mut commits, mut merges, mut errors) = (0u32, 0u32, Vec::<String>::new());
+    let (mut commit_failures, mut merge_failures, mut gave_up) = (0u32, 0u32, 0u32);
     let (mut gc_deleted, mut gc_failed) = (0usize, 0usize);
     let mut gen = 2u64;
     while Instant::now() < deadline {
-        for d in rng.sample(&docs, BOOKS_PER_COMMIT) {
-            writer.delete_term(Term::from_field_bytes(f.hash, &d.hash));
-            for (n, body) in common::load_pages(&mut stmt, d.ord, &mut decomp)? {
-                writer.add_document(tant::make_doc(&f, &d.hash, gen, n as u64, &body))?;
+        let batch = rng.sample(&docs, BOOKS_PER_COMMIT);
+        // A failed commit is rolled back and the whole batch redone (what §4.3's
+        // "step 2 is simply repeated" asks of the worker).
+        let mut done = false;
+        for _attempt in 0..5 {
+            for d in &batch {
+                writer.delete_term(Term::from_field_bytes(f.hash, &d.hash));
+                for (n, body) in common::load_pages(&mut stmt, d.ord, &mut decomp)? {
+                    writer.add_document(tant::make_doc(&f, &d.hash, gen, n as u64, &body))?;
+                }
+            }
+            match writer.commit() {
+                Ok(_) => {
+                    commits += 1;
+                    done = true;
+                    break;
+                }
+                Err(e) => {
+                    commit_failures += 1;
+                    errors.push(format!("commit: {e}"));
+                    if let Err(e) = writer.rollback() {
+                        errors.push(format!("rollback: {e}"));
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
             }
         }
-        gen += 1;
-        match writer.commit() {
-            Ok(_) => commits += 1,
-            Err(e) => errors.push(format!("commit: {e}")),
+        if !done {
+            gave_up += 1;
         }
+        gen += 1;
         if commits % 5 == 0 {
             let ids = index.searchable_segment_ids()?;
             if ids.len() > 1 {
                 match writer.merge(&ids).wait() {
                     Ok(_) => merges += 1,
-                    Err(e) => errors.push(format!("merge: {e}")),
+                    Err(e) => {
+                        merge_failures += 1;
+                        errors.push(format!("merge: {e}"));
+                    }
                 }
             }
             match writer.garbage_collect_files().wait() {
@@ -130,9 +155,17 @@ fn tantivy_writer(paths: &Paths, dir: &Path, seconds: u64) -> Result<Value> {
         std::thread::sleep(Duration::from_millis(100));
     }
     writer.wait_merging_threads()?;
+    errors.sort();
+    errors.dedup();
     errors.truncate(10);
-    Ok(json!({"commits": commits, "explicit_merges": merges, "gc_deleted_files": gc_deleted,
-              "gc_failed_to_delete_files": gc_failed, "errors": errors}))
+    // Final state, read after the writer is gone.
+    let final_docs = index.reader()?.searcher().num_docs();
+    Ok(
+        json!({"commits": commits, "commit_failures": commit_failures, "batches_given_up": gave_up,
+              "explicit_merges": merges, "merge_failures": merge_failures,
+              "gc_deleted_files": gc_deleted, "gc_failed_to_delete_files": gc_failed,
+              "final_num_docs": final_docs, "distinct_errors": errors}),
+    )
 }
 
 fn fts_writer(paths: &Paths, db: &Path, seconds: u64) -> Result<Value> {
@@ -153,12 +186,24 @@ fn fts_writer(paths: &Paths, db: &Path, seconds: u64) -> Result<Value> {
             conn.execute_batch("BEGIN IMMEDIATE")?;
             for d in rng.sample(&docs, BOOKS_PER_COMMIT) {
                 let (lo, hi) = (unit_id(d.ord, 0), unit_id(d.ord + 1, 0));
-                conn.execute("DELETE FROM fts_exact WHERE rowid >= ?1 AND rowid < ?2", [lo, hi])?;
-                conn.execute("DELETE FROM fts_stem WHERE rowid >= ?1 AND rowid < ?2", [lo, hi])?;
+                conn.execute(
+                    "DELETE FROM fts_exact WHERE rowid >= ?1 AND rowid < ?2",
+                    [lo, hi],
+                )?;
+                conn.execute(
+                    "DELETE FROM fts_stem WHERE rowid >= ?1 AND rowid < ?2",
+                    [lo, hi],
+                )?;
                 for (n, body) in common::load_pages(&mut stmt, d.ord, &mut decomp)? {
                     let id = unit_id(d.ord, n);
-                    conn.execute("INSERT INTO fts_exact (rowid, body) VALUES (?1, ?2)", rusqlite::params![id, body])?;
-                    conn.execute("INSERT INTO fts_stem (rowid, body) VALUES (?1, ?2)", rusqlite::params![id, body])?;
+                    conn.execute(
+                        "INSERT INTO fts_exact (rowid, body) VALUES (?1, ?2)",
+                        rusqlite::params![id, body],
+                    )?;
+                    conn.execute(
+                        "INSERT INTO fts_stem (rowid, body) VALUES (?1, ?2)",
+                        rusqlite::params![id, body],
+                    )?;
                 }
             }
             conn.execute_batch("COMMIT")?;
@@ -191,8 +236,10 @@ fn fts_writer(paths: &Paths, db: &Path, seconds: u64) -> Result<Value> {
     }
     errors.truncate(10);
     commit_ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
-    Ok(json!({"commits": commits, "merges": merges, "checkpoints": checkpoints, "errors": errors,
-              "commit_ms_p50": commit_ms.get(commit_ms.len() / 2)}))
+    Ok(
+        json!({"commits": commits, "merges": merges, "checkpoints": checkpoints, "errors": errors,
+              "commit_ms_p50": commit_ms.get(commit_ms.len() / 2)}),
+    )
 }
 
 /// The child process.
@@ -202,13 +249,14 @@ pub fn reader(
     path: &Path,
     seconds: u64,
     expected_pages: u64,
+    reload_ms: u64,
     out: &PathBuf,
 ) -> Result<()> {
     let deadline = Instant::now() + Duration::from_secs(seconds);
     let mut rng = Rng::new(99);
     let (mut queries, mut errors, mut violations, mut reloads) = (0u64, 0u64, 0u64, 0u64);
     let mut messages: Vec<String> = Vec::new();
-    let mut generations = std::collections::HashSet::new();
+    let mut final_docs: Option<u64> = None;
     let mut lat = Vec::new();
     match engine {
         "tantivy" => {
@@ -219,28 +267,42 @@ pub fn reader(
                 .reload_policy(ReloadPolicy::Manual)
                 .try_into()?;
             let mut eng = tant::TantivyEngine::open(path)?;
-            while Instant::now() < deadline {
-                match reader.reload() {
-                    Ok(()) => reloads += 1,
-                    Err(e) => {
-                        errors += 1;
-                        messages.push(format!("reload: {e}"));
+            let mut last_reload: Option<Instant> = None;
+            let reload = |reader: &tantivy::IndexReader,
+                          eng: &tant::TantivyEngine,
+                          messages: &mut Vec<String>,
+                          errors: &mut u64,
+                          reloads: &mut u64| {
+                for r in [reader.reload(), eng.reader.reload()] {
+                    match r {
+                        Ok(()) => *reloads += 1,
+                        Err(e) => {
+                            *errors += 1;
+                            messages.push(format!("reload: {e}"));
+                        }
                     }
                 }
+            };
+            while Instant::now() < deadline {
+                if last_reload.is_none_or(|t| t.elapsed() >= Duration::from_millis(reload_ms)) {
+                    reload(&reader, &eng, &mut messages, &mut errors, &mut reloads);
+                    last_reload = Some(Instant::now());
+                }
                 let searcher = reader.searcher();
-                generations.insert(searcher.generation().generation_id());
                 if searcher.num_docs() != expected_pages {
                     violations += 1;
-                    messages.push(format!("num_docs {} != {expected_pages}", searcher.num_docs()));
+                    messages.push(format!(
+                        "num_docs {} != {expected_pages}",
+                        searcher.num_docs()
+                    ));
                 }
                 let q = WORD_QUERIES[rng.below(WORD_QUERIES.len())];
                 let t = Instant::now();
-                // Search through the engine's own (separately reloaded) reader too.
-                let r1 = eng.reader.reload().map_err(anyhow::Error::from).and_then(|_| {
-                    eng.search(q, false, Mode::Combined, 50)
-                });
-                let r2 = searcher
-                    .search(&tantivy::query::AllQuery, &TopDocs::with_limit(1).order_by_score());
+                let r1 = eng.search(q, false, Mode::Combined, 50);
+                let r2 = searcher.search(
+                    &tantivy::query::AllQuery,
+                    &TopDocs::with_limit(1).order_by_score(),
+                );
                 lat.push(t.elapsed());
                 queries += 1;
                 if let Err(e) = r1 {
@@ -252,6 +314,8 @@ pub fn reader(
                     messages.push(format!("search-all: {e}"));
                 }
             }
+            reload(&reader, &eng, &mut messages, &mut errors, &mut reloads);
+            final_docs = Some(reader.searcher().num_docs());
         }
         _ => {
             let mut eng = fts::FtsEngine::open(paths, path)?;
@@ -260,7 +324,9 @@ pub fn reader(
                 let t = Instant::now();
                 let r: Result<()> = (|| {
                     eng.conn.execute_batch("BEGIN")?;
-                    let n: i64 = eng.conn.query_row("SELECT count(*) FROM fts_stem", [], |r| r.get(0))?;
+                    let n: i64 = eng
+                        .conn
+                        .query_row("SELECT count(*) FROM fts_stem", [], |r| r.get(0))?;
                     if n as u64 != expected_pages {
                         violations += 1;
                         messages.push(format!("count {n} != {expected_pages}"));
@@ -284,7 +350,7 @@ pub fn reader(
     messages.truncate(15);
     let res = json!({
         "queries": queries, "reloads_ok": reloads, "errors": errors, "consistency_violations": violations,
-        "distinct_generations_seen": generations.len(),
+        "reload_ms": reload_ms, "final_num_docs": final_docs,
         "query_p50_ms": common::percentile(&lat, 50.0), "query_p95_ms": common::percentile(&lat, 95.0),
         "messages": messages,
     });

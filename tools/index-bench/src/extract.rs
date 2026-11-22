@@ -15,7 +15,10 @@ pub const ZSTD_LEVEL: i32 = 3;
 
 fn open_corpus(path: &Path) -> Result<Connection> {
     // URI with mode=ro: never writes the corpus, works with its WAL present.
-    let uri = format!("file:{}?mode=ro", path.display().to_string().replace('\\', "/"));
+    let uri = format!(
+        "file:{}?mode=ro",
+        path.display().to_string().replace('\\', "/")
+    );
     let conn = Connection::open_with_flags(
         uri,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
@@ -140,7 +143,7 @@ pub fn run(corpus: &Path, paths: &Paths) -> Result<()> {
 }
 
 fn hex_decode(s: &str) -> Result<Vec<u8>> {
-    if s.len() % 2 != 0 {
+    if !s.len().is_multiple_of(2) {
         bail!("bad hex {s}");
     }
     (0..s.len())
@@ -218,10 +221,11 @@ fn good_heading(h: &str) -> bool {
     if !(2..=5).contains(&words.len()) {
         return false;
     }
-    if !words
-        .iter()
-        .all(|w| !w.is_empty() && w.chars().all(|c| c.is_ascii_alphabetic() || c == '\'' || c == '-'))
-    {
+    if !words.iter().all(|w| {
+        !w.is_empty()
+            && w.chars()
+                .all(|c| c.is_ascii_alphabetic() || c == '\'' || c == '-')
+    }) {
         return false;
     }
     // Purchase watermarks and running heads carry no section meaning.

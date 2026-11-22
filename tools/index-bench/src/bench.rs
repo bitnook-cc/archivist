@@ -53,10 +53,12 @@ pub fn run(paths: &Paths, eval: &Path, engine: &mut dyn Engine) -> Result<Value>
         engine.phrase(p, true, K)?;
     }
 
+    eprintln!("bench {name}: warm-up done");
     let mut lat: HashMap<&str, Vec<Duration>> = HashMap::new();
     let mut per_query_p50: Vec<(String, f64)> = Vec::new();
     let mut hit_counts: Vec<(String, usize, usize)> = Vec::new();
     for rep in 0..REPS {
+        eprintln!("bench {name}: rep {rep}");
         for q in WORD_QUERIES {
             let mut first = Duration::ZERO;
             for (key, filtered, mode) in [
@@ -91,6 +93,7 @@ pub fn run(paths: &Paths, eval: &Path, engine: &mut dyn Engine) -> Result<Value>
     }
     per_query_p50.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
 
+    eprintln!("bench {name}: typos");
     // Typo fallback.
     let mut typos = Vec::new();
     let mut typo_lat = Vec::new();
@@ -110,6 +113,7 @@ pub fn run(paths: &Paths, eval: &Path, engine: &mut dyn Engine) -> Result<Value>
         }));
     }
 
+    eprintln!("bench {name}: evaluation");
     // Evaluation.
     let map = common::open_ro(&paths.corpus_map())?;
     let gold = queries::load_gold(eval, &map)?;
@@ -157,7 +161,9 @@ pub fn run(paths: &Paths, eval: &Path, engine: &mut dyn Engine) -> Result<Value>
 
 fn titles(map: &rusqlite::Connection) -> Result<HashMap<Vec<u8>, String>> {
     let mut stmt = map.prepare("SELECT hash, title FROM doc_map ORDER BY doc_id DESC")?;
-    let rows = stmt.query_map([], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, String>(1)?)))?;
+    let rows = stmt.query_map([], |r| {
+        Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, String>(1)?))
+    })?;
     Ok(rows.collect::<rusqlite::Result<HashMap<_, _>>>()?)
 }
 
@@ -232,7 +238,10 @@ fn evaluate(
             e.1 += 1;
         }
         if verbose {
-            row.insert("top10".into(), json!(describe(&hits[..hits.len().min(10)], titles)));
+            row.insert(
+                "top10".into(),
+                json!(describe(&hits[..hits.len().min(10)], titles)),
+            );
             let ranks: Vec<Value> = c
                 .relevant
                 .iter()

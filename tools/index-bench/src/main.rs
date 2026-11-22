@@ -65,6 +65,18 @@ enum Cmd {
         #[arg(long)]
         eval: PathBuf,
     },
+    /// Time single queries (diagnostics).
+    Probe {
+        #[arg(long)]
+        engine: String,
+        #[arg(long, default_value = "full")]
+        label: String,
+        #[arg(long)]
+        filtered: bool,
+        #[arg(long)]
+        stem_only: bool,
+        queries: Vec<String>,
+    },
     /// Tokenizer facts: ligatures, diacritics, English and German stemming.
     Checks,
     /// Concurrent reader in another process while this one writes.
@@ -73,6 +85,9 @@ enum Cmd {
         engine: String,
         #[arg(long, default_value_t = 60)]
         seconds: u64,
+        /// Tantivy reader: reload at most every this many ms (0 = before every query).
+        #[arg(long, default_value_t = 0)]
+        reload_ms: u64,
     },
     /// Internal: the reader process of `concurrent`.
     ConcReader {
@@ -84,12 +99,23 @@ enum Cmd {
         seconds: u64,
         #[arg(long)]
         expected_pages: u64,
+        #[arg(long, default_value_t = 0)]
+        reload_ms: u64,
         #[arg(long)]
         out: PathBuf,
     },
 }
 
 fn main() -> Result<()> {
+    // Deep SQLite/Tantivy query trees on Windows' 1 MB main-thread stack: run on a big one.
+    std::thread::Builder::new()
+        .stack_size(256 << 20)
+        .spawn(real_main)?
+        .join()
+        .map_err(|_| anyhow::anyhow!("main thread panicked"))?
+}
+
+fn real_main() -> Result<()> {
     let cli = Cli::parse();
     let paths = Paths::new(&cli.data);
     match cli.cmd {
@@ -100,7 +126,13 @@ fn main() -> Result<()> {
             threads,
             budget_mb,
         } => {
-            let res = tant::build(&paths, &paths.tantivy_dir(&label), every, threads, budget_mb)?;
+            let res = tant::build(
+                &paths,
+                &paths.tantivy_dir(&label),
+                every,
+                threads,
+                budget_mb,
+            )?;
             println!("{}", serde_json::to_string_pretty(&res)?);
             common::write_json(&paths.results(&format!("build-tantivy-{label}")), &res)
         }
@@ -142,18 +174,62 @@ fn main() -> Result<()> {
             common::write_json(&paths.results(&format!("bench-{engine}-{label}")), &res)
         }
         Cmd::Checks => checks(&paths),
-        Cmd::Concurrent { engine, seconds } => {
-            let res = concurrent::run(&paths, &engine, seconds)?;
+        Cmd::Probe {
+            engine,
+            label,
+            filtered,
+            stem_only,
+            queries,
+        } => {
+            let mut e: Box<dyn engine::Engine> = match engine.as_str() {
+                "tantivy" => Box::new(tant::TantivyEngine::open(&paths.tantivy_dir(&label))?),
+                _ => Box::new(fts::FtsEngine::open(&paths, &paths.fts_db(&label))?),
+            };
+            e.set_filter(&bench::filter_hashes(&paths)?)?;
+            let mode = if stem_only {
+                engine::Mode::StemOnly
+            } else {
+                engine::Mode::Combined
+            };
+            for q in queries {
+                for i in 0..3 {
+                    let t = std::time::Instant::now();
+                    let hits = e.search(&q, filtered, mode, bench::K)?;
+                    eprintln!(
+                        "{q:?} run {i}: {} hits, {:.1} ms",
+                        hits.len(),
+                        t.elapsed().as_secs_f64() * 1000.0
+                    );
+                }
+            }
+            Ok(())
+        }
+        Cmd::Concurrent {
+            engine,
+            seconds,
+            reload_ms,
+        } => {
+            let res = concurrent::run(&paths, &engine, seconds, reload_ms)?;
             println!("{}", serde_json::to_string_pretty(&res)?);
-            common::write_json(&paths.results(&format!("concurrent-{engine}")), &res)
+            let name = format!("concurrent-{engine}-reload{reload_ms}");
+            common::write_json(&paths.results(&name), &res)
         }
         Cmd::ConcReader {
             engine,
             path,
             seconds,
             expected_pages,
+            reload_ms,
             out,
-        } => concurrent::reader(&paths, &engine, &path, seconds, expected_pages, &out),
+        } => concurrent::reader(
+            &paths,
+            &engine,
+            &path,
+            seconds,
+            expected_pages,
+            reload_ms,
+            &out,
+        ),
     }
 }
 
@@ -206,6 +282,7 @@ fn checks(paths: &Paths) -> Result<()> {
         )?;
         out.insert(format!("fts5 {table} MATCH {q}"), json!(n));
     }
+    out.insert("sqlite_version".into(), json!(rusqlite::version()));
     let v = serde_json::Value::Object(out);
     println!("{}", serde_json::to_string_pretty(&v)?);
     std::fs::create_dir_all(&paths.data)?;

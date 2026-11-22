@@ -88,9 +88,10 @@ pub fn build(paths: &Paths, db: &Path, every: usize, optimize: bool) -> Result<s
     }
     let optimize_s = t1.elapsed().as_secs_f64();
     let size_after_optimize = common::sqlite_size(db)?;
-    // VACUUM to report the steady-state size (optimize leaves free pages behind).
+    // VACUUM to report the steady-state size (optimize leaves free pages behind); in WAL
+    // mode VACUUM writes through the WAL, so checkpoint it away before measuring.
     let t2 = Instant::now();
-    conn.execute_batch("VACUUM")?;
+    conn.execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);")?;
     let vacuum_s = t2.elapsed().as_secs_f64();
     let fts_bytes = common::sqlite_size(db)?;
     let per_table = table_sizes(&conn)?;
@@ -108,8 +109,9 @@ pub fn build(paths: &Paths, db: &Path, every: usize, optimize: bool) -> Result<s
     )?;
     let vocab_s = t3.elapsed().as_secs_f64();
     let vocab_terms: i64 = conn.query_row("SELECT count(*) FROM vocab", [], |r| r.get(0))?;
-    let all_terms: i64 = conn.query_row("SELECT count(*) FROM temp.vocab_live", [], |r| r.get(0))?;
-    conn.execute_batch("VACUUM")?;
+    let all_terms: i64 =
+        conn.query_row("SELECT count(*) FROM temp.vocab_live", [], |r| r.get(0))?;
+    conn.execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);")?;
     let with_vocab = common::sqlite_size(db)?;
     Ok(json!({
         "engine": "fts5",
@@ -167,7 +169,8 @@ impl FtsEngine {
         let mut ord_hash = HashMap::new();
         {
             let mut stmt = conn.prepare("SELECT ord, hash FROM t.docs")?;
-            let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?)))?;
+            let rows =
+                stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?)))?;
             for r in rows {
                 let (o, h) = r?;
                 ord_hash.insert(o, h);
@@ -258,20 +261,29 @@ impl Engine for FtsEngine {
                 self.ids(&sql, &[&and_q, &(k as i64)])?
             }
             Mode::Combined => {
-                // Exact matches add a per-word bonus: the OR query's bm25 sums the matched
-                // words, like Tantivy's per-word Should(body^1.5, body_stem).
-                let or_q = words.join(" OR ");
+                // Both tables are matched in full and joined on the row id; exact matches
+                // add a bonus. "and" (default): the exact table answers the same AND query,
+                // so the bonus applies when every word matches exactly. "or": the exact
+                // table answers an OR query, whose bm25 sums the words that match exactly
+                // (per-word bonus like Tantivy's Should(body^1.5, body_stem)), at the cost
+                // of matching far more rows. (Restricting the exact side with
+                // `rowid IN (SELECT id FROM s)` was tried first: seconds to minutes per
+                // query, FTS5 re-runs the match per row id.)
+                let exact_q = match std::env::var("FTS_COMBINED").as_deref() {
+                    Ok("or") => words.join(" OR "),
+                    _ => and_q.clone(),
+                };
                 let sql = format!(
                     "WITH s AS MATERIALIZED (
                        SELECT rowid AS id, bm25(fts_stem) AS r FROM fts_stem
                        WHERE fts_stem MATCH ?1 {f}),
                      e AS MATERIALIZED (
                        SELECT rowid AS id, bm25(fts_exact) AS r FROM fts_exact
-                       WHERE fts_exact MATCH ?2 AND rowid IN (SELECT id FROM s))
+                       WHERE fts_exact MATCH ?2 {f})
                      SELECT s.id FROM s LEFT JOIN e ON e.id = s.id
                      ORDER BY s.r + coalesce(e.r, 0.0) * {EXACT_BOOST} LIMIT ?3"
                 );
-                self.ids(&sql, &[&and_q, &or_q, &(k as i64)])?
+                self.ids(&sql, &[&and_q, &exact_q, &(k as i64)])?
             }
         };
         Ok(self.rows_to_hits(ids))
@@ -279,21 +291,20 @@ impl Engine for FtsEngine {
 
     fn phrase(&mut self, text: &str, filtered: bool, k: usize) -> Result<Vec<Hit>> {
         let f = if filtered { FILTER } else { "" };
-        let sql =
-            format!("SELECT rowid FROM fts_exact WHERE fts_exact MATCH ?1 {f} ORDER BY rank LIMIT ?2");
+        let sql = format!(
+            "SELECT rowid FROM fts_exact WHERE fts_exact MATCH ?1 {f} ORDER BY rank LIMIT ?2"
+        );
         let ids = self.ids(&sql, &[&quote(text), &(k as i64)])?;
         Ok(self.rows_to_hits(ids))
     }
 
     fn typo(&mut self, word: &str, k: usize) -> Result<TypoOutcome> {
         let w = word.to_lowercase();
-        let exact_doc_freq: i64 = self
-            .conn
-            .query_row(
-                "SELECT coalesce((SELECT doc FROM vocab WHERE term = ?1), 0)",
-                [&w],
-                |r| r.get(0),
-            )?;
+        let exact_doc_freq: i64 = self.conn.query_row(
+            "SELECT coalesce((SELECT doc FROM vocab WHERE term = ?1), 0)",
+            [&w],
+            |r| r.get(0),
+        )?;
         // Candidates sharing a trigram, then edit distance 1 in Rust, most frequent wins.
         let chars: Vec<char> = w.chars().collect();
         let mut suggestion = None;
@@ -307,7 +318,8 @@ impl Engine for FtsEngine {
                 "SELECT v.term, v.doc FROM vocab_tri JOIN vocab v ON v.id = vocab_tri.rowid
                  WHERE vocab_tri MATCH ?1 AND length(v.term) BETWEEN ?2 AND ?3",
             )?;
-            let mut rows = stmt.query(params![q, chars.len() as i64 - 1, chars.len() as i64 + 1])?;
+            let mut rows =
+                stmt.query(params![q, chars.len() as i64 - 1, chars.len() as i64 + 1])?;
             let mut best: Option<(String, i64)> = None;
             while let Some(r) = rows.next()? {
                 let term: String = r.get(0)?;
