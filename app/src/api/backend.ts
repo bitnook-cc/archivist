@@ -25,6 +25,7 @@ import type {
   PresetInfo,
   Proposals,
   ContentAt,
+  OutlineItem,
   PageFind,
   ReaderBook,
   ReaderContent,
@@ -219,7 +220,10 @@ export interface Backend {
   searchInside(query: InsideQuery): Promise<InsideResults>;
   /** Where `terms` are on page `page` of an open PDF (no matches for other books). */
   readerFind(token: string, page: number, terms: string[]): Promise<PageFind>;
+  /** The bookmarks of an open PDF, for the contents panel (empty for other books, or when there are none). */
+  readerOutline(token: string): Promise<OutlineItem[]>;
   /** Close a book: its page URLs stop working. */
+
   readerClose(token: string): Promise<void>;
   /** Remember where the reader is; reaching the end marks the item "Read" (never taken back automatically). */
   readerProgress(token: string, position: ReaderPosition): Promise<{ reading: ReadingStatus }>;

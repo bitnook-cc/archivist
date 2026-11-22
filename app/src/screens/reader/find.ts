@@ -55,10 +55,30 @@ export function nextHitPage(pages: readonly number[], from: number, dir: 1 | -1)
   return found ?? null;
 }
 
-/** "Page 2 of 6 with matches", or "6 pages with matches" when the reader is on none of them. */
-export function hitPagesSummary(index: number, count: number): string {
-  return index >= 0 ? `Page ${index + 1} of ${count} with matches` : `${count} pages with matches`;
+/**
+ * "Page 2 of 6 with matches", or "6 pages with matches" when the reader is on none of them. An
+ * EPUB counts its matching spine documents: `unit` "chapter".
+ */
+export function hitPagesSummary(index: number, count: number, unit: "page" | "chapter" = "page"): string {
+  const Unit = unit === "page" ? "Page" : "Chapter";
+  return index >= 0 ? `${Unit} ${index + 1} of ${count} with matches` : `${count} ${unit}s with matches`;
 }
+
+/**
+ * An EPUB's matching places grouped by spine document, in spine order: the first place of each
+ * (where the reader goes when it moves to that chapter). The marks of a chapter cover all of its
+ * matching sections, so the reader moves between chapters, not sections.
+ */
+export function hitChapters(pages: readonly HitPage[] | undefined): { spine: number; page: HitPage }[] {
+  const out = new Map<number, HitPage>();
+  for (const p of pages ?? []) {
+    if (!("spine" in p.at) || !Number.isFinite(p.at.spine)) continue;
+    const have = out.get(p.at.spine);
+    if (!have || ("spine" in have.at && p.at.offset < have.at.offset)) out.set(p.at.spine, p);
+  }
+  return [...out.entries()].sort((a, b) => a[0] - b[0]).map(([spine, page]) => ({ spine, page }));
+}
+
 
 export const NEWER_VERSION = "Opened the newer version of this file; the page may have moved.";
 export const NOT_FOUND = "The words couldn’t be marked on this page.";

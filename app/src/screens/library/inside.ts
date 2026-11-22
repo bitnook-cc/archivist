@@ -14,8 +14,9 @@ export function insideQueryFor(view: View, filters: ActiveFilter[], text: string
   return q;
 }
 
-/** "p. 195" when the PDF prints page numbers, else "page 197" (physical, counted from 1). */
+/** "p. 195" when the PDF prints page numbers, else "page 197" (physical, counted from 1); "section" for an EPUB or text hit (its heading says where). */
 export function pageLabel(c: Pick<InsideCitation, "page" | "label">): string {
+  if (c.page == null) return "section";
   return c.label ? `p. ${c.label}` : `page ${c.page + 1}`;
 }
 

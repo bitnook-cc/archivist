@@ -4,6 +4,7 @@ import {
   collectMatches,
   findSummary,
   firstMatchFrom,
+  hitChapters,
   hitPagesFrom,
   hitPagesSummary,
   matchKey,
@@ -203,5 +204,17 @@ describe("the book's other matching pages", () => {
     expect(nextHitPage([3, 9, 12], 3, -1)).toBeNull();
     expect(hitPagesSummary(1, 3)).toBe("Page 2 of 3 with matches");
     expect(hitPagesSummary(-1, 3)).toBe("3 pages with matches");
+    expect(hitPagesSummary(0, 2, "chapter")).toBe("Chapter 1 of 2 with matches");
+    expect(hitPagesSummary(-1, 2, "chapter")).toBe("2 chapters with matches");
+  });
+
+  it("group an EPUB's matching sections by chapter, the first place of each", () => {
+    const at = (spine: number, offset: number) => ({ at: { spine, offset }, highlight: ["x"] });
+    const chapters = hitChapters([at(4, 900), at(1, 20), at(4, 100), { at: { page: 2 }, highlight: [] }]);
+    expect(chapters.map((c) => [c.spine, "spine" in c.page.at ? c.page.at.offset : -1])).toEqual([
+      [1, 20],
+      [4, 100],
+    ]);
+    expect(hitChapters(undefined)).toEqual([]);
   });
 });

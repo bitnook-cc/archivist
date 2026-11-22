@@ -123,6 +123,21 @@ function crc32(bytes: Uint8Array) {
 }
 
 /** A ZIP of stored (uncompressed) files, in order. */
+/**
+ * `reader_outline` of a demo PDF: the title page, then "Chapter k" where each chapter's heading is
+ * drawn (pages 1, 4, 7, …), each with a section on its second page, and one bookmark pointing nowhere.
+ */
+export function demoPdfOutline(pages: number): { title: string; depth: number; page: number | null }[] {
+  const out: { title: string; depth: number; page: number | null }[] = [{ title: "Title page", depth: 0, page: 0 }];
+  for (let n = 1; n < pages; n += 3) {
+    const k = Math.ceil(n / 3);
+    out.push({ title: `Chapter ${k}`, depth: 0, page: n });
+    if (n + 1 < pages) out.push({ title: `Rules of chapter ${k}`, depth: 1, page: n + 1 });
+  }
+  out.push({ title: "Online resources", depth: 0, page: null });
+  return out;
+}
+
 export function storedZip(files: [string, string][]): Uint8Array {
   const enc = new TextEncoder();
   const parts: Uint8Array[] = [];

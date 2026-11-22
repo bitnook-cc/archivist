@@ -1,6 +1,6 @@
-import { ChevronLeft, ChevronRight, GalleryHorizontal, Minus, Plus } from "lucide-react";
+import { ChevronLeft, ChevronRight, GalleryHorizontal, List, Minus, Plus } from "lucide-react";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react";
-import { api, type PageMatch, type ReaderBook, type ReaderPosition } from "../../api";
+import { api, type OutlineItem, type PageMatch, type ReaderBook, type ReaderPosition } from "../../api";
 
 import { IconButton, Segmented } from "../../ui";
 import { BottomBar, keyForControl, OptionRow, OptionsPanel, TopBar, useChrome } from "./Chrome";
@@ -10,6 +10,7 @@ import { useUI } from "../../state/store";
 import { OpenElsewhere } from "./Reader";
 import { matchKey, nextHitPage, startPage, stepMatch, type Hit, type HitPage } from "./find";
 import { FindBar, PageHits, type FindStatus } from "./FindBar";
+import { currentEntry, outlineTree, type OutlineNode } from "./outline";
 
 /** Width ÷ height assumed for a comic page until it has loaded. */
 const DEFAULT_ASPECT = 2 / 3;
@@ -111,6 +112,20 @@ export function PagedReader({
   const [failed, setFailed] = useState<Record<number, true>>({});
   const [optionsOpen, setOptionsOpen] = useState(false);
   const [stripOpen, setStripOpen] = useState(false);
+  // A PDF's bookmarks, from the PDF helper: the contents panel (no button when there are none).
+  const [outline, setOutline] = useState<OutlineItem[]>([]);
+  const [tocOpen, setTocOpen] = useState(false);
+  useEffect(() => {
+    if (book.kind !== "pdf") return;
+    let gone = false;
+    api
+      .readerOutline(book.token)
+      .then((items) => !gone && setOutline(items))
+      .catch(() => undefined); // no contents panel then
+    return () => {
+      gone = true;
+    };
+  }, [book.kind, book.token]);
   const chrome = useChrome();
   const scrollRef = useRef<HTMLDivElement>(null);
   const stage = useSize(scrollRef);
@@ -461,7 +476,35 @@ export function PagedReader({
           setOptionsOpen((o) => !o);
           chrome.pin("options", !optionsOpen);
         }}
+        extra={
+          outline.length > 0 ? (
+            <IconButton
+              label={tocOpen ? "Hide contents" : "Contents"}
+              icon={<List size={17} />}
+              active={tocOpen}
+              aria-expanded={tocOpen}
+              onClick={() => {
+                setTocOpen((o) => !o);
+                chrome.pin("toc", !tocOpen);
+              }}
+            />
+          ) : undefined
+        }
       />
+      {tocOpen && outline.length > 0 && (
+        <nav className="reader__toc" aria-label="Contents">
+          <h2>Contents</h2>
+          <OutlineList
+            nodes={outlineTree(outline)}
+            current={currentEntry(outline, page)}
+            onPick={(p) => {
+              jump(p);
+              setTocOpen(false);
+              chrome.pin("toc", false);
+            }}
+          />
+        </nav>
+      )}
       <OptionsPanel
         open={optionsOpen}
         label="View options"
@@ -648,5 +691,30 @@ function PageStrip({ book, page, rtl, url, onPick }: { book: ReaderBook; page: n
         </button>
       ))}
     </div>
+  );
+}
+
+/** A PDF's bookmarks, nested; one pointing nowhere in this file is shown but can't be picked. */
+function OutlineList({ nodes, current, onPick }: { nodes: OutlineNode[]; current: number | null; onPick: (page: number) => void }) {
+  return (
+    <ol>
+      {nodes.map((node) => {
+        const here = node.index === current;
+        return (
+          <li key={node.index}>
+            <button
+              type="button"
+              className={["reader__toc-item", here && "is-current"].filter(Boolean).join(" ")}
+              aria-current={here ? "location" : undefined}
+              disabled={node.page == null}
+              onClick={() => node.page != null && onPick(node.page)}
+            >
+              {node.title}
+            </button>
+            {node.children.length > 0 && <OutlineList nodes={node.children} current={current} onPick={onPick} />}
+          </li>
+        );
+      })}
+    </ol>
   );
 }

@@ -40,7 +40,7 @@ import type {
   ThumbReady,
 } from "../types";
 import { coverArt } from "./covers";
-import { demoComicPage, demoEpub, demoPdfFind, demoPdfPage, kindOf } from "./reader";
+import { demoComicPage, demoEpub, demoPdfFind, demoPdfOutline, demoPdfPage, kindOf } from "./reader";
 import { buildComics, buildTtrpg, emptyLibrary, fakeHash, markFreshNodes, rng, type MItem, type MLibrary } from "./data";
 import { applied, decorate, DECADE, facetCounts, itemDecade, matchesTags } from "./tags";
 import { mockSearchInside } from "./search";
@@ -1738,6 +1738,12 @@ export const mockBackend: Backend = {
     if (!book) throw new Error("This book was closed. Please open it again.");
     if (book.kind !== "pdf") return { matches: [], truncated: false };
     return demoPdfFind(book.title, page, terms);
+  },
+  async readerOutline(token) {
+    await delay(60);
+    const book = books.get(token);
+    if (!book) throw new Error("This book was closed. Please open it again.");
+    return book.kind === "pdf" ? demoPdfOutline(book.pages) : [];
   },
   async readerClose(token) {
     books.delete(token);

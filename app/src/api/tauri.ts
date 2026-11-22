@@ -27,6 +27,7 @@ import type {
   PlanProgress,
   PresetInfo,
   Proposals,
+  OutlineItem,
   PageFind,
   ReaderBook,
   ReaderContent,
@@ -199,6 +200,8 @@ export const tauriBackend: Backend = {
   readerOpenContent: (hash, at) => invoke<ReaderContent>("reader_open_content", { hash, at }),
   searchInside: (query) => invoke<InsideResults>("search_inside", { query }),
   readerFind: (token, page, terms) => invoke<PageFind>("reader_find", { token, page, terms }),
+  readerOutline: (token) => invoke<OutlineItem[]>("reader_outline", { token }),
+
   readerClose: (token) => invoke<void>("reader_close", { token }),
   readerProgress: (token, position) => invoke<{ reading: ReadingStatus }>("reader_progress", { token, position }),
   readerSetRtl: (token, rtl) => invoke<void>("reader_set_rtl", { token, rtl }),

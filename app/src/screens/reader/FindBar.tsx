@@ -31,7 +31,7 @@ export function FindBar({
   onStep: (dir: 1 | -1) => void;
   onClose: () => void;
   /** The book's other matching pages: where this one is among them, and the moves between them. */
-  pages?: { index: number; count: number; hasPrev: boolean; hasNext: boolean; onStep: (dir: 1 | -1) => void };
+  pages?: { index: number; count: number; hasPrev: boolean; hasNext: boolean; onStep: (dir: 1 | -1) => void; unit?: "page" | "chapter" };
 }) {
   const none = searched && status !== "searching" && count === 0;
   return (
@@ -55,9 +55,9 @@ export function FindBar({
       )}
       {pages && pages.count > 1 && (
         <div className="reader__find-row">
-          <span className="reader__find-count">{hitPagesSummary(pages.index, pages.count)}</span>
-          <IconButton size="sm" label="Previous page with matches" icon={<ChevronLeft size={15} />} disabled={!pages.hasPrev} onClick={() => pages.onStep(-1)} />
-          <IconButton size="sm" label="Next page with matches" icon={<ChevronRight size={15} />} disabled={!pages.hasNext} onClick={() => pages.onStep(1)} />
+          <span className="reader__find-count">{hitPagesSummary(pages.index, pages.count, pages.unit)}</span>
+          <IconButton size="sm" label={`Previous ${pages.unit ?? "page"} with matches`} icon={<ChevronLeft size={15} />} disabled={!pages.hasPrev} onClick={() => pages.onStep(-1)} />
+          <IconButton size="sm" label={`Next ${pages.unit ?? "page"} with matches`} icon={<ChevronRight size={15} />} disabled={!pages.hasNext} onClick={() => pages.onStep(1)} />
         </div>
       )}
       {none && snippet && <blockquote className="reader__find-snippet">{snippet}</blockquote>}

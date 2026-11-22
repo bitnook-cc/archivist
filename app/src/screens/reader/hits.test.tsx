@@ -45,6 +45,7 @@ function backend(find: PageFind | Error) {
     readerFind,
     readerPageUrl: (_b: ReaderBook, p: number) => `data:image/png;base64,${p}`,
     readerSetRtl: vi.fn(async () => undefined),
+    readerOutline: vi.fn(async () => []),
   } as unknown as Backend);
   return readerFind;
 }
@@ -176,6 +177,7 @@ describe("opening a hit by content hash", () => {
       readerProgress: vi.fn(async () => ({ reading: "reading" })),
       readerPageUrl: () => "data:,",
       readerSetRtl: vi.fn(async () => undefined),
+      readerOutline: vi.fn(async () => []),
     } as unknown as Backend);
     render(wrap(<Reader />));
     act(() => useReader.getState().openContent({ hash: "b3:" + "a".repeat(64), at: { page: 9 }, highlight: ["map"] }));
@@ -281,6 +283,7 @@ describe("a hit is a look-up, not reading", () => {
       searchInside,
       readerPageUrl: () => "data:,",
       readerSetRtl: vi.fn(async () => undefined),
+      readerOutline: vi.fn(async () => []),
     } as unknown as Backend);
     render(wrap(<Reader />));
     act(() => useReader.getState().openContent({ hash, at: { page: 2 }, highlight: ["map"], search: { text: "map", uid: "itm_1" } }));
@@ -291,5 +294,35 @@ describe("a hit is a look-up, not reading", () => {
     act(() => useReader.getState().close());
     await waitFor(() => expect(readerClose).toHaveBeenCalled());
     expect(readerProgress).not.toHaveBeenCalled();
+  });
+});
+
+describe("a PDF's contents", () => {
+  it("lists the bookmarks from the helper and jumps to the page picked", async () => {
+    const readerOutline = vi.fn(async () => [
+      { title: "Handouts", depth: 0, page: 0 },
+      { title: "The letter", depth: 1, page: 3 },
+      { title: "Online", depth: 0, page: null },
+    ]);
+    setBackend({
+      readerOutline,
+      readerPageUrl: () => "data:,",
+      readerSetRtl: vi.fn(async () => undefined),
+    } as unknown as Backend);
+    render(wrap(<PagedReader book={{ ...book, lookup: false }} onProgress={() => undefined} onClose={() => undefined} onOpenElsewhere={() => undefined} />));
+    expect(readerOutline).toHaveBeenCalledWith(book.token);
+    fireEvent.click(await screen.findByRole("button", { name: "Contents" }));
+    const letter = screen.getByRole("button", { name: "The letter" });
+    expect((screen.getByRole("button", { name: "Online" }) as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.click(letter);
+    expect(screen.getAllByText("4 / 6").length).toBeGreaterThan(0);
+  });
+
+  it("has no contents button without bookmarks", async () => {
+    const readerOutline = vi.fn(async () => []);
+    setBackend({ readerOutline, readerPageUrl: () => "data:,", readerSetRtl: vi.fn(async () => undefined) } as unknown as Backend);
+    render(wrap(<PagedReader book={book} onProgress={() => undefined} onClose={() => undefined} onOpenElsewhere={() => undefined} />));
+    await waitFor(() => expect(readerOutline).toHaveBeenCalled());
+    expect(screen.queryByRole("button", { name: "Contents" })).toBeNull();
   });
 });

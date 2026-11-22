@@ -321,7 +321,17 @@ export interface PageMatch {
   rects: [number, number, number, number][];
 }
 
+/** `reader_outline`: one bookmark of an open PDF (its table of contents), in document order. */
+export interface OutlineItem {
+  title: string;
+  /** 0 for the top level. */
+  depth: number;
+  /** The physical page it points at (0-based), or null when it points nowhere in this file. */
+  page: number | null;
+}
+
 /** `reader_find`: matches on one page, in reading order. */
+
 export interface PageFind {
   matches: PageMatch[];
   /** The search stopped early (too many matches, or out of time on the page). */
