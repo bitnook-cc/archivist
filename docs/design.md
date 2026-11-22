@@ -1250,10 +1250,14 @@ is not covered by a fixture (only unRAR's own code decompresses it).
      `MoveFileExW` without `MOVEFILE_REPLACE_EXISTING` on Windows), update the catalog
      row, mark the journal entry done.
    - Cross-volume moves (rare: inbox on another drive) = copy → verify hash of the copy
-     → delete source.
-   - Remove folders left empty, only within the library.
+     → record in the journal that this run published it → delete source.
+   - Remove folders left empty, only within the library (never the inbox).
 4. **Undo:** replay the journal in reverse with the same no-replace checks.
 5. **Resume:** on open, any journal not marked complete is offered for resume or rollback.
+   Recovery decides what happened by content, never by a path merely being free, and
+   deletes a source only when the journal records that this run published its copy.
+   A journal is trusted only for its own library, with every path inside it; one
+   recorded on another computer is resumed only after the user confirms.
 
 `filing.mode = "catalog-only"` skips steps 3–5 entirely: the hierarchy exists only in
 the app (a "virtual view").
@@ -1302,22 +1306,31 @@ journal_resume, journal_rollback, history_list, save_config}`.
   tags only); `{decade}` is available in templates but Decade is not offered as a
   folder level in the app; changing the primary tag moves the files at the next
   Organize, like any change of place.
-- **Sanitizer** (per component): NFC; control chars removed; `:` → ` -`; `<>"/\|?*` →
+- **Sanitizer** (per component): NFC; control chars and zero-width/bidi formatting
+  characters (U+200B–200F, U+202A–202E, U+2060–2064, U+2066–2069, U+061C, U+FEFF)
+  removed; `:` → ` -`; `<>"/\|?*` →
   `_`; whitespace collapsed; leading dots/spaces removed (a leading dot would hide the
   file and the scanner skips dotfiles); trailing dots/spaces removed; Windows device
-  names (`CON`, `NUL`, `COM1`–`9`, `LPT1`–`9`, also `COM¹²³`, with any extension) get a
+  names (`CON`, `NUL`, `COM0`–`9`, `LPT0`–`9`, also `COM¹²³`, with any extension) get a
   `_` after the base name; at most 200 bytes, cut on a char boundary keeping an
   extension of ≤ 16 bytes; never empty (`_`).
 - **Plan.** Scope: all `accepted` and `filed` items (filed ones so a changed template
   re-files them; in-place files are `unchanged`), or given uids. Per blob one present
-  location: one already at its target, else the first path; other copies are
-  `duplicates` (left in place). Pending (cloud) and missing files are `skipped` and the
+  location: one already at its target, else, for a single-file item, the first path;
+  for a multi-file item, the shallowest copy inside the deepest folder that holds a
+  copy of every file (so a stray duplicate elsewhere neither moves nor flattens the
+  item's structure); other copies are `duplicates` (left in place). `{file}` is cut
+  relative to that folder by whole path components, falling back to the file name
+  (never by a length taken from another path). Pending (cloud) and missing files are `skipped` and the
   item is not `complete` (it is not marked filed); so are the never-read files of
   placeholder items (`plan::CLOUD_REASON`, "cloud file not downloaded yet"). Collisions compare paths
   case-insensitively after NFC (`schema::path_key`): two moves to one target, a target
   that stays occupied by an unchanged/duplicate file, or a target that exists on disk
   and is not moved away block the items involved (iterated to a fixed point); the rest
-  proceeds. Target folders are spelled as they already exist on disk (matched
+  proceeds. So does a target whose existing ancestor folder is a link or junction (the
+  file would leave the library), a file, inside a nested library or matched by
+  `[scan] ignore` (it would go missing), or whose absolute path is too long for the
+  platform (macOS 1023 bytes, Linux 4095, Windows 32,000 UTF-16 units). Target folders are spelled as they already exist on disk (matched
   case-insensitively after NFC; else as an earlier move of the same plan spells them),
   so a template saying `Image/Saga` next to an existing `image/saga` files into
   `image/saga` and records that spelling in the catalog: planning again settles.
@@ -1331,21 +1344,32 @@ journal_resume, journal_rollback, history_list, save_config}`.
   (`.archivist-<id>-<n>.tmp` in the source folder; a case-only rename's two halves are
   adjacent). The journal
   (`.archivist/journal/<id>.json`: entries `pending|done|failed|undone`, items with
-  their previous status, removed folders, `seq` for ordering) is written via temp file
-  + fsync + rename + directory fsync before the first move, and flushed every 32
-  entries and at the end. Per entry: the source must exist and match the catalog stat
+  their previous status, removed folders, `seq` for ordering, and `library_id`,
+  `machine_id`, `host` of the writer) is written via temp file
+  + fsync + rename + directory fsync (and a parent fsync when `journal/` is created)
+  before the first move, and flushed every 32 entries, before a move into a path that
+  an unflushed move vacated (swaps, chains), around every cross-volume copy, and at the
+  end. Per entry: the source must exist and match the catalog stat
   (else a rehash must equal the expected hash), the target must not exist; the rename
-  is no-replace (`renamex_np(RENAME_EXCL)` on macOS with a checked-rename fallback on
-  filesystems without it, `MoveFileExW` without `MOVEFILE_REPLACE_EXISTING` on Windows,
-  `link`+`unlink` elsewhere); `EXDEV`/`ERROR_NOT_SAME_DEVICE` → copy to `<to>.archivist-part`,
-  fsync, BLAKE3-verify, rename into place, delete the source. Windows sharing/lock
+  is no-replace (`renamex_np(RENAME_EXCL)` on macOS, `MoveFileExW` without
+  `MOVEFILE_REPLACE_EXISTING` on Windows (paths with a NUL refused), `link`+`unlink`
+  elsewhere, the link removed again if the unlink fails). Filesystems without an atomic
+  no-replace rename (exFAT, some shares) claim the target name with an exclusively
+  created empty placeholder and rename over it. `EXDEV`/`ERROR_NOT_SAME_DEVICE` →
+  record the partial copy `.archivist-part-<random>.tmp` (target folder) in the entry
+  (`part`) and flush, copy into it (created exclusively; removed on failure only if this
+  call created it), fsync, BLAKE3-verify, rename it into place, record `copied_to` and
+  flush, then delete the source; if the source cannot be deleted, the copy is removed
+  again and the entry fails ("nothing was moved"). Partial copies are dotfiles (never
+  cataloged) and temporary names (scans report leftovers in `ScanReport.parked`).
+  Windows sharing/lock
   violations are retried 3× (100/250/500 ms), then the entry fails with a plain message.
   The catalog row (path, stat, `disk_path`) and the item's search text are updated in
   the same step. A failed second half of a temp move puts the file back. Items whose
   entries all succeeded (and that were complete) become `filed`. Then folders left
-  empty are removed (never the root or
-  `.archivist/`; `.DS_Store`, `Thumbs.db`, `desktop.ini`… do not keep a folder alive and
-  are deleted with it). Cancel stops after the current move, but never while any file
+  empty are removed (never the root, `.archivist/` or the configured inbox; `.DS_Store`,
+  `Thumbs.db`, `desktop.ini`… do not keep a folder alive and are deleted with it, only
+  when nothing else is in the folder, which is checked again before it is removed). Cancel stops after the current move, but never while any file
   sits at a temporary name (the set of parked files is tracked from the journal: a
   park done, its unpark not); the journal stays `applying`. **No file is ever left at a
   temporary name in a finished journal:** at the end of every apply, undo, resume or
@@ -1355,23 +1379,45 @@ journal_resume, journal_rollback, history_list, save_config}`.
   `.archivist-*.tmp` files in `ScanReport.parked` (they are dotfiles, never cataloged).
   While any journal is pending, apply, undo of another plan, scans and
   `Library::item_assign_path` fail with `Error::OrganizePending { id }`; the app offers
-  resume or rollback first. Long paths use `\\?\` / `\\?\UNC\` for the Win32 calls.
+  resume or rollback first. A journal file that cannot be used (unreadable or
+  unparseable, a newer format, or a path that is not a plain relative path inside the
+  library) blocks the same way with
+  `Error::InvalidJournal` naming the file, and is listed by `pending_journals()` with
+  that message as its summary; the user moves it away. A readable journal under a
+  different file name (a sync client's conflict copy) is ignored and listed by
+  `Library::stray_journals()`. Long paths use `\\?\` / `\\?\UNC\` for the Win32 calls.
+  Journal and catalog paths go through `fsops::try_abs_path`, which refuses empty
+  parts, `.`/`..`, absolute, drive or UNC parts, `\` and `:` on Windows, NUL and any
+  `.archivist` part; `fsops::abs_path` returns an unusable path (with a NUL) for those.
 - **Undo** reverses `done` entries newest first with the same checks; items whose
-  entries were all reversed get their previous status back. When a step fails, files
+  files this undo moved back, or that this plan filed and no newer applied plan filed
+  again, get their previous status back (others are left alone). When a step fails, files
   the undo already parked under a temporary name go back on to where the plan put them
   (the mirror of the apply side), so that part stays applied and the undo can be
   retried. If some entry cannot be
   reversed (its original path is taken, the file changed), the journal stays `complete`
   so undo can be retried; otherwise it becomes `undone`.
 - **Resume / rollback.** `Library::open` logs pending journals; `pending_journals()`
-  lists them. Both first *reconcile*: an entry whose file is already at its destination
-  (and verifies) is recorded as done, which covers a crash between the rename and the
-  journal flush; the second half of a temporary move only after its first half (on a
-  case-insensitive volume the untouched source would otherwise "verify" at the
-  target). `journal_resume` finishes the interrupted operation; `journal_rollback`
-  reverses it (an interrupted undo is rolled back by re-applying). Crash-injection tests
-  (`filing::tests`, a `cfg(test)` hook aborting right after the N-th rename, before the
-  catalog and journal record it) check that both leave disk and catalog consistent.
+  lists them. Only a journal of this library (`library_id`) written or adopted on this
+  computer (`machine_id`) is run; otherwise `Error::JournalForeign { id, host }` asks
+  for confirmation, then `Library::journal_adopt(id)` takes it over (the CLI asks on the
+  terminal). Both first *reconcile* by content, because a swap or a chain reuses source
+  paths: the interrupted run's moves (an apply's pending entries in order, an undo's
+  done entries reversed) are walked backwards; a move happened if the next move of the
+  same file (the next one leaving its destination) happened, or else if its
+  destination holds the entry's hash under exactly its name (compared after NFC,
+  case-sensitively) and its source does not hold it, or the entry records that this run
+  published a verified copy there (`copied_to`; the source is then deleted). Recorded
+  moves are applied to the catalog in their original order. Partial copies recorded in
+  `part` are removed. A destination that already holds the content without a
+  `copied_to` record (a sync client, a second download) is never adopted: the entry
+  fails and both files stay. `journal_resume` finishes the interrupted operation;
+  `journal_rollback` reverses it (an interrupted undo is rolled back by re-applying).
+  Crash-injection tests (`filing::tests`, `cfg(test)` hooks aborting right after the
+  N-th rename, after a catalog commit, after a partial or a published cross-volume copy
+  and inside `finish`; a hook forcing the cross-volume path) interrupt swaps and chains
+  after every rename, also with the journal's progress lost, and check names, contents,
+  undo and catalog consistency.
 - **History:** `history_list()` (or `journal::history_at(root)`, which needs no open
   library and no lock, for an app that wants the history without the library mutex)
   reads the journals: id, created, finished, state,
