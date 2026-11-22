@@ -1,7 +1,7 @@
 //! A fake `archivist-render` for the integration tests (`tests/render.rs`,
-//! `tests/reader.rs`): same arguments, no PDFium. It appends a line to `<input>.calls`
-//! (`<pid> max-bytes=<n>`), exits 6 like the real helper when the input is larger
-//! than `--max-bytes`, and otherwise acts by the input's file name.
+//! `tests/reader.rs`, `tests/pdf_text.rs`): same arguments, no PDFium. It appends a
+//! line to `<input>.calls` (`<pid> max-bytes=<n>`), exits 6 like the real helper when
+//! the input is larger than `--max-bytes`, and otherwise acts by the input's file name.
 //!
 //! One-shot (covers):
 //! - contains `crash`: aborts (like a PDFium crash);
@@ -14,6 +14,17 @@
 //! `--info` (details, text excerpts): the `/Title (…)`, `/Author (…)`, … of the raw
 //! bytes and the page objects counted; `text page <n>` per page when text is asked
 //! for; `crash` aborts, `hang` sleeps, `encrypted` exits 4.
+//!
+//! `--text` (the search index): a header, [`PAGES`] page lines (`text page <n>`,
+//! labels `i`, `ii`, `1`, …) and an outline of two chapters (the second with one
+//! section), as JSON lines. By file name:
+//! - contains `nolabels`: pages without labels and no outline;
+//! - contains `many`: 500 pages;
+//! - contains `crash` / `hang`: aborts / sleeps for a minute after the first page;
+//! - contains `encrypted`, `unreadable`, `nolib`, `selftimeout`: exits 4, 5, 8, 7;
+//! - contains `longline`: page 0's line is 9 MB; `toomuch`: page 0 has 200 001
+//!   characters; `garbage`: a line that is not JSON after the header; `outoforder`:
+//!   page 1 comes first; `incomplete`: exits 0 without the outline line.
 //!
 //! `--serve` (the reader): a document of [`PAGES`] pages of 600×800 points. A page is
 //! answered with the bytes `page <n> at <width>` (as a "JPEG" of `width` × 4/3 width).
@@ -38,7 +49,7 @@ const PAGES: usize = 3;
 fn main() {
     let mut args = std::env::args_os().skip(1);
     let (mut input, mut output, mut serve, mut idle) = (None, None, false, 300u64);
-    let (mut info, mut text_chars) = (false, 0usize);
+    let (mut info, mut text_chars, mut text) = (false, 0usize, false);
     let mut max_bytes: Option<u64> = None;
     while let Some(arg) = args.next() {
         match arg.to_str() {
@@ -46,6 +57,7 @@ fn main() {
             Some("--output") => output = args.next().map(PathBuf::from),
             Some("--serve") => serve = true,
             Some("--info") => info = true,
+            Some("--text") => text = true,
             Some("--text-chars") => {
                 text_chars = args
                     .next()
@@ -93,6 +105,9 @@ fn main() {
         .unwrap_or_default();
     if info {
         return details(&input, &name, text_chars);
+    }
+    if text {
+        return all_text(&name);
     }
     if serve {
         return serve_pages(&name, Duration::from_secs(idle));
@@ -257,4 +272,90 @@ fn details(input: &std::path::Path, name: &str, text_chars: usize) {
         out.insert("text".into(), body.into());
     }
     println!("{}", serde_json::Value::Object(out));
+}
+
+/// `--text`: see the module comment.
+fn all_text(name: &str) {
+    for (word, code) in [
+        ("encrypted", 4),
+        ("unreadable", 5),
+        ("nolib", 8),
+        ("selftimeout", 7),
+    ] {
+        if name.contains(word) {
+            eprintln!("{word}");
+            std::process::exit(code);
+        }
+    }
+    let pages: usize = if name.contains("many") { 500 } else { PAGES };
+    let labels = !name.contains("nolabels");
+    let stdout = std::io::stdout();
+    let mut out = stdout.lock();
+    let mut line = |value: serde_json::Value| {
+        writeln!(out, "{value}").unwrap();
+        out.flush().unwrap();
+    };
+    line(serde_json::json!({ "ok": true, "pages": pages, "labels": labels }));
+    if name.contains("garbage") {
+        println!("this is not json");
+        return;
+    }
+    let page = |n: usize| {
+        let text = format!(
+            "text page {n}
+"
+        );
+        let mut value = serde_json::json!({
+            "page": n, "chars": text.chars().count(), "text": text,
+        });
+        if labels {
+            let label = match n {
+                0 => "i".to_owned(),
+                1 => "ii".to_owned(),
+                n => (n - 1).to_string(),
+            };
+            value["label"] = label.into();
+        }
+        value
+    };
+    let order: Vec<usize> = if name.contains("outoforder") {
+        let mut order: Vec<usize> = (0..pages).collect();
+        order.swap(0, 1);
+        order
+    } else {
+        (0..pages).collect()
+    };
+    for (i, n) in order.into_iter().enumerate() {
+        if i == 0 && name.contains("longline") {
+            let text = "x".repeat(9 * 1024 * 1024);
+            line(serde_json::json!({ "page": 0, "chars": text.len(), "text": text }));
+            continue;
+        }
+        if i == 0 && name.contains("toomuch") {
+            let text = "x".repeat(200_001);
+            line(serde_json::json!({ "page": 0, "chars": text.len(), "text": text }));
+            continue;
+        }
+        line(page(n));
+        if i == 0 && name.contains("crash") {
+            std::process::abort();
+        }
+        if i == 0 && name.contains("hang") {
+            std::thread::sleep(Duration::from_secs(60));
+        }
+    }
+    if name.contains("incomplete") {
+        return;
+    }
+    let outline = if labels {
+        serde_json::json!([
+            { "title": "Chapter 1", "depth": 0, "page": 0 },
+            { "title": "Chapter 2", "depth": 0, "page": 1 },
+            { "title": "Section 2.1", "depth": 1, "page": 2 },
+            { "title": "Elsewhere", "depth": 1 },
+        ])
+    } else {
+        serde_json::json!([])
+    };
+    line(serde_json::json!({ "outline": outline }));
 }
