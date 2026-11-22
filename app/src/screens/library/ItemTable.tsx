@@ -4,6 +4,7 @@ import type { ItemSummary } from "../../api";
 import { coverSeed, formatBadge, formatBytes, readingText, shownProgress, statusOf } from "../../lib/format";
 import { useUI } from "../../state/store";
 import { Badge, Cover, Truncate } from "../../ui";
+import { ItemContextMenu } from "./ItemContextMenu";
 import { useIsSelected, useListKeys, usePick } from "./useItemList";
 
 const ROW_H = 40;
@@ -37,6 +38,7 @@ export function ItemTable({ items, onActivate, loadMoreNear, label }: { items: I
         <span>Status</span>
         <span className="table__num">Size</span>
       </div>
+      <ItemContextMenu items={items} onActivate={onActivate}>
       <div
         ref={parentRef}
         className="table__scroll"
@@ -63,6 +65,7 @@ export function ItemTable({ items, onActivate, loadMoreNear, label }: { items: I
           })}
         </div>
       </div>
+      </ItemContextMenu>
     </div>
   );
 }

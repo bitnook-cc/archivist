@@ -729,6 +729,8 @@ export interface ScanProgress {
   unreadablePaths?: string[];
   /** On "done": files whose details couldn't be read. */
   detailsUnreadable?: number;
+  /** On "done": the first of those files (up to 50), each with what went wrong. */
+  detailsUnreadablePaths?: { path: string; reason: string }[];
   /** On "done": files that changed while they were being looked at; scan again to include them. */
   changedSinceScan?: number;
   /** On "done": known files not found by this scan. */

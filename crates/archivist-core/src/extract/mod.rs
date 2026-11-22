@@ -395,7 +395,7 @@ fn unchanged_since_scan(abs: &Path, size: i64, mtime: i64) -> Option<bool> {
 }
 
 /// What [`run`] reports for a file that changed since the last scan.
-pub(crate) const CHANGED_SINCE_SCAN: &str = "changed since the last scan: scan again";
+pub const CHANGED_SINCE_SCAN: &str = "changed since the last scan: scan again";
 
 fn path_key(path: &str) -> String {
     format!("{PATH_VERSION}:{path}")

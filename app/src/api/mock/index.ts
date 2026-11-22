@@ -76,7 +76,7 @@ const TYPE_LABELS: Record<string, string> = {
  * Demo switches for checking flows by hand (`npm run dev`), e.g. `?demo=interrupted,vanish`:
  * - interrupted: opening a library finds an organize that didn't finish
  * - vanish: the next rescan finds most files gone (a drive not connected)
- * - unreadable: the next rescan can't read a few files
+ * - unreadable: the next rescan can’t read a few files, and can’t look inside two others
  * - parked: the next rescan finds a file an interrupted organize left under a temporary name
  * - sync: libraries are in a sync folder (location warning)
  * - cloud: scans report the online-only files they couldn't read (the greyed items with a cloud
@@ -782,7 +782,15 @@ async function runScan(confirm: boolean) {
           Object.assign(extra, { vanished: 3870, suspiciousVanish: true });
         } else if (!fresh && DEMO.has("unreadable")) {
           DEMO.delete("unreadable");
-          Object.assign(extra, { unreadable: 3, unreadablePaths: ["Downloads/broken.cbz", "Marvel/X-Men/X-Men 042.cbz", "Image/Saga/Saga v03.cbz"] });
+          Object.assign(extra, {
+            unreadable: 3,
+            unreadablePaths: ["Downloads/broken.cbz", "Marvel/X-Men/X-Men 042.cbz", "Image/Saga/Saga v03.cbz"],
+            detailsUnreadable: 2,
+            detailsUnreadablePaths: [
+              { path: "Image/Paper Girls/Paper Girls 001.cbz", reason: "not a ZIP archive (damaged?)" },
+              { path: "Downloads/Locked Rulebook.pdf", reason: "the PDF needs a password" },
+            ],
+          });
         } else if (!fresh && DEMO.has("parked")) {
           DEMO.delete("parked");
           extra.parked = ["Image/Saga/.archivist-20261121-101500-ab12-3.tmp"];

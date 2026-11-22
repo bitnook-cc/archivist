@@ -4,6 +4,7 @@ import type { ItemSummary } from "../../api";
 import { coverSeed, formatBadge, itemSubtitle, readingText, shownProgress } from "../../lib/format";
 import { useUI } from "../../state/store";
 import { Cover, Truncate } from "../../ui";
+import { ItemContextMenu } from "./ItemContextMenu";
 import { useIsSelected, useListKeys, usePick } from "./useItemList";
 
 const PAD = 24;
@@ -57,6 +58,7 @@ export function ItemGrid({ items, onActivate, loadMoreNear, label }: { items: It
   const onKeyDown = useListKeys(items, cols, scrollTo, onActivate);
 
   return (
+    <ItemContextMenu items={items} onActivate={onActivate}>
     <div
       ref={parentRef}
       className="grid-scroll"
@@ -92,6 +94,7 @@ export function ItemGrid({ items, onActivate, loadMoreNear, label }: { items: It
         })}
       </div>
     </div>
+    </ItemContextMenu>
   );
 }
 

@@ -160,6 +160,8 @@ export interface ScanNotice {
   unreadable: number;
   unreadablePaths: string[];
   detailsUnreadable: number;
+  /** The first of those files (up to 50), each with what went wrong. */
+  detailsUnreadablePaths: { path: string; reason: string }[];
   /** Files that changed while Archivist was looking at them: scan again. */
   changedSinceScan: number;
   vanished: number;
@@ -238,6 +240,7 @@ export function noticeFor(p: ScanProgress, root?: string): ScanNotice | null {
     unreadable: p.unreadable ?? 0,
     unreadablePaths: p.unreadablePaths ?? [],
     detailsUnreadable: p.detailsUnreadable ?? 0,
+    detailsUnreadablePaths: p.detailsUnreadablePaths ?? [],
     changedSinceScan: p.changedSinceScan ?? 0,
     vanished: p.vanished ?? 0,
     suspiciousVanish: !!p.suspiciousVanish,
@@ -407,4 +410,3 @@ export const ORGANIZING_HINT = "Archivist is organizing your files right now. Pl
 export const isMac = typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent);
 /** Modifier label for shortcuts: ⌘ on macOS, Ctrl elsewhere. */
 export const mod = isMac ? "⌘" : "Ctrl+";
-export const fileManager = isMac ? "Finder" : "Explorer";

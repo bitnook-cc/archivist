@@ -2072,7 +2072,11 @@ Screens:
    Delete are in the File menu (and Settings in the sidebar footer). The inspector
    collapses to a thin strip on the right with an expand button at its top (Ctrl/Cmd+I or
    View › Show or Hide Inspector toggles it; remembered per view mode); the toolbar has
-   no toggle for it.
+   no toggle for it. Right-clicking an item in the grid or the list offers **Open** and
+   **Show in folder** (the item's preferred file, else its main or any file on disk,
+   selected in Explorer or Finder); an "Inside books" hit offers **Open at this page** and
+   **Show in folder** for the exact file that matched. Every file row in Details has the
+   same Show in folder button.
 3. **Analyze:** progress, then ontology review and item review (§6.4).
 4. **Plan:** before/after tree diff, errors, apply, with progress and cancel.
 5. **History:** applied plans with undo.

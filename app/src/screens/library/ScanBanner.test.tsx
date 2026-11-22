@@ -87,3 +87,33 @@ describe("Cancelling a scan", () => {
     expect(useUI.getState().scanCancelling).toBe(false);
   });
 });
+
+describe("Files Archivist couldn't look inside", () => {
+  it("lists them with what went wrong, and shows each one in its folder", async () => {
+    const revealPath = vi.fn(async () => undefined);
+    const quiet = async () => null;
+    setBackend(new Proxy({} as Backend, { get: (_, key) => (key === "revealPath" ? revealPath : key === "then" ? undefined : quiet) }));
+    useUI.setState({ scan: null, firstRun: false });
+    show();
+    act(() =>
+      handleScanEvent(
+        {
+          ...hashing,
+          phase: "done",
+          done: 5000,
+          detailsUnreadable: 2,
+          detailsUnreadablePaths: [
+            { path: "Image/Paper Girls/Paper Girls 001.cbz", reason: "not a ZIP archive (damaged?)" },
+            { path: "Downloads/Locked.pdf", reason: "the PDF needs a password" },
+          ],
+        },
+        { at: 0 },
+      ),
+    );
+    expect(await screen.findByText("Archivist couldn’t look inside 2 files")).toBeTruthy();
+    fireEvent.click(screen.getByText("Show the files"));
+    expect(screen.getByText("the PDF needs a password")).toBeTruthy();
+    fireEvent.click(screen.getAllByRole("button", { name: "Show in folder" })[1]);
+    expect(revealPath).toHaveBeenCalledWith("Downloads/Locked.pdf");
+  });
+});
