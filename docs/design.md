@@ -319,8 +319,8 @@ the version is bumped. A file that cannot be read (gone, locked, offline: an I/O
 from opening or from inside a reader) caches nothing and is retried. Rendering is
 guarded by `<hash>.attempt` (holding `THUMB_VERSION`), written before the reader starts
 and removed when it ends: if the process dies mid-parse (a stack overflow aborts it),
-the next attempt finds the marker and caches "no cover" instead of crashing again,
-until `THUMB_VERSION` changes. Threads of this process working on the same file do not
+the next attempt retries the file alone, and only when that dies too caches "no cover"
+instead of crashing again, until `THUMB_VERSION` changes (review C28, §6.5). Threads of this process working on the same file do not
 take each other's markers for crashes. Files are written via a unique temp name and a replacing rename,
 not synced: the folder is disposable (`Thumbs::clear`, CLI `archivist thumbs --clear`).
 
@@ -881,10 +881,16 @@ signals (`dir`)
   page content streams before `extract_text`; (2) lopdf runs on a thread with a 64 MB
   stack; (3) "attempting" markers: `.archivist/attempts/<hash>.extract` (holding
   `CONTENT_VERSION`) is written before a file's content is parsed and removed after;
-  a marker left by a process that died makes the next analysis record the file as
-  having no metadata (reported: "reading this file stopped Archivist last time"),
-  retried only when `CONTENT_VERSION` changes. Thumbnails use `<hash>.attempt` the same
-  way (§3).
+  a marker left by a process that died is first only a suspect (review C28: when the
+  process dies for any reason, every worker's current file has a marker): the next
+  attempt runs that file alone, with no other guarded attempt in flight (waiting at
+  most a minute, else it runs alongside again and stays a suspect), and marks it
+  `<version> solo`. Only a file whose solo attempt died too is recorded as having no
+  metadata (reported: "reading this file stopped Archivist last time"), retried only
+  when `CONTENT_VERSION` changes. Thumbnails use `<hash>.attempt` the same way (§3).
+  The CLI wires Ctrl-C to the cancel flag of long operations
+  (`interrupt::cancel_on_ctrl_c`; a second Ctrl-C quits at once), so an interrupted
+  command ends cleanly and leaves no markers.
 - **Levels.** Node levels are the schema levels minus a last level equal to
   `schema.item` (TTRPG `product` is the item title, stored as field `product`). A level
   written `{level?}` in the template is optional; the TTRPG template is now

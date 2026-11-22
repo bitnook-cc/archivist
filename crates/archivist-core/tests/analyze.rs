@@ -1423,22 +1423,44 @@ fn a_file_that_crashed_extraction_is_skipped_next_time() {
     let dir = tempfile::tempdir().unwrap();
     let bytes = pdf("Crashy Title", "x");
     write(dir.path(), "a.pdf", &bytes);
+    let innocent = pdf("Innocent Title", "z");
+    write(dir.path(), "c.pdf", &innocent);
     let mut library = Library::create(dir.path(), "T", "ttrpg").unwrap();
-    // What a process that died while parsing leaves behind.
-    let hash = archivist_core::ContentHash::from(blake3::hash(&bytes));
-    let marker = dir
-        .path()
-        .join(archivist_core::META_DIR)
-        .join(archivist_core::extract::ATTEMPTS_DIR)
-        .join(format!("{}.extract", hash.to_hex()));
-    write(
-        dir.path(),
-        marker.strip_prefix(dir.path()).unwrap().to_str().unwrap(),
-        archivist_core::extract::CONTENT_VERSION
-            .to_string()
-            .as_bytes(),
-    );
+    let marker_of = |bytes: &[u8]| {
+        let hash = archivist_core::ContentHash::from(blake3::hash(bytes));
+        dir.path()
+            .join(archivist_core::META_DIR)
+            .join(archivist_core::extract::ATTEMPTS_DIR)
+            .join(format!("{}.extract", hash.to_hex()))
+    };
+    let leave = |marker: &std::path::Path, text: String| {
+        write(
+            dir.path(),
+            marker.strip_prefix(dir.path()).unwrap().to_str().unwrap(),
+            text.as_bytes(),
+        )
+    };
+    let version = archivist_core::extract::CONTENT_VERSION;
+    // What a process that died while parsing this file alone leaves behind.
+    let marker = marker_of(&bytes);
+    leave(&marker, format!("{version} solo"));
+    // What a process that died while parsing this file among others leaves behind:
+    // only a suspect (C28), tried again alone.
+    let suspect = marker_of(&innocent);
+    leave(&suspect, version.to_string());
     let report = analyze(&mut library);
+    assert!(!suspect.exists());
+    assert!(
+        !report.extract.errors.iter().any(|(p, _)| p == "c.pdf"),
+        "{:?}",
+        report.extract.errors
+    );
+    let detail = library
+        .catalog()
+        .item_get(&uid_of(&library, "c.pdf"))
+        .unwrap()
+        .unwrap();
+    assert!(detail.signals.iter().any(|s| s.source == "pdfinfo"));
     assert!(
         report
             .extract

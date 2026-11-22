@@ -31,6 +31,7 @@ pub mod filing;
 pub mod format;
 pub mod hash;
 pub mod home;
+pub mod interrupt;
 pub mod journal;
 pub mod library;
 pub mod lock;
