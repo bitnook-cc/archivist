@@ -273,3 +273,229 @@ fn c32_save_config_refuses_an_unparsable_library_toml() {
         "nothing was written"
     );
 }
+
+// --- Content identity in the scan --------------------------------------------------
+
+/// The iCloud stub that stands for `rel` (`a/b.cbz` → `a/.b.cbz.icloud`).
+fn stub_of(rel: &str) -> String {
+    match rel.rsplit_once('/') {
+        Some((dir, name)) => format!("{dir}/.{name}.icloud"),
+        None => format!(".{rel}.icloud"),
+    }
+}
+
+/// Make `rel` online-only: a stub in its place (with changed metadata), the file gone.
+fn dehydrate(root: &Path, rel: &str) {
+    let len = fs::metadata(root.join(rel)).unwrap().len() as usize;
+    fs::write(root.join(stub_of(rel)), vec![b'x'; len + 1]).unwrap();
+    fs::remove_file(root.join(rel)).unwrap();
+}
+
+/// Download `rel`: the stub goes, the real file arrives with `content`.
+fn hydrate(root: &Path, rel: &str, content: &[u8]) {
+    fs::remove_file(root.join(stub_of(rel))).unwrap();
+    write(root, rel, content);
+}
+
+fn uid_at(lib: &Library, rel: &str) -> String {
+    lib.catalog()
+        .location_get(rel)
+        .unwrap()
+        .unwrap_or_else(|| panic!("no location {rel}"))
+        .item_uid
+        .unwrap_or_else(|| panic!("{rel} has no item"))
+}
+
+#[test]
+fn c22_downloaded_cloud_file_does_not_merge_two_books() {
+    const A: &[u8] = b"PK comic A, two copies";
+    const B: &[u8] = b"PK comic B, a different one";
+    let (dir, mut lib) = library(
+        "comics",
+        &[("x/A1.cbz", A), ("y/A2.cbz", A), ("z/B.cbz", B)],
+    );
+    let root = dir.path();
+    scan(&mut lib);
+    assert_eq!(item_count(&lib), 2);
+    let (item_a, item_b) = (uid_at(&lib, "y/A2.cbz"), uid_at(&lib, "z/B.cbz"));
+    assert_eq!(uid_at(&lib, "x/A1.cbz"), item_a);
+
+    dehydrate(root, "x/A1.cbz");
+    scan(&mut lib);
+    hydrate(root, "x/A1.cbz", B);
+    scan(&mut lib);
+
+    assert_eq!(item_count(&lib), 2, "A's item must survive");
+    assert_eq!(
+        uid_at(&lib, "y/A2.cbz"),
+        item_a,
+        "A keeps its untouched copy"
+    );
+    assert_eq!(uid_at(&lib, "z/B.cbz"), item_b);
+    assert_eq!(uid_at(&lib, "x/A1.cbz"), item_b, "the downloaded B joins B");
+    assert!(lib.catalog().item_get(&item_a).unwrap().is_some());
+}
+
+#[test]
+fn c22_a_lone_placeholder_still_merges_into_its_content() {
+    const A: &[u8] = b"%PDF-1.4 the same book";
+    let (dir, mut lib) = library("ttrpg", &[("in/A.pdf", A)]);
+    let root = dir.path();
+    // Never-read placeholder of the same content elsewhere.
+    write(root, &stub_of("cloud/A copy.pdf"), &vec![b'x'; A.len()]);
+    scan(&mut lib);
+    assert_eq!(item_count(&lib), 2);
+    let owner = uid_at(&lib, "in/A.pdf");
+    hydrate(root, "cloud/A copy.pdf", A);
+    scan(&mut lib);
+    assert_eq!(item_count(&lib), 1);
+    assert_eq!(uid_at(&lib, "cloud/A copy.pdf"), owner);
+}
+
+/// Scan `original`; copy it to `copy`; edit `original`; scan.
+fn copy_then_edit(original: &str, copy: &str) {
+    let (dir, mut lib) = library("ttrpg", &[(original, b"%PDF-1.4 first edition")]);
+    let root = dir.path();
+    scan(&mut lib);
+    let first = uid_at(&lib, original);
+    fs::copy(root.join(original), root.join(copy)).unwrap();
+    write(root, original, b"%PDF-1.4 second edition, with errata");
+    let report = scan(&mut lib);
+    assert_eq!(
+        item_count(&lib),
+        2,
+        "{original} → {copy}: the copy keeps the identity, the edit is new ({report:?})"
+    );
+    assert_eq!(uid_at(&lib, copy), first);
+    assert_ne!(uid_at(&lib, original), first);
+}
+
+#[test]
+fn c23_copy_then_edit_gives_two_items_in_either_name_order() {
+    copy_then_edit("A.pdf", "Z.pdf");
+    copy_then_edit("Z.pdf", "A.pdf");
+}
+
+#[test]
+fn c23_a_plain_edit_still_supersedes() {
+    let (dir, mut lib) = library("ttrpg", &[("A.pdf", b"%PDF-1.4 first edition")]);
+    scan(&mut lib);
+    let first = uid_at(&lib, "A.pdf");
+    write(dir.path(), "A.pdf", b"%PDF-1.4 second edition, with errata");
+    let report = scan(&mut lib);
+    assert_eq!(report.changed, 1);
+    assert_eq!(item_count(&lib), 1);
+    assert_eq!(uid_at(&lib, "A.pdf"), first);
+}
+
+// --- Exclusions and the mass-vanish guard ---------------------------------------------
+
+fn set_scan_rules(lib: &mut Library, extensions: &[&str], ignore: &[&str]) {
+    let mut config = lib.config().clone();
+    config.scan.extensions = extensions.iter().map(|s| s.to_string()).collect();
+    config.scan.ignore = ignore.iter().map(|s| s.to_string()).collect();
+    lib.save_config(config).unwrap();
+}
+
+#[test]
+fn c29_excluded_local_file_keeps_its_item_hidden() {
+    let (_dir, mut lib) = library(
+        "comics",
+        &[("A/one.cbz", b"PK one"), ("A/two.pdf", b"%PDF-1.4 two")],
+    );
+    scan(&mut lib);
+    let pdf = uid_at(&lib, "A/two.pdf");
+    lib.item_assign_path(&pdf, &["Image", "Saga"], serde_json::Map::new())
+        .unwrap();
+
+    set_scan_rules(&mut lib, &["cbz"], &[]);
+    let report = scan(&mut lib);
+    assert_eq!((report.excluded, report.removed), (1, 0));
+    assert_eq!(
+        item_count(&lib),
+        1,
+        "an item with excluded files only is hidden"
+    );
+    assert_eq!(lib.catalog().stats().unwrap().items, 1);
+    let kept = lib.catalog().item_get(&pdf).unwrap().expect("item kept");
+    assert!(kept.item.leaf_node.is_some(), "its place is kept");
+
+    set_scan_rules(&mut lib, &[], &[]);
+    scan(&mut lib);
+    assert_eq!(item_count(&lib), 2);
+    assert_eq!(uid_at(&lib, "A/two.pdf"), pdf);
+    let back = lib.catalog().item_get(&pdf).unwrap().unwrap();
+    assert_eq!(back.item.leaf_node, kept.item.leaf_node);
+}
+
+#[test]
+fn c29_excluded_online_only_file_keeps_its_item() {
+    let (dir, mut lib) = library("ttrpg", &[("a.pdf", b"%PDF-1.4 a")]);
+    write(dir.path(), &stub_of("cloud/B.pdf"), b"xxxx");
+    scan(&mut lib);
+    let placeholder = uid_at(&lib, "cloud/B.pdf");
+    assert_eq!(item_count(&lib), 2);
+
+    set_scan_rules(&mut lib, &[], &["cloud"]);
+    let report = scan(&mut lib);
+    assert_eq!(report.excluded, 1);
+    assert!(
+        lib.catalog().item_get(&placeholder).unwrap().is_some(),
+        "excluding an online-only file must not delete its item"
+    );
+    assert_eq!(item_count(&lib), 1);
+
+    set_scan_rules(&mut lib, &[], &[]);
+    scan(&mut lib);
+    assert_eq!(item_count(&lib), 2);
+    assert_eq!(uid_at(&lib, "cloud/B.pdf"), placeholder);
+}
+
+#[test]
+fn c30_mass_vanish_guard_counts_online_only_files() {
+    archivist_core::home::isolate_for_tests();
+    let dir = tempfile::tempdir().unwrap();
+    for n in 0..100 {
+        write(dir.path(), &stub_of(&format!("c/{n:03}.pdf")), b"xxxx");
+    }
+    let mut lib = Library::create(dir.path(), "Test", "ttrpg").unwrap();
+    scan(&mut lib);
+    for n in 0..20 {
+        fs::remove_file(dir.path().join(stub_of(&format!("c/{n:03}.pdf")))).unwrap();
+    }
+    let report = scan(&mut lib);
+    assert!(!report.suspicious_vanish, "{report:?}");
+    assert_eq!(report.removed, 20);
+}
+
+#[test]
+fn c30_mass_vanish_guard_with_exclusions() {
+    archivist_core::home::isolate_for_tests();
+    let dir = tempfile::tempdir().unwrap();
+    for n in 0..50 {
+        write(
+            dir.path(),
+            &format!("p/{n:02}.pdf"),
+            format!("%PDF {n}").as_bytes(),
+        );
+        write(
+            dir.path(),
+            &format!("c/{n:02}.cbz"),
+            format!("PK {n}").as_bytes(),
+        );
+    }
+    let mut lib = Library::create(dir.path(), "Test", "comics").unwrap();
+    scan(&mut lib);
+    // Excluding half the library is not a vanish.
+    set_scan_rules(&mut lib, &["cbz"], &[]);
+    let report = scan(&mut lib);
+    assert_eq!((report.excluded, report.vanished), (50, 0));
+    assert!(!report.suspicious_vanish);
+    // More than half of what is still in scope vanishing is.
+    for n in 0..30 {
+        fs::remove_file(dir.path().join(format!("c/{n:02}.cbz"))).unwrap();
+    }
+    let report = scan(&mut lib);
+    assert!(report.suspicious_vanish, "{report:?}");
+    assert_eq!(report.removed, 0);
+}

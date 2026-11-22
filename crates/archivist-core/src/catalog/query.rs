@@ -300,11 +300,11 @@ WITH bstat AS (
          sum(state = 'missing') AS gone,
          sum(state = 'present') AS here,
          sum(state = 'pending') AS cloud
-  FROM locations WHERE hash IS NOT NULL GROUP BY hash),
+  FROM locations WHERE hash IS NOT NULL AND state != 'excluded' GROUP BY hash),
 pstat AS (
   SELECT item_id, count(*) AS files, sum(size) AS size, min(mtime) AS seen,
          sum(state = 'pending') AS cloud, sum(state = 'missing') AS gone
-  FROM locations WHERE item_id IS NOT NULL GROUP BY item_id),
+  FROM locations WHERE item_id IS NOT NULL AND state != 'excluded' GROUP BY item_id),
 istat AS (
   SELECT b.item_id,
          count(s.hash) AS files,
@@ -384,7 +384,9 @@ fn fts_query(text: &str) -> Option<String> {
 
 /// `WHERE` conditions (over `rows r`) for a filter, appending their arguments.
 fn filter_sql(filter: &ItemFilter, args: &mut Vec<Value>) -> String {
-    let mut sql = String::from(" WHERE 1");
+    // Items whose files are all excluded by the scan rules are not listed or counted
+    // (review C29); they still open by uid.
+    let mut sql = String::from(concat!(" WHERE r.id NOT IN (", excluded_items_sql!(), ")"));
     if let Some(query) = filter.text.as_deref().and_then(fts_query) {
         args.push(Value::Text(query));
         sql += &format!(
@@ -893,7 +895,7 @@ impl Catalog {
              FROM locations l
              LEFT JOIN blobs b ON b.hash = l.hash
              JOIN items i ON i.id = COALESCE(b.item_id, l.item_id)
-             WHERE l.state != 'missing'";
+             WHERE l.state NOT IN ('missing', 'excluded')";
         let row = |r: &Row| {
             Ok(CloudFileRow {
                 item_uid: r.get(0)?,
@@ -969,8 +971,16 @@ impl Catalog {
             Ok(u64::try_from(n).unwrap_or(0))
         };
         Ok(Stats {
-            items: count("SELECT count(*) FROM items")?,
-            items_inbox: count("SELECT count(*) FROM items WHERE status = 'inbox'")?,
+            items: count(concat!(
+                "SELECT count(*) FROM items WHERE id NOT IN (",
+                excluded_items_sql!(),
+                ")"
+            ))?,
+            items_inbox: count(concat!(
+                "SELECT count(*) FROM items WHERE status = 'inbox' AND id NOT IN (",
+                excluded_items_sql!(),
+                ")"
+            ))?,
             blobs: count("SELECT count(*) FROM blobs")?,
             locations_present: count("SELECT count(*) FROM locations WHERE state = 'present'")?,
             locations_pending: count("SELECT count(*) FROM locations WHERE state = 'pending'")?,

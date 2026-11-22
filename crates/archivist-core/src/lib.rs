@@ -3,6 +3,24 @@
 //! This crate is UI-agnostic: the desktop app and the CLI are thin layers over it.
 //! See `docs/design.md` for the overall design and milestones.
 
+/// SQL (a string literal, for `concat!`) selecting the ids of items whose every path is
+/// excluded by the scan rules (`locations.state = 'excluded'`, and at least one such
+/// path): hidden from lists and counts until the rule is removed (review C29).
+macro_rules! excluded_items_sql {
+    () => {
+        "SELECT x.item_id FROM (
+           SELECT b.item_id FROM locations l JOIN blobs b ON b.hash = l.hash
+           WHERE l.state = 'excluded' AND b.item_id IS NOT NULL
+           UNION SELECT item_id FROM locations
+           WHERE state = 'excluded' AND item_id IS NOT NULL) x
+         WHERE NOT EXISTS (SELECT 1 FROM blobs b JOIN locations l ON l.hash = b.hash
+                           WHERE b.item_id = x.item_id AND l.state != 'excluded')
+           AND NOT EXISTS (SELECT 1 FROM locations l
+                           WHERE l.item_id = x.item_id AND l.state != 'excluded')"
+    };
+}
+pub(crate) use excluded_items_sql;
+
 pub mod analyze;
 pub(crate) mod attempt;
 pub mod backup;

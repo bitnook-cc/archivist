@@ -489,7 +489,12 @@ Implementation notes (M1), deviations from the sketch below:
     placeholder item is merged into it (`review::join_items`, its uid redirected via
     `item_redirects`); when the existing item is undecided and the placeholder item was
     placed by the user, the placement (leaf, fields, title, status, `assigned_by`)
-    carries over, as do a reading status and tags.
+    carries over, as do a reading status and tags. A whole item is merged only when it
+    consists of that placeholder alone (review C22): when the placeholder stood for an
+    item with other content (a known file that went online-only and came back holding
+    something else), only that location changes owner; the item and its blobs stay, and
+    if its content still lives at another present path the downloaded file is treated
+    as new content, never as that item's.
   - *Known file made online-only again:* keeps its blob and item (stat matches). If its
     stat changed while online-only, the location loses its hash and becomes a
     placeholder of the same item (no second item); the downloaded content joins it.
@@ -497,8 +502,8 @@ Implementation notes (M1), deviations from the sketch below:
     one vanished never-read placeholder (and no other new placeholder) takes over its
     item (`renamed`).
   - *Gone:* a vanished placeholder is marked `missing` like any file (the item shows as
-    missing); one the `[scan]` rules now exclude is dropped, and a placeholder item left
-    with neither content nor a path is deleted.
+    missing); one the `[scan]` rules now exclude is marked excluded like any file (its
+    item is kept, see below).
   - `ScanReport::online_only` counts never-read placeholders seen by the scan (also
     counted in `pending`), `online_only_paths` lists the first 50.
   - Tests simulate online-only files with iCloud stubs (`.Name.pdf.icloud`), which the
@@ -510,10 +515,14 @@ Implementation notes (M1), deviations from the sketch below:
 - A scan whose root cannot be read fails instead of marking everything missing; when
   more than half of the known files (and at least 20) vanish at once, none is marked
   missing and the report sets `suspicious_vanish` (`Library::scan_confirm_missing`
-  marks them after the user confirms). File keys are compared by inode only (device
+  marks them after the user confirms). Both sides of that ratio count the same
+  population: paths that were live (present or online-only) and are still in scope
+  (review C30). File keys are compared by inode only (device
   numbers change on remount). Files are hashed by streaming (no mmap) and discarded
   if their size or mtime changed while reading. A changed file whose old content is
-  still present elsewhere (copy, then edit) becomes a new item instead of superseding;
+  still present elsewhere (copy, then edit) becomes a new item instead of superseding.
+  Content changes at known paths are recorded after every other file of the scan
+  (review C23), so a copy found in the same scan counts whatever the file names;
   a superseding blob takes over the `preferred` flag. Hard links (same file key) are
   not duplicates.
 - A cancelled scan keeps the batches it already committed and skips marking files as
@@ -522,8 +531,14 @@ Implementation notes (M1), deviations from the sketch below:
   (and the same file key where both have one; without keys only when the match is
   unique) is a rename and is not read again. Known paths that the current `[scan]`
   rules no longer include (narrowed extensions, a new ignore glob, a new nested library)
-  are *excluded*, not missing: their rows are dropped (`ScanReport::excluded`) and they
-  do not count towards a mass vanish. Zero-length files are skipped. On macOS, dataless
+  are *excluded*, not missing (review C29): their locations get the state `excluded`
+  (`ScanReport::excluded`), they do not count towards a mass vanish, and their items
+  keep every decision (place, fields, tags, reading state; online-only placeholder
+  items included). An item whose paths are all excluded is hidden from lists and
+  counts (`items_query`, `items_count`, `stats`; it still opens by uid) and loses its
+  pending suggestion; when the rule is removed the files are found again at their
+  rows and the item comes back unchanged. Excluded rows are never taken for the old
+  path of a rename. Zero-length files are skipped. On macOS, dataless
   files (`SF_DATALESS` in `st_flags`: iCloud Drive "optimize storage", Dropbox and
   OneDrive via File Provider) are placeholders like OneDrive's Windows placeholders.
 
