@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { dismissOnlineOnly, noticeFor, onlineOnlyText, useUI } from "./store";
+import { detailsUnreadableText, dismissOnlineOnly, noticeFor, onlineOnlyText, useUI } from "./store";
 
 describe("UI store", () => {
   it("a locked sheet can't be replaced (F5)", () => {
@@ -22,6 +22,10 @@ describe("UI store", () => {
     expect(noticeFor({ ...base, vanished: 40, suspiciousVanish: true })?.suspiciousVanish).toBe(true);
     // Files an interrupted organize left under a temporary name are worth a word too.
     expect(noticeFor({ ...base, parked: ["Image/.archivist-x-1.tmp"] })?.parked).toEqual(["Image/.archivist-x-1.tmp"]);
+    // Files whose contents couldn't be read get a notice of their own (it reached the store and stopped there).
+    expect(noticeFor({ ...base, detailsUnreadable: 3 })?.detailsUnreadable).toBe(3);
+    expect(detailsUnreadableText(3).title).toBe("Archivist couldn’t look inside 3 files");
+    expect(detailsUnreadableText(1).text).toMatch(/^It is in your library/);
   });
 
   it("online-only files get a calm notice in plain words", () => {

@@ -188,6 +188,15 @@ export function onlineOnlyText(n: number): { title: string; text: string } {
   };
 }
 
+/** Files that were scanned but whose contents (title, series, pages…) couldn't be read (S3). */
+export function detailsUnreadableText(n: number): { title: string; text: string } {
+  const one = n === 1;
+  return {
+    title: `Archivist couldn’t look inside ${n.toLocaleString()} ${one ? "file" : "files"}`,
+    text: `${one ? "It is" : "They are"} in your library and can be organized as usual, but without details from inside ${one ? "it" : "them"}, like the title or page count. ${one ? "It" : "They"} may be damaged or password-protected.`,
+  };
+}
+
 /** The notice a finished scan deserves, if any. `root` is the library the scan was for. */
 export function noticeFor(p: ScanProgress, root?: string): ScanNotice | null {
   const cloud = p.onlineOnly ?? 0;
@@ -203,7 +212,7 @@ export function noticeFor(p: ScanProgress, root?: string): ScanNotice | null {
     onlineOnly: cloud && dismissedOnlineOnly(root) !== cloud ? cloud : 0,
     onlineOnlyPaths: p.onlineOnlyPaths ?? [],
   };
-  return n.unreadable || n.suspiciousVanish || n.parked.length || n.onlineOnly ? n : null;
+  return n.unreadable || n.detailsUnreadable || n.suspiciousVanish || n.parked.length || n.onlineOnly ? n : null;
 }
 
 const initialMode = load<"grid" | "list">("viewMode", "grid");

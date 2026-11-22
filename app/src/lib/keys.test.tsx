@@ -54,6 +54,41 @@ describe("window shortcuts and menus (F1)", () => {
     expect(onEnter).toHaveBeenCalledTimes(1);
   });
 
+  // Review shows the scan banner, whose notices are <details><summary>: Enter on "Show them"
+  // accepted every sure item.
+  it("Enter on a notice's “Show them” does not trigger the shortcut", () => {
+    const onEnter = vi.fn();
+    const { getByText } = render(
+      <>
+        <EnterShortcut onEnter={onEnter} />
+        <details>
+          <summary>Show them</summary>
+          <p>a.pdf</p>
+        </details>
+      </>,
+    );
+    fireEvent.keyDown(getByText("Show them"), { key: "Enter" });
+    fireEvent.keyDown(getByText("a.pdf"), { key: "Enter" });
+    expect(onEnter).not.toHaveBeenCalled();
+  });
+
+  // The grid and table are listboxes: Space must still open the preview from them, while the
+  // keys they move with stay theirs.
+  it("a list keeps its arrows but lets Space and Enter through", () => {
+    const list = document.createElement("div");
+    list.setAttribute("role", "listbox");
+    const option = document.createElement("div");
+    option.setAttribute("role", "option");
+    list.append(option);
+    document.body.append(list);
+    expect(isForControl({ defaultPrevented: false, target: option, key: " " })).toBe(false);
+    expect(isForControl({ defaultPrevented: false, target: list, key: " " })).toBe(false);
+    expect(isForControl({ defaultPrevented: false, target: option, key: "Enter" })).toBe(false);
+    expect(isForControl({ defaultPrevented: false, target: option, key: "ArrowDown" })).toBe(true);
+    expect(isForControl({ defaultPrevented: false, target: list, key: "End" })).toBe(true);
+    list.remove();
+  });
+
   it("ignores handled events, fields and dialogs; buttons only when asked", () => {
     const button = document.createElement("button");
     const input = document.createElement("input");

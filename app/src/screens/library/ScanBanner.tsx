@@ -2,7 +2,7 @@ import { Cloud, CloudOff, Copy, FileWarning, Info, MonitorSmartphone, Network, X
 import { useState } from "react";
 import { api, type LibraryWarning, type ScanProgress } from "../../api";
 import { plural, relativeTime } from "../../lib/format";
-import { dismissOnlineOnly, onlineOnlyText, useUI } from "../../state/store";
+import { detailsUnreadableText, dismissOnlineOnly, onlineOnlyText, useUI } from "../../state/store";
 import { Button, IconButton, ProgressBar, Spinner, toast } from "../../ui";
 import { LookupBanner } from "./LookupBanner";
 import { CloudBanner, DownloadAllButton } from "./CloudActions";
@@ -89,12 +89,13 @@ function ScanNoticeBanner() {
   const root = useUI((s) => s.library?.root);
   if (!notice) return null;
   // Dismissing another notice leaves the online-only one (it has its own memory).
-  const dismiss = () => setNotice(notice.onlineOnly ? { ...notice, unreadable: 0, unreadablePaths: [], parked: [], suspiciousVanish: false } : null);
+  const dismiss = () =>
+    setNotice(notice.onlineOnly ? { ...notice, unreadable: 0, unreadablePaths: [], detailsUnreadable: 0, parked: [], suspiciousVanish: false } : null);
   // Remembered per library: it only comes back when the number of online-only files changes.
   const dismissCloud = () => {
     if (root) dismissOnlineOnly(root, notice.onlineOnly);
     const rest = { ...notice, onlineOnly: 0, onlineOnlyPaths: [] };
-    setNotice(rest.unreadable || rest.parked.length ? rest : null);
+    setNotice(rest.unreadable || rest.detailsUnreadable || rest.parked.length ? rest : null);
   };
 
   if (notice.suspiciousVanish) {
@@ -144,6 +145,16 @@ function ScanNoticeBanner() {
             <strong>{plural(notice.unreadable, "file")} couldn’t be read</strong>
             <p>They were skipped; everything else is up to date. They may be open in another app, or still downloading.</p>
             {notice.unreadablePaths.length > 0 && <PathList paths={notice.unreadablePaths} all={notice.unreadablePaths.length === notice.unreadable} />}
+          </div>
+          <IconButton label="Dismiss" icon={<X size={14} />} size="sm" onClick={dismiss} />
+        </div>
+      )}
+      {notice.detailsUnreadable > 0 && (
+        <div className="notice" role="status">
+          <FileWarning size={16} className="notice__icon" aria-hidden />
+          <div className="notice__body">
+            <strong>{detailsUnreadableText(notice.detailsUnreadable).title}</strong>
+            <p>{detailsUnreadableText(notice.detailsUnreadable).text}</p>
           </div>
           <IconButton label="Dismiss" icon={<X size={14} />} size="sm" onClick={dismiss} />
         </div>
