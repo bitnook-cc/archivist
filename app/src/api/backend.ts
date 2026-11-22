@@ -101,6 +101,8 @@ export interface Backend {
   itemAssignPath(uid: string, names: string[], teach?: string[]): Promise<number | null>;
   /** Take back a placement that waits for Organize; the item gets a suggestion again. */
   itemUnplace(uid: string): Promise<void>;
+  /** Keep a late file in (or add it to) its item, or make it an item of its own. Resolves to the item it belongs to. */
+  attachmentDecide(hash: string, keep: boolean): Promise<string>;
 
   /** All tag groups, also empty ones, in display order (Decade last: derived, not editable). */
   facetsList(): Promise<Facet[]>;
@@ -152,14 +154,17 @@ export interface Backend {
 
   /** Look-ups (tag providers) with this computer's permission. */
   providersList(): Promise<Lookups>;
-  /** Allow a look-up on this computer, for the definition the user was shown. */
+  /**
+   * Allow a look-up on this computer, for the definition the user was shown. The app asks the user to
+   * confirm in a system dialog first; after "Cancel" the list comes back unchanged.
+   */
   providerAllow(id: string, configHash: string): Promise<Lookups>;
   providerRevoke(id: string): Promise<Lookups>;
-  /** Save a key in the system keychain for the address (origin) the user was shown. */
-  providerSetKey(id: string, origin: string, key: string): Promise<Lookups>;
-  providerClearKey(id: string, origin: string): Promise<Lookups>;
-  /** Save a Metron user name and password in the system keychain (for `origin` as shown). Removed with `providerClearKey`. */
-  providerSetLogin(id: string, origin: string, user: string, password: string): Promise<Lookups>;
+  /** Save a key in the system keychain for the address (`keyFor`) the user was shown. */
+  providerSetKey(id: string, keyFor: string, key: string): Promise<Lookups>;
+  providerClearKey(id: string, keyFor: string): Promise<Lookups>;
+  /** Save a Metron user name and password in the system keychain (for `keyFor` as shown). Removed with `providerClearKey`. */
+  providerSetLogin(id: string, keyFor: string, user: string, password: string): Promise<Lookups>;
   /** Open a look-up service's sign-up page in the system browser. */
   openServicePage(page: ServicePage): Promise<void>;
   /** Add an AI model or Open Library (still needs "Allow on this computer"). */

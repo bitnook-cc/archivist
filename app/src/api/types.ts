@@ -441,9 +441,23 @@ export interface NodeProposal {
   similar: NodeRef[];
 }
 
+/** A file analysis added to a decided item ("added", can be undone) or offers to an item grouped by hand ("offered"). */
+export interface AttachmentProposal {
+  hash: string;
+  path: string;
+  state: "added" | "offered";
+  role: string;
+  itemUid: string;
+  itemTitle: string;
+  /** For an offered file: the item it belongs to meanwhile. */
+  fileItemUid: string | null;
+}
+
 export interface Proposals {
   items: ItemProposal[];
   nodes: NodeProposal[];
+  /** Late files of decided items. */
+  attachments: AttachmentProposal[];
 }
 
 export interface PlanMove {
@@ -599,13 +613,15 @@ export interface Lookup {
   summary: string;
   /** What each request contains, one line each. */
   sends: string[];
-  /** Command look-ups: the command line that runs in the library folder. */
+  /** Command look-ups: the command line that runs (in a temporary folder of its own). */
   runs: string | null;
   /** Web look-ups: the address requests go to. */
   address: string | null;
-  /** Web look-ups: scheme, host and port (what a key is saved for). */
+  /** Web look-ups: scheme, host and port. */
   origin: string | null;
-  /** The address is on this computer. */
+  /** Web look-ups with a key or login: the whole address (with its path) it is saved for and only ever sent to. Pass it back when saving or removing one. */
+  keyFor: string | null;
+  /** The address is on this computer (localhost or a loopback IP address). */
   local: boolean;
   model: string | null;
   /** What it uses from the keychain: an API key (AI models, ComicVine) or a login (Metron; an API token works too). */
@@ -625,7 +641,7 @@ export interface Lookup {
 
 export interface Lookups {
   lookups: Lookup[];
-  /** Ask the allowed look-ups after each scan. */
+  /** Ask the allowed look-ups after each scan (the library asks for it and this computer turned it on). */
   auto: boolean;
   /** A look-up run is going on: changes wait until it's done. */
   busy: boolean;

@@ -192,8 +192,12 @@ fn c2_reanalysis_is_stable() {
         .suggestions
     {
         if s.confidence >= archivist_core::HIGH_CONFIDENCE {
+            // Second review: also within one run, where round two sees the nodes
+            // round one proposed. Categories are the only seeded names here.
             assert!(
-                s.path.len() > 1,
+                s.path
+                    .iter()
+                    .any(|n| n.status == "confirmed" || n.type_id == "category"),
                 "{} at {} with only proposed nodes",
                 path_names(&s),
                 s.confidence

@@ -191,6 +191,11 @@ impl Builder<'_> {
         if raw.is_empty() || conf <= 0.0 {
             return;
         }
+        // A value with no letters or digits (`?`, `!!!`) names nothing: it would match
+        // no node and could never be found again (review C17).
+        if value == CandValue::Text && self.vocab.key(level, raw).is_empty() {
+            return;
+        }
         self.cands.push(Cand {
             level,
             value,
@@ -346,9 +351,14 @@ pub(crate) fn build(vocab: &Vocab, depth: &DepthMap, input: &ItemInput<'_>) -> E
             hit = hit.max(b.markers(name, 0.9, source));
         }
         if hit.is_none() {
-            // Exact name of an existing node at some level.
+            // Exact name of a known node at some level (not one analysis proposed,
+            // review C2: that is the folder's own guess from the previous round).
             for level in 0..vocab.levels.len() {
-                if let Some(&node) = vocab.find_anywhere(level, name).first() {
+                if let Some(&node) = vocab
+                    .find_anywhere(level, name)
+                    .iter()
+                    .find(|&&n| vocab.is_known(n))
+                {
                     b.push(
                         level,
                         CandValue::Known(Target::Node(node)),

@@ -63,6 +63,8 @@ const CHANGED: &str =
 const GONE: &str = "That look-up isn't in this library any more. Try refreshing.";
 const ADDRESS_CHANGED: &str =
     "The address of this look-up changed. Please check it again before saving a key.";
+const PLAIN_HTTP: &str =
+    "This address isn't encrypted (http://), so Archivist never sends a key there. Use an https:// address.";
 const MALFORMED: &str =
     "The look-up settings in this library's settings file can't be changed here. Please fix them in .archivist/library.toml.";
 const NOT_SAVED: &str = "Couldn't save the library settings";
@@ -266,17 +268,6 @@ fn thousands(n: usize) -> String {
     out
 }
 
-/// Whether an origin (`http://localhost:11434`) is on this computer.
-fn is_local(origin: &str) -> bool {
-    let rest = origin.split_once("://").map_or(origin, |(_, r)| r);
-    let host = if let Some(v6) = rest.strip_prefix('[') {
-        v6.split(']').next().unwrap_or_default()
-    } else {
-        rest.split([':', '/']).next().unwrap_or_default()
-    };
-    host.eq_ignore_ascii_case("localhost") || host == "::1" || host.starts_with("127.")
-}
-
 fn capitalized(text: &str) -> String {
     let mut chars = text.chars();
     match chars.next() {
@@ -289,12 +280,20 @@ fn capitalized(text: &str) -> String {
 fn lookup_of(info: &ProviderInfo, defs: &Defs, names: &Names) -> Lookup {
     let def = defs.tables.get(&info.id).cloned().unwrap_or_default();
     let origin = info.origin.clone();
-    let local = origin.as_deref().is_some_and(is_local);
-    let place = origin
+    let local = info.local;
+    // Where data goes: the whole address (a key is bound to it, not only the host).
+    let address = info
+        .key_for
+        .clone()
+        .or_else(|| info.endpoint.clone())
+        .or_else(|| origin.clone());
+    let place = address
         .as_deref()
         .map(|o| {
             if local {
                 format!("{o} (on this computer)")
+            } else if o.starts_with("http://") {
+                format!("{o} (not encrypted)")
             } else {
                 o.to_owned()
             }
@@ -311,11 +310,11 @@ fn lookup_of(info: &ProviderInfo, defs: &Defs, names: &Names) -> Lookup {
             } else {
                 String::new()
             };
-            format!("Sends file names{text} to {place}.")
+            format!("Sends file names, folders, details read from the files{text} to {place}.")
         }
         (None, "openlibrary") => format!("Looks up books by their ISBN at {place}."),
         (None, "command") => format!(
-            "Runs {} in this library’s folder.",
+            "Runs {} for each file, in a temporary folder of its own.",
             info.runs.as_deref().unwrap_or_default()
         ),
         (None, _) => info.summary.clone(),
@@ -347,6 +346,7 @@ fn lookup_of(info: &ProviderInfo, defs: &Defs, names: &Names) -> Lookup {
         runs: info.runs.clone(),
         address: info.endpoint.clone(),
         origin,
+        key_for: info.key_for.clone(),
         local,
         model: def.model,
         credential: credential_str(info.credential),
@@ -422,10 +422,17 @@ pub fn none_ready<R: Runtime>(app: &AppHandle<R>, lib: Lib) -> String {
     }
 }
 
-/// After a scan: whether the library asks for its allowed look-ups to run.
+/// Whether the allowed look-ups run after each scan: the library asks for it **and**
+/// this computer turned it on (review P8: a synced `library.toml` alone never does).
+pub fn auto_on<R: Runtime>(app: &AppHandle<R>, lib: Lib) -> bool {
+    let defs = read_defs(lib.root);
+    defs.auto && env(app).is_ok_and(|env| providers::auto_at(lib.root, lib.id, &env))
+}
+
+/// After a scan: whether to ask the allowed look-ups now.
 pub fn wants_auto<R: Runtime>(app: &AppHandle<R>, lib: Lib) -> bool {
     let defs = read_defs(lib.root);
-    defs.auto && !defs.is_empty() && ready_count(app, lib).unwrap_or(0) > 0
+    !defs.is_empty() && auto_on(app, lib) && ready_count(app, lib).unwrap_or(0) > 0
 }
 
 fn find(lib: Lib, env: &ProviderEnv, id: &str) -> Res<ProviderInfo> {
@@ -446,8 +453,106 @@ fn edit_err(e: archivist_core::Error) -> String {
 
 // ---- Actions ------------------------------------------------------------------------
 
-/// Allow look-up `id` on this computer for the definition the user was shown
-/// (`config_hash`), and make sure it is enabled.
+/// What the native confirmation of allowing a look-up says (review P4). Built here, in
+/// Rust, from the core's description of the definition as it is now: the page only
+/// names which look-up, never what the dialog says.
+#[derive(Debug, Clone)]
+pub struct AllowPrompt {
+    pub title: String,
+    pub message: String,
+    /// The definition the text describes; allowing approves exactly this one.
+    pub config_hash: String,
+}
+
+/// The confirmation for allowing look-up `id`, whose definition the page showed as
+/// `config_hash` (refused when it changed since).
+pub fn allow_prompt<R: Runtime>(
+    app: &AppHandle<R>,
+    lib: Lib,
+    id: &str,
+    config_hash: &str,
+) -> Res<AllowPrompt> {
+    let env = env(app)?;
+    let info = find(lib, &env, id)?;
+    if let Some(error) = &info.error {
+        return Err(format!("This look-up can't be used ({error})."));
+    }
+    if info.config_hash != config_hash {
+        return Err(CHANGED.into());
+    }
+    let defs = read_defs(lib.root);
+    let names = names(&defs);
+    let lookup = lookup_of(&info, &defs, &names);
+    let name = providers::printable(&lookup.name);
+    let sends: String = lookup.sends.iter().map(|s| format!("\n  • {s}")).collect();
+    let message = if info.kind == "command" {
+        format!(
+            "{name} runs a program on this computer, with your permissions, once for each \
+             file you ask about:\n\n{}\n\nIt receives:{sends}\n\nOnly allow it if you trust \
+             whoever set up this library. It stays allowed only while its settings and files \
+             stay exactly as they are now.",
+            info.runs.as_deref().unwrap_or_default()
+        )
+    } else {
+        let address = info
+            .key_for
+            .as_deref()
+            .or(info.endpoint.as_deref())
+            .unwrap_or_default();
+        let place = if info.local {
+            format!("{address} (on this computer)")
+        } else if address.starts_with("http://") {
+            format!("{address} (not encrypted)")
+        } else {
+            address.to_owned()
+        };
+        format!(
+            "For each file you ask about, {name} sends to {place}:{sends}\n\nIt stays \
+             allowed only while its settings stay exactly as they are now."
+        )
+    };
+    Ok(AllowPrompt {
+        title: format!("Allow {name} on this computer?"),
+        message,
+        config_hash: info.config_hash,
+    })
+}
+
+/// Tests manage this instead of showing the native dialog: the answer to give, and
+/// the prompts that would have been shown.
+#[derive(Default)]
+pub struct TestConfirm {
+    pub answer: std::sync::atomic::AtomicBool,
+    pub shown: Mutex<Vec<String>>,
+}
+
+/// Ask the user in a native dialog (review P4). The page can ask for the dialog, but
+/// only a person can answer it: a script in the webview cannot click it, read it or
+/// change its text. Blocks until answered, so call it without holding app state.
+pub fn confirm<R: Runtime>(app: &AppHandle<R>, prompt: &AllowPrompt) -> bool {
+    if let Some(test) = app.try_state::<TestConfirm>() {
+        lock(&test.shown).push(format!("{}\n{}", prompt.title, prompt.message));
+        return test.answer.load(Ordering::Acquire);
+    }
+    use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
+    let mut dialog = app
+        .dialog()
+        .message(prompt.message.clone())
+        .title(prompt.title.clone())
+        .kind(MessageDialogKind::Warning)
+        .buttons(MessageDialogButtons::OkCancelCustom(
+            "Allow".into(),
+            "Cancel".into(),
+        ));
+    if let Some(window) = app.get_webview_window("main") {
+        dialog = dialog.parent(&window);
+    }
+    dialog.blocking_show()
+}
+
+/// Allow look-up `id` on this computer for the definition the user confirmed in the
+/// native dialog ([`allow_prompt`] / [`confirm`]; `config_hash` from the prompt), and
+/// make sure it is enabled. Only `provider_allow` calls this, after the user said yes.
 pub fn allow<R: Runtime>(app: &AppHandle<R>, lib: Lib, id: &str, config_hash: &str) -> Res<()> {
     let env = env(app)?;
     find(lib, &env, id)?;
@@ -462,20 +567,25 @@ pub fn revoke<R: Runtime>(app: &AppHandle<R>, lib: Lib, id: &str) -> Res<()> {
         .map_err(core_err)
 }
 
-/// Look-up `id` and its address, checked against the origin the user was shown (a key
-/// or login is only ever saved for, and sent to, that origin).
+/// Look-up `id` and its address, checked against the address the user was shown
+/// (`key_for`: a key or login is only ever saved for, and sent to, that endpoint).
 fn key_endpoint(
     lib: Lib,
     env: &ProviderEnv,
     id: &str,
-    origin: &str,
+    key_for: &str,
 ) -> Res<(ProviderInfo, String)> {
     let info = find(lib, env, id)?;
     if info.credential == Credential::None {
         return Err("This look-up doesn't use a key.".into());
     }
-    match (info.endpoint.clone(), &info.origin) {
-        (Some(endpoint), Some(current)) if current == origin => Ok((info, endpoint)),
+    match (info.endpoint.clone(), &info.key_for) {
+        (Some(_), Some(current))
+            if current == key_for && !info.local && current.starts_with("http://") =>
+        {
+            Err(PLAIN_HTTP.into())
+        }
+        (Some(endpoint), Some(current)) if current == key_for => Ok((info, endpoint)),
         _ => Err(ADDRESS_CHANGED.into()),
     }
 }
@@ -489,7 +599,7 @@ pub fn set_key<R: Runtime>(
     app: &AppHandle<R>,
     lib: Lib,
     id: &str,
-    origin: &str,
+    key_for: &str,
     key: &str,
 ) -> Res<()> {
     let key = key.trim();
@@ -497,7 +607,7 @@ pub fn set_key<R: Runtime>(
         return Err("Please paste the key first.".into());
     }
     let env = env(app)?;
-    let (info, endpoint) = key_endpoint(lib, &env, id, origin)?;
+    let (info, endpoint) = key_endpoint(lib, &env, id, key_for)?;
     // A secret with ':' is read as "user:password".
     if info.credential == Credential::Login && key.contains(':') {
         return Err("That doesn't look like a Metron API token. To use your user name and password, choose “Use your login instead”.".into());
@@ -510,7 +620,7 @@ pub fn set_login<R: Runtime>(
     app: &AppHandle<R>,
     lib: Lib,
     id: &str,
-    origin: &str,
+    key_for: &str,
     user: &str,
     password: &str,
 ) -> Res<()> {
@@ -527,7 +637,7 @@ pub fn set_login<R: Runtime>(
         return Err("Please enter your password.".into());
     }
     let env = env(app)?;
-    let (info, endpoint) = key_endpoint(lib, &env, id, origin)?;
+    let (info, endpoint) = key_endpoint(lib, &env, id, key_for)?;
     if info.credential != Credential::Login {
         return Err("This look-up uses an API key, not a login.".into());
     }
@@ -536,9 +646,9 @@ pub fn set_login<R: Runtime>(
 }
 
 /// Remove the saved key or login.
-pub fn clear_key<R: Runtime>(app: &AppHandle<R>, lib: Lib, id: &str, origin: &str) -> Res<()> {
+pub fn clear_key<R: Runtime>(app: &AppHandle<R>, lib: Lib, id: &str, key_for: &str) -> Res<()> {
     let env = env(app)?;
-    let (_, endpoint) = key_endpoint(lib, &env, id, origin)?;
+    let (_, endpoint) = key_endpoint(lib, &env, id, key_for)?;
     providers::clear_key_in(env.secrets.as_ref(), &endpoint)
         .map_err(|e| format!("The key couldn't be removed from this computer's keychain ({e})."))
 }
@@ -594,9 +704,11 @@ pub fn remove<R: Runtime>(app: &AppHandle<R>, lib: Lib, id: &str) -> Res<()> {
     Ok(())
 }
 
-/// `[providers] auto`.
-pub fn set_auto(lib: Lib, auto: bool) -> Res<()> {
-    providers::set_auto(lib.root, auto).map_err(edit_err)
+/// "Ask automatically after each scan": `[providers] auto` (the library's intent) and
+/// this computer's consent (review P8), both set together.
+pub fn set_auto<R: Runtime>(app: &AppHandle<R>, lib: Lib, auto: bool) -> Res<()> {
+    let env = env(app)?;
+    providers::set_auto_here(lib.root, lib.id, &env, auto).map_err(edit_err)
 }
 
 // ---- Running ------------------------------------------------------------------------
@@ -840,7 +952,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(again, "ai-model-2");
-        set_auto(Lib::of(&lib), true).unwrap();
+        providers::set_auto(lib.root(), true).unwrap();
 
         let text = fs::read_to_string(&path).unwrap();
         assert!(text.contains("# my look-ups"), "{text}");
@@ -876,7 +988,7 @@ mod tests {
         );
         assert_eq!(
             ai.summary,
-            "Sends file names and the first 4,000 characters of text to http://localhost:11434 (on this computer)."
+            "Sends file names, folders, details read from the files and the first 4,000 characters of text to http://localhost:11434/v1 (on this computer)."
         );
         assert!(ai
             .sends
@@ -903,10 +1015,12 @@ mod tests {
         assert_eq!(thousands(4000), "4,000");
         assert_eq!(thousands(12000), "12,000");
         assert_eq!(thousands(999), "999");
-        assert!(is_local("http://localhost:11434"));
-        assert!(is_local("http://127.0.0.1:8080"));
-        assert!(is_local("http://[::1]:8080"));
-        assert!(!is_local("https://openlibrary.org"));
+        assert!(providers::is_loopback("http://localhost:11434"));
+        assert!(providers::is_loopback("http://127.0.0.1:8080"));
+        assert!(providers::is_loopback("http://[::1]:8080"));
+        assert!(!providers::is_loopback("https://openlibrary.org"));
+        // Review P3: one parsed classifier for core and app; a name is not an address.
+        assert!(!providers::is_loopback("http://127.0.0.1.example.com/v1"));
         assert_eq!(capitalized("the ISBN"), "The ISBN");
     }
 }

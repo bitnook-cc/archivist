@@ -1,6 +1,7 @@
 //! The built-in ComicVine look-up (comics, <https://comicvine.gamespot.com/api/>):
-//! series name, issue number, year and publisher go in; publisher, series, issue
-//! number, cover year and title come out. Nothing else of the item is sent.
+//! the series name and issue number are sent (the year and publisher only choose among
+//! the answers here); publisher, series, issue number, cover year and title come out.
+//! Nothing else of the item is sent.
 //!
 //! Requests, all `GET` with `api_key` (saved for the origin), `format=json` and a
 //! `field_list` that keeps answers small:
@@ -286,6 +287,10 @@ impl TagProvider for ComicVine {
             known: true,
             ..Wants::default()
         }
+    }
+
+    fn cache_input(&self, req: &TagRequest) -> Option<String> {
+        Some(comics::cache_input(req))
     }
 
     fn tag(&self, req: &TagRequest) -> Result<TagResponse> {

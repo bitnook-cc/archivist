@@ -618,7 +618,7 @@ impl OpenLibrary {
     pub fn lookups_list<R: Runtime>(&self, app: &AppHandle<R>) -> Result<Lookups, String> {
         Ok(Lookups {
             lookups: lookups::describe(app, self.lib())?,
-            auto: lookups::read_defs(&self.root).auto,
+            auto: lookups::auto_on(app, self.lib()),
             busy: self.looking_up(),
         })
     }

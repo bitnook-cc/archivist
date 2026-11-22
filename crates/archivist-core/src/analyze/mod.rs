@@ -36,7 +36,7 @@ use crate::{
     Result,
 };
 use evidence::{DepthMap, ItemInput};
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -106,6 +106,9 @@ pub struct AnalyzeReport {
     pub nodes_pruned: usize,
     /// Tags applied or dropped afterwards (`Library::analyze`, design §4.2).
     pub tags: crate::tags::TagSyncReport,
+    /// The rounds stopped at [`MAX_ROUNDS`] before the result settled: analyzing
+    /// again may still change suggestions (review C2).
+    pub unsettled: bool,
     pub cancelled: bool,
 }
 
@@ -222,6 +225,7 @@ fn resolve_rounds(
     // identical results. Everything happens in one transaction; a cancelled run
     // writes nothing (grouping included).
     let tx = catalog.conn_mut().transaction()?;
+    ontology::renormalize_aliases(&tx)?;
     let proposed_before: HashSet<i64> = tx
         .prepare("SELECT id FROM nodes WHERE status = 'proposed'")?
         .query_map([], |r| r.get(0))?
@@ -243,7 +247,9 @@ fn resolve_rounds(
             break;
         }
         if rounds >= MAX_ROUNDS {
-            tracing::debug!(rounds, "analysis did not reach a fixed point");
+            // Committed as it is, but said (review C2): analyzing again may change it.
+            tracing::warn!(rounds, "analysis did not settle");
+            report.unsettled = true;
             break;
         }
     }
@@ -314,6 +320,7 @@ fn analyze_round(
     for g in &groups {
         round.joined += apply_group(tx, &files, g)?;
     }
+    crate::attach::prune(tx)?;
     drop(vocab);
     if cancel.load(Ordering::Relaxed) {
         return Ok(None);
@@ -404,17 +411,21 @@ fn analyze_round(
         }
         let mut leaf = None;
         if let Some(&last) = outcome.path.last() {
-            for index in vocab.unsaved_in_order(last) {
-                let node = &vocab.nodes[index];
-                let parent = node.parent.and_then(|p| vocab.nodes[p].db);
-                let type_id = &vocab.levels[node.level].type_id;
-                let id = ontology::insert_node(tx, type_id, parent, &node.name, PROPOSED)?;
-                for alias in &node.new_aliases {
-                    ontology::add_alias(tx, id, alias)?;
+            match write_nodes(tx, &mut vocab, last) {
+                Ok(created) => round.created += created,
+                Err(crate::Error::Conflict(message)) => {
+                    // One odd name must not stop the whole analysis (review C17): this
+                    // item simply gets no suggestion this time.
+                    tracing::warn!(item = outcome.item_id, %message, "suggestion skipped");
+                    tx.prepare_cached("DELETE FROM suggestions WHERE item_id = ?1")?
+                        .execute([outcome.item_id])?;
+                    tx.prepare_cached(
+                        "UPDATE items SET status = 'inbox' WHERE id = ?1 AND status = 'proposed'",
+                    )?
+                    .execute([outcome.item_id])?;
+                    continue;
                 }
-                vocab.nodes[index].db = Some(id);
-                vocab.nodes[index].status = Status::Proposed;
-                round.created += 1;
+                Err(e) => return Err(e),
             }
             leaf = vocab.nodes[last].db;
         }
@@ -451,8 +462,68 @@ fn analyze_round(
         }
     }
     round.items = outcomes.len();
+    // Undecided items analysis no longer sees (no file present, none online) keep no
+    // suggestion and no `proposed` status (review C33).
+    let analyzed: HashSet<i64> = outcomes.iter().map(|o| o.item_id).collect();
+    let stale: Vec<i64> = tx
+        .prepare(
+            "SELECT i.id FROM items i JOIN suggestions s ON s.item_id = i.id
+             WHERE i.status IN ('inbox', 'proposed') AND i.assigned_by IS NULL",
+        )?
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<Vec<i64>>>()?
+        .into_iter()
+        .filter(|id| !analyzed.contains(id))
+        .collect();
+    for id in stale {
+        tx.prepare_cached("DELETE FROM suggestions WHERE item_id = ?1")?
+            .execute([id])?;
+        tx.prepare_cached("UPDATE items SET status = 'inbox' WHERE id = ?1")?
+            .execute([id])?;
+    }
     round.pruned = prune_proposed(tx)?;
     Ok(Some(round))
+}
+
+/// Write the nodes on the way to `last` that are not in the catalog yet, as proposed
+/// nodes. All or nothing: on an error the nodes written so far are rolled back and
+/// forgotten again. Returns how many nodes were created.
+fn write_nodes(tx: &Connection, vocab: &mut Vocab, last: usize) -> Result<usize> {
+    let chain = vocab.unsaved_in_order(last);
+    if chain.is_empty() {
+        return Ok(0);
+    }
+    tx.execute_batch("SAVEPOINT write_nodes")?;
+    let mut written = Vec::new();
+    let result = (|| -> Result<()> {
+        for &index in &chain {
+            let node = &vocab.nodes[index];
+            let parent = node.parent.and_then(|p| vocab.nodes[p].db);
+            let type_id = &vocab.levels[node.level].type_id;
+            let id = ontology::insert_node(tx, type_id, parent, &node.name, PROPOSED)?;
+            for alias in &node.new_aliases {
+                ontology::add_alias(tx, id, alias)?;
+            }
+            vocab.nodes[index].db = Some(id);
+            written.push((index, vocab.nodes[index].status));
+            vocab.nodes[index].status = Status::Proposed;
+        }
+        Ok(())
+    })();
+    match result {
+        Ok(()) => {
+            tx.execute_batch("RELEASE write_nodes")?;
+            Ok(chain.len())
+        }
+        Err(e) => {
+            tx.execute_batch("ROLLBACK TO write_nodes; RELEASE write_nodes")?;
+            for (index, status) in written {
+                vocab.nodes[index].db = None;
+                vocab.nodes[index].status = status;
+            }
+            Err(e)
+        }
+    }
 }
 
 /// Delete proposed nodes that no item, suggestion, tag or child uses.
@@ -476,7 +547,7 @@ pub(crate) fn prune_proposed(conn: &Connection) -> Result<usize> {
 
 fn load_files(conn: &Connection) -> Result<Vec<group::FileRef>> {
     let mut stmt = conn.prepare(
-        "SELECT b.hash, b.item_id, min(l.path),
+        "SELECT b.hash, min(l.path),
                 i.grouping = 'auto' AND i.status IN ('inbox', 'proposed') AND i.assigned_by IS NULL,
                 i.grouping = 'auto'
          FROM blobs b
@@ -488,10 +559,9 @@ fn load_files(conn: &Connection) -> Result<Vec<group::FileRef>> {
     let rows = stmt.query_map([], |r| {
         Ok(group::FileRef {
             hash: r.get(0)?,
-            item: r.get(1)?,
-            path: r.get(2)?,
-            groupable: r.get::<_, Option<bool>>(3)?.unwrap_or(false),
-            attachable: r.get::<_, Option<bool>>(4)?.unwrap_or(false),
+            path: r.get(1)?,
+            groupable: r.get::<_, Option<bool>>(2)?.unwrap_or(false),
+            attachable: r.get::<_, Option<bool>>(3)?.unwrap_or(false),
         })
     })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -499,20 +569,28 @@ fn load_files(conn: &Connection) -> Result<Vec<group::FileRef>> {
 
 /// Join the members of a planned group into the main file's item. When that item is
 /// already decided (accepted or filed) but auto-grouped, undecided files are still
-/// attached to it, leaving its assignment and preferred file alone (review C9). Items
-/// grouped by hand (`grouping = 'user'`) are never changed.
+/// attached to it, leaving its assignment and preferred file alone, and review shows
+/// them as added, with an undo (review C9). Items grouped by hand (`grouping = 'user'`)
+/// are never changed: their late files are offered in review instead.
 fn apply_group(conn: &Connection, files: &[group::FileRef], g: &group::Group) -> Result<usize> {
     let Some(&(main, _)) = g.members.first() else {
         return Ok(0);
     };
     let main_file = &files[main];
-    let Some(target) = main_file.item else {
+    // The item each blob belongs to now: an earlier group of this round may have
+    // joined it elsewhere already (review C18).
+    let mut current = conn.prepare_cached("SELECT item_id FROM blobs WHERE hash = ?1")?;
+    let mut item_of = |hash: &ContentHash| -> Result<Option<i64>> {
+        Ok(current
+            .query_row([hash], |r| r.get::<_, Option<i64>>(0))
+            .optional()?
+            .flatten())
+    };
+    let Some(target) = item_of(&main_file.hash)? else {
         return Ok(0);
     };
-    if !main_file.groupable && !main_file.attachable {
-        return Ok(0);
-    }
     let attach_only = !main_file.groupable;
+    let offer_only = !main_file.groupable && !main_file.attachable;
     let mut roles: HashMap<ContentHash, &str> = HashMap::new();
     let mut sources: Vec<i64> = Vec::new();
     for &(index, role) in &g.members {
@@ -521,13 +599,27 @@ fn apply_group(conn: &Connection, files: &[group::FileRef], g: &group::Group) ->
             continue;
         }
         roles.insert(file.hash, role);
-        if let Some(item) = file.item.filter(|&i| i != target) {
+        if let Some(item) = item_of(&file.hash)?.filter(|&i| i != target) {
+            if offer_only {
+                crate::attach::record_offered(conn, file.hash, target, role)?;
+            } else if attach_only {
+                // Every file of the joining item is added (an undecided item may
+                // hold more than this one).
+                let mut hashes =
+                    conn.prepare_cached("SELECT hash FROM blobs WHERE item_id = ?1")?;
+                for hash in hashes.query_map([item], |r| r.get::<_, ContentHash>(0))? {
+                    let hash = hash?;
+                    let role = roles.get(&hash).copied().unwrap_or("extra");
+                    crate::attach::record_added(conn, hash, target, role)?;
+                }
+            }
             if !sources.contains(&item) {
                 sources.push(item);
             }
         }
     }
-    if sources.is_empty() {
+    drop(current);
+    if sources.is_empty() || offer_only {
         return Ok(0);
     }
     // A decided item keeps its preferred file; one without any gets the main file.
@@ -709,15 +801,18 @@ fn depth_map(vocab: &Vocab, items: &[ItemRow], product_dirs: &[Option<String>]) 
 /// a name is known). Optional levels are skipped when fewer names than levels are
 /// given. For product libraries a name beyond the node levels is the product title.
 /// Returns the leaf node (if any name was given) and the product title.
+///
+/// Writes into `conn` without committing: the caller's transaction also holds the
+/// assignment, so a refused assignment leaves no nodes behind (review C33).
 pub(crate) fn resolve_user_path(
-    catalog: &mut Catalog,
+    conn: &Connection,
     schema: &Schema,
     seed: &BTreeMap<String, Vec<SeedNode>>,
     names: &[&str],
 ) -> Result<(Option<i64>, Option<String>)> {
     let levels = LevelSpec::from_schema(schema);
     let products = product_items(schema);
-    let mut vocab = Vocab::load(catalog.conn(), levels.clone(), seed)?;
+    let mut vocab = Vocab::load(conn, levels.clone(), seed)?;
     let names: Vec<&str> = names
         .iter()
         .map(|n| n.trim())
@@ -743,6 +838,12 @@ pub(crate) fn resolve_user_path(
         let needed = levels.len() - level + usize::from(products);
         let remaining = names.len() - i;
         let name = names[i];
+        if vocab.key(level, name).is_empty() {
+            // The same refusal as `Catalog::node_create` (review C17).
+            return Err(crate::Error::InvalidOntology(
+                "node names cannot be empty".into(),
+            ));
+        }
         // Too few names for every level: skip an optional one, unless the name is
         // known vocabulary of that level ("5e" is an edition; review C4).
         if levels[level].optional
@@ -765,22 +866,20 @@ pub(crate) fn resolve_user_path(
     let Some(&leaf) = chain.last() else {
         return Ok((None, product));
     };
-    let tx = catalog.conn_mut().transaction()?;
     for index in vocab.unsaved_in_order(leaf) {
         let node = &vocab.nodes[index];
         let parent_id = node.parent.and_then(|p| vocab.nodes[p].db);
         let type_id = vocab.levels[node.level].type_id.clone();
-        ontology::check_parent(&tx, &type_id, parent_id)?;
-        let id = ontology::insert_node(&tx, &type_id, parent_id, &node.name, ontology::CONFIRMED)?;
+        ontology::check_parent(conn, &type_id, parent_id)?;
+        let id = ontology::insert_node(conn, &type_id, parent_id, &node.name, ontology::CONFIRMED)?;
         // An explicit choice of a rejected name clears the rejection (review C1).
-        ontology::clear_rejection(&tx, &type_id, parent_id, &node.name)?;
+        ontology::clear_rejection(conn, &type_id, parent_id, &node.name)?;
         for alias in &node.new_aliases {
-            ontology::add_alias(&tx, id, alias)?;
+            ontology::add_alias(conn, id, alias)?;
         }
         vocab.nodes[index].db = Some(id);
     }
-    ontology::bump_rev(&tx)?;
-    tx.commit()?;
+    ontology::bump_rev(conn)?;
     Ok((vocab.nodes[leaf].db, product))
 }
 

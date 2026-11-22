@@ -4,6 +4,9 @@ use super::secrets;
 use crate::{Error, Result};
 use std::time::Duration;
 
+/// Longest `Retry-After` honoured (a day).
+pub(crate) const MAX_RETRY_AFTER_SECS: u64 = 24 * 60 * 60;
+
 /// Largest response body read from a provider.
 pub(crate) const MAX_BODY: u64 = 4 * 1024 * 1024;
 
@@ -47,11 +50,12 @@ impl Reply {
             .map(|(_, v)| v.as_str())
     }
 
-    /// `Retry-After` in seconds (an HTTP date counts as a minute).
+    /// `Retry-After` in seconds (an HTTP date counts as a minute), at most a day
+    /// (review P9: a huge value must not overflow a deadline).
     pub fn retry_after(&self) -> Option<Duration> {
         let value = self.header("retry-after")?.trim();
         Some(match value.parse::<u64>() {
-            Ok(secs) => Duration::from_secs(secs),
+            Ok(secs) => Duration::from_secs(secs.min(MAX_RETRY_AFTER_SECS)),
             Err(_) => Duration::from_secs(60),
         })
     }
@@ -155,5 +159,19 @@ mod tests {
         assert_eq!(encode("a&b=c/d?é"), "a%26b%3Dc%2Fd%3F%C3%A9");
         assert!(user_agent().starts_with("Archivist/"));
         assert!(user_agent().ends_with("(+https://github.com/bitnook-cc/archivist)"));
+    }
+
+    /// Review P9: a huge `Retry-After` is clamped (it used to overflow a deadline).
+    #[test]
+    fn retry_after_is_clamped() {
+        let reply = Reply {
+            status: 429,
+            body: String::new(),
+            headers: vec![("retry-after".into(), u64::MAX.to_string())],
+        };
+        assert_eq!(
+            reply.retry_after(),
+            Some(Duration::from_secs(MAX_RETRY_AFTER_SECS))
+        );
     }
 }

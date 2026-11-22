@@ -111,7 +111,12 @@ impl RateLimiter {
     /// is at zero).
     pub fn hold(&self, delay: Duration) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let until = Instant::now() + delay;
+        // Clamped: a delay too large for the clock holds for a day (review P9).
+        let now = Instant::now();
+        let until = now
+            .checked_add(delay)
+            .or_else(|| now.checked_add(Duration::from_secs(24 * 60 * 60)))
+            .unwrap_or(now);
         state.held_until = Some(state.held_until.map_or(until, |u| u.max(until)));
     }
 }
@@ -199,5 +204,13 @@ mod tests {
         open.acquire().unwrap();
         assert!(start.elapsed() >= Duration::from_millis(190));
         assert_eq!(human(Duration::from_secs(61)), "2 min");
+    }
+
+    /// Review P9: a huge hold no longer panics; the next request fails fast instead.
+    #[test]
+    fn a_huge_hold_does_not_overflow() {
+        let open = RateLimiter::unlimited();
+        open.hold(Duration::MAX);
+        assert!(open.acquire().is_err());
     }
 }
