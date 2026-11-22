@@ -4,7 +4,7 @@ import type { LibrarySettings } from "../../api";
 import { api } from "../../api";
 import { useBackups, useFacets, usePresets, useSaveSettings, useSettings, useVersion } from "../../api/queries";
 import { formatBytes, formatDate, levelLabel, relativeTime } from "../../lib/format";
-import { handleOutcome } from "../../state/openFlow";
+import { handleOutcome, whileSwitching } from "../../state/openFlow";
 import { skippedText, useBusy } from "../../state/store";
 import { useUpdate } from "../../state/updates";
 import { PART_LABELS, presetMeta, renderTemplate, syncTemplate } from "../../lib/presets";
@@ -398,9 +398,12 @@ function Backups() {
     setConfirm(null);
     setRestoring(id);
     try {
-      const outcome = await api.backupRestore(id);
+      // The library is closed and opened again: whatever happened, the screen follows (S16).
+      const { outcome, error } = await whileSwitching(() => api.backupRestore(id));
       openSheet(null);
-      if (await handleOutcome(library.root, outcome)) toast({ tone: "success", title: "Backup restored", description: "Checking your files for anything newer…" });
+      const open = await handleOutcome(library.root, outcome);
+      if (error) toast({ tone: "error", title: "Couldn’t restore the backup", description: open ? `${error} Your library is as it was.` : error });
+      else if (open) toast({ tone: "success", title: "Backup restored", description: "Checking your files for anything newer…" });
     } catch (e) {
       toast({ tone: "error", title: "Couldn’t restore the backup", description: String(e) });
     } finally {

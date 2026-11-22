@@ -259,15 +259,17 @@ pub fn to_organize(reader: &Catalog, config: &LibraryConfig, root: &Path) -> u64
 /// Sends `plan://progress` for one run, at most ~10 times per second.
 pub struct Progress<R: Runtime> {
     app: AppHandle<R>,
+    session: u64,
     plan_id: String,
     phase: &'static str,
     last: Mutex<Option<Instant>>,
 }
 
 impl<R: Runtime> Progress<R> {
-    pub fn new(app: &AppHandle<R>, plan_id: &str, phase: &'static str) -> Self {
+    pub fn new(app: &AppHandle<R>, session: u64, plan_id: &str, phase: &'static str) -> Self {
         Progress {
             app: app.clone(),
+            session,
             plan_id: plan_id.to_owned(),
             phase,
             last: Mutex::new(None),
@@ -285,6 +287,7 @@ impl<R: Runtime> Progress<R> {
         let _ = self.app.emit(
             PLAN_EVENT,
             PlanProgress {
+                session: self.session,
                 plan_id: self.plan_id.clone(),
                 done,
                 total,

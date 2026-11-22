@@ -1,10 +1,12 @@
 // Tauri backend: thin wrappers around invoke() and listen().
 // Command names and payloads are documented in COMMANDS.md.
-import { convertFileSrc, invoke } from "@tauri-apps/api/core";
+import { convertFileSrc, invoke as tauriInvoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { currentSession } from "./session";
 import type { Backend, MenuId } from "./backend";
 import type {
   BackupRef,
+  BackupRestored,
   CloudPlan,
   CloudProgress,
   Facet,
@@ -43,6 +45,15 @@ const PAGE_SCHEME = "archivist-page";
 const url = (path: string | null) => (path ? convertFileSrc(path) : null);
 function withCovers<T extends { thumb: string | null; thumbLarge: string | null }>(it: T): T {
   return { ...it, thumb: url(it.thumb), thumbLarge: url(it.thumbLarge) };
+}
+
+/**
+ * Every call names the library opening on screen (S13): the shell refuses a change meant for a
+ * library that was replaced meanwhile. Commands that don't take it ignore it.
+ */
+function invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+  const session = currentSession();
+  return tauriInvoke<T>(cmd, session == null ? args : { ...args, session });
 }
 
 /** The update found by the last check, until it is installed. */
@@ -122,7 +133,7 @@ export const tauriBackend: Backend = {
   settingsGet: () => invoke<LibrarySettings>("settings_get"),
   settingsSave: (settings) => invoke<LibraryInfo>("settings_save", { settings }),
   backupsList: () => invoke<BackupRef[]>("backups_list"),
-  backupRestore: (id) => invoke<OpenOutcome>("backup_restore", { id }),
+  backupRestore: (id) => invoke<BackupRestored>("backup_restore", { id }),
 
   providersList: () => invoke<Lookups>("providers_list"),
   providerAllow: (id, configHash) => invoke<Lookups>("provider_allow", { id, configHash }),
@@ -152,8 +163,14 @@ export const tauriBackend: Backend = {
   },
   async updateRestart() {
     if (!pendingUpdate) throw new Error("There is no update to install.");
-    // On Windows the installer takes over and restarts Archivist itself.
-    await pendingUpdate.install();
+    // On Windows the installer ends Archivist straight away and restarts it itself: stop the
+    // scan and look-ups and let go of the library first (S18).
+    await invoke<void>("app_prepare_update");
+    try {
+      await pendingUpdate.install();
+    } catch (e) {
+      throw new Error(`The update couldn’t be installed (${String(e).replace(/^Error: /, "")}). Please restart Archivist to keep working.`);
+    }
     await invoke<void>("app_restart");
   },
 

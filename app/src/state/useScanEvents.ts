@@ -4,6 +4,7 @@
 import { useEffect } from "react";
 import { api, isInterrupted, reportIfInterrupted, type ScanProgress } from "../api";
 import { invalidateLibrary } from "../api/queries";
+import { isCurrent } from "../api/session";
 import { plural } from "../lib/format";
 import { toast } from "../ui";
 import { noticeFor, useUI } from "./store";
@@ -12,10 +13,13 @@ const TERMINAL = ["done", "cancelled", "error"];
 
 /** Counts terminal events, so a slow `scan_status` answer can't undo a newer "done". */
 let terminalSeen = 0;
+/** Sessions whose scan end was handled (`scan_status` keeps answering with it, S18). */
+const handledTerminal = new Set<number>();
 
 export function handleScanEvent(p: ScanProgress, lastRefresh: { at: number }) {
   const s = useUI.getState();
-  if (!s.library) return;
+  // Not for a library that was closed or replaced (S13, F4).
+  if (!s.library || !isCurrent(p)) return;
   if (!TERMINAL.includes(p.phase)) {
     s.setScan(p);
     // Items appear as they are found: refresh lists now and then.
@@ -26,6 +30,7 @@ export function handleScanEvent(p: ScanProgress, lastRefresh: { at: number }) {
     return;
   }
   terminalSeen++;
+  if (p.session != null) handledTerminal.add(p.session);
   s.setScan(null);
   void invalidateLibrary();
   const wasFirstRun = s.firstRun;
@@ -93,8 +98,10 @@ export function useScanEvents() {
       .scanStatus()
       .then((p) => {
         const s = useUI.getState();
-        if (s.library?.root !== root || terminalSeen !== seen) return;
-        if (p) s.setScan(p);
+        if (s.library?.root !== root || terminalSeen !== seen || !p) return;
+        if (!TERMINAL.includes(p.phase)) s.setScan(p);
+        // A scan that ended before we listened (a fast first scan, S18): its result once.
+        else if (p.session != null && p.session === s.library.session && !handledTerminal.has(p.session)) handleScanEvent(p, { at: 0 });
       })
       .catch(() => undefined);
   }, [root]);

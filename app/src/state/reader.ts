@@ -23,6 +23,13 @@ export const useReader = create<ReaderStore>((set) => ({
   close: () => set({ target: null }),
 }));
 
+// The reader shows an item of the open library: another library (or none) closes it (F4).
+useUI.subscribe((s, prev) => {
+  if (s.library?.root !== prev.library?.root || s.library?.session !== prev.library?.session) {
+    if (useReader.getState().target) useReader.setState({ target: null });
+  }
+});
+
 /** Whether an item can be opened in the reader (files it can show, even if they are online only right now). */
 export const canRead = (item: Pick<ItemSummary, "readKind"> | null | undefined) => !!item?.readKind;
 

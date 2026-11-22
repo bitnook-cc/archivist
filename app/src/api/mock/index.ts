@@ -45,6 +45,8 @@ import { applied, decorate, DECADE, facetCounts, itemDecade, matchesTags } from 
 /** Series read right to left (by series node, else item). */
 const rtlSeries = new Set<number | string>();
 
+/** Numbers library openings, like the shell (S13). */
+let nextSession = 1;
 const delay = (ms = 140) => new Promise((r) => setTimeout(r, ms + Math.random() * 80));
 
 const PRESETS: PresetInfo[] = [
@@ -845,7 +847,7 @@ export const mockBackend: Backend = {
   async libraryCreate(root, name, kind) {
     await delay(300);
     const schema = PRESET_SCHEMA[kind] ?? PRESET_SCHEMA.custom;
-    const info: LibraryInfo = { root, name, kind, ...schema, tagLevels: [], warnings: warningsFor(root) };
+    const info: LibraryInfo = { root, name, kind, ...schema, tagLevels: [], warnings: warningsFor(root), session: nextSession++ };
     openSession(info, emptyLibrary(kind));
     // Like the app: the first scan starts by itself.
     setTimeout(() => mockBackend.scanStart().catch(() => undefined), 300);
@@ -861,7 +863,7 @@ export const mockBackend: Backend = {
     const schema = PRESET_SCHEMA[kind] ?? PRESET_SCHEMA.custom;
     if (known && !known.available) throw new Error("That folder can't be found. If it's on an external drive, check that the drive is connected.");
     if (filing) throw new Error("Archivist is organizing your files right now. Please wait until it's finished.");
-    const info: LibraryInfo = { root, name: known?.name ?? root.split(/[\\/]/).pop() ?? "Library", kind, ...schema, tagLevels: [], warnings: warningsFor(root) };
+    const info: LibraryInfo = { root, name: known?.name ?? root.split(/[\\/]/).pop() ?? "Library", kind, ...schema, tagLevels: [], warnings: warningsFor(root), session: nextSession++ };
     DEMO.delete("took-over");
     openSession(info, kind === "ttrpg" ? buildTtrpg(false) : buildComics(1950, false));
     // Like the app: opening a library checks for changes and sorts anything new, unless
@@ -1430,7 +1432,9 @@ export const mockBackend: Backend = {
   async backupRestore() {
     const s = needIdle();
     await delay(500);
-    return { kind: "opened" as const, info: s.info };
+    // Like the shell: closed and opened again, as a new session.
+    s.info = { ...s.info, session: nextSession++ };
+    return { outcome: { kind: "opened" as const, info: s.info }, error: null };
   },
   async settingsGet() {
     await delay(80);

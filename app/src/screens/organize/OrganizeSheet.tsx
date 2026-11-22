@@ -2,6 +2,7 @@ import { ArrowRight, CheckCircle2, ChevronRight, CircleSlash, Copy, Folder, Fold
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { api, type FilingResult, type PlanPreview, type PlanProgress } from "../../api";
 import { invalidateLibrary } from "../../api/queries";
+import { isCurrent } from "../../api/session";
 import { basename, formatBytes, plural } from "../../lib/format";
 import { useBusy, useUI } from "../../state/store";
 import { Button, Dialog, EmptyState, Loading, ProgressBar, toast, Truncate } from "../../ui";
@@ -60,7 +61,7 @@ export function OrganizeSheet() {
     let dead = false;
     api
       .onPlanProgress((p) => {
-        if (!["done", "cancelled", "error"].includes(p.phase)) setProgress(p);
+        if (isCurrent(p) && !["done", "cancelled", "error"].includes(p.phase)) setProgress(p);
       })
       .then((u) => (dead ? u() : (un = u)))
       .catch(() => undefined);

@@ -85,6 +85,8 @@ pub struct Session {
     /// Key of reader choices shared by the item's series (`rtl:<key>`).
     pub series: String,
     pub book: Book,
+    /// Where the file was when last opened or found again.
+    path: Mutex<PathBuf>,
     used: Mutex<Instant>,
 }
 
@@ -335,6 +337,7 @@ pub fn open(state: &AppState, uid: &str) -> Result<ReaderBook, String> {
         hash: chosen.hash,
         series: series.clone(),
         book,
+        path: Mutex::new(chosen.abs.clone()),
         used: Mutex::new(Instant::now()),
     };
     state.with(|open| {
@@ -507,9 +510,25 @@ fn relocate<R: Runtime>(app: &AppHandle<R>, session: &Session) -> bool {
     match found {
         Ok(path) => {
             session.book.relocate(&path);
+            *lock(&session.path) = path;
             true
         }
         Err(_) => false,
+    }
+}
+
+/// Whether a failed page may be because the file moved (Organize ran meanwhile). The
+/// backends say "not found" differently (an I/O error, or an archive or PDF that can't be
+/// read), so anything but a bad page number or a missing renderer counts once the file is
+/// no longer where the book was opened (S18).
+fn may_have_moved(outcome: &Result<Response<Vec<u8>>, ReaderError>, session: &Session) -> bool {
+    match outcome {
+        Ok(_)
+        | Err(ReaderError::OutOfRange(_) | ReaderError::Unavailable(_) | ReaderError::TooLarge) => {
+            false
+        }
+        Err(ReaderError::Io(_)) => true,
+        Err(_) => !lock(&session.path).exists(),
     }
 }
 
@@ -560,7 +579,7 @@ pub fn respond<R: Runtime>(app: &AppHandle<R>, request: &Request<Vec<u8>>) -> Re
         return plain(StatusCode::NOT_FOUND, CLOSED);
     };
     let mut outcome = serve_once(&session, &page, width);
-    if matches!(&outcome, Err(ReaderError::Io(_))) && relocate(app, &session) {
+    if may_have_moved(&outcome, &session) && relocate(app, &session) {
         outcome = serve_once(&session, &page, width);
     }
     match outcome {

@@ -271,8 +271,11 @@ fn create_scan_browse_reopen() {
     h.ok("scan_start", json!({}));
     let events = h.wait_scan();
     assert!(h.quiet(), "one scan, one terminal event");
-    assert_eq!(h.ok("scan_status", json!({})), json!(null));
     let done = events.last().unwrap();
+    // A finished scan stays answerable (S18: the webview may have missed the event), and
+    // every event names the library opening it belongs to (S13).
+    assert_eq!(&h.ok("scan_status", json!({})), done);
+    assert!(events.iter().all(|e| e["session"] == info["session"]));
     assert_eq!(done["phase"], "done", "{events:?}");
     assert_eq!(done["newItems"], 24); // 25 files, one duplicate, .txt excluded
     assert!(events.iter().any(|e| e["phase"] == "walking"));
@@ -449,7 +452,7 @@ fn cancel_scan_emits_cancelled() {
     let events = h.wait_scan();
     assert_eq!(events.last().unwrap()["phase"], "cancelled", "{events:?}");
     assert!(h.quiet());
-    assert_eq!(h.ok("scan_status", json!({})), json!(null));
+    assert_eq!(h.ok("scan_status", json!({}))["phase"], "cancelled");
     // Not stuck: a new scan runs to the end.
     h.ok("scan_start", json!({}));
     assert_eq!(h.wait_scan().last().unwrap()["phase"], "done");
@@ -2302,7 +2305,9 @@ fn progress_waits_while_a_scan_holds_the_library() {
     assert_eq!(out["reading"], "read", "what it will be");
     drop(held);
     h.wait_scan();
-    // Written once the library is free (here: on close).
+    // Written when the scan lets go of the library (S18): lists read from the catalog.
+    let page = h.ok("items_query", json!({ "query": { "search": "Saga v01" } }));
+    assert_eq!(page["items"][0]["reading"], "read");
     h.ok("reader_close", json!({ "token": token }));
     let page = h.ok("items_query", json!({ "query": { "search": "Saga v01" } }));
     assert_eq!(page["items"][0]["reading"], "read");
@@ -2362,4 +2367,138 @@ fn an_epub_is_served_whole_to_its_token() {
     h.ok("reader_close", json!({ "token": book["token"] }));
     let again = h.ok("reader_open", json!({ "uid": uid }));
     assert_eq!(again["position"], "epubcfi(/6/4!/4/2/1:0)");
+}
+
+/// S13: while one library replaces another, the screen still shows the first one. A change
+/// it sends names that opening and is refused once another library is open; ids that
+/// happen to exist in the new library are never touched.
+#[test]
+fn changes_meant_for_a_library_that_was_replaced_are_refused() {
+    let tmp = tempfile::tempdir().unwrap();
+    let a = tmp.path().join("A");
+    let b = tmp.path().join("B");
+    for root in [&a, &b] {
+        fs::create_dir_all(root).unwrap();
+        comics_fixture(root);
+    }
+    let h = Harness::new(&tmp.path().join("config"));
+    let a_info = h.create(&a, "comics");
+    let a_session = a_info["session"].clone();
+    let b_info = h.create(&b, "comics");
+    let b_session = b_info["session"].clone();
+    assert!(a_session.is_u64() && b_session.is_u64());
+    assert_ne!(a_session, b_session);
+
+    // B has proposals with ids A's screen could have shown.
+    let ids: Vec<Value> = h.ok("proposals_list", json!({}))["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["id"].clone())
+        .collect();
+    assert!(!ids.is_empty());
+    let refused =
+        "Another library was opened in the meantime, so nothing was changed. Please try again.";
+    for (cmd, args) in [
+        (
+            "proposal_reject",
+            json!({ "ids": ids, "session": a_session }),
+        ),
+        ("proposal_accept_all", json!({ "session": a_session })),
+        (
+            "node_create",
+            json!({ "type": "publisher", "name": "X", "session": a_session }),
+        ),
+        ("scan_start", json!({ "session": a_session })),
+        ("plan_build", json!({ "session": a_session })),
+        ("journal_resume", json!({ "id": "x", "session": a_session })),
+        ("backup_restore", json!({ "id": "x", "session": a_session })),
+        (
+            "item_set_reading",
+            json!({ "uid": "x", "reading": "read", "session": a_session }),
+        ),
+    ] {
+        assert_eq!(h.call(cmd, args).unwrap_err(), json!(refused), "{cmd}");
+    }
+    let still = h.ok("proposals_list", json!({}))["items"]
+        .as_array()
+        .unwrap()
+        .len();
+    assert_eq!(still, ids.len(), "nothing of B was touched");
+    // B's own session (and a caller that names none) is accepted.
+    assert_eq!(
+        h.ok(
+            "proposal_reject",
+            json!({ "ids": [ids[0]], "session": b_session })
+        ),
+        1
+    );
+    h.ok("scan_start", json!({ "session": b_session }));
+    let events = h.wait_scan();
+    assert!(
+        events.iter().all(|e| e["session"] == b_session),
+        "{events:?}"
+    );
+}
+
+/// S16: restoring a backup closes the library first. Whatever happens next, the answer
+/// says where the library is now, never an error that leaves the screen on a closed one.
+#[test]
+fn a_backup_restore_always_says_where_the_library_is() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("Comics");
+    fs::create_dir_all(&root).unwrap();
+    fixture(&root);
+    let h = Harness::new(&tmp.path().join("config"));
+    let info = h.create(&root, "comics");
+    h.ok("library_close", json!({}));
+    let reopened = h.ok("library_open", json!({ "root": h.pick(&root) }));
+    h.wait_scan();
+    let session = reopened["info"]["session"].clone();
+    assert_ne!(session, info["session"], "each opening is its own session");
+
+    // A backup that doesn't exist: the library was closed and is open again, with a new
+    // session; the error says why nothing was restored.
+    let out = h.ok(
+        "backup_restore",
+        json!({ "id": "no-such-backup", "session": session }),
+    );
+    assert_eq!(out["outcome"]["kind"], "opened", "{out}");
+    assert_ne!(out["outcome"]["info"]["session"], session);
+    assert_eq!(
+        out["error"],
+        "That backup no longer exists. Try refreshing."
+    );
+    h.wait_scan();
+    assert_eq!(h.ok("library_stats", json!({}))["all"], 24);
+
+    // A real one restores and reopens.
+    let backups = h.ok("backups_list", json!({}));
+    let id = backups[0]["id"].clone();
+    let out = h.ok("backup_restore", json!({ "id": id }));
+    assert_eq!(out["outcome"]["kind"], "opened", "{out}");
+    assert_eq!(out["error"], json!(null));
+}
+
+/// S18: after Organize (or anything) moved an open book, a page that wasn't read yet is
+/// still served: the reader finds the file again.
+#[test]
+fn an_open_book_is_found_again_after_it_moved() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (root, _, a1, _) = reader_library(tmp.path());
+    let h = Harness::new(&tmp.path().join("config"));
+    h.create(&root, "comics");
+    let saga = uid_of(&h, "Saga v01");
+    let book = h.ok("reader_open", json!({ "uid": saga }));
+    fs::create_dir_all(root.join("Moved")).unwrap();
+    fs::rename(
+        root.join("Image/Saga/Saga v01.cbz"),
+        root.join("Moved/Saga v01.cbz"),
+    )
+    .unwrap();
+    h.ok("scan_start", json!({}));
+    assert_eq!(h.wait_scan().last().unwrap()["phase"], "done");
+    let (status, _, body) = reader_get(&h.app, &page_url(&book["token"], "1"));
+    assert_eq!(status, 200);
+    assert_eq!(body, a1);
 }

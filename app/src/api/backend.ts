@@ -1,5 +1,6 @@
 import type {
   BackupRef,
+  BackupRestored,
   CloudAction,
   CloudPlan,
   CloudProgress,
@@ -137,7 +138,7 @@ export interface Backend {
   /** Catalog snapshots of the open library, newest first. */
   backupsList(): Promise<BackupRef[]>;
   /** Put the open library's catalog back to a snapshot (closes and reopens it). */
-  backupRestore(id: string): Promise<OpenOutcome>;
+  backupRestore(id: string): Promise<BackupRestored>;
 
   /** Look-ups (tag providers) with this computer's permission. */
   providersList(): Promise<Lookups>;

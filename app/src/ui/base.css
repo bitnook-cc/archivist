@@ -6,8 +6,16 @@
 
 html,
 body,
-#root {
+#root,
+.app-switch {
   height: 100%;
+}
+
+/* Another library is opening: the one still on screen takes no input (S13). */
+.app-switch.is-switching {
+  cursor: progress;
+  opacity: 0.7;
+  transition: opacity 0.2s ease 0.15s;
 }
 
 body {

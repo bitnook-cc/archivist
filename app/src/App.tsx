@@ -1,4 +1,5 @@
 import { QueryClientProvider } from "@tanstack/react-query";
+import { useEffect, useRef, type ReactNode } from "react";
 import { queryClient } from "./api/queries";
 import { LibraryScreen } from "./screens/library/LibraryScreen";
 import { OpenProblemDialog } from "./screens/welcome/OpenProblemDialog";
@@ -11,6 +12,27 @@ import { useCloudEvents } from "./state/cloud";
 import { useScanEvents } from "./state/useScanEvents";
 import { useUpdates } from "./state/updates";
 import { ErrorBoundary, ToastViewport, TooltipProvider } from "./ui";
+
+/**
+ * While another library opens, the screen that is still showing takes no clicks or keys (S13):
+ * an action meant for it must never land on the library that is opening.
+ */
+export function SwitchGuard({ children }: { children: ReactNode }) {
+  const switching = useUI((s) => s.switching);
+  const ref = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    // React 18 doesn't know `inert` as a property.
+    if (switching) el.setAttribute("inert", "");
+    else el.removeAttribute("inert");
+  }, [switching]);
+  return (
+    <div ref={ref} className={switching ? "app-switch is-switching" : "app-switch"} aria-busy={switching || undefined}>
+      {children}
+    </div>
+  );
+}
 
 /** Root: providers + a tiny state-based router (welcome ↔ library). */
 export function App() {
@@ -25,7 +47,7 @@ export function App() {
     <ErrorBoundary>
       <QueryClientProvider client={queryClient}>
         <TooltipProvider>
-          {library ? <LibraryScreen key={library.root} /> : <Welcome />}
+          <SwitchGuard>{library ? <LibraryScreen key={library.root} /> : <Welcome />}</SwitchGuard>
           <OpenProblemDialog />
           <ToastViewport />
         </TooltipProvider>

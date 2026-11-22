@@ -18,6 +18,9 @@ pub struct LibraryInfo {
     /// What the user should know about this library (location, conflict copies, a
     /// taken-over or uncleanly closed session), found when it was opened.
     pub warnings: Vec<archivist_core::LibraryWarning>,
+    /// This opening of the library (S13): changes name it and are refused once another
+    /// library (or this one again) was opened; events carry it.
+    pub session: u64,
 }
 
 /// A catalog snapshot (`.archivist/backups/`).
@@ -53,6 +56,18 @@ pub enum OpenOutcome {
         /// The newest snapshot, if there is one.
         backup: Option<BackupRef>,
     },
+    /// `backup_restore` only: the library was closed and couldn't be opened again.
+    Closed {
+        message: String,
+    },
+}
+
+/// `backup_restore` result: where the library is now, and why the restore failed (if it did).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupRestored {
+    pub outcome: OpenOutcome,
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -80,6 +95,8 @@ pub struct LibraryStats {
 pub struct ScanProgress {
     /// walking | hashing | analyzing | done | cancelled | error
     pub phase: &'static str,
+    /// The library opening the scan belongs to (`LibraryInfo::session`).
+    pub session: u64,
     pub done: u64,
     pub total: u64,
     pub current_path: Option<String>,
@@ -135,6 +152,7 @@ impl ScanProgress {
     pub fn phase(phase: &'static str) -> Self {
         ScanProgress {
             phase,
+            session: 0,
             done: 0,
             total: 0,
             current_path: None,
@@ -575,6 +593,8 @@ pub struct FilingResult {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PlanProgress {
+    /// The library opening the run belongs to (`LibraryInfo::session`).
+    pub session: u64,
     pub plan_id: String,
     pub done: u64,
     pub total: u64,
@@ -840,6 +860,8 @@ pub struct CloudCurrent {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CloudProgress {
+    /// The library opening the request belongs to (`LibraryInfo::session`).
+    pub session: u64,
     pub action: archivist_core::cloud::CloudAction,
     /// running | done | cancelled | error
     pub phase: &'static str,

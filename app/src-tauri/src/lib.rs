@@ -23,11 +23,11 @@ mod updates;
 
 use archivist_core::{Library, PlanScope, Preset};
 use dto::{
-    BackupRef, CloudPlan, CloudProgress, CloudScope, Facet, FacetCounts, FilingResult,
-    HistoryEntry, Item, ItemPage, ItemQuery, ItemTag, LibraryInfo, LibrarySettings, LookupAdded,
-    LookupDraft, LookupProgress, Lookups, OntologyNode, OntologyTree, OpenOutcome, PlanPreview,
-    PresetInfo, Proposals, ReaderBook, ReaderPosition, ReaderState, ScanProgress, StatsOut,
-    TagValue,
+    BackupRef, BackupRestored, CloudPlan, CloudProgress, CloudScope, Facet, FacetCounts,
+    FilingResult, HistoryEntry, Item, ItemPage, ItemQuery, ItemTag, LibraryInfo, LibrarySettings,
+    LookupAdded, LookupDraft, LookupProgress, Lookups, OntologyNode, OntologyTree, OpenOutcome,
+    PlanPreview, PresetInfo, Proposals, ReaderBook, ReaderPosition, ReaderState, ScanProgress,
+    StatsOut, TagValue,
 };
 use organize::Progress;
 use recent::{RecentLibrary, RecentStore};
@@ -265,23 +265,27 @@ fn backups_list(state: State<'_, AppState>) -> CmdResult<Vec<BackupRef>> {
         .map_err(|e| format!("Couldn't list the backups ({e})."))
 }
 
-/// Put the open library's catalog back to snapshot `id` (closes and reopens it).
+/// Put the open library's catalog back to snapshot `id` (closes and reopens it). Once
+/// the library was closed this never fails: the outcome says whether it is open again
+/// (a new session) or closed (S16), and `error` why the restore itself didn't work.
 #[tauri::command(async)]
 fn backup_restore<R: Runtime>(
     app: AppHandle<R>,
     state: State<'_, AppState>,
+    session: Option<u64>,
     id: String,
-) -> CmdResult<OpenOutcome> {
-    let root = state.with(|open| {
+) -> CmdResult<BackupRestored> {
+    let root = state.with_session(session, |open| {
         open.idle()?;
         Ok(open.root.clone())
     })?;
     state.close()?;
     menu::set_library_open(&app, false);
-    let restored = restore_backup(&root, &id);
+    let error = restore_backup(&root, &id).err();
     // Reopen either way, so a failed restore leaves the library as it was.
-    let outcome = open_root(&app, &state, root, false)?;
-    restored.map(|()| outcome)
+    let outcome = open_root(&app, &state, root, false)
+        .unwrap_or_else(|message| OpenOutcome::Closed { message });
+    Ok(BackupRestored { outcome, error })
 }
 
 #[tauri::command(async)]
@@ -318,8 +322,12 @@ fn library_stats(state: State<'_, AppState>) -> CmdResult<StatsOut> {
 }
 
 #[tauri::command(async)]
-fn scan_start<R: Runtime>(app: AppHandle<R>, state: State<'_, AppState>) -> CmdResult<()> {
-    state.with(|open| open.start_scan(&app, false))
+fn scan_start<R: Runtime>(
+    app: AppHandle<R>,
+    state: State<'_, AppState>,
+    session: Option<u64>,
+) -> CmdResult<()> {
+    state.with_session(session, |open| open.start_scan(&app, false))
 }
 
 /// Rescan and mark vanished files missing, after the user confirmed a suspicious
@@ -328,13 +336,14 @@ fn scan_start<R: Runtime>(app: AppHandle<R>, state: State<'_, AppState>) -> CmdR
 fn scan_confirm_missing<R: Runtime>(
     app: AppHandle<R>,
     state: State<'_, AppState>,
+    session: Option<u64>,
 ) -> CmdResult<()> {
-    state.with(|open| open.start_scan(&app, true))
+    state.with_session(session, |open| open.start_scan(&app, true))
 }
 
 #[tauri::command(async)]
-fn scan_cancel(state: State<'_, AppState>) -> CmdResult<()> {
-    state.with(|open| {
+fn scan_cancel(state: State<'_, AppState>, session: Option<u64>) -> CmdResult<()> {
+    state.with_session(session, |open| {
         open.cancel_scan();
         Ok(())
     })
@@ -387,9 +396,10 @@ fn settings_get(state: State<'_, AppState>) -> CmdResult<LibrarySettings> {
 fn settings_save<R: Runtime>(
     app: AppHandle<R>,
     state: State<'_, AppState>,
+    session: Option<u64>,
     settings: LibrarySettings,
 ) -> CmdResult<LibraryInfo> {
-    let info = state.with(|open| {
+    let info = state.with_session(session, |open| {
         if open.scanning() {
             return Err("Please wait for the scan to finish before changing settings.".into());
         }
@@ -481,17 +491,18 @@ fn cloud_plan<R: Runtime>(
 fn cloud_start<R: Runtime>(
     app: AppHandle<R>,
     state: State<'_, AppState>,
+    session: Option<u64>,
     action: archivist_core::cloud::CloudAction,
     scope: CloudScope,
 ) -> CmdResult<()> {
-    state.with(|open| cloud::start(&app, open, action, &scope))
+    state.with_session(session, |open| cloud::start(&app, open, action, &scope))
 }
 
 /// Stop the running request: a download stops after the current piece (that file goes
 /// back to online-only); freeing up stops waiting.
 #[tauri::command(async)]
-fn cloud_cancel(state: State<'_, AppState>) -> CmdResult<()> {
-    state.with(|open| {
+fn cloud_cancel(state: State<'_, AppState>, session: Option<u64>) -> CmdResult<()> {
+    state.with_session(session, |open| {
         open.cloud.cancel();
         Ok(())
     })
@@ -544,9 +555,11 @@ fn reader_set_rtl(state: State<'_, AppState>, token: String, rtl: bool) -> CmdRe
 #[tauri::command(async)]
 fn item_set_reading(
     state: State<'_, AppState>,
+    session: Option<u64>,
     uid: String,
     reading: String,
 ) -> CmdResult<ReaderState> {
+    state.with(|open| open.check_session(session))?;
     reader::set_reading(&state, &uid, &reading)
 }
 
@@ -558,13 +571,20 @@ fn facets_list(state: State<'_, AppState>) -> CmdResult<Vec<Facet>> {
 }
 
 #[tauri::command(async)]
-fn facet_add(state: State<'_, AppState>, label: String) -> CmdResult<Facet> {
-    state.with(|open| open.write(|lib| tags::facet_add(lib, &label)))
+fn facet_add(state: State<'_, AppState>, session: Option<u64>, label: String) -> CmdResult<Facet> {
+    state.with_session(session, |open| {
+        open.write(|lib| tags::facet_add(lib, &label))
+    })
 }
 
 #[tauri::command(async)]
-fn facet_rename(state: State<'_, AppState>, id: String, label: String) -> CmdResult<()> {
-    state.with(|open| {
+fn facet_rename(
+    state: State<'_, AppState>,
+    session: Option<u64>,
+    id: String,
+    label: String,
+) -> CmdResult<()> {
+    state.with_session(session, |open| {
         open.write(|lib| {
             lib.catalog_mut()
                 .facet_rename(&id, &label)
@@ -574,8 +594,10 @@ fn facet_rename(state: State<'_, AppState>, id: String, label: String) -> CmdRes
 }
 
 #[tauri::command(async)]
-fn facet_remove(state: State<'_, AppState>, id: String) -> CmdResult<usize> {
-    state.with(|open| open.write(|lib| lib.facet_remove(&id).map_err(tags::tag_err)))
+fn facet_remove(state: State<'_, AppState>, session: Option<u64>, id: String) -> CmdResult<usize> {
+    state.with_session(session, |open| {
+        open.write(|lib| lib.facet_remove(&id).map_err(tags::tag_err))
+    })
 }
 
 #[tauri::command(async)]
@@ -601,16 +623,24 @@ fn tag_values(
 #[tauri::command(async)]
 fn item_tag_add(
     state: State<'_, AppState>,
+    session: Option<u64>,
     uid: String,
     facet: String,
     name: String,
 ) -> CmdResult<ItemTag> {
-    state.with(|open| open.write(|lib| tags::item_tag_add(lib, &uid, &facet, &name)))
+    state.with_session(session, |open| {
+        open.write(|lib| tags::item_tag_add(lib, &uid, &facet, &name))
+    })
 }
 
 #[tauri::command(async)]
-fn item_tag_remove(state: State<'_, AppState>, uid: String, id: i64) -> CmdResult<()> {
-    state.with(|open| {
+fn item_tag_remove(
+    state: State<'_, AppState>,
+    session: Option<u64>,
+    uid: String,
+    id: i64,
+) -> CmdResult<()> {
+    state.with_session(session, |open| {
         open.write(|lib| {
             lib.catalog_mut()
                 .item_tag_remove(&uid, id)
@@ -620,8 +650,12 @@ fn item_tag_remove(state: State<'_, AppState>, uid: String, id: i64) -> CmdResul
 }
 
 #[tauri::command(async)]
-fn tags_remove_source(state: State<'_, AppState>, source: String) -> CmdResult<usize> {
-    state.with(|open| {
+fn tags_remove_source(
+    state: State<'_, AppState>,
+    session: Option<u64>,
+    source: String,
+) -> CmdResult<usize> {
+    state.with_session(session, |open| {
         open.write(|lib| {
             lib.catalog_mut()
                 .tags_remove_source(&source)
@@ -645,18 +679,19 @@ fn ontology_tree(state: State<'_, AppState>) -> CmdResult<OntologyTree> {
 #[tauri::command(async)]
 fn node_create(
     state: State<'_, AppState>,
+    session: Option<u64>,
     r#type: String,
     name: String,
     parent_id: Option<i64>,
 ) -> CmdResult<OntologyNode> {
-    state.with(|open| {
+    state.with_session(session, |open| {
         open.write(|lib| review::node_create(lib.catalog_mut(), &r#type, &name, parent_id))
     })
 }
 
 #[tauri::command(async)]
-fn node_confirm(state: State<'_, AppState>, id: i64) -> CmdResult<()> {
-    state.with(|open| {
+fn node_confirm(state: State<'_, AppState>, session: Option<u64>, id: i64) -> CmdResult<()> {
+    state.with_session(session, |open| {
         open.write(|lib| {
             lib.catalog_mut()
                 .node_confirm(id)
@@ -666,18 +701,37 @@ fn node_confirm(state: State<'_, AppState>, id: i64) -> CmdResult<()> {
 }
 
 #[tauri::command(async)]
-fn node_rename(state: State<'_, AppState>, id: i64, name: String) -> CmdResult<()> {
-    state.with(|open| open.write(|lib| review::node_rename(lib.catalog_mut(), id, &name)))
+fn node_rename(
+    state: State<'_, AppState>,
+    session: Option<u64>,
+    id: i64,
+    name: String,
+) -> CmdResult<()> {
+    state.with_session(session, |open| {
+        open.write(|lib| review::node_rename(lib.catalog_mut(), id, &name))
+    })
 }
 
 #[tauri::command(async)]
-fn node_merge(state: State<'_, AppState>, id: i64, into_id: i64) -> CmdResult<()> {
-    state.with(|open| open.write(|lib| review::node_merge(lib.catalog_mut(), id, into_id)))
+fn node_merge(
+    state: State<'_, AppState>,
+    session: Option<u64>,
+    id: i64,
+    into_id: i64,
+) -> CmdResult<()> {
+    state.with_session(session, |open| {
+        open.write(|lib| review::node_merge(lib.catalog_mut(), id, into_id))
+    })
 }
 
 #[tauri::command(async)]
-fn node_move(state: State<'_, AppState>, id: i64, parent_id: Option<i64>) -> CmdResult<()> {
-    state.with(|open| {
+fn node_move(
+    state: State<'_, AppState>,
+    session: Option<u64>,
+    id: i64,
+    parent_id: Option<i64>,
+) -> CmdResult<()> {
+    state.with_session(session, |open| {
         open.write(|lib| {
             lib.catalog_mut()
                 .node_move(id, parent_id)
@@ -687,8 +741,8 @@ fn node_move(state: State<'_, AppState>, id: i64, parent_id: Option<i64>) -> Cmd
 }
 
 #[tauri::command(async)]
-fn node_reject(state: State<'_, AppState>, id: i64) -> CmdResult<()> {
-    state.with(|open| {
+fn node_reject(state: State<'_, AppState>, session: Option<u64>, id: i64) -> CmdResult<()> {
+    state.with_session(session, |open| {
         open.write(|lib| {
             lib.catalog_mut()
                 .node_reject(id)
@@ -717,12 +771,13 @@ fn proposals_list(state: State<'_, AppState>) -> CmdResult<Proposals> {
 #[tauri::command(async)]
 fn proposal_accept(
     state: State<'_, AppState>,
+    session: Option<u64>,
     ids: Vec<i64>,
     node_id: Option<i64>,
     teach: Option<Vec<String>>,
 ) -> CmdResult<usize> {
     let teach = teach.unwrap_or_default();
-    state.with(|open| {
+    state.with_session(session, |open| {
         open.write(|lib| {
             let placed = review::proposal_accept(lib.catalog_mut(), &ids, node_id, &teach)?;
             if placed > 0 {
@@ -738,19 +793,24 @@ fn proposal_accept(
 #[tauri::command(async)]
 fn item_assign_path(
     state: State<'_, AppState>,
+    session: Option<u64>,
     uid: String,
     names: Vec<String>,
     teach: Option<Vec<String>>,
 ) -> CmdResult<Option<i64>> {
     let teach = teach.unwrap_or_default();
-    state.with(|open| open.write(|lib| review::item_assign_path(lib, &uid, &names, &teach)))
+    state.with_session(session, |open| {
+        open.write(|lib| review::item_assign_path(lib, &uid, &names, &teach))
+    })
 }
 
 /// Take back a placement that waits for Organize (the toast's "Undo"); the item gets a
 /// suggestion again.
 #[tauri::command(async)]
-fn item_unplace(state: State<'_, AppState>, uid: String) -> CmdResult<()> {
-    state.with(|open| open.write(|lib| lib.item_unplace(&uid).map_err(review::write_err)))
+fn item_unplace(state: State<'_, AppState>, session: Option<u64>, uid: String) -> CmdResult<()> {
+    state.with_session(session, |open| {
+        open.write(|lib| lib.item_unplace(&uid).map_err(review::write_err))
+    })
 }
 
 /// Accept every complete suggestion at or above `min_confidence` (default: the core's
@@ -759,10 +819,11 @@ fn item_unplace(state: State<'_, AppState>, uid: String) -> CmdResult<()> {
 #[tauri::command(async)]
 fn proposal_accept_all(
     state: State<'_, AppState>,
+    session: Option<u64>,
     min_confidence: Option<f64>,
 ) -> CmdResult<usize> {
     let min = min_confidence.unwrap_or(archivist_core::HIGH_CONFIDENCE);
-    state.with(|open| {
+    state.with_session(session, |open| {
         open.write(|lib| {
             let accepted = lib
                 .catalog_mut()
@@ -778,16 +839,22 @@ fn proposal_accept_all(
 
 /// Returns how many items went back to Unsorted.
 #[tauri::command(async)]
-fn proposal_reject(state: State<'_, AppState>, ids: Vec<i64>) -> CmdResult<usize> {
-    state.with(|open| open.write(|lib| review::proposal_reject(lib.catalog_mut(), &ids)))
+fn proposal_reject(
+    state: State<'_, AppState>,
+    session: Option<u64>,
+    ids: Vec<i64>,
+) -> CmdResult<usize> {
+    state.with_session(session, |open| {
+        open.write(|lib| review::proposal_reject(lib.catalog_mut(), &ids))
+    })
 }
 
 // ---- Organize ---------------------------------------------------------------------
 
 /// Build the filing plan and remember it for `plan_apply`.
 #[tauri::command(async)]
-fn plan_build(state: State<'_, AppState>) -> CmdResult<PlanPreview> {
-    state.with(|open| {
+fn plan_build(state: State<'_, AppState>, session: Option<u64>) -> CmdResult<PlanPreview> {
+    state.with_session(session, |open| {
         if open.scanning() {
             return Err(state::SCANNING_ORGANIZE.into());
         }
@@ -807,6 +874,7 @@ fn plan_build(state: State<'_, AppState>) -> CmdResult<PlanPreview> {
 fn run_filing<R: Runtime, T>(
     app: &AppHandle<R>,
     state: &AppState,
+    session: Option<u64>,
     id: &str,
     phase: &'static str,
     start: impl FnOnce(&mut OpenLibrary) -> CmdResult<T>,
@@ -817,11 +885,11 @@ fn run_filing<R: Runtime, T>(
         T,
     ) -> archivist_core::Result<archivist_core::FilingReport>,
 ) -> CmdResult<FilingResult> {
-    let (run, input) = state.with(|open| {
+    let (run, input, session) = state.with_session(session, |open| {
         let input = start(open)?;
-        Ok((open.begin_filing()?, input))
+        Ok((open.begin_filing()?, input, open.session))
     })?;
-    let progress = Progress::new(app, id, phase);
+    let progress = Progress::new(app, session, id, phase);
     let outcome = run.run(|lib, cancel| {
         let report = op(lib, &progress, cancel, input).map_err(organize::filing_err)?;
         let history = lib.history_list().map_err(organize::filing_err)?;
@@ -843,12 +911,14 @@ fn sink<R: Runtime>(p: &Progress<R>) -> impl archivist_core::FilingSink + '_ {
 fn plan_apply<R: Runtime>(
     app: AppHandle<R>,
     state: State<'_, AppState>,
+    session: Option<u64>,
     plan_id: String,
     exclude: Vec<String>,
 ) -> CmdResult<FilingResult> {
     run_filing(
         &app,
         &state,
+        session,
         &plan_id,
         "applying",
         |open| {
@@ -871,11 +941,13 @@ fn plan_apply<R: Runtime>(
 fn plan_undo<R: Runtime>(
     app: AppHandle<R>,
     state: State<'_, AppState>,
+    session: Option<u64>,
     history_id: String,
 ) -> CmdResult<FilingResult> {
     run_filing(
         &app,
         &state,
+        session,
         &history_id,
         "undoing",
         |_| Ok(()),
@@ -885,8 +957,8 @@ fn plan_undo<R: Runtime>(
 
 /// Stop the running apply/undo after the current file; it can be finished or put back.
 #[tauri::command(async)]
-fn plan_cancel(state: State<'_, AppState>) -> CmdResult<()> {
-    state.with(|open| {
+fn plan_cancel(state: State<'_, AppState>, session: Option<u64>) -> CmdResult<()> {
+    state.with_session(session, |open| {
         open.cancel_filing();
         Ok(())
     })
@@ -909,11 +981,13 @@ fn journal_pending(state: State<'_, AppState>) -> CmdResult<Vec<HistoryEntry>> {
 fn journal_resume<R: Runtime>(
     app: AppHandle<R>,
     state: State<'_, AppState>,
+    session: Option<u64>,
     id: String,
 ) -> CmdResult<FilingResult> {
     run_filing(
         &app,
         &state,
+        session,
         &id,
         "resuming",
         |_| Ok(()),
@@ -926,11 +1000,13 @@ fn journal_resume<R: Runtime>(
 fn journal_rollback<R: Runtime>(
     app: AppHandle<R>,
     state: State<'_, AppState>,
+    session: Option<u64>,
     id: String,
 ) -> CmdResult<FilingResult> {
     run_filing(
         &app,
         &state,
+        session,
         &id,
         "rolling-back",
         |_| Ok(()),
@@ -952,10 +1028,11 @@ fn providers_list<R: Runtime>(app: AppHandle<R>, state: State<'_, AppState>) -> 
 fn provider_allow<R: Runtime>(
     app: AppHandle<R>,
     state: State<'_, AppState>,
+    session: Option<u64>,
     id: String,
     config_hash: String,
 ) -> CmdResult<Lookups> {
-    state.with(|open| {
+    state.with_session(session, |open| {
         open.lookups_change(&app, |lib| lookups::allow(&app, lib, &id, &config_hash))
             .map(|(_, list)| list)
     })
@@ -966,9 +1043,10 @@ fn provider_allow<R: Runtime>(
 fn provider_revoke<R: Runtime>(
     app: AppHandle<R>,
     state: State<'_, AppState>,
+    session: Option<u64>,
     id: String,
 ) -> CmdResult<Lookups> {
-    state.with(|open| {
+    state.with_session(session, |open| {
         open.lookups_change(&app, |lib| lookups::revoke(&app, lib, &id))
             .map(|(_, list)| list)
     })
@@ -979,11 +1057,12 @@ fn provider_revoke<R: Runtime>(
 fn provider_set_key<R: Runtime>(
     app: AppHandle<R>,
     state: State<'_, AppState>,
+    session: Option<u64>,
     id: String,
     origin: String,
     key: String,
 ) -> CmdResult<Lookups> {
-    state.with(|open| {
+    state.with_session(session, |open| {
         open.lookups_change(&app, |lib| lookups::set_key(&app, lib, &id, &origin, &key))
             .map(|(_, list)| list)
     })
@@ -994,12 +1073,13 @@ fn provider_set_key<R: Runtime>(
 fn provider_set_login<R: Runtime>(
     app: AppHandle<R>,
     state: State<'_, AppState>,
+    session: Option<u64>,
     id: String,
     origin: String,
     user: String,
     password: String,
 ) -> CmdResult<Lookups> {
-    state.with(|open| {
+    state.with_session(session, |open| {
         open.lookups_change(&app, |lib| {
             lookups::set_login(&app, lib, &id, &origin, &user, &password)
         })
@@ -1026,10 +1106,11 @@ fn open_service_page<R: Runtime>(app: AppHandle<R>, page: String) -> CmdResult<(
 fn provider_clear_key<R: Runtime>(
     app: AppHandle<R>,
     state: State<'_, AppState>,
+    session: Option<u64>,
     id: String,
     origin: String,
 ) -> CmdResult<Lookups> {
-    state.with(|open| {
+    state.with_session(session, |open| {
         open.lookups_change(&app, |lib| lookups::clear_key(&app, lib, &id, &origin))
             .map(|(_, list)| list)
     })
@@ -1040,9 +1121,10 @@ fn provider_clear_key<R: Runtime>(
 fn provider_add<R: Runtime>(
     app: AppHandle<R>,
     state: State<'_, AppState>,
+    session: Option<u64>,
     draft: LookupDraft,
 ) -> CmdResult<LookupAdded> {
-    state.with(|open| {
+    state.with_session(session, |open| {
         open.lookups_change(&app, |lib| lookups::add(lib, &draft))
             .map(|(id, list)| LookupAdded { id, list })
     })
@@ -1053,9 +1135,10 @@ fn provider_add<R: Runtime>(
 fn provider_remove<R: Runtime>(
     app: AppHandle<R>,
     state: State<'_, AppState>,
+    session: Option<u64>,
     id: String,
 ) -> CmdResult<Lookups> {
-    state.with(|open| {
+    state.with_session(session, |open| {
         open.lookups_change(&app, |lib| lookups::remove(&app, lib, &id))
             .map(|(_, list)| list)
     })
@@ -1066,9 +1149,10 @@ fn provider_remove<R: Runtime>(
 fn providers_set_auto<R: Runtime>(
     app: AppHandle<R>,
     state: State<'_, AppState>,
+    session: Option<u64>,
     auto: bool,
 ) -> CmdResult<Lookups> {
-    state.with(|open| {
+    state.with_session(session, |open| {
         open.lookups_change(&app, |lib| lookups::set_auto(lib, auto))
             .map(|(_, list)| list)
     })
@@ -1079,18 +1163,19 @@ fn providers_set_auto<R: Runtime>(
 fn providers_run<R: Runtime>(
     app: AppHandle<R>,
     state: State<'_, AppState>,
+    session: Option<u64>,
     scope: archivist_core::ProviderScope,
 ) -> CmdResult<()> {
     if matches!(&scope, archivist_core::ProviderScope::Items(uids) if uids.is_empty()) {
         return Err("Please choose at least one item first.".into());
     }
-    state.with(|open| open.start_lookups(&app, scope))
+    state.with_session(session, |open| open.start_lookups(&app, scope))
 }
 
 /// Stop the running look-up after the current file.
 #[tauri::command(async)]
-fn providers_cancel(state: State<'_, AppState>) -> CmdResult<()> {
-    state.with(|open| {
+fn providers_cancel(state: State<'_, AppState>, session: Option<u64>) -> CmdResult<()> {
+    state.with_session(session, |open| {
         open.lookups().cancel();
         Ok(())
     })
@@ -1187,6 +1272,7 @@ fn with_commands<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
             providers_cancel,
             providers_status,
             updates::updater_enabled,
+            updates::app_prepare_update,
             updates::app_restart,
         ])
 }
