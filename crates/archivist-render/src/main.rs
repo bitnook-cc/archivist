@@ -70,8 +70,8 @@ mod exit {
 }
 
 /// Version of the argv / exit code protocol, printed by `--version` (2: `--serve`; 3:
-/// `--info`; 4: `--text`).
-const PROTOCOL: u32 = 4;
+/// `--info`; 4: `--text`; 5: `--serve` answers `find`).
+const PROTOCOL: u32 = 5;
 /// Largest long edge drawn for a cover, whatever is asked: 2048² RGBA is 16 MB.
 const MAX_SIZE: u32 = 2048;
 const MIN_SIZE: u32 = 16;

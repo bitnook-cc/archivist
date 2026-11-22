@@ -863,3 +863,242 @@ fn text_mode_survives_hostile_pdfs() {
     let out = text_mode(&lib, &path);
     assert!(matches!(out.status.code(), Some(0 | 5)), "{:?}", out.status);
 }
+
+/// Two A4 pages of text for page searches: page 0 a heading; page 1 two lines, the
+/// first near the top of the page, with "grapple" in several cases and forms. With
+/// `rotate`, page 1 is shown turned by 90°.
+fn search_pdf(rotate: bool) -> Vec<u8> {
+    let mut doc = Document::with_version("1.5");
+    let pages_id = doc.new_object_id();
+    let font = doc.add_object(dictionary! {
+        "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica",
+    });
+    let texts = [
+        "BT /F1 36 Tf 72 700 Td (Combat) Tj ET",
+        "BT /F1 24 Tf 72 760 Td (A grapple is a special attack.) Tj \
+         0 -40 Td (Grappled creatures; GRAPPLE again.) Tj ET",
+    ];
+    let kids: Vec<Object> = texts
+        .iter()
+        .enumerate()
+        .map(|(n, text)| {
+            let content = doc.add_object(Stream::new(dictionary! {}, text.as_bytes().to_vec()));
+            let mut page = dictionary! {
+                "Type" => "Page",
+                "Parent" => pages_id,
+                "Contents" => content,
+                "Resources" => dictionary! { "Font" => dictionary! { "F1" => font } },
+                "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+            };
+            if rotate && n == 1 {
+                page.set("Rotate", 90);
+            }
+            doc.add_object(page).into()
+        })
+        .collect();
+    doc.objects.insert(
+        pages_id,
+        Object::Dictionary(dictionary! { "Type" => "Pages", "Kids" => kids, "Count" => 2 }),
+    );
+    let catalog = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+    doc.trailer.set("Root", catalog);
+    let mut out = Vec::new();
+    doc.save_to(&mut out).unwrap();
+    out
+}
+
+/// A `--serve` helper on a PDF: `ask` sends a request line and returns the answer.
+struct Served {
+    child: std::process::Child,
+    stdin: std::process::ChildStdin,
+    out: std::io::BufReader<std::process::ChildStdout>,
+}
+
+impl Served {
+    fn start(lib: &std::path::Path, input: &std::path::Path) -> (Served, serde_json::Value) {
+        use std::io::BufRead;
+        let mut child = Command::new(HELPER)
+            .arg("--pdfium")
+            .arg(lib)
+            .arg("--serve")
+            .arg("--input")
+            .arg(input)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stdin = child.stdin.take().unwrap();
+        let mut out = std::io::BufReader::new(child.stdout.take().unwrap());
+        let mut line = String::new();
+        out.read_line(&mut line).unwrap();
+        let hello = serde_json::from_str(&line).unwrap();
+        (Served { child, stdin, out }, hello)
+    }
+
+    fn ask(&mut self, request: &str) -> serde_json::Value {
+        use std::io::{BufRead, Write};
+        writeln!(self.stdin, "{request}").unwrap();
+        self.stdin.flush().unwrap();
+        let mut line = String::new();
+        self.out.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap()
+    }
+
+    fn quit(mut self) -> Option<i32> {
+        use std::io::Write;
+        writeln!(self.stdin, r#"{{"op":"quit"}}"#).unwrap();
+        self.child.wait().unwrap().code()
+    }
+}
+
+fn first_rect(m: &serde_json::Value) -> Vec<f64> {
+    m["rects"][0]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_f64().unwrap())
+        .collect()
+}
+
+#[test]
+fn serve_mode_finds_words_on_one_page() {
+    let Some(lib) = pdfium() else {
+        eprintln!("ARCHIVIST_PDFIUM not set: skipped");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("search.pdf");
+    fs::write(&input, search_pdf(false)).unwrap();
+    let (mut served, hello) = Served::start(&lib, &input);
+    assert_eq!(hello["protocol"], 5);
+
+    // Whole words, any case, in reading order: "grapple" and "GRAPPLE", not "Grappled".
+    let found = served.ask(r#"{"op":"find","page":1,"terms":["grapple"]}"#);
+    assert_eq!(found["ok"], true, "{found}");
+    assert_eq!(found["page"], 1);
+    assert_eq!(found["truncated"], false);
+    let matches = found["matches"].as_array().unwrap();
+    assert_eq!(matches.len(), 2, "{found}");
+    let (first, second) = (first_rect(&matches[0]), first_rect(&matches[1]));
+    for r in [&first, &second] {
+        assert!(r.iter().all(|v| (0.0..=1.0).contains(v)), "{r:?}");
+        assert!(r[2] > r[0] && r[3] > r[1], "{r:?}");
+    }
+    // The first line is near the top (y = 760 of 842 points), past "A " at x = 72.
+    assert!(first[1] > 0.05 && first[3] < 0.15, "{first:?}");
+    assert!(first[0] > 72.0 / 595.0, "{first:?}");
+    assert!(second[1] > first[3], "the second line is lower: {second:?}");
+    // A phrase; several terms are told apart by index.
+    let found = served.ask(r#"{"op":"find","page":1,"terms":["nothing here","special attack"]}"#);
+    let matches = found["matches"].as_array().unwrap();
+    assert_eq!(matches.len(), 1, "{found}");
+    assert_eq!(matches[0]["term"], 1);
+    // A part of a word (four or more characters) is found when no whole word is.
+    let found = served.ask(r#"{"op":"find","page":1,"terms":["rapp"]}"#);
+    assert_eq!(found["matches"].as_array().unwrap().len(), 3, "{found}");
+    // Another page has its own text.
+    let found = served.ask(r#"{"op":"find","page":0,"terms":["grapple","combat"]}"#);
+    let matches = found["matches"].as_array().unwrap();
+    assert_eq!(matches.len(), 1, "{found}");
+    assert_eq!(matches[0]["term"], 1);
+    assert_eq!(served.quit(), Some(0));
+}
+
+#[test]
+fn serve_mode_find_is_bounded() {
+    let Some(lib) = pdfium() else {
+        eprintln!("ARCHIVIST_PDFIUM not set: skipped");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("search.pdf");
+    fs::write(&input, search_pdf(false)).unwrap();
+    let (mut served, _) = Served::start(&lib, &input);
+    let refused = |answer: serde_json::Value, code: &str| {
+        assert_eq!(answer["ok"], false, "{answer}");
+        assert_eq!(answer["error"], code, "{answer}");
+    };
+    // Too many terms, a term too long, none, only blanks, no page: refused.
+    let many: Vec<String> = (0..17).map(|i| format!("w{i}")).collect();
+    let request = serde_json::json!({ "op": "find", "page": 1, "terms": many });
+    refused(served.ask(&request.to_string()), "bad-request");
+    let request = serde_json::json!({ "op": "find", "page": 1, "terms": ["x".repeat(101)] });
+    refused(served.ask(&request.to_string()), "bad-request");
+    refused(served.ask(r#"{"op":"find","page":1}"#), "bad-request");
+    refused(
+        served.ask(r#"{"op":"find","page":1,"terms":["  "]}"#),
+        "bad-request",
+    );
+    refused(served.ask(r#"{"op":"find","terms":["a"]}"#), "bad-request");
+    refused(
+        served.ask(r#"{"op":"find","page":2,"terms":["a"]}"#),
+        "out-of-range",
+    );
+    // At the limits it answers; a word that isn't there finds nothing.
+    let at_cap: Vec<String> = (0..16).map(|i| format!("w{i}")).collect();
+    let request = serde_json::json!({ "op": "find", "page": 1, "terms": at_cap });
+    assert_eq!(served.ask(&request.to_string())["ok"], true);
+    let request = serde_json::json!({ "op": "find", "page": 1, "terms": ["y".repeat(100)] });
+    let answer = served.ask(&request.to_string());
+    assert_eq!(answer["matches"], serde_json::json!([]), "{answer}");
+    // Every "a" on the page is fewer than the match cap: the answer is complete.
+    let answer = served.ask(r#"{"op":"find","page":1,"terms":["a"]}"#);
+    assert_eq!(answer["truncated"], false, "{answer}");
+    // Still serving after all that.
+    assert_eq!(served.ask(r#"{"op":"count"}"#)["pages"], 2);
+    assert_eq!(served.quit(), Some(0));
+}
+
+#[test]
+fn found_words_are_placed_on_the_page_as_drawn() {
+    let Some(lib) = pdfium() else {
+        eprintln!("ARCHIVIST_PDFIUM not set: skipped");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("turned.pdf");
+    fs::write(&input, search_pdf(true)).unwrap();
+    let (mut served, hello) = Served::start(&lib, &input);
+    // The turned page is drawn landscape.
+    assert_eq!(hello["sizes"][1], serde_json::json!([842.0, 595.0]));
+    let found = served.ask(r#"{"op":"find","page":1,"terms":["grapple"]}"#);
+    let matches = found["matches"].as_array().unwrap();
+    assert_eq!(matches.len(), 2, "{found}");
+    let r = first_rect(&matches[0]);
+    // Turned clockwise, the top of the page is on the right: the word is a tall,
+    // narrow box near the right edge.
+    assert!(r[3] - r[1] > r[2] - r[0], "{r:?}");
+    assert!(r[0] > 0.8, "{r:?}");
+    assert_eq!(served.quit(), Some(0));
+}
+
+#[test]
+fn the_reader_finds_words_through_the_serve_mode() {
+    use archivist_core::reader::PdfBook;
+    let Some(lib) = pdfium() else {
+        eprintln!("ARCHIVIST_PDFIUM not set: skipped");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("search.pdf");
+    fs::write(&path, search_pdf(false)).unwrap();
+    let book = PdfBook::open(
+        &RenderConfig::new(HELPER, lib),
+        &path,
+        std::time::Duration::from_secs(60),
+    )
+    .unwrap();
+    // Terms are cleaned and capped before they are sent: repeats, blanks and the ones
+    // past the caps are dropped or cut, so the helper never refuses them.
+    let mut terms: Vec<String> = vec!["  grapple ".into(), "GRAPPLE".into(), "".into()];
+    terms.extend((0..30).map(|i| format!("filler{i}")));
+    terms.push("x".repeat(500));
+    let found = book.find(1, &terms).unwrap();
+    assert_eq!(found.matches.len(), 2, "{found:?}");
+    assert!(found.matches.iter().all(|m| m.term == 0));
+    assert!(!found.truncated);
+    assert!(book.find(1, &[]).unwrap().matches.is_empty());
+    assert!(book.find(5, &["a".into()]).is_err());
+    // Pages are still drawn by the same helper.
+    assert!(book.page(1, 400).is_ok());
+}
