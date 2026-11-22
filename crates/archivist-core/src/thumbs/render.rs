@@ -26,7 +26,10 @@ use std::{
     ops::ControlFlow,
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::{mpsc, Condvar, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Condvar, Mutex,
+    },
     time::{Duration, Instant},
 };
 
@@ -194,14 +197,30 @@ static SLOTS: Slots = Slots {
 
 struct Slot;
 
+/// How often a wait for a helper slot or for the helper looks at the cancel flag.
+const CANCEL_POLL: Duration = Duration::from_millis(10);
+
 impl Slot {
-    fn acquire() -> Slot {
+    /// Wait for a free slot; `None` once `cancel` is set (a cancelled analysis must not
+    /// queue behind the helpers already running).
+    fn acquire(cancel: Option<&AtomicBool>) -> Option<Slot> {
+        let cancelled = || cancel.is_some_and(|c| c.load(Ordering::Relaxed));
         let mut busy = SLOTS.busy.lock().unwrap_or_else(|e| e.into_inner());
         while *busy >= MAX_HELPERS {
-            busy = SLOTS.freed.wait(busy).unwrap_or_else(|e| e.into_inner());
+            if cancelled() {
+                return None;
+            }
+            busy = SLOTS
+                .freed
+                .wait_timeout(busy, CANCEL_POLL)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+        if cancelled() {
+            return None;
         }
         *busy += 1;
-        Slot
+        Some(Slot)
     }
 }
 
@@ -233,15 +252,26 @@ enum Ran {
     },
     /// We stopped it at the deadline.
     Stopped,
+    /// The caller cancelled: it was stopped (or never started).
+    Cancelled,
     /// It could not be started or waited for.
     Failed(String),
 }
 
 /// Run the helper with `args` (after `--pdfium <lib>`) within `timeout` (its own
 /// watchdog gets the same; we kill its process tree [`KILL_GRACE`] later), keeping
-/// up to `max_stdout` bytes of its stdout.
-fn run_helper(config: &RenderConfig, args: &[OsString], timeout: Duration, max_stdout: u64) -> Ran {
-    let _slot = Slot::acquire();
+/// up to `max_stdout` bytes of its stdout. Once `cancel` is set it is stopped right
+/// away ([`Ran::Cancelled`]).
+fn run_helper(
+    config: &RenderConfig,
+    args: &[OsString],
+    timeout: Duration,
+    max_stdout: u64,
+    cancel: Option<&AtomicBool>,
+) -> Ran {
+    let Some(_slot) = Slot::acquire(cancel) else {
+        return Ran::Cancelled;
+    };
     let (mut child, mut tree) = match spawn(config, args, timeout, max_stdout > 0) {
         Ok(started) => started,
         Err(message) => return Ran::Failed(message),
@@ -268,7 +298,11 @@ fn run_helper(config: &RenderConfig, args: &[OsString], timeout: Duration, max_s
                 stop(&mut child, &mut tree);
                 return Ran::Stopped;
             }
-            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+            Ok(None) if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) => {
+                stop(&mut child, &mut tree);
+                return Ran::Cancelled;
+            }
+            Ok(None) => std::thread::sleep(CANCEL_POLL),
             Err(e) => {
                 stop(&mut child, &mut tree);
                 return Ran::Failed(e.to_string());
@@ -385,11 +419,12 @@ pub(crate) fn render_within(
         "--max-bytes".into(),
         config.max_bytes.to_string().into(),
     ];
-    let (code, stderr) = match run_helper(config, &args, timeout, 0) {
+    let (code, stderr) = match run_helper(config, &args, timeout, 0, None) {
         Ran::Exited { code, stderr, .. } => (code, stderr),
         Ran::Stopped => {
             return Outcome::TimedOut(format!("no page within {} s (stopped)", timeout.as_secs()))
         }
+        Ran::Cancelled => return Outcome::Unavailable(CANCELLED.into()),
         Ran::Failed(message) => return Outcome::Unavailable(message),
     };
     let why = |what: &str| because(what, &stderr);
@@ -422,6 +457,22 @@ pub(crate) fn info(
     text_pages: u32,
     text_chars: usize,
 ) -> InfoOutcome {
+    info_until(config, pdf, text_pages, text_chars, None)
+}
+
+/// What a helper run stopped by its caller's cancel flag reports.
+pub(crate) const CANCELLED: &str = "stopped (cancelled)";
+
+/// [`info`] that gives up as soon as `cancel` is set (also while it waits for a helper
+/// slot): [`InfoOutcome::Unavailable`] with [`CANCELLED`], so nothing is recorded and
+/// the file is read again next time.
+pub(crate) fn info_until(
+    config: &RenderConfig,
+    pdf: &Path,
+    text_pages: u32,
+    text_chars: usize,
+    cancel: Option<&AtomicBool>,
+) -> InfoOutcome {
     let pdf = std::path::absolute(pdf).unwrap_or_else(|_| pdf.to_owned());
     let args: Vec<OsString> = vec![
         "--info".into(),
@@ -435,7 +486,8 @@ pub(crate) fn info(
         text_chars.to_string().into(),
     ];
     let limit = MAX_INFO_BYTES.max(text_chars as u64 * 4 + 64 * 1024);
-    let (code, stdout, stderr) = match run_helper(config, &args, config.timeout, limit + 1) {
+    let (code, stdout, stderr) = match run_helper(config, &args, config.timeout, limit + 1, cancel)
+    {
         Ran::Exited {
             code,
             stdout,
@@ -447,6 +499,7 @@ pub(crate) fn info(
                 config.timeout.as_secs()
             ))
         }
+        Ran::Cancelled => return InfoOutcome::Unavailable(CANCELLED.into()),
         Ran::Failed(message) => return InfoOutcome::Unavailable(message),
     };
     let why = |what: &str| because(what, &stderr);
@@ -659,7 +712,7 @@ pub fn pdf_text(
         config.max_bytes.to_string().into(),
     ];
     let timeout = timeout.max(Duration::from_secs(1));
-    let _slot = Slot::acquire();
+    let _slot = Slot::acquire(None);
     let started = Instant::now();
     let (mut child, mut tree) = match spawn(config, &args, timeout, true) {
         Ok(started) => started,
@@ -801,7 +854,7 @@ mod tests {
             .map(|_| {
                 let (running, peak) = (running.clone(), peak.clone());
                 std::thread::spawn(move || {
-                    let _slot = Slot::acquire();
+                    let _slot = Slot::acquire(None);
                     let now = running.fetch_add(1, Ordering::SeqCst) + 1;
                     peak.fetch_max(now, Ordering::SeqCst);
                     std::thread::sleep(Duration::from_millis(30));
@@ -813,6 +866,15 @@ mod tests {
             t.join().unwrap();
         }
         assert!(peak.load(Ordering::SeqCst) <= MAX_HELPERS);
+    }
+
+    #[test]
+    fn a_cancelled_wait_for_a_helper_slot_gives_up() {
+        let cancel = AtomicBool::new(true);
+        // Free slots or not, a cancelled caller starts no helper.
+        assert!(Slot::acquire(Some(&cancel)).is_none());
+        cancel.store(false, Ordering::SeqCst);
+        assert!(Slot::acquire(Some(&cancel)).is_some());
     }
 
     #[test]

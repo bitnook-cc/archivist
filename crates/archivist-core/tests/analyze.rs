@@ -1491,3 +1491,49 @@ fn a_file_that_crashed_extraction_is_skipped_next_time() {
     let attempts = dir.path().join(".archivist").join("attempts");
     assert_eq!(fs::read_dir(&attempts).map(|d| d.count()).unwrap_or(0), 0);
 }
+
+/// A cancel stops the analysis within moments even while the PDF helper is stuck on
+/// files (and more wait for a helper slot): the helpers are stopped, nothing is
+/// recorded for those files and no suggestion is written.
+#[test]
+fn cancel_mid_extraction_stops_stuck_pdf_helpers() {
+    use std::sync::atomic::Ordering;
+    use std::time::{Duration, Instant};
+    archivist_core::home::isolate_for_tests();
+    let dir = tempfile::tempdir().unwrap();
+    // The fake helper sleeps a minute on these (its timeout here is 15 s).
+    for i in 0..8 {
+        write(
+            dir.path(),
+            &format!("hang {i}.pdf"),
+            &pdf(&format!("Stuck {i}"), "x"),
+        );
+    }
+    let mut library = Library::create(dir.path(), "T", "ttrpg").unwrap();
+    library.set_renderer(Some(fake_renderer()));
+    let cancel = AtomicBool::new(false);
+    library.scan(&NoProgress, &cancel).unwrap();
+
+    let started = Instant::now();
+    let report = std::thread::scope(|s| {
+        s.spawn(|| {
+            std::thread::sleep(Duration::from_millis(300));
+            cancel.store(true, Ordering::Relaxed);
+        });
+        library.analyze(&NoProgress, &cancel).unwrap()
+    });
+    let took = started.elapsed();
+    assert!(report.cancelled);
+    assert!(took < Duration::from_secs(3), "{took:?}");
+    // Not an error, nothing cached: the next analysis reads them again.
+    assert!(
+        report.extract.errors.is_empty(),
+        "{:?}",
+        report.extract.errors
+    );
+    assert_eq!(report.extract.content, 0);
+    assert!(all_suggestions(&library).is_empty());
+    let uid = uid_of(&library, "hang 0.pdf");
+    let detail = library.catalog().item_get(&uid).unwrap().unwrap();
+    assert!(!detail.signals.iter().any(|s| s.source == "pdfinfo"));
+}
