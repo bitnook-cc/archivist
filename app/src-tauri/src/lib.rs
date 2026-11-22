@@ -26,10 +26,10 @@ mod updates;
 use archivist_core::{Library, PlanScope, Preset};
 use dto::{
     BackupRef, BackupRestored, CloudPlan, CloudProgress, CloudScope, Facet, FacetCounts,
-    FilingResult, HistoryEntry, Item, ItemPage, ItemQuery, ItemTag, LibraryInfo, LibrarySettings,
-    LookupAdded, LookupDraft, LookupProgress, Lookups, OntologyNode, OntologyTree, OpenOutcome,
-    PlanPreview, PresetInfo, Proposals, ReaderBook, ReaderPosition, ReaderState, ScanProgress,
-    StatsOut, TagValue,
+    FilingResult, HistoryEntry, Item, ItemPage, ItemQuery, ItemTag, LibraryDeleted, LibraryInfo,
+    LibrarySettings, LookupAdded, LookupDraft, LookupProgress, Lookups, OntologyNode, OntologyTree,
+    OpenOutcome, PlanPreview, PresetInfo, Proposals, ReaderBook, ReaderPosition, ReaderState,
+    ScanProgress, StatsOut, TagValue,
 };
 use organize::Progress;
 use recent::{RecentLibrary, RecentStore};
@@ -363,6 +363,54 @@ fn library_close<R: Runtime>(app: AppHandle<R>, state: State<'_, AppState>) -> C
     state.close()?;
     menu::set_library_open(&app, false);
     Ok(())
+}
+
+/// Delete the open library (design §3, "Deleting a library"): refused like other changes
+/// while a scan, Organize or look-ups run, while an Organize run is interrupted or
+/// another computer has it open (the library stays open then). Otherwise the library is
+/// closed the same way as `library_close` (scan, thumbnails, reader, indexing, look-ups,
+/// cloud and heartbeat stop), then the core deletes its search index and `.archivist`.
+/// The user's files are never touched. When deleting fails after the library was
+/// closed, `error` says why.
+#[tauri::command(async)]
+fn library_delete<R: Runtime>(
+    app: AppHandle<R>,
+    state: State<'_, AppState>,
+    session: Option<u64>,
+) -> CmdResult<LibraryDeleted> {
+    let open = state.take_for_delete(session)?;
+    menu::set_library_open(&app, false);
+    let root = open.root.clone();
+    let name = open.config.name.clone();
+    let closed_only = |error: String| LibraryDeleted {
+        name: name.clone(),
+        root: root.display().to_string(),
+        error: Some(error),
+        ..LibraryDeleted::default()
+    };
+    let Some(library) = open.into_library() else {
+        return Ok(closed_only(
+            "Archivist couldn't stop its work on this library in time. The library was closed, not deleted. Please try again."
+                .into(),
+        ));
+    };
+    match library.delete() {
+        Ok(report) => {
+            app.state::<RecentStore>().remove(&root);
+            Ok(LibraryDeleted {
+                name: report.name,
+                root: report.root.display().to_string(),
+                index_bytes: report.index_bytes,
+                meta_bytes: report.meta_bytes,
+                leftover: report.leftover.map(|p| p.display().to_string()),
+                error: None,
+            })
+        }
+        Err(e) => Ok(closed_only(format!(
+            "{} The library was closed, not deleted.",
+            state::delete_error(e)
+        ))),
+    }
 }
 
 #[tauri::command(async)]
@@ -1407,6 +1455,7 @@ fn with_commands<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
             library_restore_backup,
             library_new_catalog,
             library_close,
+            library_delete,
             library_recent,
             library_recent_remove,
             library_stats,

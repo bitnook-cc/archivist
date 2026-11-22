@@ -64,6 +64,21 @@ pub enum OpenOutcome {
     },
 }
 
+/// `library_delete` result. With `error`, the library was closed but not deleted.
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LibraryDeleted {
+    pub name: String,
+    pub root: String,
+    /// Bytes of the search index deleted on this computer.
+    pub index_bytes: u64,
+    /// Bytes of `.archivist` freed.
+    pub meta_bytes: u64,
+    /// What could not be removed (a program held a file): no longer a library.
+    pub leftover: Option<String>,
+    pub error: Option<String>,
+}
+
 /// `backup_restore` result: where the library is now, and why the restore failed (if it did).
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
