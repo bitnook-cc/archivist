@@ -22,6 +22,18 @@ export interface DialogProps {
 }
 
 /** Modal sheet. Header with title + close, scrollable body, optional sticky footer. */
+/**
+ * Whether Escape belongs to the focused field rather than the sheet: a text field with something
+ * in it (Escape clears or cancels it), or anything marked `data-esc-local`.
+ */
+export function escapeStaysInField(el: Element | null): boolean {
+  if (!el) return false;
+  if (el.closest("[data-esc-local]")) return true;
+  if (el instanceof HTMLTextAreaElement) return el.value !== "";
+  if (el instanceof HTMLInputElement) return !["checkbox", "radio", "button", "submit", "range", "color", "file"].includes(el.type) && el.value !== "";
+  return false;
+}
+
 export function Dialog({ open, onOpenChange, title, description, size = "md", children, footer, locked, hideClose, className, headerExtra, icon }: DialogProps) {
   return (
     <RD.Root open={open} onOpenChange={(o) => (!locked || o) && onOpenChange(o)}>
@@ -38,7 +50,11 @@ export function Dialog({ open, onOpenChange, title, description, size = "md", ch
             const target = el.querySelector<HTMLElement>("[data-autofocus]");
             (target ?? el).focus({ preventScroll: true });
           }}
-          onEscapeKeyDown={(e) => locked && e.preventDefault()}
+          onEscapeKeyDown={(e) => {
+            // Radix hears Escape first (document, capture), so a field's own Escape (clear the
+            // search, cancel a rename) would also close the whole sheet (F15).
+            if (locked || escapeStaysInField(document.activeElement)) e.preventDefault();
+          }}
           onPointerDownOutside={(e) => locked && e.preventDefault()}
         >
           <header className="dialog__header">

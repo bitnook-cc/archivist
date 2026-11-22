@@ -131,8 +131,22 @@ export function ReviewScreen() {
     if (busy) return toast({ title: BUSY_HINT });
     const ids = sure.map((p) => p.id);
     setHeroDismissed(true);
+    const uids = sure.map((p) => p.item.uid);
     void run(ids, () => acceptAll.mutateAsync(HIGH_CONFIDENCE), failed).then((n) => {
-      if (n !== undefined) toast({ tone: "success", title: `Accepted ${plural(n, "item")}`, description: items.length > ids.length ? "Now let’s look at the rest." : undefined });
+      if (n === undefined) return;
+      toast({
+        tone: "success",
+        title: `Accepted ${plural(n, "item")}`,
+        description: items.length > ids.length ? "Now let’s look at the rest." : undefined,
+        // Nothing has moved yet: the placements can be taken back (F14).
+        action: {
+          label: "Undo",
+          onClick: () =>
+            Promise.all(uids.map((uid) => unplace.mutateAsync(uid)))
+              .then(() => unhide(ids))
+              .catch((e) => toast({ tone: "error", title: "Couldn't undo all of that", description: String(e) })),
+        },
+      });
     });
   }
 

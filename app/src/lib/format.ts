@@ -89,6 +89,11 @@ export const STATUS: Record<ItemStatus, { label: string; tone: Tone }> = {
   filed: { label: "Organized", tone: "success" },
 };
 
+/** How to show a status; one this version doesn't know (a newer core) shows plainly instead of failing (F15). */
+export function statusOf(status: string): { label: string; tone: Tone } {
+  return (STATUS as Record<string, { label: string; tone: Tone }>)[status] ?? { label: status, tone: "neutral" };
+}
+
 export function sourceLabel(source: string) {
   if (source.startsWith("provider:")) return "Look-up";
   return (

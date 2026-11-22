@@ -8,6 +8,30 @@ import { PagedReader } from "./PagedReader";
 import "./reader.css";
 
 /** The reader, over the whole window. The library underneath stays exactly as it was. */
+const FOCUSABLE = 'button:not([disabled]), a[href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
+/** The reader is modal: Tab and Shift+Tab go round its own controls, never into the library behind it (F15). */
+export function trapFocus(e: { key: string; shiftKey: boolean; currentTarget: HTMLElement; preventDefault: () => void }) {
+  if (e.key !== "Tab") return;
+  const root = e.currentTarget;
+  const items = Array.from(root.querySelectorAll<HTMLElement>(FOCUSABLE));
+  const active = document.activeElement;
+  if (!items.length) {
+    e.preventDefault();
+    root.focus();
+    return;
+  }
+  const first = items[0];
+  const last = items[items.length - 1];
+  if (e.shiftKey && (active === first || active === root || !root.contains(active))) {
+    e.preventDefault();
+    last.focus();
+  } else if (!e.shiftKey && (active === last || !root.contains(active))) {
+    e.preventDefault();
+    first.focus();
+  }
+}
+
 export function Reader() {
   const target = useReader((s) => s.target);
   if (!target) return null;
@@ -134,7 +158,7 @@ function ReaderOverlay({ target }: { target: ReaderTarget }) {
   }
 
   return (
-    <div ref={rootRef} className="reader" role="dialog" aria-modal="true" aria-label={`Reading ${target.title}`} tabIndex={-1}>
+    <div ref={rootRef} className="reader" role="dialog" aria-modal="true" aria-label={`Reading ${target.title}`} tabIndex={-1} onKeyDown={trapFocus}>
       {body}
     </div>
   );

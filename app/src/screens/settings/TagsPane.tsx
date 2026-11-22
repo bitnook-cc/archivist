@@ -3,7 +3,7 @@
 import { CalendarRange, ChevronRight, Pencil, Plus, Trash2 } from "lucide-react";
 import { useState, type FormEvent } from "react";
 import type { Facet, TagValue } from "../../api";
-import { useFacetAdd, useFacetRemove, useFacetRename, useFacets, useNodeMerge, useNodeRename, useTagValues } from "../../api/queries";
+import { useFacetAdd, useFacetRemove, useFacetRename, useFacets, useNodeMerge, useNodeRename, useTagValues, settle } from "../../api/queries";
 import { plural } from "../../lib/format";
 import { useBusy } from "../../state/store";
 import { Button, IconButton, Loading, TextField, toast } from "../../ui";
@@ -20,7 +20,7 @@ export function TagsPane() {
     e.preventDefault();
     const label = name.trim();
     if (!label) return;
-    add.mutate(label, {
+    settle(add.mutateAsync(label), {
       onSuccess: (f) => {
         setName("");
         toast({ tone: "success", title: `Added “${f.label}”`, description: "Add its tags in the Details panel of any item." });
@@ -87,7 +87,7 @@ function Group({ group }: { group: Facet }) {
     const next = label.trim();
     setEditing(false);
     if (!next || next === group.label) return setLabel(group.label);
-    rename.mutate({ id: group.id, label: next }, { onError: (e) => (setLabel(group.label), failed("Couldn’t rename the group")(e)) });
+    settle(rename.mutateAsync({ id: group.id, label: next }), { onError: (e) => (setLabel(group.label), failed("Couldn’t rename the group")(e)) });
   }
 
   return (
@@ -129,7 +129,7 @@ function Group({ group }: { group: Facet }) {
               variant="danger"
               loading={remove.isPending}
               onClick={() =>
-                remove.mutate(group.id, {
+                settle(remove.mutateAsync(group.id), {
                   onSuccess: () => toast({ title: `Removed “${group.label}”` }),
                   onError: failed("Couldn’t remove the group"),
                   onSettled: () => setConfirm(false),
@@ -194,7 +194,7 @@ function Value({ value, others, group }: { value: TagValue; others: TagValue[]; 
     const next = name.trim();
     setMode(null);
     if (!next || next === value.name) return setName(value.name);
-    rename.mutate({ id: value.id, name: next }, { onError: (e) => (setName(value.name), failed("Couldn’t rename the tag")(e)) });
+    settle(rename.mutateAsync({ id: value.id, name: next }), { onError: (e) => (setName(value.name), failed("Couldn’t rename the tag")(e)) });
   }
 
   return (
@@ -243,14 +243,11 @@ function Value({ value, others, group }: { value: TagValue; others: TagValue[]; 
             onClick={() => {
               const target = others.find((o) => o.id === into);
               if (!target) return;
-              merge.mutate(
-                { id: value.id, intoId: target.id },
-                {
+              settle(merge.mutateAsync({ id: value.id, intoId: target.id }), {
                   onSuccess: () => toast({ tone: "success", title: `“${value.name}” is now “${target.name}”`, description: `Archivist will read “${value.name}” as “${target.name}” from now on.` }),
                   onError: failed("Couldn’t merge the tags"),
                   onSettled: () => setMode(null),
-                },
-              );
+                },);
             }}
           >
             Merge

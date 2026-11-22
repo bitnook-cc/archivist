@@ -170,3 +170,15 @@ export function useLookupChange<A>(fn: (a: A) => Promise<Lookups>) {
     onError: () => qc.invalidateQueries({ queryKey: keys.providers(root) }),
   });
 }
+
+/**
+ * Run a mutation's outcome callbacks from its promise (`mutateAsync`), not per-call `mutate`
+ * options: those never fire once the component that called them unmounted, so a failed undo
+ * would say nothing if the user switched view meanwhile (F15).
+ */
+export function settle<T>(p: Promise<T>, on: { onSuccess?: (data: T) => void; onError?: (e: unknown) => void; onSettled?: () => void }): void {
+  p.then(
+    (data) => on.onSuccess?.(data),
+    (e) => on.onError?.(e),
+  ).finally(() => on.onSettled?.());
+}

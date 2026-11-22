@@ -1,7 +1,7 @@
 import { CirclePause, History, TriangleAlert, Undo2, Wand2 } from "lucide-react";
 import { useState } from "react";
 import type { FilingResult, HistoryEntry } from "../../api";
-import { useHistory, useJournalStrays, useResume, useRollback, useUndo } from "../../api/queries";
+import { useHistory, useJournalStrays, useResume, useRollback, useUndo, settle } from "../../api/queries";
 import { formatDate, plural, relativeTime } from "../../lib/format";
 import { useBusy, useUI } from "../../state/store";
 import { Badge, Button, Dialog, EmptyState, Loading, toast, Toolbar, Tooltip } from "../../ui";
@@ -94,10 +94,10 @@ export function HistoryScreen() {
                     ) : h.status === "interrupted" ? (
                       <div className="hrow__actions">
                         <Badge tone="warning">Didn’t finish</Badge>
-                        <Button size="sm" variant="ghost" disabled={disabled} loading={isRunning && rollback.isPending} onClick={() => rollback.mutate(h.id, { onSuccess: report("Put back"), onError: fail })}>
+                        <Button size="sm" variant="ghost" disabled={disabled} loading={isRunning && rollback.isPending} onClick={() => settle(rollback.mutateAsync(h.id), { onSuccess: report("Put back"), onError: fail })}>
                           {pendingText(h).rollback}
                         </Button>
-                        <Button size="sm" variant="secondary" disabled={disabled} loading={isRunning && resume.isPending} onClick={() => resume.mutate(h.id, { onSuccess: report("Finished"), onError: fail })}>
+                        <Button size="sm" variant="secondary" disabled={disabled} loading={isRunning && resume.isPending} onClick={() => settle(resume.mutateAsync(h.id), { onSuccess: report("Finished"), onError: fail })}>
                           {pendingText(h).resume}
                         </Button>
                       </div>
@@ -146,7 +146,7 @@ export function HistoryScreen() {
               onClick={() => {
                 const h = confirm!;
                 setConfirm(null);
-                undo.mutate(h.id, { onSuccess: report("Undone"), onError: fail });
+                settle(undo.mutateAsync(h.id), { onSuccess: report("Undone"), onError: fail });
               }}
             >
               Undo

@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { onInterrupted, type HistoryEntry } from "../../api";
-import { usePendingJournals, useResume, useRollback } from "../../api/queries";
+import { usePendingJournals, useResume, useRollback, settle } from "../../api/queries";
 import { plural } from "../../lib/format";
 import { useBusy, useUI } from "../../state/store";
 import { Button, Dialog, Spinner, toast } from "../../ui";
@@ -75,10 +75,10 @@ export function PendingPrompt() {
               Decide later
             </Button>
             <div className="spacer" />
-            <Button variant="secondary" disabled={scanning} onClick={() => rollback.mutate(entry.id, done("Everything is back where it was"))}>
+            <Button variant="secondary" disabled={scanning} onClick={() => settle(rollback.mutateAsync(entry.id), done("Everything is back where it was"))}>
               {t.rollback}
             </Button>
-            <Button variant="primary" autoFocus disabled={scanning} onClick={() => resume.mutate(entry.id, done("All organized"))}>
+            <Button variant="primary" autoFocus disabled={scanning} onClick={() => settle(resume.mutateAsync(entry.id), done("All organized"))}>
               {t.resume}
             </Button>
           </>

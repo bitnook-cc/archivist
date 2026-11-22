@@ -102,6 +102,8 @@ export function EpubReader({ book, onProgress, onClose }: { book: ReaderBook; on
   // Open the book.
   useEffect(() => {
     let cancelled = false;
+    // The book object holds blob URLs of every resource it loaded: released with the reader (F15).
+    let opened: { destroy?(): void } | null = null;
     const host = hostRef.current;
     (async () => {
       // Read by foliate when it creates a page's frame (patched in at build time, vite.config.ts).
@@ -111,6 +113,11 @@ export function EpubReader({ book, onProgress, onClose }: { book: ReaderBook; on
       if (!res.ok) throw new Error((await res.text()) || "The book couldn't be read.");
       const file = new File([await res.blob()], "book.epub", { type: "application/epub+zip" });
       const bookObj = await makeBook(file);
+      opened = bookObj;
+      if (cancelled) {
+        bookObj.destroy?.();
+        return;
+      }
       // The second lock after the CSP: every resource of the book is cleaned before the
       // renderer sees it, whatever type it claims (F10, see sanitize.ts). The type is set
       // right away: foliate's own listener (after this one) reads it synchronously.
@@ -190,6 +197,7 @@ export function EpubReader({ book, onProgress, onClose }: { book: ReaderBook; on
       viewRef.current?.close();
       viewRef.current?.remove();
       viewRef.current = null;
+      opened?.destroy?.();
     };
   }, [book, onKey, next, prev, left, right]);
 
