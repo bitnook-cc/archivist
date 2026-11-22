@@ -679,6 +679,7 @@ Foundation and File Provider files (Dropbox, OneDrive) are downloaded by reading
 | `reader_set_rtl` | `{ token: string, rtl: boolean }` | `null` — kept for the book's series | ✅ |
 | `reader_open_content` | `{ session?: number, hash: string, at: ContentAt }` | `ReaderContent` — opens a file *of that content*, not the item's preferred one | ✅ |
 | `reader_find` | `{ token: string, page: number, terms: string[] }` | `PageFind` — where the words are on one PDF page | ✅ |
+| `reader_outline` | `{ token: string }` | `OutlineItem[]` — a PDF's bookmarks `{ title, depth, page }` (`page` null when it points nowhere here); empty for other books | ✅ |
 | `search_inside` | `{ session?: number, query: InsideQuery }` | `InsideResults` — pages with the words, grouped by book | ✅ |
 | `item_set_reading` | `{ uid: string, reading: "unmarked" \| "reading" \| "read" }` | `{ "reading": … }` | ✅ |
 
@@ -787,7 +788,9 @@ reading status; the title search is not applied. "More in this book" is the same
                 "matchedPages": 12, "morePages": true,
                 "pages": [{ "citation": { "hash": "b3:…(64 hex)", "page": 196, "label": "195",
                                           "cite": "b3:…#p=196" },
-                            "at": { "page": 196 },        // for reader_open_content
+                            "at": { "page": 196 },        // for reader_open_content; an EPUB / text hit:
+                                                          // citation.page null, cite "b3:…#spine=4&char=1830",
+                                                          // at { "spine": 4, "offset": 1830 } (section start)
                             "heading": "Chapter 9: Combat › Grappling" | null,
                             "snippet": "…a special melee attack, a grapple…",
                             "highlights": [[27, 34]],     // character ranges of matched words

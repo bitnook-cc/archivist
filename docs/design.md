@@ -389,9 +389,10 @@ not synced: the folder is disposable (`Thumbs::clear`, CLI `archivist thumbs --c
   at most 2048 px a side) and writes a PNG; exit 0 = written, 3 no pages, 4 needs a
   password, 5 PDFium cannot read it, 6 over `--max-bytes`, 7 its own watchdog fired
   (it exits after `--timeout` even if nobody waits), 8 PDFium not loadable, 2 bad
-  arguments (`--version` says `protocol 5`: version 2 added the reader's long-lived
+  arguments (`--version` says `protocol 6`: version 2 added the reader's long-lived
   `--serve` mode, §9.1, version 3 `--info`, §6.5, version 4 `--text`, below, version 5
-  the `--serve` request `find`, §9.1). Core checks the render cap before
+  the `--serve` request `find`, version 6 the `--serve` request `outline`, §9.1). Core
+  checks the render cap before
   starting it (`thumbs::render::MAX_RENDER_PDF_BYTES`, 4 GiB, `RenderConfig::max_bytes`;
   PDFium reads lazily and runs out of process with a time limit, so 4 GiB is only a
   sanity bound beyond real books and scans). There is no pre-scan of the file: a helper
@@ -1159,7 +1160,8 @@ switch with its estimate and one-time prompt, cleaning up indexes, the app's
 background scheduling (below) and "Inside books" search (below and §9).
 
 - **Content only, keyed by hash.** The index stores what is a property of a file's
-  bytes: the cleaned text of every PDF page (zstd-compressed), page labels, the outline.
+  bytes: the cleaned text of every PDF page and of every section of an EPUB or
+  plain-text / HTML file (zstd-compressed), page labels, outline headings, the outline.
   Place, tags, title, file type and reading status are never copied: a search resolves
   its filters in the catalog first (`Catalog::content_states(Some(&ContentFilter))`:
   the browser's `ItemFilter` SQL plus reading status and items) to a set of content
@@ -1176,9 +1178,10 @@ background scheduling (below) and "Inside books" search (below and §9).
 - **Store** (`text.sqlite3`, `index::store`): `meta` (library id, schema,
   `INDEX_VERSION`), `docs` (one row per hash: its current generation, kind,
   `TEXT_VERSION`, units, characters, language, OCR count), `gens` (last generation per
-  hash, never reused), `units` (per page: number, label, outline heading, characters,
-  compressed cleaned text, running heads / quality / `needs_ocr` columns for later
-  phases), `outline`, `outcomes` (declined or crashed per `TEXT_VERSION`), `queue`
+  hash, never reused), `units` (per page or section: number, label, outline heading,
+  characters, compressed cleaned text, its running heads, `quality` ok / poor,
+  `needs_ocr`, and for a section its spine index and `char_from` / `char_to`),
+  `outline`, `outcomes` (declined or crashed per `TEXT_VERSION`), `queue`
   (priority, reason, `not_before`, a `slow` mark for 4 × the time limit), `orphans`.
   Writing a generation is **one transaction** with the engine's rows: the old
   generation's rows go and the new ones arrive together, so search never sees half a
@@ -1186,10 +1189,13 @@ background scheduling (below) and "Inside books" search (below and §9).
 - **Engine** (`index::engine::SearchEngine`, decided in `docs/indexing.md` §10 Q7):
   add the units of a generation inside the caller's transaction, remove a hash, search
   a parsed query with an optional hash filter (ranked `(hash, gen, page)` hits, never row
-  ids), size, rebuild from stored text, maintain. `index::fts::Fts5Engine`: two
-  contentless FTS5 tables (`unicode61 remove_diacritics 2`, and with `porter` for
-  English stemming), row id `docs.id << 20 | page`; BM25 of the stemmed table plus 1.5 ×
-  that of the exact one when the page matches exactly too (both matched in full and
+  ids), size, rebuild from stored text, maintain. A unit is added with its searchable
+  text (running heads left out), its outline heading and a weight. `index::fts::Fts5Engine`:
+  two contentless FTS5 tables (`unicode61 remove_diacritics 2`, and with `porter` for
+  English stemming), each with a `body` and a `heading` column (a word may match
+  either; BM25 weighs the heading 2 ×), row id `docs.id << 20 | page`; BM25 of the
+  stemmed table plus 1.5 × that of the exact one when the page matches exactly too,
+  multiplied by the unit's weight from `fts_weight` (0.25 for a poor page) (both matched in full and
   joined: `tools/index-bench/RESULTS.md`); phrases checked on the exact table; typo
   fallback through a vocabulary with a trigram index (rebuilt after a pass), used only
   for a word that matches nothing. A conformance suite (`index::conformance`) runs
@@ -1197,32 +1203,66 @@ background scheduling (below) and "Inside books" search (below and §9).
 - **Query** (`index::query`): words (all on one page, stemmed), `"phrases"` (exact),
   `-word` / `-"phrase"`, `a OR b`; parsed into Archivist's own tree, every token
   quoted when compiled, so no user text reaches FTS5's parser.
-- **Clean-up** (`index::clean`, `TEXT_VERSION` 1): NFKC, soft hyphens and zero-width
-  characters removed, control characters removed, line-end hyphenation joined unless the
-  hyphenated form is more common in the same book; pages under 100 characters are
-  `needs_ocr`. Running heads, quality scores and watermark removal are phase 1b
-  (`clean::phase_1b_rules`, a no-op).
+- **Clean-up** (`index::clean`, `TEXT_VERSION` 2), per PDF, in this order. NFKC, soft
+  hyphens, zero-width and control characters removed. *Storefront watermarks*: a line
+  among the 3 first or last non-empty lines of a page that repeats (digits replaced, case
+  and spacing ignored) at the edge of more than half the pages (at least 2) and holds an
+  e-mail address, an order / transaction / invoice number or "licensed to" / "prepared
+  for" / "purchased by" is removed everywhere in the document; only the count is kept
+  (`docs.watermark_lines`). *Hyphenation*: a line ending in `<letter>-` followed by a
+  lowercase letter is joined unless the hyphenated form is more common in the same book.
+  *Running heads*: a line among the 2 first or last non-empty lines that repeats (digits
+  replaced) at the edge of more than half the pages, or of more than half of the even or
+  of the odd pages (at least 3 of them), in a document of at least 4 pages, stays in the
+  stored text but is left out of the engine and of snippets (page numbers are caught by
+  this too). *Quality*: with at least 50 non-space characters, a page is poor when over
+  5 % are private-use or U+FFFD characters, under 60 % are letters or digits, or under
+  half of its tokens look like words or numbers; poor pages are `quality = 'poor'`,
+  `needs_ocr` and weighted 0.25. Pages under 100 characters are `needs_ocr`. Reading
+  order stays PDFium's. EPUB and text sections get NFKC, collapsed whitespace and the
+  quality score.
+- **EPUB and text sections** (`index::sections`): read in this process. An EPUB's spine
+  documents (an HTML or text file is spine 0) are cut at block boundaries into sections
+  of at most 8,000 characters (an `h1` / `h2` starts a new one; a longer block is cut at
+  whitespace); each records its spine index and `[char_from, char_to)` in UTF-16 units of
+  that spine document's text content (text and CDATA under `<body>` in document order,
+  without `script`, `style` and what the reader's sanitiser drops with its content), the
+  text the reader's `textNodes` and foliate's search walk. `h1`–`h3` give the heading
+  path and the outline. Limits: the reader's 200 MB per EPUB, the ZIP directory limits,
+  10,000 spine items, 32 MB per spine document; spine documents listed in
+  `META-INF/encryption.xml` decline the book (DRM).
 - **Worker** (`index::Worker`, on `ReadOnlyLibrary` + the index lock; never writes the
   catalog). Reconcile: a hash is live with a `present` or `pending` location; indexed
   hashes that are not (missing, excluded, superseded, no item) are orphaned — not
-  searchable, purged after 30 days (`ORPHAN_RETENTION`); PDFs with a present location
-  and no text at this `TEXT_VERSION` (nor an outcome) are queued, small first. Verified
+  searchable, purged after 30 days (`ORPHAN_RETENTION`); PDFs, EPUBs and plain-text /
+  HTML files (`index::text_kind`) with a present location and no text at this
+  `TEXT_VERSION` (nor an outcome) are queued: books whose reader position was saved in the
+  last 90 days first (`ContentState::read_at`, from `reading_progress`), most recent
+  first, then small files first. Verified
   read (D6.3): a present location whose size, mtime and file key match the catalog,
   `cloud::ensure_local` before the helper (an online-only file is skipped, stays queued,
   never downloaded), `thumbs::render::pdf_text`, then the same stat and a BLAKE3
   re-hash that must equal the queued hash; a mismatch stores nothing and sets
   `not_before`. Helper outcomes: declined → `outcomes`; crashed → `outcomes` until
   `TEXT_VERSION` changes; timed out → stays queued with 4 × the limit; unavailable or no
-  renderer → PDFs stay queued. Cancel is checked between documents and pages. EPUB
-  sections are phase 1b.
+  renderer → PDFs stay queued (EPUBs and text files are still read). EPUBs and text
+  files: `cloud::open_local` (never downloads), inside an attempting marker
+  `<index folder>/attempts/<hash>.attempt` (a file that stops the process while read
+  alone is recorded `crashed`), with their memory from `extract::BUDGET`; unparseable →
+  `declined`, an I/O error → stays queued. Cancel is checked between documents, pages and
+  spine documents.
 - **Search** (`index::search`): the limit counts books (default 50 books × 3 pages;
   200 pages fetched, doubling while books are missing), hits grouped by item, the same
   content at several paths is one hash; each page carries a snippet (~300 characters of
-  stored text around the matches, with highlight ranges), its heading, a present path
-  of that exact file, a citation (`b3:<full hash>#p=<physical page>`, label
-  alongside), the number of matched words on the page, the media type and how many
-  locations share the content; each book carries its assigned place. `index::page`
-  returns a cited page's stored text.
+  the searched text around the matches, with highlight ranges), its heading, a present
+  path of that exact file, a citation (`b3:<full hash>#p=<physical page>`, label
+  alongside, or for an EPUB / text section `b3:<full hash>#spine=<s>&char=<offset of the
+  section's start>`, serialized with the reader's `{page}` / `{spine, offset}`), the
+  number of matched words on the page, the media type and how many locations share the
+  content; each book carries its assigned place. `index::page` returns a cited page's,
+  or the section holding a cited offset's, stored text; `index::parse_citation` reads
+  both forms.
+
 - **Managing indexes** (`index::manage`). *Estimate*: PDFs and EPUBs with a present
   location; pages from the PDF info page count (`Catalog::page_counts`, the `pdfinfo`
   `page_count` signal), else the file size (300 KB a page for a PDF, 3 KB for an EPUB, at most 1,500 pages a file);
@@ -1293,8 +1333,16 @@ background scheduling (below) and "Inside books" search (below and §9).
   acceptance list with the fake helper (`tests/index.rs`: supplement citation, rename
   and move, catalog edits through a writing `Library`, replacement between scan and
   indexing and between queueing and running, eviction to the cloud, orphans and purge,
-  latency on 4,000 pages); real PDFs through PDFium in `archivist-render/tests`; the
-  CLI while a writing `Library` holds the library.
+  latency on 4,000 pages); real PDFs through PDFium in `archivist-render/tests` (also the
+  clean-up rules on real PDF text); the CLI while a writing `Library` holds the library.
+  **Evaluation set** (`tests/index_eval.rs`, run by `cargo test`): a licence-clean
+  corpus built in the test — a rulebook through the fake helper with a running head,
+  page numbers, a storefront watermark, split words, a ligature and a garbage page; an
+  EPUB built in memory; a plain-text file — with known query → page / section answers
+  (recall@3 must be 1), watermarks never shown, running heads not hits, EPUB citations
+  whose range holds the words; plus recently opened books first, a crashing EPUB
+  recorded once and a damaged EPUB declined. Each clean-up rule also has unit tests with
+  negatives (`index::clean`).
 
 ## 7. Tag providers
 
@@ -2047,7 +2095,7 @@ pass (`extract::archive::read_run`, still capped at 256 MB skipped) and keeps th
 paging forward re-reads the archive once per run, not once per page.
 
 **PDF pages** (`reader::PdfBook`): one long-lived `archivist-render --serve` helper per
-open PDF (protocol 5, `crates/archivist-render/src/serve.rs`): it loads PDFium and the
+open PDF (protocol 6, `crates/archivist-render/src/serve.rs`): it loads PDFium and the
 document once and answers line-delimited JSON on stdin — `{"op":"render","page":i,
 "width":w}` → a header line `{"ok":true,"width":W,"height":H,"len":L}` and `L` bytes of
 JPEG (quality 88) on stdout; `{"op":"find","page":i,"terms":[…]}` (protocol 5) → the
@@ -2060,7 +2108,13 @@ with `FPDF_PageToDevice` on the render's own configuration, so rotation and crop
 applied). At most 16 terms of 100 characters (more is a bad request; `PdfBook::find`
 cleans and caps them first), 256 matches, 16 rectangles a match and 3 s of searching a
 page (then `truncated`), under the same per-request watchdog and crash handling as a
-page; `{"op":"count"}`; `{"op":"quit"}` / end of stdin.
+page; `{"op":"outline"}` (protocol 6) → `{"ok":true,"outline":[{"title":…,"depth":d,
+"page":p},…],"truncated":false}`, the bookmarks as `--text` reads them, at most 5,000
+entries and 150,000 title characters (`PdfBook::outline` asks once and keeps the
+answer; the reader's **Contents** panel for PDFs, through `reader_outline(token)`,
+nested by depth, the entry of the page on screen marked; no button without bookmarks,
+or with an older helper); `{"op":"count"}`; `{"op":"quit"}` / end of stdin.
+
 Out-of-range pages and bad requests get `{"ok":false,"error":…}` and the helper carries
 on. Before it starts: the render cap (4 GiB, §3 "Rendering"; no PDF is parsed in the app, §6.5);
 over it, `ReaderError::TooLarge` and "This PDF is too large to show here. Open it in your
@@ -2105,13 +2159,18 @@ then finds the hit's words again **in that page's own text**: a PDF page with th
 helper's `find` (`reader_find`), drawn as marks placed in fractions of the page so they
 follow zoom and layout; an EPUB section with foliate's search matcher over the rendered
 section, drawn with its overlayer, the first match at or after the hit's offset being the
-current one. Up / Down (and Enter / Shift+Enter) step between the matches on that page,
+current one (they are found again whenever the section's document is loaded anew); a
+fixed-layout EPUB page, which has no overlayer, gets its matches painted with CSS Custom
+Highlights inside the page's frame where the engine has them (else the snippet shows).
+Up / Down (and Enter / Shift+Enter) step between the matches on that page,
 Left / Right still turn pages, and a small bar says "2 of 5". When nothing is found
 (normalisation differences, a comic) the page still opens and the bar shows the hit's
 snippet. A hit from "Inside books" also fetches the file's other matching pages (the
 same search, that book only): Up / Down go on past the page's last match to the next
 matching page and back to the previous one's last match, and the bar says "Page 2 of 6
-with matches" with buttons to move between them. The pure helpers are in
+with matches" with buttons to move between them. In an EPUB the moves go between the
+chapters (spine documents) with matches, since a chapter's marks cover all of its
+matching sections: "Chapter 2 of 4 with matches". The pure helpers are in
 `app/src/screens/reader/find.ts`; development builds also offer `archivist.sampleHits()` /
 `archivist.openHit()` in the console (`app/src/dev/hits.ts`).
 
@@ -2162,7 +2221,8 @@ scheme as `<img>` and `fetch`; results are printed as `[reader smoke] …`
 
 **Not yet.** In a solid RAR / 7z, pages after the first 256 MB of the archive cannot be
 shown, and each run of pages decodes the archive from its start again (one helper
-process per run). No search inside books, no bookmarks or highlights, no fixed-layout tuning
+process per run). No bookmarks or highlights of the user's own, no fixed-layout tuning
+
 for comics made as EPUB, no reading of PDFs without the renderer (they open in the
 PDF app), no per-book zoom memory, and no touch gestures beyond the mouse equivalents.
 
