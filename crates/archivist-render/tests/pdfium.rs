@@ -690,3 +690,176 @@ fn analysis_reads_pdf_details_through_the_helper() {
     assert_eq!(get("title").as_deref(), Some("Player's Handbook"));
     assert_eq!(get("page_count").as_deref(), Some("1"));
 }
+
+/// [`text_pdf_pages`] with page labels `i`, `ii`, then `195`, `196`, … and an outline:
+/// "Chapter 1" → page 0 (with "Section 1.1" → page 1 under it, through a GoTo action),
+/// "Chapter 2" → page 2. With `looping`, Chapter 2's `/Next` points back at Chapter 1.
+fn labelled_pdf(pages: usize, looping: bool) -> Vec<u8> {
+    let mut doc = Document::load_mem(&text_pdf_pages(pages)).unwrap();
+    let ids: Vec<_> = doc.get_pages().values().copied().collect();
+    let outlines = doc.new_object_id();
+    let (ch1, sec, ch2) = (
+        doc.new_object_id(),
+        doc.new_object_id(),
+        doc.new_object_id(),
+    );
+    let fit = |page: lopdf::ObjectId| Object::Array(vec![page.into(), "Fit".into()]);
+    doc.objects.insert(
+        outlines,
+        Object::Dictionary(dictionary! {
+            "Type" => "Outlines", "First" => ch1, "Last" => ch2, "Count" => 3,
+        }),
+    );
+    doc.objects.insert(
+        ch1,
+        Object::Dictionary(dictionary! {
+            "Title" => Object::string_literal("Chapter 1"), "Parent" => outlines,
+            "Next" => ch2, "First" => sec, "Last" => sec, "Count" => 1,
+            "Dest" => fit(ids[0]),
+        }),
+    );
+    doc.objects.insert(
+        sec,
+        Object::Dictionary(dictionary! {
+            "Title" => Object::string_literal("Section 1.1"), "Parent" => ch1,
+            "A" => dictionary! { "S" => "GoTo", "D" => fit(ids[1]) },
+        }),
+    );
+    let mut chapter2 = dictionary! {
+        "Title" => Object::string_literal("Chapter 2"), "Parent" => outlines,
+        "Prev" => ch1, "Dest" => fit(ids[2]),
+    };
+    if looping {
+        chapter2.set("Next", ch1);
+    }
+    doc.objects.insert(ch2, Object::Dictionary(chapter2));
+    let root = doc.trailer.get(b"Root").unwrap().as_reference().unwrap();
+    let catalog = doc.get_object_mut(root).unwrap().as_dict_mut().unwrap();
+    catalog.set("Outlines", outlines);
+    catalog.set(
+        "PageLabels",
+        dictionary! { "Nums" => vec![
+            0.into(), dictionary! { "S" => "r" }.into(),
+            2.into(), dictionary! { "S" => "D", "St" => 195 }.into(),
+        ] },
+    );
+    let mut out = Vec::new();
+    doc.save_to(&mut out).unwrap();
+    out
+}
+
+fn text_mode(lib: &std::path::Path, input: &std::path::Path) -> std::process::Output {
+    Command::new(HELPER)
+        .arg("--pdfium")
+        .arg(lib)
+        .arg("--text")
+        .arg("--input")
+        .arg(input)
+        .args(["--timeout", "15"])
+        .output()
+        .unwrap()
+}
+
+fn json_lines(out: &std::process::Output) -> Vec<serde_json::Value> {
+    String::from_utf8(out.stdout.clone())
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
+#[test]
+fn text_mode_streams_pages_labels_and_the_outline() {
+    let Some(lib) = pdfium() else {
+        eprintln!("ARCHIVIST_PDFIUM not set: skipped");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("book.pdf");
+    fs::write(&input, labelled_pdf(4, false)).unwrap();
+    let out = text_mode(&lib, &input);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let lines = json_lines(&out);
+    assert_eq!(lines.len(), 1 + 4 + 1, "{lines:?}");
+    assert_eq!(lines[0]["pages"], 4);
+    assert_eq!(lines[0]["labels"], true);
+    let labels: Vec<_> = lines[1..5].iter().map(|l| l["label"].clone()).collect();
+    assert_eq!(labels, ["i", "ii", "195", "196"]);
+    for (n, line) in lines[1..5].iter().enumerate() {
+        assert_eq!(line["page"], n);
+        let text = line["text"].as_str().unwrap();
+        assert_eq!(text.trim(), (n + 1).to_string(), "{line}");
+        assert_eq!(line["chars"], text.chars().count());
+        assert!(text
+            .chars()
+            .all(|c| !c.is_control() || c == '\n' || c == '\t'));
+    }
+    let outline = &lines[5]["outline"];
+    assert_eq!(
+        outline,
+        &serde_json::json!([
+            { "title": "Chapter 1", "depth": 0, "page": 0 },
+            { "title": "Section 1.1", "depth": 1, "page": 1 },
+            { "title": "Chapter 2", "depth": 0, "page": 2 },
+        ])
+    );
+
+    // Without labels or bookmarks: no label fields, an empty outline.
+    let plain = dir.path().join("plain.pdf");
+    fs::write(&plain, text_pdf_pages(2)).unwrap();
+    let out = text_mode(&lib, &plain);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let lines = json_lines(&out);
+    assert_eq!(lines[0]["labels"], false);
+    assert!(lines[1].get("label").is_none(), "{}", lines[1]);
+    assert_eq!(lines[3]["outline"], serde_json::json!([]));
+
+    // Through core: the same, with the pages to the callback.
+    let config = RenderConfig::new(HELPER, &lib);
+    let mut pages = Vec::new();
+    let outcome = archivist_core::thumbs::render::pdf_text(
+        &config,
+        &input,
+        std::time::Duration::from_secs(15),
+        |page| {
+            pages.push(page);
+            std::ops::ControlFlow::Continue(())
+        },
+    );
+    let archivist_core::thumbs::render::TextOutcome::Done(text) = outcome else {
+        panic!("{outcome:?}")
+    };
+    assert_eq!(text.header.pages, 4);
+    assert_eq!(text.outline.len(), 3);
+    assert_eq!(pages[2].label.as_deref(), Some("195"));
+}
+
+#[test]
+fn text_mode_survives_hostile_pdfs() {
+    let Some(lib) = pdfium() else {
+        eprintln!("ARCHIVIST_PDFIUM not set: skipped");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    // A bookmark list that loops: bounded by the outline caps (or PDFium's own guard).
+    let looping = dir.path().join("loop.pdf");
+    fs::write(&looping, labelled_pdf(3, true)).unwrap();
+    let out = text_mode(&lib, &looping);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let lines = json_lines(&out);
+    let outline = lines.last().unwrap()["outline"].as_array().unwrap();
+    assert!(!outline.is_empty() && outline.len() <= 10_000);
+
+    // Not a PDF: declined (5); the parser bombs of `--info` answer or decline.
+    let junk = dir.path().join("junk.pdf");
+    fs::write(&junk, b"%PDF-1.4 nothing here").unwrap();
+    assert_eq!(text_mode(&lib, &junk).status.code(), Some(5));
+    let mut nested = b"%PDF-1.4\n1 0 obj\n".to_vec();
+    nested.extend(std::iter::repeat_n(b'[', 100_000));
+    nested.extend(std::iter::repeat_n(b']', 100_000));
+    nested.extend(b"\nendobj\ntrailer\n<< /Root 1 0 R >>\n%%EOF\n");
+    let path = dir.path().join("nested.pdf");
+    fs::write(&path, nested).unwrap();
+    let out = text_mode(&lib, &path);
+    assert!(matches!(out.status.code(), Some(0 | 5)), "{:?}", out.status);
+}
