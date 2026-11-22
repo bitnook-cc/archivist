@@ -756,3 +756,92 @@ fn joined_items_redirect_and_split_ignores_repeats() {
         0
     );
 }
+
+/// `n` small, distinct files under `dir/`.
+fn many_small(root: &Path, dir: &str, n: usize) {
+    for i in 0..n {
+        write(
+            root,
+            &format!("{dir}/{:02}/book {i:05}.pdf", i / 100),
+            format!("%PDF-1.4 book {i}").as_bytes(),
+        );
+    }
+}
+
+#[test]
+fn cancel_mid_walk_stops_at_once_and_marks_nothing_missing() {
+    archivist_core::home::isolate_for_tests();
+    let (dir, mut lib) = three_comics();
+    scan(&mut lib);
+    // More than one walk progress report's worth of new files, and one known file gone.
+    many_small(dir.path(), "New", 1_200);
+    fs::remove_file(dir.path().join("Maus.epub")).unwrap();
+
+    let cancel = AtomicBool::new(false);
+    let cancelled_at = Mutex::new(None);
+    let sink = |p: ScanProgress| {
+        if p.phase == ScanPhase::Walking && !cancel.swap(true, Ordering::Relaxed) {
+            *cancelled_at.lock().unwrap() = Some(Instant::now());
+        }
+    };
+    let report = lib.scan(&sink, &cancel).unwrap();
+    let took = cancelled_at.lock().unwrap().unwrap().elapsed();
+    assert!(report.cancelled);
+    assert!(took.as_millis() < 1_000, "{took:?}");
+    let stats = lib.catalog().stats().unwrap();
+    assert_eq!((stats.items, stats.locations_missing), (3, 0), "{stats:?}");
+
+    // The next scan does it all.
+    let report = lib.scan(&NoProgress, &AtomicBool::new(false)).unwrap();
+    assert!(!report.cancelled);
+    assert_eq!((report.added, report.removed), (1_200, 1));
+}
+
+#[test]
+fn cancel_mid_hash_keeps_whole_batches_and_resumes() {
+    archivist_core::home::isolate_for_tests();
+    let (dir, mut lib) = three_comics();
+    scan(&mut lib);
+    // A large file first (hashed in chunks on all cores), then three batches' worth.
+    let big: Vec<u8> = (0..40 * 1024 * 1024)
+        .map(|i: u32| (i % 253) as u8)
+        .collect();
+    write(dir.path(), "0 big/big.pdf", &big);
+    many_small(dir.path(), "New", 700);
+    fs::remove_file(dir.path().join("Maus.epub")).unwrap();
+
+    let cancel = AtomicBool::new(false);
+    let cancelled_at = Mutex::new(None);
+    let sink = |p: ScanProgress| {
+        // Past the first batch of 256, in the middle of the second.
+        if p.phase == ScanPhase::Hashing && p.done >= 300 && !cancel.swap(true, Ordering::Relaxed) {
+            *cancelled_at.lock().unwrap() = Some(Instant::now());
+        }
+    };
+    let first = lib.scan(&sink, &cancel).unwrap();
+    let took = cancelled_at.lock().unwrap().unwrap().elapsed();
+    assert!(first.cancelled);
+    assert!(took.as_millis() < 1_000, "{took:?}");
+    assert!(first.errors.is_empty(), "{:?}", first.errors);
+    assert!(
+        (256..701).contains(&first.hashed),
+        "whole batches are kept, the rest is not read: {}",
+        first.hashed
+    );
+    // Everything hashed is recorded (no half batch), nothing is marked missing.
+    let stats = lib.catalog().stats().unwrap();
+    assert_eq!(stats.locations_missing, 0, "{stats:?}");
+    assert_eq!(
+        stats.locations_present,
+        3 + first.hashed as u64,
+        "{stats:?}"
+    );
+
+    // Resumable: the next scan reads only what was left.
+    let rest = lib.scan(&NoProgress, &AtomicBool::new(false)).unwrap();
+    assert!(!rest.cancelled);
+    assert_eq!(first.hashed + rest.hashed, 701);
+    assert_eq!(rest.removed, 1);
+    let stats = lib.catalog().stats().unwrap();
+    assert_eq!((stats.locations_present, stats.locations_missing), (703, 1));
+}

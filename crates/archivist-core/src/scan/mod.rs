@@ -297,7 +297,12 @@ pub fn scan(
     let mut to_hash: Vec<&FileEntry> = Vec::new();
     {
         let tx = catalog.conn_mut().transaction()?;
-        for file in &walked.files {
+        for (i, file) in walked.files.iter().enumerate() {
+            // Each file is recorded on its own, so a cancel here keeps what is done (a
+            // cloud folder can hold many thousands of placeholders).
+            if i % BATCH == 0 && cancel.load(Ordering::Relaxed) {
+                break;
+            }
             let cached = recorder.cache.get(&file.rel);
             let hit = cached.is_some_and(|c| c.hash.is_some() && c.stat_matches(file));
             // Placeholders first: a dehydrated file keeps its stat but has no content
@@ -342,7 +347,12 @@ pub fn scan(
                 if cancel.load(Ordering::Relaxed) {
                     return None;
                 }
-                let result = hasher::hash_file(&file.abs);
+                // Cancel is also checked between chunks of a large file.
+                let result = match hasher::hash_file_until(&file.abs, cancel) {
+                    Ok(None) => return None,
+                    Ok(Some(hashed)) => Ok(hashed),
+                    Err(e) => Err(e),
+                };
                 progress.progress(ScanProgress {
                     phase: ScanPhase::Hashing,
                     done: done.fetch_add(1, Ordering::Relaxed) + 1,
