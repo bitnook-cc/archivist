@@ -147,8 +147,10 @@ interrupted message below; the UI then shows the finish / put-everything-back pr
 Every successful scan is followed by analysis on the same background thread (`Library::analyze`):
 `analyzing` with `step` `finishing` (marking vanished files), then `extracting` (reading embedded
 metadata; done/total = files), `grouping`, `resolving` (done/total = items), `writing`. `scan_cancel`
-stops either part; a cancelled analysis ends with `cancelled` (the scan's results are kept). An
-analysis failure ends with `error`.
+stops either part within about a second (it answers at once: it never waits for the state lock); a
+cancelled scan or analysis ends with `cancelled`, whose `newItems` counts the items the batches
+committed before the cancel made (they are kept; the next scan resumes). No covers, look-ups or
+indexing follow a cancelled scan. An analysis failure ends with `error`.
 
 **Writes while scanning.** The scan thread holds the library (write connection) for scan + analysis,
 and analysis would race with review decisions, so every ontology/review *write* command fails with
