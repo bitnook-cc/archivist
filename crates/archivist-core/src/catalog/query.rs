@@ -105,6 +105,9 @@ pub struct ItemSummary {
     pub confidence: Option<f64>,
     /// Files (blobs) that still have a location.
     pub file_count: u64,
+    /// For an item that is a folder of images (it has [`PAGE_ROLE`] files): its images
+    /// that still have a location; 0 for other items.
+    pub images: u64,
     /// Bytes of those files.
     pub size: u64,
     /// Unix seconds when the item's first content was first seen.
@@ -128,6 +131,10 @@ pub struct ItemPage {
     pub next: Option<ItemCursor>,
 }
 
+/// Role of the images of an item that is a folder of images, other than its main one
+/// (design §4).
+pub const PAGE_ROLE: &str = "page";
+
 /// An item with all its content.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ItemDetail {
@@ -146,6 +153,14 @@ pub struct ItemDetail {
     pub suggestion: Option<Suggestion>,
 }
 
+impl ItemDetail {
+    /// Whether the item is a folder of images (analysis gathered it, design §6): it
+    /// has [`PAGE_ROLE`] files.
+    pub fn is_image_folder(&self) -> bool {
+        self.blobs.iter().any(|b| b.role == PAGE_ROLE)
+    }
+}
+
 /// One signal of a blob (design §4, `signals`).
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct SignalInfo {
@@ -162,7 +177,8 @@ pub struct BlobInfo {
     pub hash: ContentHash,
     pub size: u64,
     pub media_type: String,
-    /// `main` | `alt-format` | `supplement` | `extra`.
+    /// `main` | `alt-format` | `supplement` | `extra` | `page` (an image of a folder
+    /// of images, [`PAGE_ROLE`]).
     pub role: String,
     pub preferred: bool,
     /// Previous content of the same file, if this blob replaced one.
@@ -380,6 +396,7 @@ pstat AS (
 istat AS (
   SELECT b.item_id,
          count(s.hash) AS files,
+         max(b.role = 'page') AS folder,
          COALESCE(sum(CASE WHEN s.hash IS NOT NULL THEN b.size END), 0) AS size,
          min(b.first_seen) AS added,
          max(COALESCE(s.present, 0) > 1) AS dup,
@@ -391,6 +408,7 @@ istat AS (
 rows AS (
   SELECT i.id, i.uid, i.title, i.status, i.reading, i.leaf_node, i.fields, i.sort_title,
          COALESCE(a.files, 0) + COALESCE(p.files, 0) AS files,
+         CASE WHEN COALESCE(a.folder, 0) THEN a.files ELSE 0 END AS images,
          COALESCE(a.size, 0) + COALESCE(p.size, 0) AS size,
          COALESCE(a.added, p.seen / 1000000000, 0) AS added, COALESCE(a.dup, 0) AS dup,
          COALESCE(a.missing, 0) OR COALESCE(p.gone > 0 AND p.cloud = 0, 0) AS missing,
@@ -407,7 +425,7 @@ rows AS (
 ";
 
 const ROW_COLUMNS: &str = "r.id, r.uid, r.title, r.status, r.reading, r.leaf_node, r.fields, \
-     r.files, r.size, r.added, r.dup, r.missing, r.confidence, r.suggested_leaf, r.sort_title,      r.online_only";
+     r.files, r.size, r.added, r.dup, r.missing, r.confidence, r.suggested_leaf, r.sort_title,      r.online_only, r.images";
 
 /// A summary row plus the node to build its breadcrumb from and its title sort key.
 struct RawRow {
@@ -438,6 +456,7 @@ fn summary_from_row(row: &Row<'_>) -> rusqlite::Result<RawRow> {
             has_duplicates: row.get(10)?,
             has_missing: row.get(11)?,
             online_only: row.get(15)?,
+            images: row.get(16)?,
         },
         crumb: leaf_node.or(suggested),
         sort_title: row.get(14)?,

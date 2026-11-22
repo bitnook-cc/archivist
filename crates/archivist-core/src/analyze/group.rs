@@ -62,7 +62,7 @@ impl Group {
 }
 
 /// Role of the images of a folder item other than its main one.
-pub(crate) const PAGE: &str = "page";
+pub(crate) const PAGE: &str = crate::catalog::PAGE_ROLE;
 
 /// Words that make an image the cover of its folder (`cover.jpg`, `00 - Front.png`,
 /// `folder.jpg`, `cover2.jpg`).
