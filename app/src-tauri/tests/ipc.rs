@@ -2942,6 +2942,203 @@ fn a_content_open_leaves_reading_progress_alone() {
     assert_eq!(again["position"], "1", "where the reading left off");
 }
 
+/// The core's fake PDF helper (`archivist-fake-render`: a file's `%%page <text>` lines
+/// are its pages), built next to the test binaries by `cargo test --workspace`; a fake
+/// PDFium library for it in `dir`.
+fn fake_render(dir: &std::path::Path) -> Option<archivist_core::RenderConfig> {
+    let name = format!("archivist-fake-render{}", std::env::consts::EXE_SUFFIX);
+    let exe = std::env::current_exe().ok()?;
+    let helper = exe
+        .ancestors()
+        .map(|d| d.join(&name))
+        .find(|p| p.is_file())?;
+    let pdfium = dir.join("pdfium.fake");
+    fs::write(&pdfium, b"").ok()?;
+    Some(archivist_core::RenderConfig::new(helper, pdfium))
+}
+
+/// Stops an indexing pass once `after` files are done.
+struct StopAfter<'a> {
+    after: u64,
+    cancel: &'a std::sync::atomic::AtomicBool,
+}
+
+impl archivist_core::index::IndexSink for StopAfter<'_> {
+    fn progress(&self, update: archivist_core::index::IndexProgress) {
+        if update.done >= self.after {
+            self.cancel
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+/// Turn search inside files on for the library at `root` on this computer and index it
+/// (at most about `after` files) with `render`, as the app's worker will.
+fn index_library(
+    root: &std::path::Path,
+    render: Option<&archivist_core::RenderConfig>,
+    after: u64,
+) {
+    use archivist_core::index;
+    let library = archivist_core::ReadOnlyLibrary::open(root).unwrap();
+    let switch = index::switch(library.id(), library.root());
+    index::set_switch(
+        library.id(),
+        library.root(),
+        index::Switch {
+            enabled: true,
+            ..switch
+        },
+    )
+    .unwrap();
+    let mut writer = index::TextIndex::open_writer(&library).unwrap();
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let stop = StopAfter {
+        after,
+        cancel: &cancel,
+    };
+    index::Worker::new(&library, &mut writer, render)
+        .run(&stop, &cancel)
+        .unwrap();
+}
+
+fn pdf_pages(pages: &[&str]) -> String {
+    let mut out = "%PDF-1.4\n".to_owned();
+    for p in pages {
+        out += &format!("%%page {p}\n");
+    }
+    out
+}
+
+/// Indexing design §2.2, §6: "Inside books" finds pages grouped by book, with the
+/// browser's filters, a close spelling for a typo and "more in this book"; off until
+/// turned on; a hit opens that file at its page.
+#[test]
+fn search_inside_finds_pages_grouped_by_book() {
+    let tmp = tempfile::tempdir().unwrap();
+    let Some(render) = fake_render(tmp.path()) else {
+        eprintln!("archivist-fake-render not built: skipped (run cargo test --workspace)");
+        return;
+    };
+    let root = tmp.path().join("Rules");
+    fs::create_dir_all(root.join("Core")).unwrap();
+    fs::create_dir_all(root.join("Other")).unwrap();
+    fs::write(
+        root.join("Core/Core.pdf"),
+        pdf_pages(&[
+            "Contents.",
+            "You can grapple a creature. A grapple ends when you move away.",
+            "The ice dragon lair.",
+            "More on how to grapple.",
+            "Grapple and shove.",
+            "Grapple once more.",
+        ]),
+    )
+    .unwrap();
+    fs::write(
+        root.join("Core/Core - Maps.pdf"),
+        pdf_pages(&["Maps.", "The frost giant citadel, carved from ice."]),
+    )
+    .unwrap();
+    fs::write(
+        root.join("Other/Bestiary.pdf"),
+        pdf_pages(&["A dragon can grapple you."]),
+    )
+    .unwrap();
+    let h = Harness::new(&tmp.path().join("config"));
+    let info = h.create(&root, "ttrpg");
+    let session = info["session"].clone();
+    let query = |q: Value| h.ok("search_inside", json!({ "session": session, "query": q }));
+
+    // Off until it is turned on for this library on this computer.
+    assert_eq!(
+        query(json!({ "text": "grapple" })),
+        json!({ "state": "off" })
+    );
+
+    index_library(&root, Some(&render), u64::MAX);
+    let found = query(json!({ "text": "grapple" }));
+    assert_eq!(found["state"], "results", "{found}");
+    assert_eq!(found["indexing"], json!(null), "all read: {found}");
+    let books = found["books"].as_array().unwrap();
+    let core = books
+        .iter()
+        .find(|b| b["pages"][0]["path"] == "Core/Core.pdf")
+        .unwrap_or_else(|| panic!("{found}"));
+    assert_eq!(core["pages"].as_array().unwrap().len(), 3, "best 3 pages");
+    assert_eq!(core["morePages"], true);
+    assert_eq!(core["onlineOnly"], false);
+    let page = &core["pages"][0];
+    assert_eq!(page["fileType"], "PDF");
+    assert_eq!(page["copies"], 1);
+    assert!(page["matches"].as_u64().unwrap() >= 1, "{page}");
+    let hash = page["citation"]["hash"].as_str().unwrap().to_owned();
+    assert!(hash.starts_with("b3:") && hash.len() == 67, "{hash}");
+    assert_eq!(page["at"]["page"], page["citation"]["page"]);
+    let [a, b] = [0, 1].map(|i| page["highlights"][0][i].as_u64().unwrap() as usize);
+    let marked: String = page["snippet"]
+        .as_str()
+        .unwrap()
+        .chars()
+        .skip(a)
+        .take(b - a)
+        .collect();
+    assert_eq!(marked.to_lowercase(), "grapple");
+
+    // More in this book: the same query, that item only, every page.
+    let more = query(json!({ "text": "grapple", "itemUid": core["itemUid"], "pagesPerBook": 500 }));
+    assert_eq!(more["books"].as_array().unwrap().len(), 1, "{more}");
+    let core_pages: Vec<&Value> = more["books"][0]["pages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|p| p["path"] == "Core/Core.pdf")
+        .collect();
+    assert_eq!(core_pages.len(), 4, "{more}");
+    assert_eq!(more["books"][0]["morePages"], false);
+
+    // The browser's filters: a reading status (and a bad one), a file type.
+    let read = query(json!({ "text": "grapple", "reading": "read" }));
+    assert_eq!(read["books"], json!([]));
+    assert!(h
+        .call(
+            "search_inside",
+            json!({ "query": { "text": "x", "reading": "skimmed" } })
+        )
+        .is_err());
+    let epubs = query(json!({ "text": "grapple", "tags": ["f:EPUB"] }));
+    assert_eq!(epubs["books"], json!([]));
+
+    // A typo: the close spelling is searched instead, and said.
+    let typo = query(json!({ "text": "citadle" }));
+    assert_eq!(
+        typo["corrections"],
+        json!([{ "from": "citadle", "to": "citadel" }]),
+        "{typo}"
+    );
+    assert_eq!(typo["books"][0]["pages"][0]["path"], "Core/Core - Maps.pdf");
+
+    // The hit names that exact file and page, which is what `reader_open_content` opens
+    // (`content_opens_the_exact_file_at_a_position`; no page renderer in these tests).
+    let hit = &typo["books"][0]["pages"][0];
+    assert_eq!(hit["at"], json!({ "page": 1 }));
+    let title = typo["books"][0]["title"].as_str().unwrap();
+    assert_eq!(
+        hit["citation"]["hash"],
+        hash_of(&h, title, "Core/Core - Maps.pdf")
+    );
+
+    // Nothing found, and a session that is not the one on screen.
+    let none = query(json!({ "text": "xylophone" }));
+    assert_eq!(none["books"], json!([]));
+    assert!(h
+        .call(
+            "search_inside",
+            json!({ "session": 999_999, "query": { "text": "grapple" } })
+        )
+        .is_err());
+}
+
 /// S15: on a catalog of several thousand items, with some files missing and some online
 /// only, the first page, the next page sorted by size and the sidebar counts each come back
 /// within a budget (they used to look every row up again over the whole catalog).
@@ -2983,14 +3180,15 @@ fn a_large_library_answers_quickly() {
     h.ok("scan_start", json!({}));
     assert_eq!(h.wait_scan().last().unwrap()["phase"], "done");
 
-    let timed = |what: &str, cmd: &str, args: Value| {
+    let timed_with = |budget: Duration, what: &str, cmd: &str, args: Value| {
         let start = Instant::now();
         let out = h.ok(cmd, args);
         let took = start.elapsed();
         println!("{what}: {took:?}");
-        assert!(took < BUDGET, "{what} took {took:?}");
+        assert!(took < budget, "{what} took {took:?}");
         out
     };
+    let timed = |what: &str, cmd: &str, args: Value| timed_with(BUDGET, what, cmd, args);
     let first = timed(
         "first page",
         "items_query",
@@ -3044,5 +3242,30 @@ fn a_large_library_answers_quickly() {
             .iter()
             .any(|i| i["onlineOnly"] == true),
         "{cloud}"
+    );
+
+    // Search inside books (indexing design §9, phase 1a item 3), outside the state lock.
+    // The catalog step covers every file, the index only part of them (the worker is
+    // still reading: partial results and a note). Its own budget: the filter is resolved
+    // over all 4,000 files, the coverage counted, then the index, snippets and places.
+    const SEARCH_BUDGET: Duration = Duration::from_millis(2500);
+    index_library(&root, fake_render(tmp.path()).as_ref(), 120);
+    let found = timed_with(
+        SEARCH_BUDGET,
+        "search inside",
+        "search_inside",
+        json!({ "query": { "text": "text page" } }),
+    );
+    assert_eq!(found["state"], "results", "{found}");
+    assert!(
+        found["searched"].as_u64().unwrap() >= ITEMS as u64 - 25,
+        "{found}"
+    );
+    assert!(!found["indexing"].is_null(), "still reading: {found}");
+    timed_with(
+        SEARCH_BUDGET,
+        "search inside, filtered",
+        "search_inside",
+        json!({ "query": { "text": "text page", "nodeId": null, "tags": ["f:PDF"] } }),
     );
 }
