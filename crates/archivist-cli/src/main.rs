@@ -2,8 +2,8 @@ mod output;
 
 use anyhow::{Context, Result};
 use archivist_core::{
-    backup, providers, recent, teach_candidates, AssignOptions, ItemFilter, Library, OpenOptions,
-    PlanScope, Preset, ProviderScope, RenderConfig, SuggestionFilter, HIGH_CONFIDENCE,
+    backup, providers, recent, teach_candidates, AssignOptions, CoverChoice, ItemFilter, Library,
+    OpenOptions, PlanScope, Preset, ProviderScope, RenderConfig, SuggestionFilter, HIGH_CONFIDENCE,
 };
 use clap::{Parser, Subcommand};
 use std::{
@@ -220,6 +220,17 @@ enum Command {
     /// applies what files and look-ups say again.
     Tags {
         /// Optional library folder, then an action and its arguments.
+        args: Vec<String>,
+        /// Print JSON instead of text.
+        #[arg(long)]
+        json: bool,
+    },
+    /// An item's cover: `cover [dir] <uid>` shows whether its file has a cover of its own
+    /// and whether there is an online one (downloaded by `providers run` from Open
+    /// Library for books without one), and which is shown; `cover [dir] <uid>
+    /// auto|file|online` chooses (`auto`: the file's own, else the online one).
+    Cover {
+        /// Optional library folder, the item uid (or prefix), and optionally the choice.
         args: Vec<String>,
         /// Print JSON instead of text.
         #[arg(long)]
@@ -740,6 +751,31 @@ fn main() -> Result<()> {
             let (dir, rest) = split_dir(args, 2);
             let mut library = open_library(dir)?;
             node_command(&mut library, &rest)?;
+        }
+        Command::Cover { args, json } => {
+            let usage = "usage: archivist cover [dir] <uid> [auto|file|online]";
+            let (dir, rest) = split_dir(args, 1);
+            let mut library = open_library(dir)?;
+            let (prefix, choice) = match rest.as_slice() {
+                [uid] => (uid, None),
+                [uid, choice] => (
+                    uid,
+                    Some(CoverChoice::parse(choice).with_context(|| {
+                        format!("'{choice}' is not auto, file or online\n{usage}")
+                    })?),
+                ),
+                _ => anyhow::bail!(usage),
+            };
+            let uid = library.catalog().item_resolve_uid(prefix)?;
+            let status = match choice {
+                Some(choice) => library.set_cover_choice(&uid, choice)?,
+                None => library.cover_status(&uid)?,
+            };
+            if json {
+                println!("{}", serde_json::to_string_pretty(&status)?);
+            } else {
+                output::print_cover(short(&uid), status.as_ref());
+            }
         }
         Command::Tags { args, json } => {
             let (dir, rest) = split_dir(args, 0);
