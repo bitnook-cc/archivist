@@ -798,10 +798,30 @@ fn main() -> Result<()> {
             for journal in pending {
                 let progress = output::StderrProgress::new();
                 let cancel = AtomicBool::new(false);
-                let report = if rollback {
-                    library.journal_rollback(&journal.id, &progress, &cancel)?
-                } else {
-                    library.journal_resume(&journal.id, &progress, &cancel)?
+                let finish = |library: &mut Library| {
+                    if rollback {
+                        library.journal_rollback(&journal.id, &progress, &cancel)
+                    } else {
+                        library.journal_resume(&journal.id, &progress, &cancel)
+                    }
+                };
+                let report = match finish(&mut library) {
+                    // Recorded on another computer (or by an older version): ask first.
+                    Err(archivist_core::Error::JournalForeign { id, host }) => {
+                        progress.clear();
+                        let question = format!(
+                            "Plan {id} was interrupted on {}. {} it on this computer?",
+                            host.as_deref().unwrap_or("another computer"),
+                            if rollback { "Roll back" } else { "Finish" }
+                        );
+                        if !confirm(&question)? {
+                            println!("Left plan {id} as it is.");
+                            continue;
+                        }
+                        library.journal_adopt(&id)?;
+                        finish(&mut library)?
+                    }
+                    other => other?,
                 };
                 progress.clear();
                 output::print_filing_report(
@@ -820,6 +840,12 @@ fn warn_pending(library: &Library) -> Result<()> {
         eprintln!(
             "Plan {} was interrupted ({}). Run `archivist resume` (or `resume --rollback`).",
             journal.id, journal.summary
+        );
+    }
+    for file in library.stray_journals()? {
+        eprintln!(
+            "Ignoring .archivist/journal/{file}: a copy of an Organize record under another \
+             name (left by a sync service). You can delete it."
         );
     }
     Ok(())
