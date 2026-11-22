@@ -160,6 +160,12 @@ impl<'a> Recorder<'a> {
             conn.prepare_cached("UPDATE locations SET disk_path = ?2 WHERE path = ?1")?
                 .execute(params![file.rel, disk_path(file)])?;
         }
+        // A row recorded while the file was online-only may lack its file key: store
+        // it now, so the rename shortcut can tell files apart (review C33).
+        if cached.file_key.is_none() && file.file_key.is_some() {
+            conn.prepare_cached("UPDATE locations SET file_key = ?2 WHERE path = ?1")?
+                .execute(params![file.rel, file.file_key])?;
+        }
         if cached.state != PRESENT {
             conn.prepare_cached("UPDATE locations SET state = ?2 WHERE path = ?1")?
                 .execute(params![file.rel, PRESENT])?;

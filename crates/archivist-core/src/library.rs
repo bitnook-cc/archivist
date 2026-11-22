@@ -572,11 +572,19 @@ impl Library {
     /// Walk up from `path` (relative paths are taken from the current directory) to
     /// the nearest enclosing library, if any.
     pub fn find(path: impl AsRef<Path>) -> Option<PathBuf> {
-        // `components` drops `.` segments (`absolute` keeps them on Unix).
-        let path: PathBuf = std::path::absolute(path.as_ref())
-            .ok()?
-            .components()
-            .collect();
+        // `absolute` keeps `.` and `..` on Unix: resolve them lexically, so
+        // `organize ../Other` run inside a library never means that library (C33/C11).
+        let input = std::path::absolute(path.as_ref()).ok()?;
+        let mut path = PathBuf::new();
+        for part in input.components() {
+            match part {
+                std::path::Component::CurDir => {}
+                std::path::Component::ParentDir => {
+                    path.pop();
+                }
+                other => path.push(other),
+            }
+        }
         path.ancestors()
             .find(|dir| dir.join(META_DIR).join(CONFIG_FILE).is_file())
             .map(Path::to_owned)

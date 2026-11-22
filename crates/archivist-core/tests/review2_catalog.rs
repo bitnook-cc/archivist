@@ -499,3 +499,21 @@ fn c30_mass_vanish_guard_with_exclusions() {
     assert!(report.suspicious_vanish, "{report:?}");
     assert_eq!(report.removed, 0);
 }
+
+#[test]
+fn c33_find_resolves_parent_segments_lexically() {
+    let (dir, lib) = library("ttrpg", &[]);
+    drop(lib);
+    let other = tempfile::tempdir().unwrap();
+    let name = other.path().file_name().unwrap().to_owned();
+    // `<library>/../<other>` is the other folder, not the library.
+    let outside = dir.path().join("..").join(&name);
+    fs::create_dir_all(dir.path().join("sub")).unwrap();
+    let sideways = dir.path().join("sub").join("..").join("..").join(name);
+    assert_eq!(Library::find(&outside), Library::find(other.path()));
+    assert_eq!(Library::find(&sideways), Library::find(other.path()));
+    assert_eq!(
+        Library::find(dir.path().join("sub").join("..")).as_deref(),
+        Some(dir.path())
+    );
+}

@@ -666,6 +666,11 @@ impl Catalog {
                 [hash],
             )?;
         }
+        // An online-only item keeps its choice here until its content arrives (C33).
+        tx.execute(
+            "DELETE FROM placeholder_signals WHERE item_id = ?1 AND key != 'rejected_path'",
+            [id],
+        )?;
         tx.execute(
             "UPDATE items SET status = 'inbox', leaf_node = NULL, assigned_by = NULL WHERE id = ?1",
             [id],
