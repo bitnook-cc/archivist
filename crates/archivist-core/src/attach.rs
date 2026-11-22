@@ -32,7 +32,7 @@ pub struct Attachment {
     pub path: String,
     /// [`ADDED`] or [`OFFERED`].
     pub state: String,
-    /// `extra` or `alt-format`.
+    /// `extra`, `alt-format` or `page` (a late image of a folder of images).
     pub role: String,
     /// The item it was added to (or is offered for).
     pub item_uid: String,
