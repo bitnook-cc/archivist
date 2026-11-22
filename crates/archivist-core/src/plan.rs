@@ -8,15 +8,16 @@
 //! planned (one already at its target if there is one, else the first path); further
 //! copies are reported as duplicates left in place. Placed items whose template cannot
 //! be rendered (a missing field) go into their place's folders keeping their file
-//! names (`{level}/…/{file}`); items without a place use the fallback template.
+//! names (`{level}/…/{file}`); items without a place use the fallback template. A
+//! folder of images moves as one folder named after the item, keeping its file names.
 
 use crate::{
-    catalog::Catalog,
+    catalog::{Catalog, PAGE_ROLE},
     filing::fsops,
     hash::ContentHash,
     library::{FilingMode, LibraryConfig},
     ontology::PathNode,
-    schema::{path_key, Template},
+    schema::{path_key, sanitize_component, Template},
     Result,
 };
 use rusqlite::types::Value as SqlValue;
@@ -175,6 +176,7 @@ struct Loc {
 #[derive(Debug, Clone)]
 struct BlobRow {
     hash: ContentHash,
+    role: String,
     locations: Vec<Loc>,
 }
 
@@ -291,7 +293,7 @@ fn load(catalog: &Catalog, scope: &PlanScope) -> Result<Vec<Loaded>> {
         .collect::<rusqlite::Result<_>>()?;
     let mut blobs: HashMap<i64, Vec<BlobRow>> = HashMap::new();
     let mut stmt = conn.prepare(&format!(
-        "SELECT b.item_id, b.hash, l.path, l.disk_path, l.state
+        "SELECT b.item_id, b.hash, l.path, l.disk_path, l.state, b.role
          FROM items i JOIN blobs b ON b.item_id = i.id
          JOIN locations l ON l.hash = b.hash
          WHERE {filter}
@@ -306,15 +308,17 @@ fn load(catalog: &Catalog, scope: &PlanScope) -> Result<Vec<Loaded>> {
                 disk: r.get(3)?,
                 state: r.get(4)?,
             },
+            r.get::<_, String>(5)?,
         ))
     })?;
     for row in rows {
-        let (item, hash, loc) = row?;
+        let (item, hash, loc, role) = row?;
         let list = blobs.entry(item).or_default();
         match list.last_mut() {
             Some(blob) if blob.hash == hash => blob.locations.push(loc),
             _ => list.push(BlobRow {
                 hash,
+                role,
                 locations: vec![loc],
             }),
         }
@@ -388,6 +392,53 @@ fn shared_folder(blobs: &[(&BlobRow, Vec<&Loc>)]) -> String {
         })
         .unwrap_or_default()
         .to_owned()
+}
+
+/// The folder a folder of images is filed into: named after the item at the place
+/// `main_target` (where `template` puts its main image) says. A template that names
+/// the file after the item (`{series} v{volume}.{ext}`) gives the folder that name
+/// without the extension; one keeping file names (`…/{file}`) gives the folder above
+/// it when that folder is the item's own (`{product}`, `{title}`), else a folder
+/// titled after the item inside it. `None`: the template keeps the original path
+/// (`{original_path}`), so the images stay together where they are.
+fn image_folder(
+    template: &Template,
+    main_target: &str,
+    main_ext: Option<&str>,
+    title: &str,
+    product_level: Option<&str>,
+) -> Option<String> {
+    let fields: Vec<&str> = template.file_fields().collect();
+    if fields.contains(&"original_path") {
+        return None;
+    }
+    if fields.contains(&"file") {
+        let dir = parent_of(main_target);
+        let own = template
+            .parent_field()
+            .is_some_and(|f| f == "title" || Some(f) == product_level);
+        let folder = if own {
+            dir.to_owned()
+        } else if dir.is_empty() {
+            sanitize_component(title)
+        } else {
+            format!("{dir}/{}", sanitize_component(title))
+        };
+        return Some(folder);
+    }
+    let stem = main_ext
+        .and_then(|ext| main_target.strip_suffix(&format!(".{ext}")))
+        .unwrap_or(main_target);
+    let (dir, name) = match stem.rsplit_once('/') {
+        Some((dir, name)) => (dir, name),
+        None => ("", stem),
+    };
+    let name = sanitize_component(name);
+    Some(if dir.is_empty() {
+        name
+    } else {
+        format!("{dir}/{name}")
+    })
 }
 
 /// `{level}/…/{file}`: the folders of an item's place with its original file names,
@@ -583,12 +634,41 @@ pub fn plan_build(
             use_fallback = true;
             &fallback
         };
+        // A folder of images moves as one folder named after the item, keeping its
+        // file names (never one target per image, which would scatter or clash).
+        let folder = if blobs.iter().any(|b| b.role == PAGE_ROLE) {
+            chosen.first().and_then(|(_, locs)| {
+                let main = locs[0];
+                let ext = file_name(&main.path)
+                    .rsplit_once('.')
+                    .map(|(_, ext)| ext.to_owned());
+                let target = render(active, main).ok()?;
+                image_folder(active, &target, ext.as_deref(), &item.title, product_level)
+            })
+        } else {
+            None
+        };
+        let target_of = |loc: &Loc| match &folder {
+            Some(dir) => {
+                let file = if chosen.len() == 1 {
+                    file_name(&loc.path)
+                } else {
+                    relative_to(&common, &loc.path)
+                };
+                Ok(if dir.is_empty() {
+                    file.to_owned()
+                } else {
+                    format!("{dir}/{file}")
+                })
+            }
+            None => render(active, loc),
+        };
         let mut item_moves = Vec::new();
         let mut failed = None;
         for (blob, locs) in &chosen {
             let targets: Vec<(&Loc, std::result::Result<String, Vec<String>>)> = locs
                 .iter()
-                .map(|l| (*l, render(active, l).map(|to| spelling.resolve(&to))))
+                .map(|l| (*l, target_of(l).map(|to| spelling.resolve(&to))))
                 .collect();
             if let Some((loc, _)) = targets
                 .iter()
@@ -1093,6 +1173,7 @@ mod tests {
     fn blob(n: u8, paths: &[&str]) -> BlobRow {
         BlobRow {
             hash: ContentHash([n; 32]),
+            role: "main".into(),
             locations: paths
                 .iter()
                 .map(|p| Loc {
@@ -1129,6 +1210,49 @@ mod tests {
         );
         // Whole components only: "ab" is not inside "a".
         assert_eq!(shared(&[blob(1, &["a/x"]), blob(2, &["ab/y"])]), "");
+    }
+
+    #[test]
+    fn folders_of_images_are_named_after_the_item() {
+        let t = |text: &str| Template::parse(text).unwrap();
+        let folder = |template: &str, target: &str, ext: Option<&str>| {
+            image_folder(&t(template), target, ext, "Moebius: Art", Some("product"))
+        };
+        // Named after the item by the template: that name without the extension.
+        assert_eq!(
+            folder(
+                "{publisher}/{series}/{series} v{volume:02}.{ext}",
+                "Image/Saga/Saga v01.jpg",
+                Some("jpg")
+            ),
+            Some("Image/Saga/Saga v01".into())
+        );
+        // Keeping file names: the item's own folder, or one titled after it.
+        assert_eq!(
+            folder(
+                "{system}/{category}/{product}/{file}",
+                "M/Art/Moebius/p1.png",
+                Some("png")
+            ),
+            Some("M/Art/Moebius".into())
+        );
+        assert_eq!(
+            folder("{category}/{file}", "Art/p1.png", Some("png")),
+            Some("Art/Moebius - Art".into())
+        );
+        assert_eq!(
+            folder("{file}", "p1.png", Some("png")),
+            Some("Moebius - Art".into())
+        );
+        // The original path keeps the folder as it is.
+        assert_eq!(
+            folder(
+                "_Unsorted/{original_path}",
+                "_Unsorted/A/p1.png",
+                Some("png")
+            ),
+            None
+        );
     }
 
     #[test]
