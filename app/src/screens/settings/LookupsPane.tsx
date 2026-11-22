@@ -194,7 +194,7 @@ function credentialLine(l: Lookup): string | null {
 
 function LookupRow({ lookup: l, busy, onAllow, onKey }: { lookup: Lookup; busy: boolean; onAllow: () => void; onKey: () => void }) {
   const revoke = useLookupChange((id: string) => api.providerRevoke(id));
-  const clearKey = useLookupChange((l: Lookup) => api.providerClearKey(l.id, l.origin ?? ""));
+  const clearKey = useLookupChange((l: Lookup) => api.providerClearKey(l.id, l.keyFor ?? ""));
   const remove = useLookupChange((id: string) => api.providerRemove(id));
   const [confirmRemove, setConfirmRemove] = useState(false);
   const Icon = ICON[l.kind] ?? ShieldAlert;
@@ -332,7 +332,11 @@ function LookupTags({ lookup: l, busy }: { lookup: Lookup; busy: boolean }) {
   );
 }
 
-/** Shows exactly what runs and where data goes before allowing; the hash shown goes back with the answer. */
+/**
+ * Shows exactly what runs and where data goes before allowing; the hash shown goes back with the
+ * answer. The app then asks once more in a system dialog it writes itself (a page can't answer that
+ * one), and only a "yes" there allows the look-up (review P4).
+ */
 function AllowDialog({ lookup, onClose }: { lookup: Lookup | null; onClose: () => void }) {
   const providers = useProviders();
   const allow = useLookupChange(({ id, hash }: { id: string; hash: string }) => api.providerAllow(id, hash));
@@ -342,7 +346,9 @@ function AllowDialog({ lookup, onClose }: { lookup: Lookup | null; onClose: () =
     allow.mutate(
       { id: l.id, hash: l.configHash },
       {
-        onSuccess: () => {
+        onSuccess: (list) => {
+          // "Cancel" in the system dialog leaves it as it was: keep this dialog open.
+          if (list.lookups.find((x) => x.id === l.id)?.status !== "allowed") return;
           toast({ tone: "success", title: `${l.name} is allowed on this computer` });
           onClose();
         },
@@ -367,7 +373,7 @@ function AllowDialog({ lookup, onClose }: { lookup: Lookup | null; onClose: () =
             Cancel
           </Button>
           <Button variant="primary" loading={allow.isPending} onClick={onAllow} disabled={!l || l.status === "problem"} data-autofocus>
-            Allow
+            Allow…
           </Button>
         </>
       }
@@ -381,7 +387,7 @@ function AllowDialog({ lookup, onClose }: { lookup: Lookup | null; onClose: () =
                 <p className="allow__box mono" data-selectable>
                   {l.runs}
                 </p>
-                <p className="field__hint">In this library’s folder, once for each file you ask about.</p>
+                <p className="field__hint">In a temporary folder of its own, once for each file you ask about.</p>
               </div>
               <div className="notice notice--warning" role="note">
                 <ShieldAlert size={16} className="notice__icon" aria-hidden />
@@ -394,10 +400,10 @@ function AllowDialog({ lookup, onClose }: { lookup: Lookup | null; onClose: () =
             <div className="field">
               <span className="field__label">Where your data goes</span>
               <p className="allow__box" data-selectable>
-                <strong>{l.origin}</strong>
+                <strong>{l.keyFor ?? l.address ?? l.origin}</strong>
                 {l.local && <span className="muted"> · on this computer</span>}
+                {!l.local && (l.keyFor ?? l.address ?? "").startsWith("http://") && <span className="muted"> · not encrypted</span>}
               </p>
-              {l.address && l.address !== l.origin && <p className="field__hint mono">{l.address}</p>}
             </div>
           )}
           <div className="field">
@@ -409,9 +415,10 @@ function AllowDialog({ lookup, onClose }: { lookup: Lookup | null; onClose: () =
             </ul>
           </div>
           <p className="field__hint">
-            This permission is for this computer only. If the look-up’s settings change, Archivist asks again. Nothing{" "}
+            This permission is for this computer and this library folder only. If the look-up’s settings change, Archivist asks again. Nothing{" "}
             {l.kind === "command" ? "runs" : "is sent"} until you ask, or after a scan if you turned that on.
           </p>
+          <p className="field__hint">After “Allow…”, your computer asks you once more to confirm.</p>
         </div>
       )}
     </Dialog>
@@ -461,7 +468,7 @@ function CredentialDialog({ lookup, onClose, onSaved }: { lookup: Lookup | null;
   };
 
   const save = useLookupChange(({ l }: { l: Lookup }) =>
-    login ? api.providerSetLogin(l.id, l.origin ?? "", user, password) : api.providerSetKey(l.id, l.origin ?? "", key),
+    login ? api.providerSetLogin(l.id, l.keyFor ?? "", user, password) : api.providerSetKey(l.id, l.keyFor ?? "", key),
   );
   const canSave = login ? !!user.trim() && !!password : !!key.trim();
   const what = login ? "login" : l?.credential === "login" ? "API token" : "API key";
@@ -482,7 +489,7 @@ function CredentialDialog({ lookup, onClose, onSaved }: { lookup: Lookup | null;
 
   const title = !l ? "" : service ? `Your ${l.name} ${what}` : `Key for ${inSentence(l.name)}`;
   const official = service ? SERVICES[service].origin : null;
-  const elsewhere = !!official && !!l?.origin && l.origin !== official;
+  const elsewhere = !!official && !!l?.keyFor && l.keyFor !== official;
 
   return (
     <Dialog
@@ -526,7 +533,7 @@ function CredentialDialog({ lookup, onClose, onSaved }: { lookup: Lookup | null;
               <ShieldAlert size={16} className="notice__icon" aria-hidden />
               <div className="notice__body">
                 <p>
-                  This library sends it to <strong>{host(l.origin)}</strong>, not {host(official)}. Only continue if you trust whoever set up this library.
+                  This library sends it to <strong>{host(l.keyFor)}</strong>, not {host(official)}. Only continue if you trust whoever set up this library.
                 </p>
               </div>
             </div>
@@ -560,7 +567,7 @@ function CredentialDialog({ lookup, onClose, onSaved }: { lookup: Lookup | null;
           {/* Enter saves (a form with two fields needs a submit button for that). */}
           <button type="submit" className="sr-only" tabIndex={-1} aria-hidden />
           <p className="field__hint">
-            Saved in your computer’s keychain, never in the library folder. Only ever sent to <strong>{host(l.origin) || l.origin}</strong>.
+            Saved in your computer’s keychain, never in the library folder. Only ever sent to <strong>{host(l.keyFor) || l.keyFor}</strong>.
             {service === "comicvine" && " For personal, non-commercial use (ComicVine’s terms)."}
           </p>
         </form>

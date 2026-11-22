@@ -948,6 +948,11 @@ fn providers_list<R: Runtime>(app: AppHandle<R>, state: State<'_, AppState>) -> 
 
 /// Allow a look-up on this computer for the definition the user was shown
 /// (`configHash`); refused when it changed meanwhile.
+///
+/// Review P4: the page cannot grant this by itself. The user confirms in a native
+/// dialog whose text is built here from the definition as it is now; the page only
+/// names which look-up. Cancelling leaves it as it was (the list comes back
+/// unchanged). The dialog is shown without holding the app state.
 #[tauri::command(async)]
 fn provider_allow<R: Runtime>(
     app: AppHandle<R>,
@@ -955,9 +960,24 @@ fn provider_allow<R: Runtime>(
     id: String,
     config_hash: String,
 ) -> CmdResult<Lookups> {
+    let (root, library_id) = state.with(|open| Ok((open.root.clone(), open.config.id.clone())))?;
+    let lib = lookups::Lib {
+        root: &root,
+        id: &library_id,
+    };
+    let prompt = lookups::allow_prompt(&app, lib, &id, &config_hash)?;
+    let yes = lookups::confirm(&app, &prompt);
     state.with(|open| {
-        open.lookups_change(&app, |lib| lookups::allow(&app, lib, &id, &config_hash))
-            .map(|(_, list)| list)
+        if open.root != root || open.config.id != library_id {
+            return Err("Another library was opened meanwhile. Nothing was allowed.".into());
+        }
+        if !yes {
+            return open.lookups_list(&app);
+        }
+        open.lookups_change(&app, |lib| {
+            lookups::allow(&app, lib, &id, &prompt.config_hash)
+        })
+        .map(|(_, list)| list)
     })
 }
 
@@ -974,34 +994,34 @@ fn provider_revoke<R: Runtime>(
     })
 }
 
-/// Save an API key for a look-up's address (`origin` as shown) in the system keychain.
+/// Save an API key for a look-up's address (`keyFor` as shown) in the system keychain.
 #[tauri::command(async)]
 fn provider_set_key<R: Runtime>(
     app: AppHandle<R>,
     state: State<'_, AppState>,
     id: String,
-    origin: String,
+    key_for: String,
     key: String,
 ) -> CmdResult<Lookups> {
     state.with(|open| {
-        open.lookups_change(&app, |lib| lookups::set_key(&app, lib, &id, &origin, &key))
+        open.lookups_change(&app, |lib| lookups::set_key(&app, lib, &id, &key_for, &key))
             .map(|(_, list)| list)
     })
 }
 
-/// Save a Metron user name and password (for `origin` as shown) in the system keychain.
+/// Save a Metron user name and password (for `keyFor` as shown) in the system keychain.
 #[tauri::command(async)]
 fn provider_set_login<R: Runtime>(
     app: AppHandle<R>,
     state: State<'_, AppState>,
     id: String,
-    origin: String,
+    key_for: String,
     user: String,
     password: String,
 ) -> CmdResult<Lookups> {
     state.with(|open| {
         open.lookups_change(&app, |lib| {
-            lookups::set_login(&app, lib, &id, &origin, &user, &password)
+            lookups::set_login(&app, lib, &id, &key_for, &user, &password)
         })
         .map(|(_, list)| list)
     })
@@ -1027,10 +1047,10 @@ fn provider_clear_key<R: Runtime>(
     app: AppHandle<R>,
     state: State<'_, AppState>,
     id: String,
-    origin: String,
+    key_for: String,
 ) -> CmdResult<Lookups> {
     state.with(|open| {
-        open.lookups_change(&app, |lib| lookups::clear_key(&app, lib, &id, &origin))
+        open.lookups_change(&app, |lib| lookups::clear_key(&app, lib, &id, &key_for))
             .map(|(_, list)| list)
     })
 }
@@ -1069,7 +1089,7 @@ fn providers_set_auto<R: Runtime>(
     auto: bool,
 ) -> CmdResult<Lookups> {
     state.with(|open| {
-        open.lookups_change(&app, |lib| lookups::set_auto(lib, auto))
+        open.lookups_change(&app, |lib| lookups::set_auto(&app, lib, auto))
             .map(|(_, list)| list)
     })
 }
@@ -1259,6 +1279,26 @@ pub mod testing {
     pub fn provider_env<R: tauri::Runtime>(app: &tauri::App<R>, env: archivist_core::ProviderEnv) {
         use tauri::Manager;
         app.manage(crate::lookups::TestEnv(env));
+        app.manage(crate::lookups::TestConfirm::default());
+    }
+
+    /// The answer the (stand-in for the) native "Allow … on this computer?" dialog
+    /// gives from now on (default: Cancel). Needs [`provider_env`].
+    pub fn confirm_lookups<R: tauri::Runtime>(app: &tauri::App<R>, answer: bool) {
+        use tauri::Manager;
+        app.state::<crate::lookups::TestConfirm>()
+            .answer
+            .store(answer, std::sync::atomic::Ordering::Release);
+    }
+
+    /// The prompts the native dialog would have shown, oldest first.
+    pub fn confirm_prompts<R: tauri::Runtime>(app: &tauri::App<R>) -> Vec<String> {
+        use tauri::Manager;
+        app.state::<crate::lookups::TestConfirm>()
+            .shown
+            .lock()
+            .unwrap()
+            .clone()
     }
 
     /// Answer a request on the reader's page scheme (`archivist-page`) as the webview
