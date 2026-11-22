@@ -6,7 +6,10 @@
 //! it: at most [`MAX_HELPERS`] at a time, a timeout after which the helper and anything
 //! it started are killed (the providers' process tree), and an output size cap. The
 //! helper's exit code says what happened (the same codes for `--info`, which reads a
-//! PDF's details and text for extraction and look-up excerpts, [`info`]):
+//! PDF's details and text for extraction and look-up excerpts, [`info`], and for
+//! `--text`, which streams every page's text, label and the outline for the search
+//! index, [`pdf_text`]; there a broken answer also counts as a crash, and the time
+//! limit grows with the page count, [`text_limit`]):
 //!
 //! | code | meaning | here |
 //! |---|---|---|
@@ -20,6 +23,7 @@ use super::cover;
 use std::{
     ffi::OsString,
     io::Read,
+    ops::ControlFlow,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{mpsc, Condvar, Mutex},
@@ -238,45 +242,9 @@ enum Ran {
 /// up to `max_stdout` bytes of its stdout.
 fn run_helper(config: &RenderConfig, args: &[OsString], timeout: Duration, max_stdout: u64) -> Ran {
     let _slot = Slot::acquire();
-    let temp = std::env::temp_dir();
-    let mut command = Command::new(&config.helper);
-    command
-        .arg("--pdfium")
-        .arg(&config.pdfium)
-        .args(args)
-        .arg("--timeout")
-        .arg(timeout.as_secs().max(1).to_string())
-        .current_dir(&temp)
-        .stdin(Stdio::null())
-        .stdout(if max_stdout > 0 {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
-        .stderr(Stdio::piped());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        command.creation_flags(CREATE_NO_WINDOW);
-    }
-    crate::providers::tree::configure(&mut command);
-    let mut child = match command.spawn() {
-        Ok(child) => child,
-        Err(e) => return Ran::Failed(format!("cannot start {}: {e}", config.helper.display())),
-    };
-    let mut tree = crate::providers::tree::Tree::attach(&child);
-    let drain = |pipe: Option<Box<dyn Read + Send>>, limit: u64| {
-        let (tx, rx) = mpsc::channel();
-        std::thread::spawn(move || {
-            let mut bytes = Vec::new();
-            if let Some(mut pipe) = pipe {
-                let _ = (&mut pipe).take(limit).read_to_end(&mut bytes);
-                let _ = std::io::copy(&mut pipe, &mut std::io::sink());
-            }
-            let _ = tx.send(bytes);
-        });
-        rx
+    let (mut child, mut tree) = match spawn(config, args, timeout, max_stdout > 0) {
+        Ok(started) => started,
+        Err(message) => return Ran::Failed(message),
     };
     let out_rx = drain(
         child
@@ -297,16 +265,12 @@ fn run_helper(config: &RenderConfig, args: &[OsString], timeout: Duration, max_s
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) if Instant::now() >= deadline => {
-                tree.kill();
-                let _ = child.kill();
-                let _ = child.wait();
+                stop(&mut child, &mut tree);
                 return Ran::Stopped;
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(10)),
             Err(e) => {
-                tree.kill();
-                let _ = child.kill();
-                let _ = child.wait();
+                stop(&mut child, &mut tree);
                 return Ran::Failed(e.to_string());
             }
         }
@@ -325,6 +289,66 @@ fn run_helper(config: &RenderConfig, args: &[OsString], timeout: Duration, max_s
         stdout,
         stderr: String::from_utf8_lossy(&stderr).trim().to_owned(),
     }
+}
+
+/// Kill the helper's process tree and reap it.
+fn stop(child: &mut std::process::Child, tree: &mut crate::providers::tree::Tree) {
+    tree.kill();
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// Read up to `limit` bytes of `pipe` on a thread (the rest is read and dropped, so the
+/// helper never blocks on a full pipe); the bytes arrive on the channel at its end.
+fn drain(pipe: Option<Box<dyn Read + Send>>, limit: u64) -> mpsc::Receiver<Vec<u8>> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        if let Some(mut pipe) = pipe {
+            let _ = (&mut pipe).take(limit).read_to_end(&mut bytes);
+            let _ = std::io::copy(&mut pipe, &mut std::io::sink());
+        }
+        let _ = tx.send(bytes);
+    });
+    rx
+}
+
+/// Start the helper with `args` (after `--pdfium <lib>`, before `--timeout <secs>`),
+/// in the temp folder, without a console window, in the providers' process tree.
+fn spawn(
+    config: &RenderConfig,
+    args: &[OsString],
+    timeout: Duration,
+    piped_stdout: bool,
+) -> Result<(std::process::Child, crate::providers::tree::Tree), String> {
+    let temp = std::env::temp_dir();
+    let mut command = Command::new(&config.helper);
+    command
+        .arg("--pdfium")
+        .arg(&config.pdfium)
+        .args(args)
+        .arg("--timeout")
+        .arg(timeout.as_secs().max(1).to_string())
+        .current_dir(&temp)
+        .stdin(Stdio::null())
+        .stdout(if piped_stdout {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    crate::providers::tree::configure(&mut command);
+    let child = command
+        .spawn()
+        .map_err(|e| format!("cannot start {}: {e}", config.helper.display()))?;
+    let tree = crate::providers::tree::Tree::attach(&child);
+    Ok((child, tree))
 }
 
 /// `what`, with the helper's stderr when it said something.
@@ -442,6 +466,312 @@ pub(crate) fn info(
         Some(7) => InfoOutcome::TimedOut(why("timed out")),
         Some(code) => InfoOutcome::Crashed(why(&format!("exited with code {code}"))),
         None => InfoOutcome::Crashed(why("killed by a signal")),
+    }
+}
+
+/// Most characters of one page's text the helper gives out (`archivist-render`'s
+/// `text::MAX_PAGE_CHARS`); a page line with more is a protocol error.
+pub const MAX_PAGE_CHARS: usize = 200_000;
+/// Longest `--text` line read: a page line is at most ~800 KB (200 000 characters of
+/// up to 4 bytes) and the outline line ~5 MB (1 000 000 title characters in all).
+pub const MAX_TEXT_LINE: u64 = 8 * 1024 * 1024;
+/// Pages counted in [`text_limit`] (`archivist-render`'s `text::MAX_TIMED_PAGES`).
+const MAX_TIMED_PAGES: u64 = 20_000;
+/// Pages per `timeout` in [`text_limit`] (`text::PAGES_PER_TIMEOUT`).
+const PAGES_PER_TIMEOUT: u64 = 60;
+/// Page lines parsed ahead of the callback (bounds memory when it is slow).
+const TEXT_QUEUE: usize = 8;
+
+/// Time a `--text` run of a document of `pages` pages gets with a base `timeout`:
+/// `timeout × (1 + min(pages, 20 000) / 60)`, i.e. with the default 15 s, 15 s plus
+/// 250 ms a page (a 300-page book: 90 s; at most ~83 min). The helper's watchdog uses
+/// the same formula once it knows the page count; before that (loading PDFium and
+/// opening the document) both allow `timeout`. We kill it [`KILL_GRACE`] later.
+pub fn text_limit(timeout: Duration, pages: u64) -> Duration {
+    let pages = pages.min(MAX_TIMED_PAGES);
+    let ms = timeout.as_millis() as u64;
+    Duration::from_millis(ms.saturating_add(ms.saturating_mul(pages) / PAGES_PER_TIMEOUT))
+}
+
+/// The header of a `--text` answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+pub struct TextHeader {
+    /// Physical pages in the document.
+    pub pages: u32,
+    /// Page 1 has a page label (the document has a `/PageLabels` tree).
+    #[serde(default)]
+    pub labels: bool,
+}
+
+/// One page of a `--text` answer.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+pub struct TextPage {
+    /// Physical 0-based page index.
+    pub page: u32,
+    /// Printed page label ("195", "iv"), when the page has one.
+    pub label: Option<String>,
+    /// Characters in `text`.
+    pub chars: u32,
+    /// PDFium's page text, control characters other than newline and tab removed, not
+    /// cleaned otherwise (at most [`MAX_PAGE_CHARS`] characters).
+    pub text: String,
+    /// The helper's per-page cap cut the text.
+    #[serde(default)]
+    pub truncated: bool,
+    /// PDFium could not load the page or its text (`text` is empty).
+    #[serde(default)]
+    pub failed: bool,
+}
+
+/// One outline (bookmark) entry, in document order.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+pub struct OutlineEntry {
+    pub title: String,
+    /// 0 for the top level.
+    pub depth: u32,
+    /// Physical 0-based index of the target page; `None` when it points nowhere in this
+    /// document.
+    pub page: Option<u32>,
+}
+
+/// What a complete `--text` run gave besides the pages (which went to the callback).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PdfText {
+    pub header: TextHeader,
+    pub outline: Vec<OutlineEntry>,
+    /// The helper's outline caps were hit (entries, depth, title characters).
+    pub outline_truncated: bool,
+}
+
+/// How reading a PDF's text ended. Pages handed to the callback count only with
+/// [`TextOutcome::Done`]: any other outcome means the text is incomplete.
+#[derive(Debug)]
+pub enum TextOutcome {
+    Done(PdfText),
+    /// Encrypted, unreadable, too large: the file has no text from the helper.
+    Declined(String),
+    /// It crashed or broke the protocol (a line too long, not JSON, pages out of order,
+    /// exit 0 without the whole answer): the file's fault, as far as we can tell.
+    Crashed(String),
+    /// Out of time (its watchdog or ours): not the file's fault by itself; try again
+    /// later with a longer `timeout`.
+    TimedOut(String),
+    /// It could not run at all (missing, PDFium not loadable): not the file's fault.
+    Unavailable(String),
+    /// The callback asked to stop; the helper was killed.
+    Cancelled,
+}
+
+#[derive(serde::Deserialize)]
+struct OutlineLine {
+    outline: Vec<OutlineEntry>,
+    #[serde(default)]
+    truncated: bool,
+}
+
+/// A line of a `--text` answer, as the reading thread passes it on.
+enum TextLine {
+    Header(TextHeader),
+    Page(TextPage),
+    Outline(OutlineLine),
+    /// Unreadable: too long, not JSON, not one of the three kinds.
+    Bad(String),
+}
+
+fn text_line(bytes: &[u8]) -> TextLine {
+    #[derive(serde::Deserialize)]
+    struct Probe {
+        page: Option<serde::de::IgnoredAny>,
+        outline: Option<serde::de::IgnoredAny>,
+        pages: Option<serde::de::IgnoredAny>,
+    }
+    let probe = match serde_json::from_slice::<Probe>(bytes) {
+        Ok(probe) => probe,
+        Err(e) => return TextLine::Bad(format!("unreadable answer: {e}")),
+    };
+    let parsed = if probe.outline.is_some() {
+        serde_json::from_slice(bytes).map(TextLine::Outline)
+    } else if probe.page.is_some() {
+        serde_json::from_slice(bytes).map(TextLine::Page)
+    } else if probe.pages.is_some() {
+        serde_json::from_slice(bytes).map(TextLine::Header)
+    } else {
+        return TextLine::Bad("unexpected answer line".into());
+    };
+    parsed.unwrap_or_else(|e| TextLine::Bad(format!("unreadable answer: {e}")))
+}
+
+/// Read `pipe` line by line (each at most [`MAX_TEXT_LINE`] bytes), parse each line and
+/// send it on; stops after the first bad line or when nobody listens any more.
+fn read_text_lines(pipe: impl Read, tx: mpsc::SyncSender<TextLine>) {
+    use std::io::BufRead;
+    let mut reader = std::io::BufReader::with_capacity(64 * 1024, pipe);
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        match (&mut reader)
+            .take(MAX_TEXT_LINE + 1)
+            .read_until(b'\n', &mut buf)
+        {
+            Ok(0) => return,
+            Ok(_) => {}
+            Err(e) => {
+                let _ = tx.send(TextLine::Bad(format!("cannot read the answer: {e}")));
+                return;
+            }
+        }
+        if buf.last() != Some(&b'\n') {
+            let why = if buf.len() as u64 > MAX_TEXT_LINE {
+                format!("an answer line is longer than {MAX_TEXT_LINE} bytes")
+            } else {
+                "the answer ends in the middle of a line".to_owned()
+            };
+            let _ = tx.send(TextLine::Bad(why));
+            return;
+        }
+        let line = text_line(&buf);
+        let bad = matches!(line, TextLine::Bad(_));
+        if tx.send(line).is_err() || bad {
+            return;
+        }
+    }
+}
+
+/// Every page's text, page label and the outline of `pdf`, read by the helper's
+/// `--text` mode. `on_page` gets the pages in order as they arrive (return
+/// [`ControlFlow::Break`] to stop: the helper is killed and the answer is
+/// [`TextOutcome::Cancelled`]); the header and outline come back with
+/// [`TextOutcome::Done`]. `timeout` is the base of [`text_limit`] (the config's, or 4 ×
+/// it for a file that timed out before; keeping `.slow` marks is the caller's job).
+pub fn pdf_text(
+    config: &RenderConfig,
+    pdf: &Path,
+    timeout: Duration,
+    mut on_page: impl FnMut(TextPage) -> ControlFlow<()>,
+) -> TextOutcome {
+    let pdf = std::path::absolute(pdf).unwrap_or_else(|_| pdf.to_owned());
+    let args: Vec<OsString> = vec![
+        "--text".into(),
+        "--input".into(),
+        pdf.into_os_string(),
+        "--max-bytes".into(),
+        config.max_bytes.to_string().into(),
+    ];
+    let timeout = timeout.max(Duration::from_secs(1));
+    let _slot = Slot::acquire();
+    let started = Instant::now();
+    let (mut child, mut tree) = match spawn(config, &args, timeout, true) {
+        Ok(started) => started,
+        Err(message) => return TextOutcome::Unavailable(message),
+    };
+    let err_rx = drain(
+        child
+            .stderr
+            .take()
+            .map(|p| Box::new(p) as Box<dyn Read + Send>),
+        MAX_STDERR,
+    );
+    let (tx, rx) = mpsc::sync_channel(TEXT_QUEUE);
+    if let Some(stdout) = child.stdout.take() {
+        std::thread::spawn(move || read_text_lines(stdout, tx));
+    }
+    let stopped = |child: &mut std::process::Child, tree: &mut crate::providers::tree::Tree| {
+        stop(child, tree);
+        TextOutcome::TimedOut(format!(
+            "no complete answer within the time limit ({} s base, stopped)",
+            timeout.as_secs()
+        ))
+    };
+    let mut deadline = started + timeout + KILL_GRACE;
+    let mut header: Option<TextHeader> = None;
+    let mut next_page = 0u32;
+    let mut outline: Option<OutlineLine> = None;
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            return stopped(&mut child, &mut tree);
+        }
+        let line = match rx.recv_timeout(deadline - now) {
+            Ok(line) => line,
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            // The helper closed its stdout (usually: it exited).
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        };
+        let broken = match line {
+            TextLine::Bad(why) => Some(why),
+            TextLine::Header(h) if header.is_none() => {
+                header = Some(h);
+                deadline = started + text_limit(timeout, u64::from(h.pages)) + KILL_GRACE;
+                None
+            }
+            TextLine::Header(_) => Some("a second header".into()),
+            TextLine::Page(page) => match header {
+                None => Some("a page before the header".into()),
+                Some(_) if outline.is_some() => Some("a page after the outline".into()),
+                Some(h) if page.page != next_page || page.page >= h.pages => Some(format!(
+                    "page {} where page {next_page} of {} was due",
+                    page.page, h.pages
+                )),
+                Some(_) if page.text.chars().count() > MAX_PAGE_CHARS => {
+                    Some(format!("page {} has too much text", page.page))
+                }
+                Some(_) => {
+                    next_page += 1;
+                    if on_page(page).is_break() {
+                        stop(&mut child, &mut tree);
+                        return TextOutcome::Cancelled;
+                    }
+                    None
+                }
+            },
+            TextLine::Outline(o) => match header {
+                Some(h) if outline.is_none() && next_page == h.pages => {
+                    outline = Some(o);
+                    None
+                }
+                _ => Some("the outline out of turn".into()),
+            },
+        };
+        if let Some(why) = broken {
+            stop(&mut child, &mut tree);
+            return TextOutcome::Crashed(why);
+        }
+    }
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() >= deadline => return stopped(&mut child, &mut tree),
+            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+            Err(e) => {
+                stop(&mut child, &mut tree);
+                return TextOutcome::Unavailable(e.to_string());
+            }
+        }
+    };
+    tree.kill();
+    drop(tree);
+    let stderr = err_rx
+        .recv_timeout(Duration::from_secs(2))
+        .unwrap_or_default();
+    let stderr = String::from_utf8_lossy(&stderr).trim().to_owned();
+    let why = |what: &str| because(what, &stderr);
+    match status.code() {
+        Some(0) => match (header, outline) {
+            (Some(header), Some(outline)) => TextOutcome::Done(PdfText {
+                header,
+                outline: outline.outline,
+                outline_truncated: outline.truncated,
+            }),
+            _ => TextOutcome::Crashed(why("the answer is incomplete")),
+        },
+        Some(4) => TextOutcome::Declined(why("encrypted")),
+        Some(5) => TextOutcome::Declined(why("not readable")),
+        Some(6) => TextOutcome::Declined(why("too large")),
+        Some(2) => TextOutcome::Unavailable(why("helper refused its arguments")),
+        Some(8) => TextOutcome::Unavailable(why("PDFium could not be loaded")),
+        Some(7) => TextOutcome::TimedOut(why("timed out")),
+        Some(code) => TextOutcome::Crashed(why(&format!("exited with code {code}"))),
+        None => TextOutcome::Crashed(why("killed by a signal")),
     }
 }
 

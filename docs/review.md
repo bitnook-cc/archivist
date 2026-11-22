@@ -2091,7 +2091,7 @@ estimate on measurements.
 
 ### I10 — Tantivy is asserted, not measured (Medium, Decision)
 
-- [ ] Decided: not yet; decided by the phase 1a measurement (`docs/indexing.md` §9, §10 Q7)
+- [x] Decided: SQLite FTS5 behind a `SearchEngine` trait, after the phase 1a measurement (`tools/index-bench/RESULTS.md`; `docs/indexing.md` §10 Q7). Done in: ca65849
 
 SQLite FTS5 with an external-content table would be one store with transactions and
 plain joins to the catalog, which removes I1 and I3 outright. Tantivy adds stemmers for

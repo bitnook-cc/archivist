@@ -16,13 +16,13 @@
 //! the latest when the library closes).
 
 use crate::{
-    dto::{ItemSummary, ReaderBook, ReaderState},
+    dto::{ContentAt, ItemSummary, ReaderBook, ReaderContent, ReaderState},
     files, items,
     state::{lock, AppState},
 };
 use archivist_core::{
-    catalog::{reading, ItemDetail, ReadingUpdate},
-    reader::{BookKind, ComicBook, PdfBook, ReaderError},
+    catalog::{reading, BlobInfo, ItemDetail, ReadingUpdate},
+    reader::{BookKind, ComicBook, PageFind, PdfBook, ReaderError},
     Catalog, ContentHash,
 };
 use std::{
@@ -53,6 +53,14 @@ pub const NO_RENDERER: &str =
 pub const CLOSED: &str = "This book was closed. Please open it again.";
 /// A PDF over the page renderer's size cap (4 GiB).
 pub const TOO_LARGE: &str = "This PDF is too large to show here. Open it in your PDF app.";
+pub const GONE: &str = "That file can't be found. It may have been moved or deleted.";
+/// `reader_open_content`: no file of the content (nor of a newer version) is here.
+pub const MISSING: &str =
+    "That file is missing. It is no longer in the library, or it can't be found.";
+/// `reader_open_content`: the catalog doesn't know the content.
+pub const UNKNOWN: &str = "That file isn't in this library.";
+/// `reader_open_content`: not a full content hash.
+pub const BAD_HASH: &str = "That isn't a full content hash.";
 
 pub enum Book {
     Comic(ComicBook),
@@ -160,14 +168,23 @@ fn is_present(state: &str) -> bool {
     state == "present"
 }
 
-/// The item's file the reader opens: the preferred one if it can be read, else a main
-/// one, else any readable one. `Err` says why there is none.
-fn choose(root: &Path, detail: &ItemDetail) -> Result<Chosen, String> {
-    let mut blobs: Vec<_> = detail.blobs.iter().collect();
-    blobs.sort_by_key(|b| (!b.preferred, b.role != "main"));
-    let mut offline = false;
+/// Why [`pick`] found no file to open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NoFile {
+    /// A file the reader could show is online-only.
+    Offline,
+    /// Files are here, but none the reader can show.
+    NotReadable,
+    /// No file is here (missing, left out by the skip rules, or none at all).
+    Absent,
+}
+
+/// The first present file of `blobs` (in that order) the reader can show.
+fn pick<'a>(root: &Path, blobs: impl IntoIterator<Item = &'a BlobInfo>) -> Result<Chosen, NoFile> {
+    let (mut offline, mut here) = (false, false);
     for blob in blobs {
         for loc in &blob.locations {
+            here |= is_present(&loc.state);
             let Some(kind) = BookKind::of(Path::new(&loc.path), &blob.media_type) else {
                 continue;
             };
@@ -188,7 +205,25 @@ fn choose(root: &Path, detail: &ItemDetail) -> Result<Chosen, String> {
             }
         }
     }
-    if offline || detail.item.online_only {
+    Err(if offline {
+        NoFile::Offline
+    } else if here {
+        NoFile::NotReadable
+    } else {
+        NoFile::Absent
+    })
+}
+
+/// The item's file the reader opens: the preferred one if it can be read, else a main
+/// one, else any readable one. `Err` says why there is none.
+fn choose(root: &Path, detail: &ItemDetail) -> Result<Chosen, String> {
+    let mut blobs: Vec<_> = detail.blobs.iter().collect();
+    blobs.sort_by_key(|b| (!b.preferred, b.role != "main"));
+    let why = match pick(root, blobs) {
+        Ok(chosen) => return Ok(chosen),
+        Err(why) => why,
+    };
+    if why == NoFile::Offline || detail.item.online_only {
         return Err(OFFLINE.into());
     }
     if detail
@@ -196,7 +231,7 @@ fn choose(root: &Path, detail: &ItemDetail) -> Result<Chosen, String> {
         .iter()
         .any(|b| b.locations.iter().any(|l| l.state == "missing"))
     {
-        return Err("That file can't be found. It may have been moved or deleted.".into());
+        return Err(GONE.into());
     }
     Err(NOT_READABLE.into())
 }
@@ -267,9 +302,7 @@ fn series_key(detail: &ItemDetail) -> String {
 
 fn reader_err(e: ReaderError) -> String {
     match e {
-        ReaderError::Io(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            "That file can't be found. It may have been moved or deleted.".into()
-        }
+        ReaderError::Io(e) if e.kind() == std::io::ErrorKind::NotFound => GONE.into(),
         ReaderError::Io(e) => format!("The file couldn't be read ({e})."),
         ReaderError::Unreadable(why) => format!("This file can't be shown ({why})."),
         ReaderError::TooLarge => TOO_LARGE.into(),
@@ -285,15 +318,153 @@ fn reader_err(e: ReaderError) -> String {
 pub fn open(state: &AppState, uid: &str) -> Result<ReaderBook, String> {
     // Find the file under the state lock; open it (which can take a moment for a big
     // archive or a PDF) outside it.
-    let (root, detail, chosen) = state.with(|open| {
+    let (root, session, detail, chosen) = state.with(|open| {
         let detail = open
             .read()
             .item_get(uid)
             .map_err(items::db_err)?
             .ok_or("This item no longer exists. Try refreshing the list.")?;
         let chosen = choose(&open.root, &detail)?;
-        Ok((open.root.clone(), detail, chosen))
+        Ok((open.root.clone(), open.session, detail, chosen))
     })?;
+    open_chosen(state, &root, session, &detail, &chosen)
+}
+
+/// What [`find_content`] found for a content hash.
+enum Content {
+    /// A file to open; `newer` when it is a later version of the content asked for.
+    File {
+        detail: Box<ItemDetail>,
+        chosen: Chosen,
+        newer: bool,
+    },
+    /// Online-only: item uid and title, for the download offer.
+    Offline { uid: String, title: String },
+}
+
+/// A present file of content `hash`, else of its newest later version that is here
+/// (indexing design §6.4). The content's own online-only file comes before any later
+/// version; one of a later version only when nothing is here at all.
+fn find_content(catalog: &Catalog, root: &Path, hash: &ContentHash) -> Result<Content, String> {
+    let owner = |h: &ContentHash| -> Result<Option<ItemDetail>, String> {
+        match catalog.item_uid_by_hash(h) {
+            Ok(Some(uid)) => catalog.item_get(&uid).map_err(items::db_err),
+            Ok(None) | Err(archivist_core::Error::HashNotFound(_)) => Ok(None),
+            Err(e) => Err(items::db_err(e)),
+        }
+    };
+    match catalog.item_uid_by_hash(hash) {
+        Err(archivist_core::Error::HashNotFound(_)) => return Err(UNKNOWN.into()),
+        Err(e) => return Err(items::db_err(e)),
+        Ok(_) => {}
+    }
+    let newer = catalog.newer_versions(hash).map_err(items::db_err)?;
+    let mut offline = None;
+    for (i, h) in std::iter::once(*hash).chain(newer).enumerate() {
+        let Some(detail) = owner(&h)? else {
+            continue;
+        };
+        let Some(blob) = detail.blobs.iter().find(|b| b.hash == h) else {
+            continue;
+        };
+        match pick(root, [blob]) {
+            Ok(chosen) => {
+                return Ok(Content::File {
+                    detail: Box::new(detail),
+                    chosen,
+                    newer: i > 0,
+                })
+            }
+            Err(NoFile::Offline) => {
+                let found = Content::Offline {
+                    uid: detail.item.uid.clone(),
+                    title: detail.item.title.clone(),
+                };
+                if i == 0 {
+                    return Ok(found);
+                }
+                offline.get_or_insert(found);
+            }
+            // The content itself is here but can't be shown: no other version stands in.
+            Err(NoFile::NotReadable) if i == 0 => return Err(NOT_READABLE.into()),
+            Err(_) => {}
+        }
+    }
+    offline.ok_or_else(|| MISSING.into())
+}
+
+/// Open a file of content `hash` (a search hit or a citation) at `at` (indexing design
+/// §6.4): not the item's preferred file, as [`open`] does. Same checks, token and
+/// errors as [`open`]; `session` must name the library on screen.
+pub fn open_content(
+    state: &AppState,
+    session: Option<u64>,
+    hash: &str,
+    at: ContentAt,
+) -> Result<ReaderContent, String> {
+    let hash = ContentHash::parse(hash).ok_or(BAD_HASH)?;
+    let (root, session, found) = state.with_session(session, |open| {
+        let found = find_content(&open.read(), &open.root, &hash)?;
+        Ok((open.root.clone(), open.session, found))
+    })?;
+    let (detail, chosen, newer) = match found {
+        Content::Offline { uid, title } => return Ok(ReaderContent::OnlineOnly { uid, title }),
+        Content::File {
+            detail,
+            chosen,
+            newer,
+        } => (detail, chosen, newer),
+    };
+    let book = open_chosen(state, &root, session, &detail, &chosen)?;
+    let at = match book.kind.as_str() {
+        "epub" => ContentAt {
+            page: None,
+            spine: Some(at.spine.unwrap_or(0)),
+            offset: Some(at.offset.unwrap_or(0)),
+        },
+        _ => ContentAt {
+            page: Some(at.page.unwrap_or(0).min(book.pages.saturating_sub(1))),
+            spine: None,
+            offset: None,
+        },
+    };
+    Ok(ReaderContent::Open {
+        book: Box::new(book),
+        at,
+        newer_version: newer,
+    })
+}
+
+/// Where `terms` are on page `page` of open book `token`: a PDF page is searched by the
+/// helper; other books have no page text here (an EPUB is searched in the webview).
+pub fn find(
+    state: &AppState,
+    token: &str,
+    page: u64,
+    terms: &[String],
+) -> Result<PageFind, String> {
+    let session = state.with(|open| open.books.get(token).ok_or_else(|| CLOSED.to_owned()))?;
+    let Book::Pdf(book) = &session.book else {
+        return Ok(PageFind::default());
+    };
+    let page = usize::try_from(page).map_err(|_| "No such page.".to_owned())?;
+    // Searched outside the state lock, like a page is drawn.
+    match book.find(page, terms) {
+        Ok(found) => Ok(found),
+        Err(ReaderError::OutOfRange(_)) => Err("No such page.".into()),
+        Err(e) => Err(reader_err(e)),
+    }
+}
+
+/// Open `chosen`, a file of `detail`, under a fresh token; refused when the library
+/// (`root`, `session`) was closed or replaced meanwhile.
+fn open_chosen(
+    state: &AppState,
+    root: &Path,
+    session: u64,
+    detail: &ItemDetail,
+    chosen: &Chosen,
+) -> Result<ReaderBook, String> {
     let book = match chosen.kind {
         BookKind::Comic => Book::Comic(ComicBook::open(&chosen.abs).map_err(reader_err)?),
         BookKind::Image => Book::Comic(ComicBook::image(&chosen.abs).map_err(reader_err)?),
@@ -331,9 +502,9 @@ pub fn open(state: &AppState, uid: &str) -> Result<ReaderBook, String> {
     } else {
         book.kind()
     };
-    let series = series_key(&detail);
+    let series = series_key(detail);
     let token = new_token();
-    let session = Session {
+    let book_session = Session {
         uid: detail.item.uid.clone(),
         hash: chosen.hash,
         series: series.clone(),
@@ -342,14 +513,14 @@ pub fn open(state: &AppState, uid: &str) -> Result<ReaderBook, String> {
         used: Mutex::new(Instant::now()),
     };
     state.with(|open| {
-        if open.root != root {
+        if open.root != root || open.session != session {
             return Err(CLOSED.into());
         }
         let uid = detail.item.uid.clone();
         let progress = open.reading_progress(&uid);
         let rtl = open.reading_pref(&format!("rtl:{series}")).as_deref() == Some("1");
         let reading = open.reading_write(crate::state::ReadingOp::Opened(uid.clone()));
-        open.books.insert(token.clone(), session);
+        open.books.insert(token.clone(), book_session);
         Ok(ReaderBook {
             token: token.clone(),
             uid,

@@ -1,9 +1,11 @@
-import { BookOpen, CloudOff, ExternalLink, X } from "lucide-react";
+import { BookOpen, CloudDownload, CloudOff, ExternalLink, X } from "lucide-react";
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { api, type Item, type ReaderBook, type ReaderPosition } from "../../api";
+import { askCloud } from "../../state/cloud";
 import { applyReading, useReader, type ReaderTarget } from "../../state/reader";
 import { Button, IconButton, Spinner, toast } from "../../ui";
 import { EpubReader } from "./EpubReader";
+import type { Hit } from "./find";
 import { PagedReader } from "./PagedReader";
 import "./reader.css";
 
@@ -35,12 +37,17 @@ export function trapFocus(e: { key: string; shiftKey: boolean; currentTarget: HT
 export function Reader() {
   const target = useReader((s) => s.target);
   if (!target) return null;
-  return <ReaderOverlay key={target.uid} target={target} />;
+  return <ReaderOverlay key={target.key} target={target} />;
 }
 
-type Load = { state: "loading" } | { state: "ready"; book: ReaderBook } | { state: "error"; message: string; path?: string };
+type Load =
+  | { state: "loading" }
+  | { state: "ready"; book: ReaderBook; hit?: Hit }
+  | { state: "error"; message: string; path?: string; download?: { uid: string; title: string } };
 
 const OFFLINE = "Download it in Details to read it.";
+/** A search hit in an online-only file: the download is offered right here (with the usual confirmation). */
+const OFFLINE_HIT = "Download it to read this page. Nothing is downloaded until you confirm.";
 /** Errors that send the reader to the PDF app ("too large to show here", no page renderer). */
 const USE_PDF_APP = /Open it in your PDF app/;
 
@@ -84,21 +91,33 @@ function ReaderOverlay({ target }: { target: ReaderTarget }) {
   useEffect(() => {
     if (target.onlineOnly) return;
     let gone = false;
-    api
-      .readerOpen(target.uid)
-      .then((book) => {
+    const content = target.content;
+    const opening: Promise<{ book: ReaderBook; hit?: Hit } | { download: { uid: string; title: string } }> = content
+      ? api.readerOpenContent(content.hash, content.at).then((r) =>
+          r.state === "open"
+            ? { book: r.book, hit: { at: r.at, highlight: content.highlight ?? [], snippet: content.snippet, newerVersion: r.newerVersion } }
+            : { download: { uid: r.uid, title: r.title } },
+        )
+      : api.readerOpen(target.uid).then((book) => ({ book }));
+    opening
+      .then((opened) => {
+        if ("download" in opened) {
+          if (!gone) setLoad({ state: "error", message: OFFLINE_HIT, download: opened.download });
+          return;
+        }
+        const { book, hit } = opened;
         if (gone) {
           api.readerClose(book.token).catch(() => undefined);
           return;
         }
         bookRef.current = book;
         applyReading(book.uid, { reading: book.reading });
-        setLoad({ state: "ready", book });
+        setLoad({ state: "ready", book, hit });
       })
       .catch(async (e) => {
         const message = String(e).replace(/^Error: /, "");
         // "Open it in your PDF app": offer the button that does it.
-        const path = USE_PDF_APP.test(message) ? await api.itemGet(target.uid).then(pdfToOpen, () => undefined) : undefined;
+        const path = USE_PDF_APP.test(message) && target.uid ? await api.itemGet(target.uid).then(pdfToOpen, () => undefined) : undefined;
         if (!gone) setLoad({ state: "error", message, path });
       });
     return () => {
@@ -108,7 +127,7 @@ function ReaderOverlay({ target }: { target: ReaderTarget }) {
         if (book) api.readerClose(book.token).catch(() => undefined);
       });
     };
-  }, [target.uid, target.onlineOnly, send]);
+  }, [target, send]);
 
   // Focus moves into the reader and back to where it was (the grid, with its selection) after.
   useEffect(() => {
@@ -137,24 +156,42 @@ function ReaderOverlay({ target }: { target: ReaderTarget }) {
   let body: ReactNode;
   if (load.state === "loading") {
     body = (
-      <ReaderMessage icon={<Spinner size={20} />} title={`Opening ${target.title}…`} onClose={close} />
+      <ReaderMessage icon={<Spinner size={20} />} title={target.title ? `Opening ${target.title}…` : "Opening the book…"} onClose={close} />
     );
   } else if (load.state === "error") {
-    const offline = load.message === OFFLINE;
+    const offline = load.message === OFFLINE || !!load.download;
+    const download = load.download;
+    let action: ReactNode;
+    if (load.path) action = <OpenElsewhere kind="pdf" onClick={() => openElsewhere(load.path)} />;
+    else if (download)
+      action = (
+        <Button
+          size="sm"
+          variant="primary"
+          icon={<CloudDownload size={14} />}
+          onClick={() => {
+            // The usual confirmation (size, where) asks before anything is downloaded.
+            close();
+            askCloud("download", { kind: "items", uids: [download.uid] }, download.title);
+          }}
+        >
+          Download…
+        </Button>
+      );
     body = (
       <ReaderMessage
         icon={offline ? <CloudOff size={26} /> : <BookOpen size={26} />}
-        title={offline ? "This item is online only" : "This can’t be shown here"}
+        title={download ? `${download.title} is online only` : offline ? "This item is online only" : "This can’t be shown here"}
         onClose={close}
-        action={load.path ? <OpenElsewhere kind="pdf" onClick={() => openElsewhere(load.path)} /> : undefined}
+        action={action}
       >
         {load.message}
       </ReaderMessage>
     );
   } else if (load.book.kind === "epub") {
-    body = <EpubReader book={load.book} onProgress={report} onClose={close} />;
+    body = <EpubReader book={load.book} hit={load.hit} onProgress={report} onClose={close} />;
   } else {
-    body = <PagedReader book={load.book} onProgress={report} onClose={close} onOpenElsewhere={() => openElsewhere(load.book.path)} />;
+    body = <PagedReader book={load.book} hit={load.hit} onProgress={report} onClose={close} onOpenElsewhere={() => openElsewhere(load.book.path)} />;
   }
 
   return (

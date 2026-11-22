@@ -1,0 +1,22 @@
+[package]
+name = "index-bench"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Phase 1a measurement: Tantivy vs SQLite FTS5 over the ttrpg-indexer corpus"
+
+# Not a member of the Archivist workspace (see `exclude` in the root Cargo.toml), so the
+# workspace build and clippy never compile Tantivy.
+[workspace]
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+rusqlite = { version = "0.40.2", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tantivy = "0.27"
+zstd = "0.13"
+
+[profile.release]
+debug = "line-tables-only"

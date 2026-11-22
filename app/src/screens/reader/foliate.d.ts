@@ -8,6 +8,8 @@ declare module "foliate-js/view.js" {
 
   export interface FoliateBook {
     toc?: TocItem[];
+    /** The spine, in order. */
+    sections?: unknown[];
     metadata?: { title?: unknown; language?: unknown };
     /** Fires `data` with `{ data, type, name }` for every resource before it is handed to the renderer. */
     transformTarget?: EventTarget;
@@ -27,6 +29,10 @@ declare module "foliate-js/view.js" {
     readonly atEnd?: boolean;
     next(): Promise<void>;
     prev(): Promise<void>;
+    /** Show section `index` at `anchor` (a range or element of its document, or a function of the document giving one). */
+    goTo(target: { index: number; anchor?: Range | Element | number | ((doc: Document) => Range | Element | number | null) }): Promise<void>;
+    /** The section(s) on screen: their documents and the overlay that draws on them. */
+    getContents(): { index: number; doc: Document; overlayer?: import("foliate-js/overlayer.js").Overlayer }[];
   }
 
   export interface FoliateView extends HTMLElement {
@@ -44,4 +50,26 @@ declare module "foliate-js/view.js" {
   }
 
   export function makeBook(file: Blob | string): Promise<FoliateBook>;
+}
+
+declare module "foliate-js/overlayer.js" {
+  type Draw = (rects: DOMRect[], options?: Record<string, unknown>) => Element;
+  export class Overlayer {
+    add(key: string, range: Range, draw: Draw, options?: Record<string, unknown>): void;
+    remove(key: string): void;
+    redraw(): void;
+    static highlight: Draw;
+    static outline: Draw;
+  }
+}
+
+declare module "foliate-js/text-walker.js" {
+  export const textWalker: unknown;
+}
+
+declare module "foliate-js/search.js" {
+  export function searchMatcher(
+    textWalker: unknown,
+    opts: { defaultLocale?: string; matchCase?: boolean; matchDiacritics?: boolean; matchWholeWords?: boolean },
+  ): (doc: Document, query: string) => Iterable<{ range: Range; excerpt: unknown }>;
 }

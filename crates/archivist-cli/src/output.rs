@@ -42,7 +42,7 @@ impl StderrProgress {
 
 impl StderrProgress {
     /// Draw one progress line, at most every [`PROGRESS_INTERVAL`].
-    fn show(&self, counts: &str, path: Option<&str>, finished_phase: bool) {
+    pub(crate) fn show(&self, counts: &str, path: Option<&str>, finished_phase: bool) {
         if !self.enabled {
             return;
         }

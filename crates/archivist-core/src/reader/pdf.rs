@@ -74,6 +74,99 @@ pub struct RenderedPage {
     pub height: u32,
 }
 
+/// Terms one page search sends at most (the helper refuses more).
+pub const MAX_FIND_TERMS: usize = 16;
+/// Characters of one term at most (the helper refuses longer ones).
+pub const MAX_FIND_TERM_CHARS: usize = 100;
+/// Matches kept from one answer (the helper stops at this many too).
+pub const MAX_FIND_MATCHES: usize = 256;
+/// Rectangles kept per match (a phrase over a few lines has a few).
+pub const MAX_MATCH_RECTS: usize = 16;
+
+/// One place a term was found on a page.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct PageMatch {
+    /// Index into the terms that were sent.
+    pub term: usize,
+    /// `[left, top, right, bottom]` as fractions (0..1) of the page as it is drawn, from
+    /// its top-left corner: they scale with any zoom.
+    pub rects: Vec<[f32; 4]>,
+}
+
+/// The answer of [`PdfBook::find`]: matches in reading order.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize)]
+pub struct PageFind {
+    pub matches: Vec<PageMatch>,
+    /// The helper stopped early (too many matches, or out of its time for the page).
+    pub truncated: bool,
+}
+
+impl PageFind {
+    /// Read the helper's answer, keeping only what is well-formed and within the caps.
+    fn from_answer(header: &serde_json::Value, terms: usize) -> PageFind {
+        let fraction = |v: &serde_json::Value| {
+            v.as_f64()
+                .filter(|f| f.is_finite())
+                .map(|f| f.clamp(0.0, 1.0) as f32)
+        };
+        let matches = header["matches"]
+            .as_array()
+            .map(|list| {
+                list.iter()
+                    .filter_map(|m| {
+                        let term = usize::try_from(m["term"].as_u64()?).ok()?;
+                        if term >= terms {
+                            return None;
+                        }
+                        let rects: Vec<[f32; 4]> = m["rects"]
+                            .as_array()?
+                            .iter()
+                            .filter_map(|r| {
+                                let r = r.as_array().filter(|r| r.len() == 4)?;
+                                Some([
+                                    fraction(&r[0])?,
+                                    fraction(&r[1])?,
+                                    fraction(&r[2])?,
+                                    fraction(&r[3])?,
+                                ])
+                            })
+                            .take(MAX_MATCH_RECTS)
+                            .collect();
+                        (!rects.is_empty()).then_some(PageMatch { term, rects })
+                    })
+                    .take(MAX_FIND_MATCHES)
+                    .collect()
+            })
+            .unwrap_or_default();
+        PageFind {
+            matches,
+            truncated: header["truncated"] == true,
+        }
+    }
+}
+
+/// The terms worth searching a page for: trimmed, inner whitespace collapsed, empty and
+/// repeated ones (ignoring case) dropped, each cut to [`MAX_FIND_TERM_CHARS`]
+/// characters, at most [`MAX_FIND_TERMS`] of them.
+pub fn find_terms(terms: &[String]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    terms
+        .iter()
+        .map(|t| {
+            t.split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .chars()
+                .take(MAX_FIND_TERM_CHARS)
+                .collect::<String>()
+                .trim()
+                .to_owned()
+        })
+        .filter(|t| !t.is_empty() && seen.insert(t.to_lowercase()))
+        .take(MAX_FIND_TERMS)
+        .collect()
+}
+
 /// One answer from the helper: a header line and, for a page, its bytes.
 struct Frame {
     header: serde_json::Value,
@@ -419,13 +512,45 @@ impl PdfBook {
                 height: size.1,
             });
         }
+        let request = serde_json::json!({ "op": "render", "page": n, "width": width });
+        let frame = self.ask(n, &request)?;
+        let w = frame.header["width"].as_u64().unwrap_or(0) as u32;
+        let h = frame.header["height"].as_u64().unwrap_or(0) as u32;
+        let bytes = Arc::new(frame.body);
+        self.remember(n, width, bytes.clone(), (w, h));
+        Ok(RenderedPage {
+            bytes,
+            width: w,
+            height: h,
+        })
+    }
+
+    /// Where `terms` occur on page `n` (from 0): PDFium's own text search on that page
+    /// in the helper (design §6.4), case-insensitive. The terms are cleaned and capped
+    /// first ([`find_terms`]); when none is left nothing is asked.
+    pub fn find(&self, n: usize, terms: &[String]) -> Result<PageFind, ReaderError> {
+        if n >= self.info.pages {
+            return Err(ReaderError::OutOfRange(n));
+        }
+        let terms = find_terms(terms);
+        if terms.is_empty() {
+            return Ok(PageFind::default());
+        }
+        let request = serde_json::json!({ "op": "find", "page": n, "terms": terms });
+        let frame = self.ask(n, &request)?;
+        Ok(PageFind::from_answer(&frame.header, terms.len()))
+    }
+
+    /// Send `request` about page `n` and wait for its answer (`ok: true`), starting the
+    /// helper again when it left: the crash, time-out and idle handling every page
+    /// request shares.
+    fn ask(&self, n: usize, request: &serde_json::Value) -> Result<Frame, ReaderError> {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if state.bad.contains(&n) {
             return Err(ReaderError::Crashed(
                 "this page stopped the page renderer before".into(),
             ));
         }
-        let request = serde_json::json!({ "op": "render", "page": n, "width": width });
         let timeout = if state.slow.contains(&n) {
             self.config.timeout() * SLOW_FACTOR + GRACE
         } else {
@@ -449,7 +574,7 @@ impl PdfBook {
                 }
             }
             let helper = state.helper.as_mut().expect("started above");
-            let answer = helper.request(&request, timeout);
+            let answer = helper.request(request, timeout);
             // An answer for another page breaks the protocol: treated as a crash.
             let answer = match answer {
                 Ok(frame)
@@ -462,17 +587,7 @@ impl PdfBook {
                 other => other,
             };
             match answer {
-                Ok(frame) if frame.header["ok"] == true => {
-                    let w = frame.header["width"].as_u64().unwrap_or(0) as u32;
-                    let h = frame.header["height"].as_u64().unwrap_or(0) as u32;
-                    let bytes = Arc::new(frame.body);
-                    self.remember(n, width, bytes.clone(), (w, h));
-                    return Ok(RenderedPage {
-                        bytes,
-                        width: w,
-                        height: h,
-                    });
-                }
+                Ok(frame) if frame.header["ok"] == true => return Ok(frame),
                 Ok(frame) => {
                     let message = frame.header["message"].as_str().unwrap_or("").to_owned();
                     return Err(match frame.header["error"].as_str() {

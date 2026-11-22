@@ -59,6 +59,25 @@ pub fn local_dir() -> Option<PathBuf> {
     Some(dirs::data_local_dir()?.join(name))
 }
 
+/// Where search indexes live (`docs/indexing.md` §4.5): always on this computer, never
+/// roaming and never inside a library. `%LOCALAPPDATA%\Archivist\indexes` on Windows,
+/// `~/Library/Caches/Archivist/indexes` on macOS, `$XDG_CACHE_HOME/archivist/indexes`
+/// (usually `~/.cache`) elsewhere; with [`HOME_ENV`] set, `<home>/indexes`. The
+/// per-computer switch `indexing.json` sits next to it (its parent folder).
+pub fn index_dir() -> Option<PathBuf> {
+    if std::env::var_os(HOME_ENV).is_some_and(|v| !v.is_empty()) || cfg!(test) {
+        return Some(dir()?.join("indexes"));
+    }
+    let base = if cfg!(windows) {
+        dirs::data_local_dir()?.join("Archivist")
+    } else if cfg!(target_os = "macos") {
+        dirs::cache_dir()?.join("Archivist")
+    } else {
+        dirs::cache_dir()?.join("archivist")
+    };
+    Some(base.join("indexes"))
+}
+
 /// Point [`HOME_ENV`] at a fresh folder in the system temp dir, once per process, so
 /// tests never read or write the real settings folder. Call it first in every test
 /// that opens a library or touches per-user state. Not an API.

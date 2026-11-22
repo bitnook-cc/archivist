@@ -263,6 +263,42 @@ pub struct ReaderBook {
     pub path: String,
 }
 
+/// `reader_open_content`: where to open a file of a content hash. A physical page index
+/// (PDF, comic) or an EPUB spine item and character offset into that spine document's
+/// text content (indexing design §6.3).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContentAt {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spine: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset: Option<u64>,
+}
+
+/// `reader_open_content`: the book, opened at `at`, or the online-only item to offer to
+/// download.
+#[derive(Debug, Clone, Serialize)]
+#[serde(
+    tag = "state",
+    rename_all = "kebab-case",
+    rename_all_fields = "camelCase"
+)]
+pub enum ReaderContent {
+    Open {
+        book: Box<ReaderBook>,
+        /// Where to show it (a page clamped to the book's pages).
+        at: ContentAt,
+        /// The content was replaced: this is the newest version that is here.
+        newer_version: bool,
+    },
+    OnlineOnly {
+        uid: String,
+        title: String,
+    },
+}
+
 /// The reading status after a change.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]

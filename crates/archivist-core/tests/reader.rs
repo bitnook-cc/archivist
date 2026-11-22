@@ -57,6 +57,49 @@ fn pages_are_drawn_by_one_helper_and_cached() {
 }
 
 #[test]
+fn page_searches_keep_only_well_formed_matches() {
+    use archivist_core::reader::pdf::{find_terms, MAX_FIND_TERMS, MAX_FIND_TERM_CHARS};
+    let dir = tempfile::tempdir().unwrap();
+    let path = pdf(dir.path(), "book.pdf");
+    let book = PdfBook::open(&fake(dir.path()), &path, Duration::from_secs(60)).unwrap();
+    let found = book.find(1, &["grapple".into(), "attack".into()]).unwrap();
+    // A term that wasn't sent and a rectangle that isn't four numbers are dropped;
+    // fractions outside the page are clamped.
+    assert_eq!(found.matches.len(), 2, "{found:?}");
+    assert_eq!(found.matches[0].term, 0);
+    assert_eq!(found.matches[0].rects, vec![[0.1, 0.2, 0.3, 0.25]]);
+    assert_eq!(found.matches[1].rects, vec![[0.0, 0.5, 1.0, 0.6]]);
+    assert!(found.truncated);
+    assert!(matches!(
+        book.find(3, &["a".into()]),
+        Err(ReaderError::OutOfRange(3))
+    ));
+    // No terms: nothing asked, nothing found.
+    assert!(book.find(0, &["  ".into()]).unwrap().matches.is_empty());
+    // Same helper for searches and pages.
+    assert_eq!(
+        book.page(0, 900).unwrap().bytes.as_slice(),
+        b"page 0 at 900"
+    );
+    assert_eq!(starts(&path), 1);
+
+    // Terms are cleaned and capped.
+    let terms: Vec<String> = [" special   attack ", "Grapple", "grapple", ""]
+        .iter()
+        .map(|s| s.to_string())
+        .chain((0..40).map(|i| format!("t{i}")))
+        .chain(["é".repeat(300)])
+        .collect();
+    let cleaned = find_terms(&terms);
+    assert_eq!(cleaned[0], "special attack");
+    assert_eq!(cleaned[1], "Grapple");
+    assert_eq!(cleaned[2], "t0");
+    assert_eq!(cleaned.len(), MAX_FIND_TERMS);
+    let long = find_terms(&["é".repeat(300)]);
+    assert_eq!(long[0].chars().count(), MAX_FIND_TERM_CHARS);
+}
+
+#[test]
 fn pages_out_of_range_are_refused() {
     let dir = tempfile::tempdir().unwrap();
     let path = pdf(dir.path(), "book.pdf");
