@@ -43,7 +43,8 @@ import type {
 } from "../types";
 import { coverArt } from "./covers";
 import { createIndexMock } from "./indexing";
-import { demoComicPage, demoEpub, demoPdfFind, demoPdfOutline, demoPdfPage, kindOf } from "./reader";
+import { demoComicPage, demoEpubFiles, demoPdfFind, demoPdfOutline, demoPdfPage, kindOf } from "./reader";
+import { epubLoader } from "../epub";
 import { buildComics, buildTtrpg, emptyLibrary, fakeHash, markFreshNodes, rng, type MItem, type MLibrary } from "./data";
 import { applied, decorate, DECADE, facetCounts, itemDecade, matchesTags } from "./tags";
 import { mockSearchInside } from "./search";
@@ -609,7 +610,6 @@ function readFile(it: MItem) {
 const books = new Map<string, { uid: string; title: string; kind: ReaderBook["kind"]; pages: number; lookup: boolean }>();
 /** Libraries where one indexed PDF was made online-only after indexing (search shows it "online-only"). */
 const evicted = new WeakSet<MLibrary>();
-let epubUrl: string | null = null;
 const COMIC_PAGES = 24;
 const PDF_PAGES = 14;
 /**
@@ -1859,9 +1859,15 @@ export const mockBackend: Backend = {
     if (book.kind === "pdf") return demoPdfPage(book.title, page);
     return demoComicPage(book.title, page, book.pages);
   },
-  readerBookUrl() {
-    if (!epubUrl) epubUrl = URL.createObjectURL(new Blob([demoEpub("A Quiet Library") as BlobPart], { type: "application/epub+zip" }));
-    return epubUrl;
+  async readerEpubLoader(book) {
+    if (!books.has(book.token)) throw new Error("This book was closed. Please open it again.");
+    // Like the app: the file list first, then each file when the renderer asks for it.
+    const files = new Map(demoEpubFiles("A Quiet Library"));
+    const entries = [...files].map(([name, text]) => ({ name, size: new TextEncoder().encode(text).length }));
+    return epubLoader(entries, async (name) => {
+      await delay(5);
+      return new Response(files.get(name) ?? "");
+    });
   },
   async itemSetReading(uid, reading) {
     await delay(60);

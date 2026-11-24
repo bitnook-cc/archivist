@@ -1,3 +1,4 @@
+import type { EpubLoader } from "./epub";
 import type {
   BackupRef,
   BackupRestored,
@@ -243,8 +244,8 @@ export interface Backend {
   readerSetRtl(token: string, rtl: boolean): Promise<void>;
   /** URL of page `page` (from 0); PDFs are drawn `width` device pixels wide. */
   readerPageUrl(book: ReaderBook, page: number, width?: number): string;
-  /** URL of the whole EPUB file of an open book. */
-  readerBookUrl(book: ReaderBook): string;
+  /** The files of an open EPUB, read one at a time as the renderer asks for them. */
+  readerEpubLoader(book: ReaderBook): Promise<EpubLoader>;
   /** Set an item's reading status (Details). */
   itemSetReading(uid: string, reading: ReadingStatus): Promise<{ reading: ReadingStatus }>;
   /** Choose which cover an item shows (Details): its file's own or the online one. */

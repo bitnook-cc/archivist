@@ -321,11 +321,10 @@ export function EpubReader({ book, hit, onProgress, onClose }: { book: ReaderBoo
     (async () => {
       // Read by foliate when it creates a page's frame (patched in at build time, vite.config.ts).
       (globalThis as { __archivistFrameSandbox?: string }).__archivistFrameSandbox = frameSandbox(navigator.userAgent);
-      const { makeBook } = await import("foliate-js/view.js");
-      const res = await fetch(api.readerBookUrl(book));
-      if (!res.ok) throw new Error((await res.text()) || "The book couldn't be read.");
-      const file = new File([await res.blob()], "book.epub", { type: "application/epub+zip" });
-      const bookObj = await makeBook(file);
+      // The book's files are read one at a time as they are needed, never the whole file.
+      const [{ EPUB }, loader] = await Promise.all([import("foliate-js/epub.js"), api.readerEpubLoader(book)]);
+      if (cancelled) return;
+      const bookObj = await new EPUB(loader).init();
       opened = bookObj;
       if (cancelled) {
         bookObj.destroy?.();

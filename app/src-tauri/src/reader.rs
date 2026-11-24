@@ -7,7 +7,8 @@
 //! under a fresh token: 128 random bits, known only to the webview that asked. Pages
 //! are then served as `archivist-page://localhost/<token>/<n>` (Windows:
 //! `http://archivist-page.localhost/<token>/<n>`; PDFs take `?w=<pixels>`; an EPUB is
-//! `<token>/book`). A request can only reach the book its token names, and the token
+//! never sent whole: `<token>/entries` lists its files, `<token>/entry?n=<name>` is one
+//! of them, at most `MAX_EPUB_ENTRY_BYTES`). A request can only reach the book its token names, and the token
 //! dies with `reader_close`, when another book pushes the oldest out
 //! ([`MAX_BOOKS`], [`MAX_PDFS`]) and when the library closes. Nothing else of the
 //! filesystem is reachable this way.
@@ -570,15 +571,9 @@ fn open_chosen(
             ))
         }
         BookKind::Epub => {
-            // Checked now, so a book that can't be shown says so before the reader opens.
-            let size = std::fs::metadata(&chosen.abs)
-                .map_err(|e| reader_err(e.into()))?
-                .len();
-            if size > archivist_core::reader::MAX_EPUB_BYTES {
-                return Err(reader_err(ReaderError::Unreadable(
-                    "the book is too large".into(),
-                )));
-            }
+            // Its directory read now, so a book that can't be shown says so before the
+            // reader opens. The book's size doesn't matter: its files are served one at a time.
+            archivist_core::reader::epub_entries(&chosen.abs).map_err(reader_err)?;
             Book::Epub(Mutex::new(chosen.abs.clone()))
         }
     };
@@ -843,10 +838,19 @@ fn may_have_moved(outcome: &Result<Response<Vec<u8>>, ReaderError>, session: &Se
     }
 }
 
+/// The `n=` of a request's query, `%xx`-decoded: the file of an EPUB asked for.
+fn entry_name(query: Option<&str>) -> Option<String> {
+    query?
+        .split('&')
+        .find_map(|kv| kv.strip_prefix("n="))
+        .map(|n| decode(&n.replace('+', " ")))
+}
+
 fn serve_once(
     session: &Session,
     page: &str,
     width: Option<u32>,
+    query: Option<&str>,
 ) -> Result<Response<Vec<u8>>, ReaderError> {
     match &session.book {
         Book::Comic(book) => {
@@ -863,13 +867,24 @@ fn serve_once(
             let drawn = book.page(n, width.unwrap_or(DEFAULT_WIDTH))?;
             Ok(bytes("image/jpeg", drawn.bytes.to_vec()))
         }
+        // The renderer lists the book's files (`entries`), then asks for each as it needs
+        // it (`entry?n=<name>`): the book is never read whole.
         Book::Epub(path) => {
-            if page != "book" {
-                return Err(ReaderError::OutOfRange(0));
-            }
             let path = lock(path).clone();
-            let data = archivist_core::reader::epub_bytes(&path)?;
-            Ok(bytes("application/epub+zip", data))
+            match page {
+                "entries" => {
+                    let entries = archivist_core::reader::epub_entries(&path)?;
+                    let json = serde_json::to_vec(&entries)
+                        .map_err(|e| ReaderError::Unreadable(e.to_string()))?;
+                    Ok(bytes("application/json", json))
+                }
+                "entry" => {
+                    let name = entry_name(query).ok_or(ReaderError::OutOfRange(0))?;
+                    let data = archivist_core::reader::epub_entry(&path, &name)?;
+                    Ok(bytes("application/octet-stream", data))
+                }
+                _ => Err(ReaderError::OutOfRange(0)),
+            }
         }
     }
 }
@@ -889,9 +904,9 @@ pub fn respond<R: Runtime>(app: &AppHandle<R>, request: &Request<Vec<u8>>) -> Re
     let Ok(session) = session else {
         return plain(StatusCode::NOT_FOUND, CLOSED);
     };
-    let mut outcome = serve_once(&session, &page, width);
+    let mut outcome = serve_once(&session, &page, width, uri.query());
     if may_have_moved(&outcome, &session) && relocate(app, &session) {
-        outcome = serve_once(&session, &page, width);
+        outcome = serve_once(&session, &page, width, uri.query());
     }
     match outcome {
         Ok(response) => response,

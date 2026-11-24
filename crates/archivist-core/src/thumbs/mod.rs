@@ -55,7 +55,8 @@ pub const THUMB_DIR: &str = "thumbs";
 /// Bump when cover selection or rendering changes: "no cover" markers of older
 /// versions are retried. (Existing thumbnails are kept; delete the folder to redo them.)
 /// 3: PDF page rendering, so PDFs that had no cover are tried again.
-pub const THUMB_VERSION: u32 = 3;
+/// 4: PDFs over 200 MB are rendered (they were refused before), so they are tried again.
+pub const THUMB_VERSION: u32 = 4;
 /// Written after the version in a PDF's "no cover" marker when no renderer was set:
 /// retried once one is.
 const UNRENDERED: &str = "unrendered";

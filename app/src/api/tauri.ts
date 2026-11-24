@@ -4,6 +4,7 @@ import { convertFileSrc, invoke as tauriInvoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { currentSession } from "./session";
 import type { Backend, MenuId } from "./backend";
+import { epubLoader, type EpubEntry } from "./epub";
 import type {
   BackupRef,
   BackupRestored,
@@ -215,7 +216,17 @@ export const tauriBackend: Backend = {
   // Pages come from the reader's own URI scheme, scoped to the open book's token:
   // archivist-page://localhost/<token>%2F<n> (Windows: http://archivist-page.localhost/…).
   readerPageUrl: (book, page, width) => convertFileSrc(`${book.token}/${page}`, PAGE_SCHEME) + (width ? `?w=${Math.round(width)}` : ""),
-  readerBookUrl: (book) => convertFileSrc(`${book.token}/book`, PAGE_SCHEME),
+  readerEpubLoader: async (book) => {
+    const url = (page: string) => convertFileSrc(`${book.token}/${page}`, PAGE_SCHEME);
+    const failed = async (res: Response) => new Error((await res.text()) || "The book couldn't be read.");
+    const res = await fetch(url("entries"));
+    if (!res.ok) throw await failed(res);
+    return epubLoader((await res.json()) as EpubEntry[], async (name) => {
+      const file = await fetch(`${url("entry")}?n=${encodeURIComponent(name)}`);
+      if (!file.ok) throw await failed(file);
+      return file;
+    });
+  },
   itemSetReading: (uid, reading) => invoke<{ reading: ReadingStatus }>("item_set_reading", { uid, reading }),
   itemSetCover: (uid, choice) => invoke<void>("item_set_cover", { uid, choice }),
 

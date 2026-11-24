@@ -752,7 +752,9 @@ not an error: the reader shows the hit's snippet in a small banner instead.
 `convertFileSrc("<token>/<n>", "archivist-page")` → `archivist-page://localhost/<token>%2F<n>`
 (Windows: `http://archivist-page.localhost/<token>%2F<n>`). PDFs take `?w=<device pixels>`
 (16–4096, JPEG); comics and images answer the page's own bytes and type; an EPUB is
-`<token>/book` (`application/epub+zip`, the whole file, for the webview's renderer). Only `GET`,
+never sent whole: `<token>/entries` lists its files (`[{ name, size }]`, JSON) and
+`<token>/entry?n=<name, encodeURIComponent>` is one of them (at most 64 MB; `422` when the book has
+no such file), for the webview's renderer (`Backend.readerEpubLoader`). Only `GET`,
 only from the main window; a token reaches only its own book, and dies with `reader_close`, when
 newer books push it out (4 open books, 2 PDFs) and when the library closes. `404` = no such page or
 book closed, `500` = the PDF helper crashed or stalled on that page (shown as "This page couldn't be

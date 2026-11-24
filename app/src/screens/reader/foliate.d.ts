@@ -52,6 +52,19 @@ declare module "foliate-js/view.js" {
   export function makeBook(file: Blob | string): Promise<FoliateBook>;
 }
 
+declare module "foliate-js/epub.js" {
+  import type { FoliateBook } from "foliate-js/view.js";
+  /** An EPUB read through `loader`, one file at a time (`EpubLoader` in api/epub.ts). */
+  export class EPUB {
+    constructor(loader: {
+      loadText(name: string): Promise<string> | null;
+      loadBlob(name: string, type?: string): Promise<Blob> | null;
+      getSize(name: string): number;
+    });
+    init(): Promise<FoliateBook>;
+  }
+}
+
 declare module "foliate-js/overlayer.js" {
   type Draw = (rects: DOMRect[], options?: Record<string, unknown>) => Element;
   export class Overlayer {

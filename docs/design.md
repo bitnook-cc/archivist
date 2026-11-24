@@ -406,9 +406,9 @@ not synced: the folder is disposable (`Thumbs::clear`, CLI `archivist thumbs --c
   JPEG/PNG/GIF/WebP files are their own cover. CBR / CB7 (and plain RAR / 7z): the same
   page choice as CBZ, by the container sniffed from the file (a `.cbr` that is a ZIP is
   read as a ZIP), the chosen entry extracted into memory by the archive helper (§6.5).
-  Decoded images are turned by their EXIF orientation. `THUMB_VERSION` is 3 (2: CBR /
-  CB7; 3: page rendering), so earlier "no cover" files are retried; existing thumbnails
-  are kept.
+  Decoded images are turned by their EXIF orientation. `THUMB_VERSION` is 4 (2: CBR /
+  CB7; 3: page rendering; 4: PDFs over 200 MB rendered, which an earlier build marked as
+  having no cover), so earlier "no cover" files are retried; existing thumbnails are kept.
 - **Rendering** (`thumbs::render`, crate `archivist-render`). PDFs are untrusted and
   PDFium (Chrome's PDF engine, C++) is not memory-safe, so it never runs in the app's
   process: a `RenderConfig` (helper executable + PDFium library path, set with
@@ -1344,8 +1344,9 @@ background scheduling (below) and "Inside books" search (below and §9).
   that spine document's text content (text and CDATA under `<body>` in document order,
   without `script`, `style` and what the reader's sanitiser drops with its content), the
   text the reader's `textNodes` and foliate's search walk. `h1`–`h3` give the heading
-  path and the outline. Limits: the reader's 200 MB per EPUB, the ZIP directory limits,
-  10,000 spine items, 32 MB per spine document; spine documents listed in
+  path and the outline. The book is read one spine document at a time, so its own size
+  doesn't matter. Limits: the ZIP directory limits, 10,000 spine items, 32 MB per spine
+  document; spine documents listed in
   `META-INF/encryption.xml` decline the book (DRM).
 - **Worker** (`index::Worker`, on `ReadOnlyLibrary` + the index lock; never writes the
   catalog). Reconcile: a hash is live with a `present` or `pending` location; indexed
@@ -2228,7 +2229,9 @@ a **token**: 128 random bits. Pages are then plain `<img>` URLs on the custom
 **`archivist-page`** scheme (`register_asynchronous_uri_scheme_protocol`, answered on
 their own thread): `archivist-page://localhost/<token>/<n>` (Windows:
 `http://archivist-page.localhost/…`, the `/` percent-encoded by `convertFileSrc`),
-`?w=<px>` for PDFs, `<token>/book` for an EPUB's file. A request reaches only the book its
+`?w=<px>` for PDFs; an EPUB is never sent whole: `<token>/entries` lists its files (JSON,
+`[{name, size}]`) and `<token>/entry?n=<name>` is one of them (at most
+`MAX_EPUB_ENTRY_BYTES`, 64 MB, read within the shared byte budget). A request reaches only the book its
 token names; tokens die on `reader_close`, when newer books push old ones out (at most 4
 open books, of them 2 PDFs) and when the library closes. Only `GET`, only the main
 window; responses carry `nosniff`, `default-src 'none'; sandbox` and `private,
@@ -2343,8 +2346,9 @@ unmarked item "Reading", and `reader_progress` for it saves no position and no s
 (reaching its last page does not mark it read); the reader sends none. Only opening the
 book normally (from the library or Details) records reading.
 
-**EPUB sandboxing.** The EPUB file is fetched whole through its token and unpacked by
-foliate-js in the webview (zip.js without workers); its chapters render in iframes from
+**EPUB sandboxing.** The EPUB's files are fetched one at a time through its token, as
+foliate-js asks for them (its `EPUB` class over our loader, `api/epub.ts`; the app unzips
+each entry, so no book is ever held whole and EPUBs have no size limit); its chapters render in iframes from
 `blob:` URLs, which inherit the app's CSP. Four locks: (1) the CSP allows scripts only
 from the app (`script-src 'self'`, no `blob:`, no inline), so book scripts never run;
 (2) the page frames have no `allow-scripts` where the engine allows it (Chromium, i.e.

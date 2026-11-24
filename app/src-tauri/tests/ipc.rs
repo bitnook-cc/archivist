@@ -2526,7 +2526,7 @@ fn books_that_cannot_be_read_here_say_why() {
 }
 
 #[test]
-fn an_epub_is_served_whole_to_its_token() {
+fn an_epub_is_served_file_by_file_to_its_token() {
     let tmp = tempfile::tempdir().unwrap();
     let (root, ..) = reader_library(tmp.path());
     let h = Harness::new(&tmp.path().join("config"));
@@ -2535,9 +2535,32 @@ fn an_epub_is_served_whole_to_its_token() {
     let book = h.ok("reader_open", json!({ "uid": uid }));
     assert_eq!(book["kind"], "epub");
     assert_eq!(book["pages"], 0);
-    let (status, mime, body) = reader_get(&h.app, &page_url(&book["token"], "book"));
-    assert_eq!((status, mime.as_str()), (200, "application/epub+zip"));
-    assert_eq!(body, fs::read(root.join("Books/Tiny Book.epub")).unwrap());
+    // The list of its files, then each file on its own.
+    let (status, mime, body) = reader_get(&h.app, &page_url(&book["token"], "entries"));
+    assert_eq!((status, mime.as_str()), (200, "application/json"));
+    let entries: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        entries,
+        json!([
+            { "name": "mimetype", "size": 20 },
+            { "name": "META-INF/container.xml", "size": 12 },
+        ])
+    );
+    let entry = |name: &str| {
+        reader_get(
+            &h.app,
+            &format!("{}?n={name}", page_url(&book["token"], "entry")),
+        )
+    };
+    let (status, _, body) = entry("META-INF%2Fcontainer.xml");
+    assert_eq!((status, body.as_slice()), (200, b"<container/>".as_slice()));
+    assert_eq!(entry("mimetype").2, b"application/epub+zip");
+    assert_eq!(entry("OEBPS%2Fnone.xhtml").0, 422, "not in the book");
+    assert_eq!(
+        reader_get(&h.app, &page_url(&book["token"], "entry")).0,
+        404
+    );
+    assert_eq!(reader_get(&h.app, &page_url(&book["token"], "book")).0, 404);
     assert_eq!(reader_get(&h.app, &page_url(&book["token"], "0")).0, 404);
     // EPUB positions are CFIs.
     let out = h.ok(
