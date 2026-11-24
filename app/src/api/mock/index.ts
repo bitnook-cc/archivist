@@ -98,6 +98,8 @@ const TYPE_LABELS: Record<string, string> = {
  * - searchoff: "Inside books" says search inside files is off (with the way to Settings)
  * - indexing: "Inside books" results come with "Still reading the text of your books"
  * - slowsearch: "Inside books" takes a moment to answer
+ * - catalog: opened libraries have organizing off (a searchable catalog: no suggestions, no
+ *   Review or Organize), like a new library; Settings › General turns it on
  *   Without them, every PDF has made-up rulebook text (try "grapple", "dragon lair", the typo
  *   "grappel", or "xyz" for nothing found), and one PDF went online-only after it was indexed.
  */
@@ -477,6 +479,7 @@ function openSession(info: LibraryInfo, lib: MLibrary) {
     lib.items.filter((it, i) => info.kind !== "comics" && !it.onlineOnly && !hasCover(it.uid) && i % 2 === 0).map((it) => [it.uid, onlineArtFor(lib, it)]),
   );
   coverChoices = new Map();
+  if (!info.organize) dropProposals(lib);
   session = {
     info,
     lib,
@@ -488,6 +491,7 @@ function openSession(info: LibraryInfo, lib: MLibrary) {
       tagLevels: [...info.tagLevels],
       template: info.template,
       fallback: "_Unsorted/{original_path}",
+      organize: info.organize,
       filingMode: "move",
       ignore: ["**/Scans in progress/**", "**/*.part"],
     },
@@ -498,6 +502,15 @@ function openSession(info: LibraryInfo, lib: MLibrary) {
   const r = recent.find((x) => x.root === info.root);
   if (r) r.openedAt = new Date().toISOString();
   else recent.unshift({ root: info.root, name: info.name, kind: info.kind, openedAt: new Date().toISOString(), available: true });
+}
+
+/** Organizing is off: no item keeps a suggested place (like the core's analysis). */
+function dropProposals(lib: MLibrary) {
+  for (const it of lib.items) {
+    if (it.status !== "proposed") continue;
+    it.status = "inbox";
+    it.proposal = null;
+  }
 }
 
 const hist = (id: string, daysAgo: number, moves: number, folders: number, status: HistoryEntry["status"]): HistoryEntry => ({
@@ -772,6 +785,7 @@ async function runScan(confirm: boolean) {
           added = r.chance(0.5) ? 12 : 0;
           if (!added) s.lib.items.splice(-12);
         }
+        if (!s.info.organize) dropProposals(s.lib);
         const needsReview = s.lib.items.filter((i) => i.status === "proposed").length;
         const extra: Partial<ScanProgress> = {};
         if (confirm) {
@@ -973,10 +987,10 @@ export const mockBackend: Backend = {
     return title.toLowerCase().includes("open") ? recent[0].root : "D:\\Libraries\\Graphic Novels";
   },
 
-  async libraryCreate(root, name, kind) {
+  async libraryCreate(root, name, kind, organize) {
     await delay(300);
     const schema = PRESET_SCHEMA[kind] ?? PRESET_SCHEMA.custom;
-    const info: LibraryInfo = { root, name, kind, ...schema, tagLevels: [], warnings: warningsFor(root), session: nextSession++ };
+    const info: LibraryInfo = { root, name, kind, ...schema, tagLevels: [], organize: organize ?? false, warnings: warningsFor(root), session: nextSession++ };
     openSession(info, emptyLibrary(kind));
     // Like the app: the first scan starts by itself.
     setTimeout(() => mockBackend.scanStart().catch(() => undefined), 300);
@@ -993,9 +1007,8 @@ export const mockBackend: Backend = {
     const schema = PRESET_SCHEMA[kind] ?? PRESET_SCHEMA.custom;
     if (known && !known.available) throw new Error("That folder can't be found. If it's on an external drive, check that the drive is connected.");
     if (filing) throw new Error("Archivist is organizing your files right now. Please wait until it's finished.");
-    const info: LibraryInfo = { root, name: known?.name ?? root.split(/[\\/]/).pop() ?? "Library", kind, ...schema, tagLevels: [], warnings: warningsFor(root), session: nextSession++ };
-    DEMO.delete("took-over");
-    openSession(info, kind === "ttrpg" ? buildTtrpg(false) : buildComics(1950, false));
+    const info: LibraryInfo = { root, name: known?.name ?? root.split(/[\\/]/).pop() ?? "Library", kind, ...schema, tagLevels: [], organize: !DEMO.has("catalog"), warnings: warningsFor(root), session: nextSession++ };
+    DEMO.delete("took-over");    openSession(info, kind === "ttrpg" ? buildTtrpg(false) : buildComics(1950, false));
     // Like the app: opening a library checks for changes and sorts anything new, unless
     // an organize was interrupted (the user decides first).
     if (!session!.journals.some((j) => j.entry.status === "interrupted")) setTimeout(() => mockBackend.scanStart().catch(() => undefined), 300);
@@ -1342,6 +1355,17 @@ export const mockBackend: Backend = {
     return parent;
   },
 
+  async itemsForgetMissing(uids) {
+    await delay(150);
+    const s = needIdle();
+    refuseWhileInterrupted(s);
+    // The mock's missing items have no file left: forgetting them removes the item.
+    const gone = s.lib.items.filter((it) => it.missing && (!uids || uids.includes(it.uid)));
+    const remove = new Set(gone.map((it) => it.uid));
+    s.lib.items = s.lib.items.filter((it) => !remove.has(it.uid));
+    return { items: gone.length, files: gone.reduce((n, it) => n + it.files.length, 0) };
+  },
+
   async itemUnplace(uid) {
     await delay();
     const s = needIdle();
@@ -1613,7 +1637,8 @@ export const mockBackend: Backend = {
     await delay(200);
     const s = need();
     s.settings = JSON.parse(JSON.stringify(settings)) as LibrarySettings;
-    s.info = { ...s.info, name: settings.name, levels: settings.levels, tagLevels: settings.tagLevels ?? [], template: settings.template };
+    s.info = { ...s.info, name: settings.name, levels: settings.levels, tagLevels: settings.tagLevels ?? [], template: settings.template, organize: settings.organize };
+    if (!settings.organize) dropProposals(s.lib);
     const r = recent.find((x) => x.root === s.info.root);
     if (r) r.name = settings.name;
     return s.info;

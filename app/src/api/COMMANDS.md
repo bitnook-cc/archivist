@@ -38,7 +38,7 @@ Status today: ✅ = implemented in `src-tauri/src/lib.rs`.
 | `core_version` | – | `string` | ✅ |
 | `presets` | – | `PresetInfo[]` `{ id, label, description }` | ✅ |
 | `folder_pick` | `{ title: string }` | `string \| null` — native folder dialog, shown by the core | ✅ |
-| `library_create` | `{ root: string, name: string, kind: string }` (`root` from `folder_pick`) | `LibraryInfo` `{ root, name, kind, levels: string[], tagLevels: string[], template, warnings: LibraryWarning[], session: number }` | ✅ |
+| `library_create` | `{ root: string, name: string, kind: string, organize?: boolean }` (`root` from `folder_pick`; `organize` default `false`: a searchable catalog, design §6) | `LibraryInfo` `{ root, name, kind, levels: string[], tagLevels: string[], template, organize: boolean, warnings: LibraryWarning[], session: number }` | ✅ |
 | `library_open` | `{ root: string, force?: boolean }` (any folder inside the library; picked or on the recent list) | `OpenOutcome` | ✅ |
 | `library_restore_backup` | `{ root: string, id: string, force?: boolean }` (library not open) | `OpenOutcome` — restores that snapshot, then opens. `open-elsewhere` when another computer seems to have it open: the UI offers "Restore anyway" (`force: true`) | ✅ |
 | `library_new_catalog` | `{ root: string, force?: boolean }` | `OpenOutcome` — opens a library whose records are missing (`catalog-damaged` with `missing`) with new, empty ones ("Start new, empty records") | ✅ |
@@ -306,6 +306,7 @@ schema levels minus a last level that names the item itself (TTRPG `product` is 
 | `proposal_reject` | `{ ids: number[] }` | `number` (items go back to `inbox`; the rejected path is remembered) | ✅ |
 | `item_assign_path` | `{ uid: string, names: string[], teach?: string[] }` | `number \| null` (leaf) — place any item under a path of names, creating missing places (confirmed) | ✅ |
 | `item_unplace` | `{ uid: string }` | `null` — take back a placement that waits for Organize (status `accepted`; the "Undo" after placing): the item is undecided again and gets a suggestion; places created for it stay | ✅ |
+| `items_forget_missing` | `{ uids?: string[] }` (omitted: every item with a missing file, "Remove all") | `ForgetReport` `{ items, files }` — "Remove from library": forget the missing files of these items and delete the items left without a file (reading progress, tags and suggestion go too); nothing on disk changes, a file that comes back is a new item. Refused while an organize was interrupted | ✅ |
 | `attachment_decide` | `{ hash: string, keep: boolean }` (from `Proposals.attachments`) | `string` (uid of the item the file belongs to now) — `keep`: an `added` file stays in its item, an `offered` one is joined to it; otherwise the file becomes (or stays) an item of its own, grouped by hand so analysis leaves it alone | ✅ |
 
 Proposal ids are item ids (one pending suggestion per item). `proposal_accept` with `nodeId: null`
@@ -434,6 +435,8 @@ template path (0 in catalog-only mode).
   "tagLevels": [],                        // levels that are tag groups, e.g. ["universe"]
   "template": "{publisher}/{series}/{series} v{volume:02}.{ext}",
   "fallback": "_Unsorted/{original_path}",
+  "organize": false,                      // suggest places and organize; turning it on or off
+                                          // suggests again (no file read) or drops suggestions
   "filingMode": "move" | "catalog-only",
   "ignore": ["**/Scans in progress/**"] }
 ```

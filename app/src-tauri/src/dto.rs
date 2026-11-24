@@ -15,6 +15,9 @@ pub struct LibraryInfo {
     /// The levels that are tag groups (facets) rather than places.
     pub tag_levels: Vec<String>,
     pub template: String,
+    /// Archivist suggests places and organizes files (`[organize] enabled`); off, the
+    /// library is a searchable catalog and the organizing views stay hidden.
+    pub organize: bool,
     /// What the user should know about this library (location, conflict copies, a
     /// taken-over or uncleanly closed session), found when it was opened.
     pub warnings: Vec<archivist_core::LibraryWarning>,
@@ -569,6 +572,8 @@ pub struct LibrarySettings {
     pub tag_levels: Vec<String>,
     pub template: String,
     pub fallback: String,
+    /// Suggest places and organize files (see [`LibraryInfo::organize`]).
+    pub organize: bool,
     pub filing_mode: String,
     pub ignore: Vec<String>,
 }

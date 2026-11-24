@@ -169,13 +169,16 @@ fn is_classifier(vocab: &Vocab, name: &str) -> bool {
 }
 
 /// Run a full analysis. Usually called through [`crate::Library::analyze`]. PDF details
-/// need the PDF helper (`renderer`).
+/// need the PDF helper (`renderer`). Without `suggest` (organizing is off), files are
+/// still grouped into items, but no places are suggested and any left are dropped.
+#[allow(clippy::too_many_arguments)]
 pub fn analyze(
     catalog: &mut Catalog,
     root: &Path,
     schema: &Schema,
     seed: &BTreeMap<String, Vec<SeedNode>>,
     renderer: Option<&crate::thumbs::RenderConfig>,
+    suggest: bool,
     progress: &dyn AnalysisSink,
     cancel: &AtomicBool,
 ) -> Result<AnalyzeReport> {
@@ -187,7 +190,7 @@ pub fn analyze(
         report.cancelled = true;
         return Ok(report);
     }
-    resolve_rounds(catalog, schema, seed, progress, cancel, report)
+    resolve_rounds(catalog, schema, seed, suggest, progress, cancel, report)
 }
 
 /// Suggest again for every undecided item, from the signals already stored (nothing is
@@ -198,11 +201,13 @@ pub fn refresh(
     catalog: &mut Catalog,
     schema: &Schema,
     seed: &BTreeMap<String, Vec<SeedNode>>,
+    suggest: bool,
 ) -> Result<AnalyzeReport> {
     resolve_rounds(
         catalog,
         schema,
         seed,
+        suggest,
         &crate::scan::NoProgress,
         &AtomicBool::new(false),
         AnalyzeReport::default(),
@@ -214,6 +219,7 @@ fn resolve_rounds(
     catalog: &mut Catalog,
     schema: &Schema,
     seed: &BTreeMap<String, Vec<SeedNode>>,
+    suggest: bool,
     progress: &dyn AnalysisSink,
     cancel: &AtomicBool,
     mut report: AnalyzeReport,
@@ -237,7 +243,8 @@ fn resolve_rounds(
     let mut rounds = 0;
     loop {
         rounds += 1;
-        let Some(round) = analyze_round(&tx, &levels, products, seed, progress, cancel)? else {
+        let Some(round) = analyze_round(&tx, &levels, products, seed, suggest, progress, cancel)?
+        else {
             report.cancelled = true;
             return Ok(report);
         };
@@ -290,12 +297,14 @@ struct Round {
 }
 
 /// One round: group files into items, build evidence, resolve, write proposed nodes
-/// and suggestions, prune unused proposed nodes. `None` when cancelled.
+/// and suggestions, prune unused proposed nodes. Without `suggest`, only the grouping,
+/// and every suggestion left from before is dropped. `None` when cancelled.
 fn analyze_round(
     tx: &Connection,
     levels: &[LevelSpec],
     products: bool,
     seed: &BTreeMap<String, Vec<SeedNode>>,
+    suggest: bool,
     progress: &dyn AnalysisSink,
     cancel: &AtomicBool,
 ) -> Result<Option<Round>> {
@@ -329,6 +338,12 @@ fn analyze_round(
     drop(vocab);
     if cancel.load(Ordering::Relaxed) {
         return Ok(None);
+    }
+    if !suggest {
+        // Organizing is off: no places, and none left from when it was on.
+        drop_suggestions_except(tx, &HashSet::new())?;
+        round.pruned = prune_proposed(tx)?;
+        return Ok(Some(round));
     }
 
     // Evidence per item.
@@ -483,6 +498,14 @@ fn analyze_round(
     // Undecided items analysis no longer sees (no file present, none online) keep no
     // suggestion and no `proposed` status (review C33).
     let analyzed: HashSet<i64> = outcomes.iter().map(|o| o.item_id).collect();
+    drop_suggestions_except(tx, &analyzed)?;
+    round.pruned = prune_proposed(tx)?;
+    Ok(Some(round))
+}
+
+/// Drop the suggestion of every undecided item not in `keep`, and put it back in the
+/// inbox.
+fn drop_suggestions_except(tx: &Connection, keep: &HashSet<i64>) -> Result<()> {
     let stale: Vec<i64> = tx
         .prepare(
             "SELECT i.id FROM items i JOIN suggestions s ON s.item_id = i.id
@@ -491,7 +514,7 @@ fn analyze_round(
         .query_map([], |r| r.get(0))?
         .collect::<rusqlite::Result<Vec<i64>>>()?
         .into_iter()
-        .filter(|id| !analyzed.contains(id))
+        .filter(|id| !keep.contains(id))
         .collect();
     for id in stale {
         tx.prepare_cached("DELETE FROM suggestions WHERE item_id = ?1")?
@@ -499,8 +522,7 @@ fn analyze_round(
         tx.prepare_cached("UPDATE items SET status = 'inbox' WHERE id = ?1")?
             .execute([id])?;
     }
-    round.pruned = prune_proposed(tx)?;
-    Ok(Some(round))
+    Ok(())
 }
 
 /// Write the nodes on the way to `last` that are not in the catalog yet, as proposed

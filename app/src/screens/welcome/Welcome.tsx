@@ -16,8 +16,8 @@ import "./welcome.css";
 
 const STEPS = [
   { title: "Choose a folder", text: "Point Archivist at your comics, game books or documents." },
-  { title: "Check the suggestions", text: "Archivist suggests a place for every file. You say yes or change it." },
-  { title: "Organize", text: "Files move into tidy folders. You can always undo." },
+  { title: "Find anything", text: "Archivist lists every file and makes titles and the text inside books searchable." },
+  { title: "Organize, if you like", text: "Let Archivist suggest tidy folders and move files there. You can always undo." },
 ];
 
 export function Welcome() {

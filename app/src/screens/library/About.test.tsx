@@ -69,7 +69,7 @@ afterEach(() => {
 describe("About section", () => {
   it("shows details with plain labels and tags grouped by their group", async () => {
     fakeBackend();
-    useUI.setState({ library: { root: "R", name: "L", kind: "comics", levels: ["publisher", "series"], tagLevels: [], template: "", warnings: [], session: 1 } });
+    useUI.setState({ library: { root: "R", name: "L", kind: "comics", levels: ["publisher", "series"], tagLevels: [], template: "", organize: true, warnings: [], session: 1 } });
     render(wrap(<About item={item} />));
     expect(await screen.findByText("Genre")).toBeTruthy();
     expect(screen.getByText("Release year")).toBeTruthy();

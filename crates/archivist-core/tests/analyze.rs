@@ -1537,3 +1537,57 @@ fn cancel_mid_extraction_stops_stuck_pdf_helpers() {
     let detail = library.catalog().item_get(&uid).unwrap().unwrap();
     assert!(!detail.signals.iter().any(|s| s.source == "pdfinfo"));
 }
+
+/// Organizing off (`[organize] enabled = false`): files are still grouped into items, but
+/// no place is suggested; turning it on suggests, turning it off again drops them.
+#[test]
+fn without_organizing_nothing_is_suggested() {
+    archivist_core::home::isolate_for_tests();
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    for (series, n) in [("Saga", 1), ("Saga", 2)] {
+        let xml = format!(
+            "<?xml version=\"1.0\"?><ComicInfo><Series>{series}</Series><Number>{n}</Number>\
+             <Publisher>Image</Publisher><Year>2012</Year></ComicInfo>"
+        );
+        write(
+            root,
+            &format!("Image/{series}/{series} v0{n}.cbz"),
+            &cbz(Some(&xml), &format!("{series}{n}")),
+        );
+    }
+    // Two pictures in one folder are one item.
+    write(root, "Art/Sketches/1.png", b"one");
+    write(root, "Art/Sketches/2.png", b"two");
+    let mut library = Library::create(root, "Comics", "comics").unwrap();
+    let mut config = library.config().clone();
+    config.organize.enabled = false;
+    library.save_config(config).unwrap();
+
+    let report = analyze(&mut library);
+    assert_eq!(report.suggestions, 0);
+    assert!(all_suggestions(&library).is_empty());
+    assert_eq!(items(&library).len(), 3, "the picture folder is one item");
+    assert!(items(&library).iter().all(|i| i.status == "inbox"));
+
+    let mut config = library.config().clone();
+    config.organize.enabled = true;
+    library.save_config(config).unwrap();
+    analyze(&mut library);
+    assert!(all_suggestions(&library)
+        .iter()
+        .any(|s| path_of(s) == "Image/Saga"));
+
+    let mut config = library.config().clone();
+    config.organize.enabled = false;
+    library.save_config(config).unwrap();
+    library.refresh_suggestions().unwrap();
+    assert!(all_suggestions(&library).is_empty());
+    assert!(items(&library).iter().all(|i| i.status == "inbox"));
+    let mut nodes = Vec::new();
+    flatten(&library.catalog().ontology_tree().unwrap(), "", &mut nodes);
+    assert!(
+        nodes.iter().all(|(_, _, status)| status != "proposed"),
+        "proposed places are dropped with their suggestions: {nodes:?}"
+    );
+}

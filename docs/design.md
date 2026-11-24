@@ -322,6 +322,9 @@ item     = "volume"                         # what a leaf item is called in the 
 template = "{publisher}/{series}/{series} v{volume:02} ({year}).{ext}"
 fallback = "_Unsorted/{original_path}"      # where items with missing levels go
 
+[organize]
+enabled   = false         # suggest places and organize (§6); off: a searchable catalog
+
 [filing]
 mode      = "move"        # "move" | "catalog-only" (never touch files)
 inbox     = "_Inbox"
@@ -544,6 +547,15 @@ Consequences (all intended):
 - **Filing verification is exact:** before each move the source must match the catalog
   stat, else a rehash must equal the expected hash; cross-volume copies are
   BLAKE3-verified before the source is deleted (§8.1).
+- **A vanished file is remembered until the user says otherwise.** Its locations become
+  `missing` and its item stays (in the Missing list), so a file that comes back (a drive
+  plugged in again, a sync finishing) rejoins it. "Remove from library"
+  (`Library::forget_missing`, module `forget`) forgets a blob whose every location is
+  missing, with those location rows and its signals, and deletes an item left with no
+  blob and no placeholder (reading progress, tags and suggestion go with it; another
+  file of a kept item becomes the preferred one). Files left out by the scan rules,
+  online-only placeholders that still exist and files present elsewhere are never
+  touched. Refused while an interrupted Organize waits.
 
 Costs and mitigations:
 
@@ -912,6 +924,17 @@ are the item's files with roles, placed under the product folder keeping their n
 ```
 scan → extract signals → resolve to nodes → propose ontology → user review → assign items → plan
 ```
+
+**Organizing is optional** (`[organize] enabled`, `OrganizeConfig`). Off, a library is a
+searchable catalog of its files: a scan still records every file, extracts its signals,
+groups files into items (§6.5), tags them (§4.2), draws covers and indexes text (§6.6),
+but analysis suggests no places, and drops any suggestions and unused proposed places left
+from when it was on (`analyze(.., suggest: false)`). Nothing waits for review or for
+Organize. Turning it on suggests places right away from the stored signals
+(`Library::refresh_suggestions`, no file is read); turning it off drops them again. Items
+already placed or filed keep their place. The app creates libraries with organizing off
+(the "Suggest folders and organize" switch when creating, or Library Settings › General);
+a `library.toml` without the section, the CLI and `Library::create` keep it on.
 
 ### 6.1 Signal extraction (offline, always on)
 
@@ -2078,6 +2101,17 @@ Screens:
    selected in Explorer or Finder); an "Inside books" hit offers **Open at this page** and
    **Show in folder** for the exact file that matched. Every file row in Details has the
    same Show in folder button.
+   With organizing off (§6), the sidebar has no Needs review and Unsorted lists (it offers
+   "Organize this library…", which opens Settings › General instead of the folder tree's
+   hint), the toolbar no Organize button or review nudge, and Details no suggested place,
+   "Choose a place…", look-up button or "Why here?" (a place an item already has stays
+   shown, read-only).
+   **Missing files.** An item whose file is gone from disk shows "Not in the library
+   folder any more" in Details with **Remove from library…**; its right-click menu has the
+   same entry, and the Missing list has **Remove all…**. After a confirmation, the core
+   forgets the missing files and deletes the items left without one, with their reading
+   progress and tags (`Library::forget_missing`, design §4.1). Nothing on disk changes; a
+   file that comes back is found by the next scan as a new item.
 3. **Analyze:** progress, then ontology review and item review (§6.4).
 4. **Plan:** before/after tree diff, errors, apply, with progress and cancel.
 5. **History:** applied plans with undo.

@@ -125,6 +125,7 @@ fn library_create<R: Runtime>(
     root: PathBuf,
     name: String,
     kind: String,
+    organize: Option<bool>,
 ) -> CmdResult<LibraryInfo> {
     let name = name.trim();
     if name.is_empty() {
@@ -141,7 +142,12 @@ fn library_create<R: Runtime>(
     }
     state.ensure_replaceable()?;
     // Open the new library first; the old one stays open if this fails (S1).
-    let new = OpenLibrary::new(Library::create(&root, name, &kind).map_err(open_error)?)?;
+    let mut created = Library::create(&root, name, &kind).map_err(open_error)?;
+    // Organizing is opt-in: without it the library is a searchable catalog of its files.
+    if !organize.unwrap_or(false) {
+        settings::start_without_organizing(&mut created)?;
+    }
+    let new = OpenLibrary::new(created)?;
     let info = state.install(new);
     opened(&app, &info, Some(0));
     // The first scan starts right away; this is the only place that starts it.
@@ -1017,6 +1023,26 @@ fn attachment_decide(state: State<'_, AppState>, hash: String, keep: bool) -> Cm
     })
 }
 
+/// "Remove from library": forget the missing files of items `uids` (of every item with
+/// one when `None`, "Remove all" on the Missing list) and delete the items left without
+/// a file. Files on disk are never touched.
+#[tauri::command(async)]
+fn items_forget_missing(
+    state: State<'_, AppState>,
+    session: Option<u64>,
+    uids: Option<Vec<String>>,
+) -> CmdResult<archivist_core::ForgetReport> {
+    state.with_session(session, |open| {
+        open.write(|lib| {
+            let uids: Option<Vec<&str>> = uids
+                .as_ref()
+                .map(|u| u.iter().map(String::as_str).collect());
+            lib.forget_missing(uids.as_deref())
+                .map_err(review::write_err)
+        })
+    })
+}
+
 /// Take back a placement that waits for Organize (the toast's "Undo"); the item gets a
 /// suggestion again.
 #[tauri::command(async)]
@@ -1477,6 +1503,7 @@ fn with_commands<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
             proposal_reject,
             item_assign_path,
             item_unplace,
+            items_forget_missing,
             attachment_decide,
             facets_list,
             facet_add,

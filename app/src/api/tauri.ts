@@ -14,6 +14,7 @@ import type {
   Facet,
   FacetCounts,
   FilingResult,
+  ForgetReport,
   IndexDeleted,
   IndexEntry,
   IndexList,
@@ -81,7 +82,7 @@ export const tauriBackend: Backend = {
   presets: () => invoke<PresetInfo[]>("presets"),
   pickFolder: (title) => invoke<string | null>("folder_pick", { title }),
 
-  libraryCreate: (root, name, kind) => invoke<LibraryInfo>("library_create", { root, name, kind }),
+  libraryCreate: (root, name, kind, organize) => invoke<LibraryInfo>("library_create", { root, name, kind, organize: organize ?? false }),
   libraryOpen: (root, force) => invoke<OpenOutcome>("library_open", { root, force: force ?? null }),
   libraryRestoreBackup: (root, id, force) => invoke<OpenOutcome>("library_restore_backup", { root, id, force: force ?? null }),
   libraryNewCatalog: (root, force) => invoke<OpenOutcome>("library_new_catalog", { root, force: force ?? null }),
@@ -126,6 +127,7 @@ export const tauriBackend: Backend = {
   proposalReject: (ids) => invoke<number>("proposal_reject", { ids }),
   itemAssignPath: (uid, names, teach) => invoke<number | null>("item_assign_path", { uid, names, teach: teach ?? [] }),
   itemUnplace: (uid) => invoke<void>("item_unplace", { uid }),
+  itemsForgetMissing: (uids) => invoke<ForgetReport>("items_forget_missing", { uids: uids ?? null }),
   attachmentDecide: (hash, keep) => invoke<string>("attachment_decide", { hash, keep }),
 
   facetsList: () => invoke<Facet[]>("facets_list"),

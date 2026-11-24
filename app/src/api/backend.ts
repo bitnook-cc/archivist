@@ -10,6 +10,7 @@ import type {
   Facet,
   FacetCounts,
   FilingResult,
+  ForgetReport,
   OpenOutcome,
   HistoryEntry,
   Item,
@@ -64,7 +65,8 @@ export interface Backend {
   /** Native folder dialog (shown by the core; library commands only accept folders picked here or on the recent list). */
   pickFolder(title: string): Promise<string | null>;
 
-  libraryCreate(root: string, name: string, kind: string): Promise<LibraryInfo>;
+  /** `organize`: suggest places and organize files (off by default: a searchable catalog). */
+  libraryCreate(root: string, name: string, kind: string, organize?: boolean): Promise<LibraryInfo>;
   /** `force`: open even though another computer seems to have it open. */
   libraryOpen(root: string, force?: boolean): Promise<OpenOutcome>;
   /** Restore the newest-or-chosen backup of a library that couldn't be opened, then open it. */
@@ -120,6 +122,11 @@ export interface Backend {
   itemAssignPath(uid: string, names: string[], teach?: string[]): Promise<number | null>;
   /** Take back a placement that waits for Organize; the item gets a suggestion again. */
   itemUnplace(uid: string): Promise<void>;
+  /**
+   * "Remove from library": forget the missing files of these items (of every item with one when
+   * omitted) and delete the items left without a file. Files on disk are never touched.
+   */
+  itemsForgetMissing(uids?: string[]): Promise<ForgetReport>;
   /** Keep a late file in (or add it to) its item, or make it an item of its own. Resolves to the item it belongs to. */
   attachmentDecide(hash: string, keep: boolean): Promise<string>;
 

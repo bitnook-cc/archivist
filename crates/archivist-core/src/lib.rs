@@ -30,6 +30,7 @@ pub mod cloud;
 pub mod delete;
 pub mod extract;
 pub mod filing;
+pub mod forget;
 pub mod format;
 pub mod hash;
 pub mod home;
@@ -64,11 +65,12 @@ pub use catalog::{
 pub use delete::DeleteReport;
 pub use extract::unpack;
 pub use filing::{FilingProgress, FilingReport, FilingSink};
+pub use forget::ForgetReport;
 pub use hash::ContentHash;
 pub use journal::{history_at, iso_utc, HistoryEntry, Journal, JournalState};
 pub use library::{
     BackupConfig, FilingConfig, FilingMode, Library, LibraryConfig, LibraryWarning,
-    LocationWarning, OpenOptions, ScanConfig, Schema, META_DIR,
+    LocationWarning, OpenOptions, OrganizeConfig, ScanConfig, Schema, META_DIR,
 };
 pub use ontology::{NodeInfo, PathNode, TreeNode};
 pub use plan::{Collision, Move, Plan, PlanScope};

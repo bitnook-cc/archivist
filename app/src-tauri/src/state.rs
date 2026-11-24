@@ -625,6 +625,7 @@ impl OpenLibrary {
             levels: self.config.schema.levels.clone(),
             tag_levels: self.config.schema.tag_levels.clone(),
             template: self.config.schema.template.clone(),
+            organize: self.config.organize.enabled,
             warnings: self.warnings.clone(),
             session: self.session,
         }

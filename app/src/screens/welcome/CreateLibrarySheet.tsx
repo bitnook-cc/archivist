@@ -7,7 +7,7 @@ import { basename } from "../../lib/format";
 import { presetMeta } from "../../lib/presets";
 import { whileSwitching } from "../../state/openFlow";
 import { useUI } from "../../state/store";
-import { Button, Dialog, ExamplePath, TextField, toast, Truncate } from "../../ui";
+import { Button, Dialog, ExamplePath, Switch, TextField, toast, Truncate } from "../../ui";
 import logo from "../../../app-icon.svg";
 
 const ORDER = ["comics", "ttrpg", "books", "custom"];
@@ -22,11 +22,13 @@ export function CreateLibrarySheet({ open, onOpenChange }: { open: boolean; onOp
   const [folder, setFolder] = useState<string | null>(null);
   const [kind, setKind] = useState("comics");
   const [name, setName] = useState("");
+  // Organizing is opt-in: off, the library is a searchable list of the files, left where they are.
+  const [organize, setOrganize] = useState(false);
   const picking = useRef(false);
 
   const create = useMutation({
     // While it is being created, a library on screen takes no input (S13).
-    mutationFn: () => whileSwitching(() => api.libraryCreate(folder!, name.trim(), kind)),
+    mutationFn: () => whileSwitching(() => api.libraryCreate(folder!, name.trim(), kind, organize)),
     onSuccess: (lib) => {
       // The first scan (and sorting) starts by itself in the core. Opening it drops the
       // previous library's cache; nothing of the new one is cached yet (F4).
@@ -58,6 +60,7 @@ export function CreateLibrarySheet({ open, onOpenChange }: { open: boolean; onOp
       setFolder(null);
       setName("");
       setKind("comics");
+      setOrganize(false);
       create.reset(); // no stale error from last time (F9)
       void pick(true);
     }
@@ -79,7 +82,7 @@ export function CreateLibrarySheet({ open, onOpenChange }: { open: boolean; onOp
       locked={create.isPending}
       icon={<img src={logo} alt="" width={36} height={36} />}
       title="What’s in this folder?"
-      description="Archivist uses this to suggest tidy folders. Nothing moves until you say so."
+      description="Archivist reads your files the way this kind of collection is usually named, and makes them searchable. Nothing moves unless you ask."
       footer={
         <>
           <div className="spacer" />
@@ -158,6 +161,15 @@ export function CreateLibrarySheet({ open, onOpenChange }: { open: boolean; onOp
               </button>
             </div>
           </div>
+        </div>
+        <div className="create__organize">
+          <div>
+            <span className="field__label">Suggest folders and organize</span>
+            <p className="field__hint">
+              Archivist suggests a place for every file, and moves files into tidy folders when you say so. You can turn this on or off later in Library settings.
+            </p>
+          </div>
+          <Switch label="Suggest folders and organize" checked={organize} onChange={setOrganize} />
         </div>
         <button type="submit" hidden />
       </form>

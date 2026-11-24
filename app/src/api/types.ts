@@ -13,6 +13,11 @@ export interface LibraryInfo {
   /** The levels that are tag groups (facets) rather than places, e.g. ["universe"]. */
   tagLevels: string[];
   template: string;
+  /**
+   * Archivist suggests places and organizes files. Off (the default for new libraries), the
+   * library is a searchable catalog of its files and the organizing views stay hidden.
+   */
+  organize: boolean;
   /** What the user should know about this library, found when it was opened. */
   warnings: LibraryWarning[];
   /**
@@ -758,8 +763,18 @@ export interface LibrarySettings {
   tagLevels: string[];
   template: string;
   fallback: string;
+  /** Suggest places and organize files (see `LibraryInfo.organize`). */
+  organize: boolean;
   filingMode: "move" | "catalog-only";
   ignore: string[];
+}
+
+/** `items_forget_missing`: what "Remove from library" removed. */
+export interface ForgetReport {
+  /** Items deleted because none of their files is left. */
+  items: number;
+  /** Missing files forgotten. */
+  files: number;
 }
 
 // ---- Look-ups (tag providers) ----------------------------------------------------------

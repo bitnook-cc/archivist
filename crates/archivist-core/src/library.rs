@@ -49,9 +49,29 @@ pub struct LibraryConfig {
     #[serde(default)]
     pub scan: ScanConfig,
     #[serde(default)]
+    pub organize: OrganizeConfig,
+    #[serde(default)]
     pub filing: FilingConfig,
     #[serde(default)]
     pub backups: BackupConfig,
+}
+
+/// Whether Archivist organizes this library (`[organize]` in `library.toml`). Off, a
+/// library is a searchable catalog of its files: analysis still groups files into items,
+/// reads their details and tags them, but suggests no places (and drops any left from
+/// before), so nothing waits for review or for Organize.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OrganizeConfig {
+    pub enabled: bool,
+}
+
+impl Default for OrganizeConfig {
+    /// On for a `library.toml` without the section and for [`Library::create`]; the app
+    /// creates its libraries with organizing off.
+    fn default() -> Self {
+        OrganizeConfig { enabled: true }
+    }
 }
 
 /// Automatic catalog snapshots (`[backups]` in `library.toml`, see [`crate::backup`]).
@@ -386,6 +406,7 @@ impl Library {
                 extensions: preset.extensions,
                 ignore: Vec::new(),
             },
+            organize: OrganizeConfig::default(),
             filing: FilingConfig::default(),
             backups: BackupConfig::default(),
         };
@@ -971,8 +992,9 @@ impl Library {
     }
 
     /// Analyze the library (see [`crate::analyze`]): extract signals, group files into
-    /// items, propose ontology nodes and write a suggestion for every undecided item.
-    /// Set `cancel` to stop early; a cancelled run writes no suggestions.
+    /// items, and, when organizing is on ([`OrganizeConfig`]), propose ontology nodes and
+    /// write a suggestion for every undecided item. Set `cancel` to stop early; a
+    /// cancelled run writes no suggestions.
     pub fn analyze(
         &mut self,
         progress: &dyn AnalysisSink,
@@ -986,6 +1008,7 @@ impl Library {
             &self.config.schema,
             &seed,
             self.renderer.as_ref(),
+            self.config.organize.enabled,
             progress,
             cancel,
         )?;
@@ -1030,7 +1053,20 @@ impl Library {
     pub fn refresh_suggestions(&mut self) -> Result<AnalyzeReport> {
         self.ensure_owner()?;
         let seed = self.seed();
-        analyze::refresh(&mut self.catalog, &self.config.schema, &seed)
+        analyze::refresh(
+            &mut self.catalog,
+            &self.config.schema,
+            &seed,
+            self.config.organize.enabled,
+        )
+    }
+
+    /// Forget the missing files of items `uids` (of every item with one when `None`) and
+    /// delete the items left without a file (see [`Catalog::forget_missing`]). Files on
+    /// disk are never touched. Refused while an interrupted Organize waits.
+    pub fn forget_missing(&mut self, uids: Option<&[&str]>) -> Result<crate::ForgetReport> {
+        self.ensure_no_pending_organize()?;
+        self.catalog.forget_missing(uids)
     }
 
     /// Take back a placement that was not organized yet and suggest a place for the

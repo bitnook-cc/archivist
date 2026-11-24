@@ -306,3 +306,13 @@
 .welcome__update:empty {
   display: none;
 }
+.create__organize {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--space-4);
+  margin-top: var(--space-4);
+}
+.create__organize .field__hint {
+  margin: 2px 0 0;
+}

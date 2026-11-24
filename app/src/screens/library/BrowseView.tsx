@@ -1,4 +1,4 @@
-import { CheckCircle2, Copy, FileQuestion, FolderOpen, FolderSearch, LayoutGrid, List, RefreshCw, SearchX, Sparkles, Tags, TriangleAlert, Wand2, X } from "lucide-react";
+import { CheckCircle2, Copy, FileQuestion, FolderOpen, FolderSearch, LayoutGrid, List, RefreshCw, SearchX, Sparkles, Tags, Trash2, TriangleAlert, Wand2, X } from "lucide-react";
 import { forwardRef, useCallback, useMemo } from "react";
 import { api, type ItemSummary } from "../../api";
 import { useStats, useTree } from "../../api/queries";
@@ -14,6 +14,7 @@ import { LookupHint } from "./LookupBanner";
 import { useItemList } from "./useItemList";
 import { canRead, useReader } from "../../state/reader";
 import { focusFirstHit, InsideResults } from "./InsideResults";
+import { askRemoveMissing } from "./RemoveMissing";
 
 const LIST_TITLES: Record<string, string> = {
   all: "All items",
@@ -69,8 +70,11 @@ export const BrowseView = forwardRef<HTMLInputElement>(function BrowseView(_prop
   const scanNotice = useUI((s) => s.scanNotice);
   const lookup = useUI((s) => s.lookup);
   const lookupDone = useUI((s) => s.lookupDone);
-  const nudge = (stats.data?.review ?? 0) > 0 && !busy && view.kind === "list" && view.list === "all" && !search && !inside;
-  const ready = (stats.data?.toOrganize ?? 0) + (stats.data?.accepted ?? 0);
+  // Off, the library is a searchable catalog: nothing asks to be reviewed or organized.
+  const organize = useUI((s) => s.library?.organize ?? false);
+  const nudge = organize && (stats.data?.review ?? 0) > 0 && !busy && view.kind === "list" && view.list === "all" && !search && !inside;
+  const ready = organize ? (stats.data?.toOrganize ?? 0) + (stats.data?.accepted ?? 0) : 0;
+  const missingList = view.kind === "list" && view.list === "missing" && !search && !inside && list.total > 0;
   const label = `${title}, ${plural(list.total, "item")}`;
 
   const body = useMemo(() => {
@@ -94,7 +98,7 @@ export const BrowseView = forwardRef<HTMLInputElement>(function BrowseView(_prop
             Try a shorter word, or search in All items.
           </EmptyState>
         );
-      return <ViewEmpty view={view} scanning={!!scan} />;
+      return <ViewEmpty view={view} scanning={!!scan} organize={organize} />;
     }
     // Keyed by the query: a new view or search starts at the top (F7).
     const key = JSON.stringify(list.query);
@@ -103,7 +107,7 @@ export const BrowseView = forwardRef<HTMLInputElement>(function BrowseView(_prop
     ) : (
       <ItemTable key={key} items={list.items} onActivate={activate} loadMoreNear={list.loadMoreNear} label={label} />
     );
-  }, [list, search, viewMode, activate, label, view, scan, setSearch, filters.length, clearFilters]);
+  }, [list, search, viewMode, activate, label, view, scan, setSearch, filters.length, clearFilters, organize]);
 
   return (
     <>
@@ -170,6 +174,12 @@ export const BrowseView = forwardRef<HTMLInputElement>(function BrowseView(_prop
             <AskLookupsButton scope={{ kind: "inbox" }} count={(stats.data?.unsorted ?? 0) + (stats.data?.review ?? 0)} />
           )
         )}
+        {/* Missing files: forget them all at once (each one is also in its right-click menu). */}
+        {missingList && (
+          <Button variant="secondary" icon={<Trash2 size={15} />} disabled={busy} onClick={() => askRemoveMissing({ count: stats.data?.missing ?? list.total })}>
+            Remove all…
+          </Button>
+        )}
         {/* The primary action appears only when there is something to organize. */}
         {ready > 0 && (
           <Tooltip content={busy ? "You can organize as soon as Archivist has finished looking through your files." : `${plural(ready, "item")} ready to move into place`}>
@@ -216,17 +226,18 @@ export const BrowseView = forwardRef<HTMLInputElement>(function BrowseView(_prop
         </div>
       )}
       {/* The look-up hint waits until no other bar is showing (the scan banner wins). */}
-      {!nudge && !scan && !scanNotice && !lookup && !lookupDone?.result && <LookupHint />}
+      {organize && !nudge && !scan && !scanNotice && !lookup && !lookupDone?.result && <LookupHint />}
       <div className="browse__body">{inside ? <InsideResults /> : body}</div>
     </>
   );
 });
 
-function ViewEmpty({ view, scanning }: { view: View; scanning: boolean }) {
+function ViewEmpty({ view, scanning, organize }: { view: View; scanning: boolean; organize: boolean }) {
   if (scanning)
     return (
       <EmptyState icon={<FolderSearch size={26} />} title="Archivist is looking through your files">
-        Items appear here as they’re found. A big folder can take a few minutes. When it’s done, you’ll check where everything goes.
+        Items appear here as they’re found. A big folder can take a few minutes.{" "}
+        {organize ? "When it’s done, you’ll check where everything goes." : "When it’s done, you can search them by title, or inside books."}
       </EmptyState>
     );
   if (view.kind === "list") {
