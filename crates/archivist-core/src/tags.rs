@@ -115,22 +115,54 @@ pub(crate) fn seed_facets(conn: &Connection, defs: &[FacetDef]) -> Result<()> {
             |r| r.get(0),
         )
         .optional()?;
-    if seeded.is_some() {
-        return Ok(());
+    // The groups added before (by id; "1": before they were listed, so a group the
+    // preset gained since, Topics, arrives, and one the user removed comes back once).
+    let done: HashSet<String> = match seeded.as_deref() {
+        None | Some("1") => HashSet::new(),
+        Some(list) => serde_json::from_str(list).unwrap_or_default(),
+    };
+    let first = seeded.is_none();
+    let mut position: i64 = conn.query_row(
+        "SELECT coalesce(max(position), -1) + 1 FROM node_types WHERE facet = 1",
+        [],
+        |r| r.get(0),
+    )?;
+    for (index, def) in defs.iter().enumerate() {
+        if done.contains(&def.id) {
+            continue;
+        }
+        if first {
+            conn.execute(
+                "INSERT INTO node_types(id, label, parent_type, hierarchical, facet, position)
+                 VALUES (?1, ?2, NULL, 0, 1, ?3)
+                 ON CONFLICT(id) DO UPDATE SET facet = 1, position = excluded.position,
+                   label = excluded.label",
+                params![def.id, def.label, index as i64],
+            )?;
+        } else {
+            // Later: only groups this catalog does not have, after the others; a group
+            // the user renamed keeps its name.
+            let added = conn.execute(
+                "INSERT INTO node_types(id, label, parent_type, hierarchical, facet, position)
+                 VALUES (?1, ?2, NULL, 0, 1, ?3) ON CONFLICT(id) DO NOTHING",
+                params![def.id, def.label, position],
+            )?;
+            position += i64::try_from(added).unwrap_or(0);
+        }
     }
-    for (position, def) in defs.iter().enumerate() {
-        conn.execute(
-            "INSERT INTO node_types(id, label, parent_type, hierarchical, facet, position)
-             VALUES (?1, ?2, NULL, 0, 1, ?3)
-             ON CONFLICT(id) DO UPDATE SET facet = 1, position = excluded.position,
-               label = excluded.label",
-            params![def.id, def.label, position as i64],
-        )?;
-    }
+    let mut ids: Vec<String> = done
+        .into_iter()
+        .chain(defs.iter().map(|d| d.id.clone()))
+        .collect();
+    ids.sort();
+    ids.dedup();
     conn.execute(
-        "INSERT INTO meta(key, value) VALUES (?1, '1')
-         ON CONFLICT(key) DO UPDATE SET value = '1'",
-        [META_FACETS_SEEDED],
+        "INSERT INTO meta(key, value) VALUES (?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![
+            META_FACETS_SEEDED,
+            serde_json::to_string(&ids).expect("ids serialize")
+        ],
     )?;
     Ok(())
 }
@@ -330,6 +362,45 @@ fn is_junk(norm: &str) -> bool {
     )
 }
 
+/// Tag groups of people and companies credited with an item.
+const CREATOR_FACETS: &[&str] = &["writer", "author", "designer", "artist"];
+
+/// What file metadata puts where a name belongs but is not one ("Owner").
+const NOT_NAMES: &[&str] = &[
+    "owner",
+    "user",
+    "admin",
+    "administrator",
+    "author",
+    "tournament coordinator",
+];
+
+/// A creator's name as file metadata gives it, cleaned: `None` for an email or web
+/// address, a copyright line or a placeholder ("Owner"); " et al." and anything after
+/// " | " trimmed ("Catalyst Game Labs | www.catalystgamelabs.com").
+fn clean_creator(text: &str) -> Option<String> {
+    let text = text.split(" | ").next().unwrap_or_default().trim();
+    let lower = text.to_lowercase();
+    let text = [" et al.", " et al", ", et al."]
+        .iter()
+        .find_map(|suffix| {
+            lower
+                .ends_with(suffix)
+                .then(|| &text[..text.len() - suffix.len()])
+        })
+        .unwrap_or(text)
+        .trim()
+        .trim_end_matches(',');
+    let lower = text.to_lowercase();
+    let junk = lower.contains('@')
+        || lower.contains("http")
+        || lower.contains("www.")
+        || lower.contains("copyright")
+        || lower.contains('©')
+        || NOT_NAMES.contains(&normalize_name(text).as_str());
+    (!junk && !text.is_empty()).then(|| text.to_owned())
+}
+
 /// Whitespace collapsed, clipped, a value written all in lower case title-cased
 /// (`horror` → `Horror`); `None` for empty or meaningless values.
 fn clean_value(facet: &str, raw: &str) -> Option<String> {
@@ -341,6 +412,8 @@ fn clean_value(facet: &str, raw: &str) -> Option<String> {
         .join(" ");
     let text = if facet == "language" {
         language_name(&text)
+    } else if CREATOR_FACETS.contains(&facet) {
+        clean_creator(&text)?
     } else {
         text
     };
@@ -510,8 +583,11 @@ fn known_genres(conn: &Connection, seeds: &SeedIndex) -> Result<HashSet<String>>
         .map(|m| m.keys().cloned().collect())
         .unwrap_or_default();
     let mut stmt = conn.prepare_cached(
+        // Genres the user gave an item, not every value a file once put there (a
+        // subject that became a genre would keep itself one).
         "SELECT a.alias FROM node_aliases a JOIN nodes n ON n.id = a.node_id
-         WHERE n.type_id = 'genre'",
+         WHERE n.type_id = 'genre' AND EXISTS (SELECT 1 FROM item_tags t
+           WHERE t.node_id = n.id AND t.source = 'user' AND t.state = 'applied')",
     )?;
     for alias in stmt.query_map([], |r| r.get::<_, String>(0))? {
         out.insert(alias?);
@@ -579,16 +655,17 @@ fn candidates(
         let fallback = fallback.filter(|f| active(f))?;
         Some((fallback.to_owned(), text.to_owned()))
     };
+    // A PDF's Author is who made the file ("Owner", a login name, "Copyright 2024
+    // Paizo Inc."), not a reliable credit: it stays a detail, never a tag.
+    if source == "pdfinfo" && facets_for(key).iter().any(|f| CREATOR_FACETS.contains(f)) {
+        return Vec::new();
+    }
     match key {
-        // EPUB subjects: a known genre is a genre, others are subjects (books) or
-        // genres.
+        // EPUB subjects: a known genre is a genre; others are subjects (books), topics
+        // (TTRPG), or nothing.
         "subject" if source == "opf" => {
-            let fallback = if active("subjects") {
-                "subjects"
-            } else {
-                "genre"
-            };
-            genre_or(&subject_value(value), Some(fallback))
+            let fallback = ["subjects", "topics"].into_iter().find(|f| active(f));
+            genre_or(&subject_value(value), fallback)
                 .into_iter()
                 .collect()
         }
@@ -1318,6 +1395,69 @@ mod tests {
 
     fn set(ids: &[&str]) -> HashSet<String> {
         ids.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn a_pdf_author_is_no_credit() {
+        let ttrpg = set(&["genre", "designer", "topics"]);
+        let comics = set(&["genre", "writer"]);
+        let none = HashSet::new();
+        assert!(candidates("pdfinfo", "author", "Srm", &ttrpg, &none).is_empty());
+        assert!(candidates("pdfinfo", "author", "Grant Morrison", &comics, &none).is_empty());
+        // EPUB and ComicInfo creators still are.
+        assert_eq!(
+            candidates("opf", "author", "Keith Baker", &ttrpg, &none),
+            [("designer".to_owned(), "Keith Baker".to_owned())]
+        );
+        assert_eq!(
+            candidates("comicinfo", "writer", "Grant Morrison", &comics, &none),
+            [("writer".to_owned(), "Grant Morrison".to_owned())]
+        );
+    }
+
+    #[test]
+    fn creator_names_are_cleaned() {
+        let c = |raw: &str| clean_value("designer", raw);
+        assert_eq!(c("Emanoel Melo et al.").as_deref(), Some("Emanoel Melo"));
+        assert_eq!(
+            c("Catalyst Game Labs | www.catalystgamelabs.com").as_deref(),
+            Some("Catalyst Game Labs")
+        );
+        for junk in [
+            "Owner",
+            "Tournament Coordinator",
+            "Copyright 2024 Paizo Inc.",
+            "© Chaosium",
+            "Tobiashartranft@gmail.com",
+            "www.example.com",
+            "Administrator",
+        ] {
+            assert_eq!(c(junk), None, "{junk}");
+        }
+        assert_eq!(c("Sandy Petersen").as_deref(), Some("Sandy Petersen"));
+        // Only creators: a genre called "Owner" would stay (cleaned like any value).
+        assert_eq!(clean_value("genre", "Owner").as_deref(), Some("Owner"));
+    }
+
+    #[test]
+    fn epub_subjects_are_genres_only_when_known() {
+        let genres = set(&["horror"]);
+        let ttrpg = set(&["genre", "topics"]);
+        let books = set(&["genre", "subjects"]);
+        let neither = set(&["genre"]);
+        assert_eq!(
+            candidates("opf", "subject", "Horror", &ttrpg, &genres),
+            [("genre".to_owned(), "Horror".to_owned())]
+        );
+        assert_eq!(
+            candidates("opf", "subject", "GUMSHOE", &ttrpg, &genres),
+            [("topics".to_owned(), "GUMSHOE".to_owned())]
+        );
+        assert_eq!(
+            candidates("opf", "subject", "GUMSHOE", &books, &genres),
+            [("subjects".to_owned(), "GUMSHOE".to_owned())]
+        );
+        assert!(candidates("opf", "subject", "GUMSHOE", &neither, &genres).is_empty());
     }
 
     #[test]
