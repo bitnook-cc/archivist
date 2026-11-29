@@ -891,6 +891,26 @@ impl Catalog {
 
     /// An item with its blobs, their locations and signals, its free tags and its
     /// pending suggestion, or `None` if `uid` is unknown.
+    /// The items read most recently (where the reader saved a position), newest first, at
+    /// most `limit`: File › Open Recent Document and the Recent list.
+    pub fn recent_items(&self, limit: usize) -> Result<Vec<ItemSummary>> {
+        let uids: Vec<String> = self
+            .conn()
+            .prepare_cached(
+                "SELECT i.uid FROM reading_progress p JOIN items i ON i.id = p.item_id
+                 ORDER BY p.updated DESC, i.id DESC LIMIT ?1",
+            )?
+            .query_map([limit as i64], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        let mut out = Vec::with_capacity(uids.len());
+        for uid in uids {
+            if let Some(item) = self.item_summary(&uid)? {
+                out.push(item);
+            }
+        }
+        Ok(out)
+    }
+
     pub fn item_get(&self, uid: &str) -> Result<Option<ItemDetail>> {
         let Some(item) = self.item_summary(uid)? else {
             return Ok(None);

@@ -1508,6 +1508,7 @@ fn with_commands<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
             assistant::assistant_status,
             assistant::assistant_allow,
             assistant::assistant_reset,
+            menu::menu_set_recent_documents,
             attachment_decide,
             facets_list,
             facet_add,

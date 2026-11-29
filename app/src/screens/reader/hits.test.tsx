@@ -77,7 +77,7 @@ afterAll(() => {
 afterEach(() => {
   cleanup();
   localStorage.clear();
-  useReader.setState({ target: null });
+  useReader.getState().reset();
   useCloud.setState({ ask: null });
 });
 

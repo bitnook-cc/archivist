@@ -11,6 +11,7 @@ import { OpenElsewhere } from "./Reader";
 import { matchKey, nextHitPage, startPage, stepMatch, type Hit, type HitPage } from "./find";
 import { FindBar, PageHits, type FindStatus } from "./FindBar";
 import { currentEntry, outlineTree, type OutlineNode } from "./outline";
+import { useActiveRef } from "./active";
 
 /** Width ÷ height assumed for a comic page until it has loaded. */
 const DEFAULT_ASPECT = 2 / 3;
@@ -127,6 +128,8 @@ export function PagedReader({
     };
   }, [book.kind, book.token]);
   const chrome = useChrome();
+  // Tabs not shown keep their book open but take no keys.
+  const activeRef = useActiveRef();
   const scrollRef = useRef<HTMLDivElement>(null);
   const stage = useSize(scrollRef);
   const dpr = typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1;
@@ -304,6 +307,7 @@ export function PagedReader({
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if (!activeRef.current) return;
       if (e.altKey || e.metaKey || keyForControl(e)) return;
       // On the hit's page, Up / Down (and Enter) move between its matches, and on to the book's
       // other matching pages; Left / Right turn pages.
@@ -336,7 +340,7 @@ export function PagedReader({
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [rtl, layout, go, showMatches, findOpen, hitPageList.length, stepThrough]);
+  }, [rtl, layout, go, showMatches, findOpen, hitPageList.length, stepThrough, activeRef]);
 
   useEffect(() => {
     const el = scrollRef.current;

@@ -68,7 +68,7 @@ function show(searchInside: Backend["searchInside"]) {
 afterEach(() => {
   cleanup();
   useUI.setState({ insideQuery: "", insideReading: null, filters: [], view: { kind: "list", list: "all" }, library: null });
-  useReader.setState({ target: null });
+  useReader.getState().reset();
 });
 
 describe("Inside books", () => {

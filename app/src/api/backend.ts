@@ -293,6 +293,10 @@ export interface Backend {
 
   /** Native menu items (`menu://<id>` events), e.g. "new-library", "settings". */
   onMenu(cb: (id: MenuId) => void): Promise<Unlisten>;
+  /** Fill File › Open Recent Document (the most recently read first). */
+  menuSetRecentDocuments(items: { uid: string; title: string }[]): Promise<void>;
+  /** File › Open Recent Document: a document to open. */
+  onOpenDocument(cb: (uid: string) => void): Promise<Unlisten>;
 }
 
 export type MenuId =

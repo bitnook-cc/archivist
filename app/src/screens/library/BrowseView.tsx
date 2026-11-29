@@ -1,4 +1,4 @@
-import { CheckCircle2, Copy, EyeOff, FileQuestion, FolderOpen, FolderSearch, LayoutGrid, List, RefreshCw, SearchX, Sparkles, Tags, Trash2, TriangleAlert, Wand2, X } from "lucide-react";
+import { CheckCircle2, Clock, Copy, EyeOff, FileQuestion, FolderOpen, FolderSearch, LayoutGrid, List, RefreshCw, SearchX, Sparkles, Tags, Trash2, TriangleAlert, Wand2, X } from "lucide-react";
 import { forwardRef, useCallback, useMemo } from "react";
 import { api, type ItemSummary } from "../../api";
 import { useStats, useTree } from "../../api/queries";
@@ -20,6 +20,7 @@ const EMPTY: string[] = [];
 
 const LIST_TITLES: Record<string, string> = {
   all: "All items",
+  recent: "Recent",
   review: "Needs review",
   unsorted: "Unsorted",
   duplicates: "Duplicates",
@@ -258,6 +259,8 @@ function ViewEmpty({ view, scanning, organize }: { view: View; scanning: boolean
     switch (view.list) {
       case "unsorted":
         return <EmptyState icon={<CheckCircle2 size={26} />} title="Nothing unsorted">Every item has a place. Nice work.</EmptyState>;
+      case "recent":
+        return <EmptyState icon={<Clock size={26} />} title="Nothing read yet">Books, comics and maps you open show up here, the latest first.</EmptyState>;
       case "duplicates":
         return <EmptyState icon={<Copy size={26} />} title="No duplicates">When the same file shows up twice, you’ll find it here.</EmptyState>;
       case "missing":

@@ -10,6 +10,7 @@ import { epubPrefs, FONT_SIZES, saveEpubPrefs, type EpubPrefs, type EpubTheme } 
 import { frameSandbox, transformResource } from "./sanitize";
 import { collectMatches, firstMatchFrom, hitChapters, matchKey, offsetOf, rangeAtOffset, stepMatch, type Hit, type HitPage } from "./find";
 import { FindBar, type FindStatus } from "./FindBar";
+import { useActiveRef } from "./active";
 
 /** Colours of a hit's matches in the book (the current one stronger). */
 const HIT = "rgba(255, 196, 0, 0.9)";
@@ -104,6 +105,8 @@ export function EpubReader({ book, hit, onProgress, onClose }: { book: ReaderBoo
   const [optionsOpen, setOptionsOpen] = useState(false);
   const [where, setWhere] = useState<{ fraction: number; chapter?: string; href?: string }>({ fraction: 0 });
   const chrome = useChrome();
+  // Tabs not shown keep their book open but take no keys.
+  const shownRef = useActiveRef();
   // Re-render when the app switches between light and dark ("Like the app").
   const [, setSchemeTick] = useState(0);
   const prefsRef = useRef(prefs);
@@ -306,11 +309,12 @@ export function EpubReader({ book, hit, onProgress, onClose }: { book: ReaderBoo
 
   useEffect(() => {
     const onWindowKey = (e: KeyboardEvent) => {
+      if (!shownRef.current) return;
       if (!keyForControl(e)) onKey(e);
     };
     window.addEventListener("keydown", onWindowKey);
     return () => window.removeEventListener("keydown", onWindowKey);
-  }, [onKey]);
+  }, [onKey, shownRef]);
 
   // Open the book.
   useEffect(() => {

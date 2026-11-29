@@ -310,6 +310,7 @@ schema levels minus a last level that names the item itself (TTRPG `product` is 
 | `assistant_status` | – | `AssistantStatus` `{ allowed, progress: { items, done, queued }, command, args }` — Settings › Assistant: whether the assistant may read the files on this computer, how far it got, and the executable + arguments an MCP client starts (`mcp <library>`; design §7.5) | ✅ |
 | `assistant_allow` | `{ allow: boolean }` | `AssistantStatus` — let the assistant read the open library's files on this computer, or not | ✅ |
 | `assistant_reset` | – | `number` (tags removed) — forget every answer of the assistant: its tags go as the user's removals, every item is pending again | ✅ |
+| `menu_set_recent_documents` | `{ items: { uid, title }[] }` | `null` — fill File › Open Recent Document (first 10); choosing one emits `menu://open-document` with its uid | ✅ |
 
 Event `assistant://imported` `{ session, applied, failed: string[] }`: the app applied answers the assistant queued (every 3 s while the library is open and idle); the lists and Details follow, failures are said once.
 | `attachment_decide` | `{ hash: string, keep: boolean }` (from `Proposals.attachments`) | `string` (uid of the item the file belongs to now) — `keep`: an `added` file stays in its item, an `offered` one is joined to it; otherwise the file becomes (or stays) an item of its own, grouped by hand so analysis leaves it alone | ✅ |
@@ -766,7 +767,7 @@ never sent whole: `<token>/entries` lists its files (`[{ name, size }]`, JSON) a
 `<token>/entry?n=<name, encodeURIComponent>` is one of them (at most 64 MB; `422` when the book has
 no such file), for the webview's renderer (`Backend.readerEpubLoader`). Only `GET`,
 only from the main window; a token reaches only its own book, and dies with `reader_close`, when
-newer books push it out (4 open books, 2 PDFs) and when the library closes. `404` = no such page or
+newer books push it out (8 open books, 6 PDFs) and when the library closes. `404` = no such page or
 book closed, `500` = the PDF helper crashed or stalled on that page (shown as "This page couldn't be
 shown"), `503` = no PDF renderer, `422` = the page can't be read. Responses carry `nosniff`,
 `Content-Security-Policy: default-src 'none'; sandbox` and `Access-Control-Allow-Origin: *` (the

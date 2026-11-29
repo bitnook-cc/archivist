@@ -255,4 +255,6 @@ export const tauriBackend: Backend = {
     const offs = await Promise.all(ids.map((id) => listen(`menu://${id}`, () => cb(id))));
     return () => offs.forEach((off) => off());
   },
+  menuSetRecentDocuments: (items) => invoke<void>("menu_set_recent_documents", { items }),
+  onOpenDocument: (cb) => listen<string>("menu://open-document", (e) => cb(e.payload)),
 };

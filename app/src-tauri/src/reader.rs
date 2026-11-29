@@ -40,10 +40,11 @@ use tauri::{
 
 /// The URI scheme pages are served on.
 pub const SCHEME: &str = "archivist-page";
-/// Books open at once (the oldest is closed when another opens).
-pub const MAX_BOOKS: usize = 4;
-/// PDFs open at once: each has a helper process.
-pub const MAX_PDFS: usize = 2;
+/// Books open at once (the oldest is closed when another opens): one per reader tab (the
+/// app keeps at most 6) and a couple more for tabs being opened and closed.
+pub const MAX_BOOKS: usize = 8;
+/// PDFs open at once: each has a helper process (which ends itself when idle).
+pub const MAX_PDFS: usize = 6;
 /// Default width of a PDF page when the request names none.
 const DEFAULT_WIDTH: u32 = 1200;
 

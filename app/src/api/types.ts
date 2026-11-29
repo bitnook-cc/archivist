@@ -526,7 +526,7 @@ export interface FacetValue {
   count: number;
 }
 
-export type SmartList = "all" | "review" | "unsorted" | "duplicates" | "missing";
+export type SmartList = "all" | "recent" | "review" | "unsorted" | "duplicates" | "missing";
 
 export interface ItemQuery {
   list?: SmartList;

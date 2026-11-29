@@ -1,5 +1,5 @@
 import { useQueryClient } from "@tanstack/react-query";
-import { Check, ChevronsUpDown, Copy, FileQuestion, FolderOpen, FolderTree, FolderX, History, Inbox, Layers, Plus, Settings, Sparkles, Unplug } from "lucide-react";
+import { Check, ChevronsUpDown, Clock, Copy, FileQuestion, FolderOpen, FolderTree, FolderX, History, Inbox, Layers, Plus, Settings, Sparkles, Unplug } from "lucide-react";
 import { Fragment, useMemo } from "react";
 import { type OntologyNode } from "../../api";
 import { keys, useRecent, useStats, useTree } from "../../api/queries";
@@ -143,6 +143,7 @@ export function LibrarySidebar() {
     >
       <SidebarSection>
         <SidebarItem label="All items" icon={<Layers size={16} />} count={s?.all} active={isList("all")} onClick={() => go({ kind: "list", list: "all" })} />
+        <SidebarItem label="Recent" icon={<Clock size={16} />} active={isList("recent")} onClick={() => go({ kind: "list", list: "recent" })} />
         {library.organize && (
           <>
             <SidebarItem

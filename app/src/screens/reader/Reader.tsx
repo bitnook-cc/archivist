@@ -2,7 +2,8 @@ import { BookOpen, CloudDownload, CloudOff, ExternalLink, X } from "lucide-react
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { api, type Item, type ReaderBook, type ReaderPosition } from "../../api";
 import { askCloud } from "../../state/cloud";
-import { applyReading, useReader, type ReaderTarget } from "../../state/reader";
+import { applyReading, titleTab, useReader, type ReaderTarget } from "../../state/reader";
+import { ReaderActive } from "./active";
 import { Button, IconButton, Spinner, toast } from "../../ui";
 import { EpubReader } from "./EpubReader";
 import { hitPagesFrom, type Hit } from "./find";
@@ -35,10 +36,21 @@ export function trapFocus(e: { key: string; shiftKey: boolean; currentTarget: HT
   }
 }
 
+/**
+ * Every open document (a tab each, see ReaderTabs) stays mounted with its book open; only the
+ * active one shows and takes the keyboard.
+ */
 export function Reader() {
-  const target = useReader((s) => s.target);
-  if (!target) return null;
-  return <ReaderOverlay key={target.key} target={target} />;
+  const tabs = useReader((s) => s.tabs);
+  const active = useReader((s) => s.active);
+  if (!tabs.length) return null;
+  return (
+    <>
+      {tabs.map((t) => (
+        <ReaderOverlay key={t.key} target={t} active={t.key === active} />
+      ))}
+    </>
+  );
 }
 
 type Load =
@@ -58,8 +70,11 @@ function pdfToOpen(item: Pick<Item, "files">): string | undefined {
   return (pdfs.find((f) => f.preferred) ?? pdfs.find((f) => f.role === "main") ?? pdfs[0])?.path;
 }
 
-function ReaderOverlay({ target }: { target: ReaderTarget }) {
-  const close = useReader((s) => s.close);
+function ReaderOverlay({ target, active }: { target: ReaderTarget; active: boolean }) {
+  const closeTab = useReader((s) => s.close);
+  const close = useCallback(() => closeTab(target.key), [closeTab, target.key]);
+  const activeRef = useRef(active);
+  activeRef.current = active;
   const [load, setLoad] = useState<Load>(target.onlineOnly ? { state: "error", message: OFFLINE } : { state: "loading" });
   const rootRef = useRef<HTMLDivElement>(null);
   const bookRef = useRef<ReaderBook | null>(null);
@@ -113,6 +128,7 @@ function ReaderOverlay({ target }: { target: ReaderTarget }) {
           return;
         }
         bookRef.current = book;
+        titleTab(target.key, book.title);
         if (!book.lookup) applyReading(book.uid, { reading: book.reading });
         setLoad({ state: "ready", book, hit });
         // From "Inside books": the file's other matching pages, to move between them.
@@ -141,24 +157,29 @@ function ReaderOverlay({ target }: { target: ReaderTarget }) {
     };
   }, [target, send]);
 
-  // Focus moves into the reader and back to where it was (the grid, with its selection) after.
+  // Focus moves into the reader when its tab shows, and back to where it was (the grid, with its
+  // selection) when it goes.
   useEffect(() => {
+    if (!active) return;
     const before = document.activeElement as HTMLElement | null;
     rootRef.current?.focus();
-    return () => before?.focus?.({ preventScroll: true });
-  }, []);
+    return () => {
+      if (!useReader.getState().active) before?.focus?.({ preventScroll: true });
+    };
+  }, [active]);
 
-  // Esc closes from anywhere in the reader (menus and panels catch their own Esc first).
+  // Esc goes back to the library from anywhere in the reader, leaving the document open in its tab
+  // (menus and panels catch their own Esc first).
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !e.defaultPrevented) {
+      if (activeRef.current && e.key === "Escape" && !e.defaultPrevented) {
         e.preventDefault();
-        close();
+        useReader.getState().show(null);
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [close]);
+  }, []);
 
   const openElsewhere = (path?: string) => {
     if (!path) return;
@@ -207,9 +228,20 @@ function ReaderOverlay({ target }: { target: ReaderTarget }) {
   }
 
   return (
-    <div ref={rootRef} className="reader" role="dialog" aria-modal="true" aria-label={`Reading ${target.title}`} tabIndex={-1} onKeyDown={trapFocus}>
-      {body}
-    </div>
+    <ReaderActive.Provider value={active}>
+      <div
+        ref={rootRef}
+        className="reader"
+        role="dialog"
+        aria-modal={active}
+        aria-label={`Reading ${target.title}`}
+        tabIndex={-1}
+        onKeyDown={trapFocus}
+        hidden={!active}
+      >
+        {body}
+      </div>
+    </ReaderActive.Provider>
   );
 }
 

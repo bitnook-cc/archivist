@@ -2264,6 +2264,19 @@ Comics (CBZ / CBR / CB7 and other ZIP / RAR / 7z archives of images), single pic
 folders of images (§6.5), PDFs and EPUBs open in the app. Everything else still opens in
 its own app.
 
+**Tabs and Recent.** Every document opens in a tab (`state/reader.ts`, `ReaderTabs`): a
+strip at the top of the window lists **Library** (Home) and the open documents. The
+reader stays full-window below it; Home shows the library as it was, with every tab still
+open where it was (its book stays open, only the tab shown takes the keyboard). Opening an
+item that has a tab shows that tab; a search hit gets a tab of its own. At most 6 tabs
+(the oldest closes; the backend keeps 8 books, 6 PDFs, open). Esc goes Home, the tab's
+close button or Ctrl+W closes it (File › Close Library's Ctrl+W closes the tab while one
+shows), Ctrl+Tab / Ctrl+Shift+Tab move between tabs. **Recent** (below All items in the
+sidebar, list `recent`) lists the items read most recently, newest first, by when the
+reader last saved a position (`Catalog::recent_items`, up to 100; a title search narrows
+it); File › Open Recent Document lists the first 10 (`menu_set_recent_documents`, kept in
+step by the webview; choosing one emits `menu://open-document` with its uid).
+
 **UI.** **Read** (or **Continue reading** with "42% read") in the Details panel, and
 double-click or Enter on a cover, open a full-window reader *over* the library: the grid
 underneath is never unmounted, so Esc returns to exactly the same scroll position,
@@ -2319,8 +2332,8 @@ their own thread): `archivist-page://localhost/<token>/<n>` (Windows:
 `?w=<px>` for PDFs; an EPUB is never sent whole: `<token>/entries` lists its files (JSON,
 `[{name, size}]`) and `<token>/entry?n=<name>` is one of them (at most
 `MAX_EPUB_ENTRY_BYTES`, 64 MB, read within the shared byte budget). A request reaches only the book its
-token names; tokens die on `reader_close`, when newer books push old ones out (at most 4
-open books, of them 2 PDFs) and when the library closes. Only `GET`, only the main
+token names; tokens die on `reader_close`, when newer books push old ones out (at most 8
+open books, of them 6 PDFs: one per reader tab) and when the library closes. Only `GET`, only the main
 window; responses carry `nosniff`, `default-src 'none'; sandbox` and `private,
 max-age=3600` (a token's pages never change). If the file moved meanwhile (Organize), the
 book is found again by its hash and read from there.

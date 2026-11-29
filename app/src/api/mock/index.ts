@@ -1959,4 +1959,8 @@ export const mockBackend: Backend = {
     // No native menu in the browser.
     return () => undefined;
   },
+  async menuSetRecentDocuments() {},
+  async onOpenDocument() {
+    return () => undefined;
+  },
 };

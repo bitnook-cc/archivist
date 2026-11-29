@@ -502,3 +502,78 @@
   top: 6px;
   right: 6px;
 }
+
+/* Open documents as tabs at the top of the window (ReaderTabs); the reader starts below them. */
+.reader {
+  top: var(--tabs-h, 0px);
+}
+.reader[hidden] {
+  display: none;
+}
+.reader-tabs {
+  display: flex;
+  align-items: stretch;
+  gap: 2px;
+  flex: none;
+  height: var(--tabs-h, 36px);
+  padding: 4px 8px 0;
+  background: var(--surface-2);
+  border-bottom: 1px solid var(--border);
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.reader-tab {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  max-width: 220px;
+  border-radius: var(--radius-sm) var(--radius-sm) 0 0;
+  color: var(--text-2);
+  font-size: var(--text-sm);
+}
+.reader-tab.is-active {
+  background: var(--bg);
+  color: var(--text);
+  box-shadow: 0 -1px 0 var(--border) inset, 1px 0 0 var(--border), -1px 0 0 var(--border);
+}
+.reader-tab:not(.is-active):hover {
+  background: var(--hover);
+}
+.reader-tab--home,
+.reader-tab__open {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  height: 100%;
+  padding: 0 10px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: default;
+}
+.reader-tab--home {
+  flex: none;
+}
+.reader-tab__title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.reader-tab__close {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 20px;
+  height: 20px;
+  margin-right: 6px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-3);
+}
+.reader-tab__close:hover {
+  background: var(--hover);
+  color: var(--text);
+}
