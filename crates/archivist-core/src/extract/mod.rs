@@ -41,7 +41,8 @@ use std::{
 /// before, get details too).
 pub const CONTENT_VERSION: i64 = 4;
 /// Bump when path/filename parsing changes so those signals are recomputed.
-pub const PATH_VERSION: i64 = 4;
+/// 5: item types from names (`type`: a `Maps/` folder is a Map).
+pub const PATH_VERSION: i64 = 5;
 
 pub const SOURCE_PATH: &str = "path";
 pub const SOURCE_FILENAME: &str = "filename";
@@ -120,7 +121,63 @@ pub fn path_signals(rel: &str) -> Vec<Signal> {
     for tag in p.tags {
         push("tag", Some(tag), 0.5);
     }
+    push("type", type_hint(rel).map(str::to_owned), 0.7);
     signals
+}
+
+/// Words in a file or folder name that say what kind of item it is, and the type they
+/// name. Only applied when the library has that type (`[types]`, closed list).
+const TYPE_WORDS: &[(&[&str], &str)] = &[
+    (
+        &[
+            "map",
+            "maps",
+            "battlemap",
+            "battlemaps",
+            "battle map",
+            "battle maps",
+            "poster map",
+        ],
+        "Map",
+    ),
+    (&["token", "tokens"], "Token"),
+    (&["handout", "handouts"], "Handout"),
+    (
+        &["character sheet", "character sheets", "charsheet"],
+        "Character sheet",
+    ),
+    (
+        &["gm screen", "dm screen", "game master screen"],
+        "GM screen",
+    ),
+];
+
+/// The item type a path suggests: by extension (audio, 3D models), then by the words of
+/// the file name, then of its folders (nearest first).
+pub fn type_hint(rel: &str) -> Option<&'static str> {
+    let lower = rel.to_lowercase();
+    let ext = lower.rsplit_once('.').map(|(_, e)| e).unwrap_or_default();
+    match ext {
+        "mp3" | "wav" | "ogg" | "flac" | "m4a" => return Some("Audio"),
+        "stl" | "obj" | "3mf" => return Some("3D model"),
+        _ => {}
+    }
+    let parts: Vec<&str> = lower.split('/').collect();
+    for (i, part) in parts.iter().rev().enumerate() {
+        // The file name without its extension, then each folder.
+        let part = if i == 0 {
+            part.rsplit_once('.').map_or(*part, |(stem, _)| stem)
+        } else {
+            part
+        };
+        let text = format!(" {} ", crate::ontology::normalize::normalize_text(part));
+        for (words, name) in TYPE_WORDS {
+            if words.iter().any(|w| text.contains(&format!(" {w} "))) {
+                return Some(name);
+            }
+        }
+    }
+    None
 }
 
 /// Content signals for the file at `path`, by media type. Errors and panics in the

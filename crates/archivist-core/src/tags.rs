@@ -36,6 +36,12 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 pub const DECADE: &str = "decade";
 /// Label of [`DECADE`].
 pub const DECADE_LABEL: &str = "Decade";
+/// The closed tag group of item types ("Adventure", "Map"; `[types]` in
+/// `library.toml`): only the library's types are applied, and an item has at most one
+/// (the strongest source's; the user's own choice always wins).
+pub const TYPE: &str = "type";
+/// Label of [`TYPE`].
+pub const TYPE_LABEL: &str = "Type";
 /// `item_tags.source` of tags the user added.
 pub const SOURCE_USER: &str = "user";
 /// `item_tags.state` of a tag on the item.
@@ -127,6 +133,70 @@ pub(crate) fn seed_facets(conn: &Connection, defs: &[FacetDef]) -> Result<()> {
         [META_FACETS_SEEDED],
     )?;
     Ok(())
+}
+
+/// The [`TYPE`] group exists while the library has types (first among the groups).
+pub(crate) fn ensure_type_facet(conn: &Connection, has_types: bool) -> Result<()> {
+    if has_types {
+        conn.execute(
+            "INSERT INTO node_types(id, label, parent_type, hierarchical, facet, position)
+             VALUES (?1, ?2, NULL, 0, 1, -1)
+             ON CONFLICT(id) DO UPDATE SET facet = 1, hierarchical = 0",
+            params![TYPE, TYPE_LABEL],
+        )?;
+    }
+    Ok(())
+}
+
+/// The library's types as the `seed.type` vocabulary: the preset's spellings of a type
+/// it knows, and every type's plural ("Maps" is a Map). Types the library does not list
+/// are dropped, so nothing outside the list is ever applied.
+pub fn seed_types(seed: &mut BTreeMap<String, Vec<SeedNode>>, types: &[String]) {
+    let known = seed.remove(TYPE).unwrap_or_default();
+    if types.is_empty() {
+        return;
+    }
+    let nodes = types
+        .iter()
+        .map(|name| {
+            let mut node = known
+                .iter()
+                .find(|n| n.name.eq_ignore_ascii_case(name))
+                .cloned()
+                .unwrap_or_default();
+            node.name.clone_from(name);
+            let plural = plural(name);
+            if !plural.eq_ignore_ascii_case(name)
+                && !node.aliases.iter().any(|a| a.eq_ignore_ascii_case(&plural))
+            {
+                node.aliases.push(plural);
+            }
+            node
+        })
+        .collect();
+    seed.insert(TYPE.to_owned(), nodes);
+}
+
+/// The English plural of a type name's last word ("Map" → "Maps", "Bestiary" →
+/// "Bestiaries", "Character option" → "Character options").
+pub fn plural(name: &str) -> String {
+    let lower = name.to_lowercase();
+    let consonant_y = lower.ends_with('y')
+        && !lower
+            .chars()
+            .rev()
+            .nth(1)
+            .is_some_and(|c| "aeiou".contains(c));
+    if consonant_y {
+        format!("{}ies", &name[..name.len() - 1])
+    } else if ["s", "x", "z", "ch", "sh"]
+        .iter()
+        .any(|e| lower.ends_with(e))
+    {
+        format!("{name}es")
+    } else {
+        format!("{name}s")
+    }
 }
 
 /// Whether `id` is a tag group of this catalog (active or not).
@@ -483,7 +553,7 @@ fn facets_for(key: &str) -> &'static [&'static str] {
         "publisher" => &["publisher"],
         "designer" => &["designer"],
         "level_range" => &["level_range"],
-        "product_type" => &["product_type"],
+        "type" | "product_type" => &[TYPE, "product_type"],
         "edition_era" => &["edition_era"],
         _ => &[],
     }
@@ -576,6 +646,12 @@ pub(crate) fn sync(
     }
     let seeds = SeedIndex::new(seed);
     let genres = known_genres(conn, &seeds)?;
+    // The closed type list: spellings of the library's types only.
+    let types: HashSet<String> = seeds
+        .by_facet
+        .get(TYPE)
+        .map(|m| m.keys().cloned().collect())
+        .unwrap_or_default();
     let scope = items.map(json_ids);
     let scoped = |sql: &str, column: &str| match &scope {
         Some(_) => format!("{sql} AND {column} IN (SELECT value FROM json_each(?1))"),
@@ -620,6 +696,9 @@ pub(crate) fn sync(
                 continue;
             }
             for (facet, value) in candidates(&source, &key, &value, &facets, &genres) {
+                if facet == TYPE && !types.contains(&normalize_name(&value)) {
+                    continue;
+                }
                 let Some(node) = resolver.node(conn, &facet, &value, provider)? else {
                     continue;
                 };
@@ -663,6 +742,30 @@ pub(crate) fn sync(
             None => stmt.query_map([], map)?.collect::<rusqlite::Result<_>>()?,
         };
         existing.extend(rows);
+    }
+
+    // One type per item: the user's own, else the strongest source's.
+    let type_nodes: HashSet<i64> = conn
+        .prepare_cached("SELECT id FROM nodes WHERE type_id = ?1")?
+        .query_map([TYPE], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    if !type_nodes.is_empty() {
+        let user_typed: HashSet<i64> = existing
+            .iter()
+            .filter(|((_, node), (source, state))| {
+                type_nodes.contains(node) && state == APPLIED && source == SOURCE_USER
+            })
+            .map(|((item, _), _)| *item)
+            .collect();
+        for (item, nodes) in &mut wanted {
+            let best = nodes
+                .iter()
+                .filter(|(node, _)| type_nodes.contains(node))
+                .min_by(|a, b| (a.1 .0, &a.1 .1, a.0).cmp(&(b.1 .0, &b.1 .1, b.0)))
+                .map(|(node, _)| *node);
+            let keep_type = (!user_typed.contains(item)).then_some(best).flatten();
+            nodes.retain(|node, _| !type_nodes.contains(node) || Some(*node) == keep_type);
+        }
     }
 
     let now = unix_now();
@@ -942,6 +1045,18 @@ impl Catalog {
         let item = item_id(&tx, uid)?;
         require_active(&tx, facet)?;
         let seeds = SeedIndex::new(seed);
+        // Types are a closed list (`[types]`): only the library's own.
+        if facet == TYPE
+            && !seeds
+                .by_facet
+                .get(TYPE)
+                .is_some_and(|m| m.contains_key(&normalize_name(name)))
+        {
+            return Err(Error::Conflict(format!(
+                "'{}' is not one of this library's types",
+                name.trim()
+            )));
+        }
         let mut resolver = Resolver {
             seeds: &seeds,
             cache: HashMap::new(),
@@ -952,6 +1067,14 @@ impl Catalog {
         let node = resolver
             .node(&tx, facet, name, false)?
             .ok_or_else(|| Error::InvalidOntology("tag names cannot be empty".into()))?;
+        if facet == TYPE {
+            // One type per item: the chosen one replaces any other.
+            tx.execute(
+                "DELETE FROM item_tags WHERE item_id = ?1 AND node_id != ?2 AND state = 'applied'
+                   AND node_id IN (SELECT id FROM nodes WHERE type_id = ?3)",
+                params![item, node, TYPE],
+            )?;
+        }
         tx.execute(
             "INSERT INTO item_tags(item_id, node_id, source, state, added)
              VALUES (?1, ?2, 'user', 'applied', ?3)

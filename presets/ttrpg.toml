@@ -1,7 +1,10 @@
 id = "ttrpg"
 label = "Tabletop RPGs"
 description = "Game system › Edition › Category › Product › Files"
-extensions = ["pdf", "epub", "zip", "jpg", "jpeg", "png", "gif", "webp"]
+extensions = ["pdf", "epub", "zip", "jpg", "jpeg", "png", "gif", "webp", "mp3", "wav", "ogg", "stl"]
+# Item types (closed list, design §4.2): every item has at most one. The user can add
+# more in Library settings; known spellings are the `seed.type` entries below.
+types = ["Rulebook", "Adventure", "Sourcebook", "Bestiary", "Monster", "Character option", "Map", "Token", "Handout", "Character sheet", "GM screen", "Art", "Audio", "3D model", "Other"]
 
 [schema]
 levels = ["system", "edition", "category", "product"]
@@ -251,8 +254,8 @@ id = "genre"
 label = "Genre / Setting"
 
 [[facets]]
-id = "product_type"
-label = "Product type"
+id = "topics"
+label = "Topics"
 
 [[facets]]
 id = "designer"
@@ -353,41 +356,41 @@ aliases = ["Mech"]
 name = "Comedy"
 aliases = ["Humor", "Humour"]
 
-[[seed.product_type]]
-name = "Core Rulebook"
-aliases = ["Core Rules", "Core Book", "Rulebook"]
+[[seed.type]]
+name = "Rulebook"
+aliases = ["Core Rulebook", "Core Rules", "Core Book", "Quickstart", "Quick Start", "Starter Set", "Player's Handbook", "Dungeon Master's Guide", "GM Guide"]
 
-[[seed.product_type]]
+[[seed.type]]
 name = "Adventure"
-aliases = ["Module", "Scenario", "Campaign"]
+aliases = ["Module", "Scenario", "Campaign", "One-shot", "One Shot", "Adventure Path"]
 
-[[seed.product_type]]
+[[seed.type]]
 name = "Sourcebook"
-aliases = ["Supplement", "Setting Book"]
+aliases = ["Supplement", "Setting Book", "Setting", "Zine", "Fanzine"]
 
-[[seed.product_type]]
+[[seed.type]]
 name = "Bestiary"
-aliases = ["Monster Manual", "Monsters"]
+aliases = ["Monster Manual", "Monster Compendium"]
 
-[[seed.product_type]]
-name = "Map Pack"
-aliases = ["Maps", "Battle Maps"]
+[[seed.type]]
+name = "Monster"
+aliases = ["Stat Block", "Statblock", "Creature", "NPC"]
 
-[[seed.product_type]]
-name = "Character Sheets"
-aliases = ["Character Sheet"]
+[[seed.type]]
+name = "Character option"
+aliases = ["Subclass", "Class", "Species", "Ancestry", "Race", "Feat", "Background", "Player Option", "Archetype"]
 
-[[seed.product_type]]
-name = "Quickstart"
-aliases = ["Quick Start", "Starter Set"]
+[[seed.type]]
+name = "Map"
+aliases = ["Battle Map", "Battlemap", "Map Pack", "Poster Map"]
 
-[[seed.product_type]]
-name = "GM Screen"
+[[seed.type]]
+name = "GM screen"
 aliases = ["Game Master Screen", "DM Screen"]
 
-[[seed.product_type]]
-name = "Zine"
-aliases = ["Fanzine"]
+[[seed.type]]
+name = "3D model"
+aliases = ["STL", "Miniature", "Mini"]
 
 [[seed.edition_era]]
 name = "Old School"

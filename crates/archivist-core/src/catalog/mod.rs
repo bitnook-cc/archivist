@@ -7,8 +7,8 @@ mod schema;
 
 pub use query::{
     BlobInfo, CloudFileRow, ContentFilter, ContentState, DuplicateGroup, FacetCount,
-    FacetValueCount, ItemCursor, ItemDetail, ItemFilter, ItemList, ItemPage, ItemSort, ItemSummary,
-    LocationInfo, SignalInfo, SortKey, Stats, PAGE_ROLE,
+    FacetValueCount, ItemCursor, ItemDetail, ItemFilter, ItemLink, ItemList, ItemPage, ItemSort,
+    ItemSummary, LocationInfo, SignalInfo, SortKey, Stats, PAGE_ROLE,
 };
 pub use reading::{ReadingProgress, ReadingUpdate};
 pub use schema::MIGRATIONS;
@@ -456,6 +456,7 @@ mod tests {
         assert_eq!(
             names("table"),
             [
+                "assistant_done",
                 "attachments",
                 "blobs",
                 "extract_state",
@@ -488,6 +489,7 @@ mod tests {
                 "item_tags_node",
                 "item_tags_source",
                 "items_leaf_node",
+                "items_part_of",
                 "items_sort_title",
                 "items_status_title",
                 "items_title",
@@ -521,6 +523,7 @@ mod tests {
         );
         assert!(columns("provider_cache").contains(&"config".to_owned()));
         assert!(columns("items").contains(&"sort_title".to_owned()));
+        assert!(columns("items").contains(&"part_of".to_owned()));
         assert!(columns("locations").contains(&"disk_path".to_owned()));
         assert!(columns("locations").contains(&"item_id".to_owned()));
         assert_eq!(

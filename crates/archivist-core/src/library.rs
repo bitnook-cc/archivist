@@ -51,6 +51,8 @@ pub struct LibraryConfig {
     #[serde(default)]
     pub organize: OrganizeConfig,
     #[serde(default)]
+    pub types: TypesConfig,
+    #[serde(default)]
     pub filing: FilingConfig,
     #[serde(default)]
     pub backups: BackupConfig,
@@ -64,6 +66,18 @@ pub struct LibraryConfig {
 #[serde(default)]
 pub struct OrganizeConfig {
     pub enabled: bool,
+}
+
+/// The kinds of item this library holds (`[types]` in `library.toml`): a closed list, so
+/// every item has one of them or none ([`crate::tags::TYPE`]). Archivist sets the obvious
+/// ones from names (a `Maps/` folder is a Map), the assistant and the user the rest.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TypesConfig {
+    /// The types, in display order (from the preset, plus the user's own).
+    pub list: Vec<String>,
+    /// Types left out of the library's lists unless asked for (Map, Token).
+    pub hidden: Vec<String>,
 }
 
 impl Default for OrganizeConfig {
@@ -407,6 +421,10 @@ impl Library {
                 ignore: Vec::new(),
             },
             organize: OrganizeConfig::default(),
+            types: TypesConfig {
+                list: preset.types,
+                hidden: Vec::new(),
+            },
             filing: FilingConfig::default(),
             backups: BackupConfig::default(),
         };
@@ -521,6 +539,7 @@ impl Library {
         if let Ok(preset) = Preset::get(&config.kind) {
             crate::tags::seed_facets(catalog.conn(), &preset.facets)?;
         }
+        crate::tags::ensure_type_facet(catalog.conn(), !config.types.list.is_empty())?;
         let absolute = std::path::absolute(root).unwrap_or_else(|_| root.to_owned());
         if crate::catalog::is_network_path(&absolute) {
             warnings.push(LibraryWarning::NetworkShare);
@@ -688,6 +707,7 @@ impl Library {
         crate::schema::Template::parse(&config.schema.template)?;
         crate::schema::Template::parse(&config.schema.fallback)?;
         crate::scan::validate_config(&config.scan)?;
+        validate_types(&mut config.types)?;
 
         let path = self.meta_dir().join(CONFIG_FILE);
         let _guard = config_write_lock();
@@ -704,8 +724,14 @@ impl Library {
         debug_assert_eq!(parsed, config);
         write_atomic(&path, text.as_bytes())?;
         self.catalog.sync_node_types(&config.schema.node_levels())?;
+        crate::tags::ensure_type_facet(self.catalog.conn(), !config.types.list.is_empty())?;
         self.config = config;
         Ok(())
+    }
+
+    /// The kinds of item this library holds ([`TypesConfig::list`]).
+    pub fn types(&self) -> &TypesConfig {
+        &self.config.types
     }
 
     /// Scan the library folder and update the catalog (see [`crate::scan`]).
@@ -986,9 +1012,11 @@ impl Library {
 
     /// Known vocabulary of this library's type (empty for types without a preset).
     pub fn seed(&self) -> BTreeMap<String, Vec<crate::preset::SeedNode>> {
-        Preset::get(&self.config.kind)
+        let mut seed = Preset::get(&self.config.kind)
             .map(|preset| preset.seed)
-            .unwrap_or_default()
+            .unwrap_or_default();
+        crate::tags::seed_types(&mut seed, &self.config.types.list);
+        seed
     }
 
     /// Analyze the library (see [`crate::analyze`]): extract signals, group files into
@@ -1204,6 +1232,29 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
 /// `current` (the existing `library.toml`) with every value of `config` written into
 /// it. Values that did not change keep their formatting; keys `config` does not model
 /// (e.g. `[providers]`) and comments are kept.
+/// Longest type name.
+const MAX_TYPE_CHARS: usize = 40;
+
+/// Types must have names, once each (case does not count); hidden ones must be types.
+fn validate_types(types: &mut TypesConfig) -> Result<()> {
+    let mut seen = std::collections::HashSet::new();
+    for name in &mut types.list {
+        *name = name.trim().to_owned();
+        if name.is_empty() || name.chars().count() > MAX_TYPE_CHARS {
+            return Err(Error::Conflict(format!(
+                "a type needs a name of at most {MAX_TYPE_CHARS} characters"
+            )));
+        }
+        if !seen.insert(name.to_lowercase()) {
+            return Err(Error::Conflict(format!("the type '{name}' appears twice")));
+        }
+    }
+    types
+        .hidden
+        .retain(|h| types.list.iter().any(|t| t.eq_ignore_ascii_case(h.trim())));
+    Ok(())
+}
+
 fn merge_toml(current: &str, config: &LibraryConfig) -> Result<String> {
     use toml_edit::{DocumentMut, Item};
     let fresh: DocumentMut = toml::to_string_pretty(config)

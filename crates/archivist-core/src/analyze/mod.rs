@@ -619,6 +619,9 @@ fn load_files(conn: &Connection) -> Result<Vec<group::FileRef>> {
 /// folder of images that is one item already). An undecided folder of images is
 /// named after its folder, unless its title is no longer the one a file name gave it.
 fn apply_group(conn: &Connection, files: &[group::FileRef], g: &group::Group) -> Result<usize> {
+    if let Some(product) = g.part_of {
+        return apply_part(conn, files, g, product);
+    }
     let Some(&(main, _)) = g.members.first() else {
         return Ok(0);
     };
@@ -688,6 +691,122 @@ fn apply_group(conn: &Connection, files: &[group::FileRef], g: &group::Group) ->
         name_after_folder(conn, target, dir)?;
     }
     Ok(sources.len())
+}
+
+/// A part of a product (a map, tokens, a handout; [`group::is_part`]) is an item of its
+/// own, linked to the product's item (`items.part_of`). A part an earlier analysis put
+/// into its undecided product's item is taken out again into a new item; its other
+/// files (the pictures of its folder) join that item. Decided items keep their files.
+/// Returns how many files moved.
+fn apply_part(
+    conn: &Connection,
+    files: &[group::FileRef],
+    g: &group::Group,
+    product: usize,
+) -> Result<usize> {
+    let Some(&(main_index, _)) = g.members.first() else {
+        return Ok(0);
+    };
+    let main = &files[main_index];
+    let item_of = |hash: &ContentHash| -> Result<Option<i64>> {
+        Ok(conn
+            .prepare_cached("SELECT item_id FROM blobs WHERE hash = ?1")?
+            .query_row([hash], |r| r.get::<_, Option<i64>>(0))
+            .optional()?
+            .flatten())
+    };
+    let Some(mut target) = item_of(&main.hash)? else {
+        return Ok(0);
+    };
+    let members: HashSet<ContentHash> = g.members.iter().map(|(i, _)| files[*i].hash).collect();
+    let holds_others = |item: i64| -> Result<bool> {
+        let hashes: Vec<ContentHash> = conn
+            .prepare_cached("SELECT hash FROM blobs WHERE item_id = ?1")?
+            .query_map([item], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(hashes.iter().any(|h| !members.contains(h)))
+    };
+    let mut moved = 0;
+    if main.groupable && holds_others(target)? {
+        let title = if g.images {
+            group::folder_title(main.path.rsplit_once('/').map_or("", |(dir, _)| dir))
+        } else {
+            crate::scan::title_from_path(&main.path)
+        };
+        conn.execute(
+            "INSERT INTO items(uid, title) VALUES (?1, ?2)",
+            params![uuid::Uuid::new_v4().to_string(), title],
+        )?;
+        target = conn.last_insert_rowid();
+    }
+    let mut left: Vec<i64> = Vec::new();
+    for &(index, role) in &g.members {
+        let file = &files[index];
+        let Some(current) = item_of(&file.hash)? else {
+            continue;
+        };
+        if current == target || !file.groupable {
+            continue;
+        }
+        if index == main_index {
+            conn.execute(
+                "UPDATE blobs SET preferred = 0 WHERE item_id = ?1",
+                [target],
+            )?;
+        }
+        conn.execute(
+            "UPDATE blobs SET item_id = ?2, role = ?3, preferred = ?4 WHERE hash = ?1",
+            params![file.hash, target, role, index == main_index],
+        )?;
+        moved += 1;
+        if !left.contains(&current) {
+            left.push(current);
+        }
+    }
+    for item in left {
+        let empty = !conn
+            .prepare_cached("SELECT 1 FROM blobs WHERE item_id = ?1")?
+            .exists([item])?
+            && !conn
+                .prepare_cached("SELECT 1 FROM locations WHERE item_id = ?1")?
+                .exists([item])?;
+        if empty {
+            // Its files all went into the part: it is the part now.
+            conn.execute(
+                "INSERT INTO item_redirects(old_uid, new_uid)
+                 SELECT s.uid, t.uid FROM items s, items t WHERE s.id = ?1 AND t.id = ?2
+                 ON CONFLICT(old_uid) DO UPDATE SET new_uid = excluded.new_uid",
+                params![item, target],
+            )?;
+            conn.execute("DELETE FROM items_fts WHERE rowid = ?1", [item])?;
+            conn.execute("DELETE FROM items WHERE id = ?1", [item])?;
+        } else {
+            // The product keeps a preferred file of its own.
+            conn.execute(
+                "UPDATE blobs SET preferred = 1 WHERE hash = (
+                   SELECT hash FROM blobs WHERE item_id = ?1
+                   ORDER BY role = 'main' DESC, hash LIMIT 1)
+                 AND NOT EXISTS (SELECT 1 FROM blobs WHERE item_id = ?1 AND preferred = 1)",
+                [item],
+            )?;
+            crate::catalog::refresh_fts(conn, [item])?;
+        }
+    }
+    if moved > 0 {
+        crate::catalog::refresh_fts(conn, [target])?;
+    }
+    if g.images && main.groupable {
+        let dir = main.path.rsplit_once('/').map_or("", |(dir, _)| dir);
+        name_after_folder(conn, target, dir)?;
+    }
+    // Linked to the product's item (whatever item that is now).
+    if let Some(product_item) = item_of(&files[product].hash)?.filter(|&p| p != target) {
+        conn.execute(
+            "UPDATE items SET part_of = ?2 WHERE id = ?1 AND part_of IS NOT ?2",
+            params![target, product_item],
+        )?;
+    }
+    Ok(moved)
 }
 
 /// Title the undecided item `item` after its folder `dir`, unless its title is not one

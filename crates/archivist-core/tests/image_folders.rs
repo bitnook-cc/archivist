@@ -130,7 +130,8 @@ fn a_folder_of_images_is_one_item_filed_as_one_folder() {
     // The subfolder is an item of its own; the comic and the lone image stay alone.
     let extras = uid_at(&library, "Image/Saga/Saga v01/Extras/a.png");
     assert_ne!(extras, uid);
-    assert_eq!(detail(&library, &extras).item.title, "Extras");
+    // A generic folder name is told apart by its parent's.
+    assert_eq!(detail(&library, &extras).item.title, "Saga v01 Extras");
     let comic = uid_at(&library, "Image/Saga/Saga v01/Saga 001.cbz");
     assert!(!detail(&library, &comic).is_image_folder());
     let map = detail(&library, &uid_at(&library, "Maps/world.png"));
@@ -306,12 +307,18 @@ fn ttrpg_folders_of_images_file_into_their_product_folder() {
     write(root, "Downloads/Curse of Strahd/Maps/b.png", b"map b");
     let mut library = Library::create(root, "RPG", "ttrpg").unwrap();
     analyze(&mut library);
-    // The product folder still takes its maps.
+    // The maps are an item of their own, a part of the product.
     let product = uid_at(&library, "Downloads/Curse of Strahd/Curse of Strahd.pdf");
+    let maps = uid_at(&library, "Downloads/Curse of Strahd/Maps/a.png");
+    assert_ne!(maps, product);
     assert_eq!(
-        uid_at(&library, "Downloads/Curse of Strahd/Maps/a.png"),
-        product
+        uid_at(&library, "Downloads/Curse of Strahd/Maps/b.png"),
+        maps
     );
+    let maps = detail(&library, &maps);
+    assert!(maps.is_image_folder());
+    assert_eq!(maps.item.title, "Curse of Strahd Maps");
+    assert_eq!(maps.part_of.map(|p| p.uid), Some(product.clone()));
     assert!(!detail(&library, &product).is_image_folder());
 
     let uid = uid_at(&library, "Downloads/Moebius Art/p1.png");

@@ -36,6 +36,11 @@ pub struct Preset {
     /// them afterwards. Known spellings of their values are `seed.<facet id>` entries.
     #[serde(default)]
     pub facets: Vec<FacetDef>,
+    /// The kinds of item a library of this type holds ("Adventure", "Map"), copied into a
+    /// new library's `[types] list`; known spellings are `seed.type` entries. Every item
+    /// has at most one, a tag of the closed [`crate::tags::TYPE`] group.
+    #[serde(default)]
+    pub types: Vec<String>,
 }
 
 /// A tag group a preset defines.
@@ -138,16 +143,15 @@ mod tests {
         );
         assert_eq!(
             ids("ttrpg"),
-            [
-                "genre",
-                "product_type",
-                "designer",
-                "level_range",
-                "edition_era"
-            ]
+            ["genre", "topics", "designer", "level_range", "edition_era"]
         );
         assert_eq!(ids("books"), ["genre", "author", "language", "subjects"]);
         assert_eq!(ids("custom"), ["genre"]);
+        let ttrpg = Preset::get("ttrpg").unwrap();
+        assert!(ttrpg.types.iter().any(|t| t == "Map"));
+        assert!(ttrpg.seed["type"]
+            .iter()
+            .all(|t| ttrpg.types.contains(&t.name)));
         let comics = Preset::get("comics").unwrap();
         let sf = comics.seed["genre"]
             .iter()
