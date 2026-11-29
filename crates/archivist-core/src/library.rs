@@ -334,7 +334,16 @@ pub(crate) fn read_config(root: &Path) -> Result<LibraryConfig> {
         }
         Err(e) => return Err(e.into()),
     };
-    let config: LibraryConfig = toml::from_str(&text)?;
+    let mut config: LibraryConfig = toml::from_str(&text)?;
+    // A library from before item types (no `[types]` section) has its preset's types.
+    let has_types = text
+        .parse::<toml::Table>()
+        .is_ok_and(|table| table.contains_key("types"));
+    if !has_types {
+        if let Ok(preset) = Preset::get(&config.kind) {
+            config.types.list = preset.types;
+        }
+    }
     if config.format > FORMAT {
         return Err(Error::UnsupportedFormat {
             found: config.format,

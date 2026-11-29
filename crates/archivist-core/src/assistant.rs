@@ -248,25 +248,33 @@ const TYPE_OF: &str = "(SELECT n.name FROM item_tags t JOIN nodes n ON n.id = t.
 
 /// Items with a file on disk that the assistant has not answered for, oldest first,
 /// leaving out `skip` (answers waiting in the inbox).
+/// SQL: items with a file on disk (`present`) and items the assistant answered for
+/// (`done`), each worked out once: asked per item, SQLite walked every present location
+/// for every item (minutes on a library of 20,000 files).
+const PRESENT_DONE: &str = "WITH present AS (
+       SELECT DISTINCT b.item_id AS id FROM locations l JOIN blobs b ON b.hash = l.hash
+       WHERE +l.state = 'present' AND b.item_id IS NOT NULL),
+     done AS (
+       SELECT DISTINCT b.item_id AS id FROM assistant_done d JOIN blobs b ON b.hash = d.hash
+       WHERE b.item_id IS NOT NULL)";
+
 pub(crate) fn pending(
     conn: &Connection,
     limit: usize,
     skip: &HashSet<String>,
 ) -> Result<Vec<PendingItem>> {
     let mut stmt = conn.prepare(&format!(
-        "SELECT i.id, i.uid, i.title, {TYPE_OF},
+        "{PRESENT_DONE}
+         SELECT i.id, i.uid, i.title, {TYPE_OF},
                 (SELECT p.title FROM items p WHERE p.id = i.part_of),
                 (SELECT count(*) FROM blobs b WHERE b.item_id = i.id)
-         FROM items i
-         WHERE EXISTS (SELECT 1 FROM blobs b JOIN locations l ON l.hash = b.hash
-                       WHERE b.item_id = i.id AND l.state = 'present')
-           AND NOT EXISTS (SELECT 1 FROM blobs b JOIN assistant_done d ON d.hash = b.hash
-                           WHERE b.item_id = i.id)
+         FROM items i JOIN present ON present.id = i.id
+         WHERE i.id NOT IN (SELECT id FROM done)
          ORDER BY i.id"
     ))?;
     let mut paths = conn.prepare_cached(
         "SELECT min(l.path) FROM blobs b JOIN locations l ON l.hash = b.hash
-         WHERE b.item_id = ?1 AND l.state = 'present'
+         WHERE b.item_id = ?1 AND +l.state = 'present'
          GROUP BY b.hash ORDER BY b.preferred DESC, b.role = 'main' DESC, min(l.path)
          LIMIT ?2",
     )?;
@@ -297,11 +305,10 @@ pub(crate) fn pending(
 
 pub(crate) fn progress(conn: &Connection, queued: u64) -> Result<Progress> {
     let (items, done) = conn.query_row(
-        "SELECT count(*), coalesce(sum(EXISTS (SELECT 1 FROM blobs b
-                  JOIN assistant_done d ON d.hash = b.hash WHERE b.item_id = i.id)), 0)
-         FROM items i
-         WHERE EXISTS (SELECT 1 FROM blobs b JOIN locations l ON l.hash = b.hash
-                       WHERE b.item_id = i.id AND l.state = 'present')",
+        &format!(
+            "{PRESENT_DONE}
+             SELECT count(*), count(done.id) FROM present LEFT JOIN done ON done.id = present.id"
+        ),
         [],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
