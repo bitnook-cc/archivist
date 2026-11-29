@@ -46,7 +46,8 @@ export function Reader() {
   if (!tabs.length) return null;
   return (
     <>
-      {tabs.map((t) => (
+      {/* A tab restored with its library opens its book when it is first shown. */}
+      {tabs.filter((t) => t.loaded).map((t) => (
         <ReaderOverlay key={t.key} target={t} active={t.key === active} />
       ))}
     </>

@@ -2271,7 +2271,9 @@ open where it was (its book stays open, only the tab shown takes the keyboard). 
 item that has a tab shows that tab; a search hit gets a tab of its own. At most 6 tabs
 (the oldest closes; the backend keeps 8 books, 6 PDFs, open). Esc goes Home, the tab's
 close button or Ctrl+W closes it (File › Close Library's Ctrl+W closes the tab while one
-shows), Ctrl+Tab / Ctrl+Shift+Tab move between tabs. **Recent** (below All items in the
+shows), Ctrl+Tab / Ctrl+Shift+Tab move between tabs. A library's open tabs are kept on this computer (local storage, by library
+folder) and come back when it opens again, on Home; each restored tab opens its book
+when first shown. **Recent** (below All items in the
 sidebar, list `recent`) lists the items read most recently, newest first, by when the
 reader last saved a position (`Catalog::recent_items`, up to 100; a title search narrows
 it); File › Open Recent Document lists the first 10 (`menu_set_recent_documents`, kept in

@@ -29,7 +29,7 @@ export type Sheet = null | "create" | "organize" | "settings" | "preview";
 /** What the search box searches: titles (the item list) or the text inside the books. */
 export type SearchScope = "titles" | "inside";
 
-const load = <T,>(key: string, fallback: T): T => {
+export const load = <T,>(key: string, fallback: T): T => {
   try {
     const v = localStorage.getItem(`archivist.${key}`);
     return v ? (JSON.parse(v) as T) : fallback;
@@ -37,7 +37,7 @@ const load = <T,>(key: string, fallback: T): T => {
     return fallback;
   }
 };
-const save = (key: string, v: unknown) => {
+export const save = (key: string, v: unknown) => {
   try {
     localStorage.setItem(`archivist.${key}`, JSON.stringify(v));
   } catch {

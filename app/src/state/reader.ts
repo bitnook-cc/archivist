@@ -3,7 +3,7 @@ import { create } from "zustand";
 import type { ContentAt, ItemSummary, ReadingStatus } from "../api";
 import { keys, queryClient } from "../api/queries";
 import type { ItemPage } from "../api";
-import { useUI } from "./store";
+import { load, save, useUI } from "./store";
 
 /** A search hit or a citation to open (indexing design §6.4): a file by its content hash, at a position. */
 export interface ContentTarget {
@@ -30,6 +30,11 @@ export interface ReaderTarget {
   content?: ContentTarget;
   /** Tells two openings of the same thing apart (each one opens afresh). */
   key: string;
+  /**
+   * Its book is open (it was shown at least once). A tab restored with its library opens its
+   * book only when it is first shown.
+   */
+  loaded: boolean;
 }
 
 interface ReaderStore {
@@ -56,11 +61,45 @@ export const MAX_TABS = 6;
 
 let opened = 0;
 
+/** Where a library's open tabs are kept (this computer, by library folder). */
+const tabsKey = (root: string) => `tabs.${root}`;
+
+/** What is kept of a tab: enough to open it again. */
+type SavedTab = Pick<ReaderTarget, "uid" | "title" | "onlineOnly" | "content">;
+
+/** Keep the open library's tabs, to open them again with it. */
+function persist() {
+  const root = useUI.getState().library?.root;
+  if (!root) return;
+  const tabs: SavedTab[] = useReader.getState().tabs.map(({ uid, title, onlineOnly, content }) => ({ uid, title, onlineOnly, content }));
+  save(tabsKey(root), tabs);
+}
+
+/** The tabs kept for the library at `root`, as tabs whose books open when first shown. */
+function restored(root: string): ReaderTarget[] {
+  const saved = load<unknown>(tabsKey(root), []);
+  if (!Array.isArray(saved)) return [];
+  return (saved as SavedTab[])
+    .filter((t) => t && typeof t.uid === "string" && typeof t.title === "string" && (!!t.uid || !!t.content?.hash))
+    .slice(-MAX_TABS)
+    .map((t) => ({
+      uid: t.uid,
+      title: t.title,
+      onlineOnly: !!t.onlineOnly,
+      content: t.content,
+      key: t.content ? `content:${t.content.hash}:${++opened}` : `item:${t.uid}:${++opened}`,
+      loaded: false,
+    }));
+}
+
 function withTab(tabs: ReaderTarget[], tab: ReaderTarget) {
   const next = [...tabs, tab];
   while (next.length > MAX_TABS) next.splice(0, 1);
   return { tabs: next, active: tab.key, target: tab };
 }
+
+/** `tabs` with `key` marked as shown (its book opens). */
+const markLoaded = (tabs: ReaderTarget[], key: string | null) => (key && tabs.some((t) => t.key === key && !t.loaded) ? tabs.map((t) => (t.key === key ? { ...t, loaded: true } : t)) : tabs);
 
 export const useReader = create<ReaderStore>((set, get) => ({
   tabs: [],
@@ -68,11 +107,14 @@ export const useReader = create<ReaderStore>((set, get) => ({
   target: null,
   open: (item) => {
     const open = get().tabs.find((t) => !t.content && t.uid === item.uid);
-    if (open) set({ active: open.key, target: open });
-    else set(withTab(get().tabs, { uid: item.uid, title: item.title, onlineOnly: item.onlineOnly, key: `item:${item.uid}:${++opened}` }));
+    if (open) get().show(open.key);
+    else set(withTab(get().tabs, { uid: item.uid, title: item.title, onlineOnly: item.onlineOnly, key: `item:${item.uid}:${++opened}`, loaded: true }));
+    persist();
   },
-  openContent: (content, title = "") =>
-    set(withTab(get().tabs, { uid: "", title, onlineOnly: false, content, key: `content:${content.hash}:${++opened}` })),
+  openContent: (content, title = "") => {
+    set(withTab(get().tabs, { uid: "", title, onlineOnly: false, content, key: `content:${content.hash}:${++opened}`, loaded: true }));
+    persist();
+  },
   close: (key) => {
     const { tabs, active } = get();
     const gone = key ?? active;
@@ -80,8 +122,12 @@ export const useReader = create<ReaderStore>((set, get) => ({
     const rest = tabs.filter((t) => t.key !== gone);
     if (gone === active) set({ tabs: rest, active: null, target: null });
     else set({ tabs: rest });
+    persist();
   },
-  show: (key) => set({ active: key, target: get().tabs.find((t) => t.key === key) ?? null }),
+  show: (key) => {
+    const tabs = markLoaded(get().tabs, key);
+    set({ tabs, active: key, target: tabs.find((t) => t.key === key) ?? null });
+  },
   reset: () => set({ tabs: [], active: null, target: null }),
 }));
 
@@ -91,12 +137,14 @@ export function titleTab(key: string, title: string) {
   if (!title || !tabs.some((t) => t.key === key && t.title !== title)) return;
   const next = tabs.map((t) => (t.key === key ? { ...t, title } : t));
   useReader.setState({ tabs: next, target: target?.key === key ? (next.find((t) => t.key === key) ?? null) : target });
+  persist();
 }
 
-// The reader shows items of the open library: another library (or none) closes its tabs (F4).
+// The reader shows items of the open library: another library (or none) closes its tabs (F4),
+// and the tabs that library had open last time come back, on the library (Home).
 useUI.subscribe((s, prev) => {
   if (s.library?.root !== prev.library?.root || s.library?.session !== prev.library?.session) {
-    if (useReader.getState().tabs.length) useReader.getState().reset();
+    useReader.setState({ tabs: s.library ? restored(s.library.root) : [], active: null, target: null });
   }
 });
 
