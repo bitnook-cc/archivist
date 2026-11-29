@@ -1415,3 +1415,36 @@ button.chip:hover {
   min-width: 48px;
   margin-left: auto;
 }
+
+/* Hidden item types (maps, tokens): which ones, and the way to show them. */
+.hidden-types {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-1) var(--space-4);
+  font-size: var(--text-sm);
+  color: var(--text-3);
+  border-bottom: 1px solid var(--border);
+}
+
+/* Details: the product an item is part of, and its parts. */
+.insp__parts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1);
+}
+.insp__part {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  max-width: 100%;
+}
+.insp__part-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.insp__part-type {
+  color: var(--text-3);
+  font-size: var(--text-xs);
+}

@@ -18,6 +18,10 @@ pub struct LibraryInfo {
     /// Archivist suggests places and organizes files (`[organize] enabled`); off, the
     /// library is a searchable catalog and the organizing views stay hidden.
     pub organize: bool,
+    /// The kinds of item this library holds (`[types] list`), and those left out of its
+    /// lists unless shown.
+    pub types: Vec<String>,
+    pub hidden_types: Vec<String>,
     /// What the user should know about this library (location, conflict copies, a
     /// taken-over or uncleanly closed session), found when it was opened.
     pub warnings: Vec<archivist_core::LibraryWarning>,
@@ -213,6 +217,9 @@ pub struct ItemQuery {
     /// Tag filters: `t:<node id>`, `d:<decade>` or `f:<file type>` (values of one group ORed, groups
     /// ANDed).
     pub tags: Vec<String>,
+    /// Item types left out (the library's hidden types, unless the user shows them).
+    #[serde(default)]
+    pub hide_types: Vec<String>,
     pub sort: Option<String>,
     pub cursor: Option<String>,
     pub limit: Option<usize>,
@@ -492,6 +499,9 @@ pub struct Item {
     pub tags: Vec<ItemTag>,
     /// Details (one value per item): the item's fields over the suggested ones.
     pub details: BTreeMap<String, String>,
+    /// The product this item is a part of (a map of an adventure), and its own parts.
+    pub part_of: Option<archivist_core::catalog::ItemLink>,
+    pub parts: Vec<archivist_core::catalog::ItemLink>,
     /// Download / free up space for its files (filled in by `item_get`).
     pub cloud: ItemCloud,
     /// Its own cover and an online one (downloaded by a look-up for books without
@@ -574,6 +584,9 @@ pub struct LibrarySettings {
     pub fallback: String,
     /// Suggest places and organize files (see [`LibraryInfo::organize`]).
     pub organize: bool,
+    /// Item types, in order, and the hidden ones (`[types]`).
+    pub types: Vec<String>,
+    pub hidden_types: Vec<String>,
     pub filing_mode: String,
     pub ignore: Vec<String>,
 }

@@ -97,6 +97,9 @@ interface UIState {
   settingsLookup: string | null;
   /** Tag filters on the current view: values of one group are ORed, groups ANDed. Cleared when the view changes. */
   filters: ActiveFilter[];
+  /** Show the library's hidden item types (maps, tokens) in the lists for now. */
+  showHiddenTypes: boolean;
+  setShowHiddenTypes: (show: boolean) => void;
   /** "Browse by" groups the user collapsed (by group id), remembered. */
   browseCollapsed: Record<string, boolean>;
 
@@ -286,9 +289,12 @@ export const useUI = create<UIState>((set, get) => ({
   settingsSection: null,
   settingsLookup: null,
   filters: [],
+  showHiddenTypes: false,
+  setShowHiddenTypes: (showHiddenTypes) => set({ showHiddenTypes }),
   browseCollapsed: load<Record<string, boolean>>("browseCollapsed", {}),
 
   openLibrary: (library, opts) => {
+    set({ showHiddenTypes: false });
     setSession(library.session);
     set({
       library,

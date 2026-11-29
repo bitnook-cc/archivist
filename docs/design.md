@@ -779,6 +779,18 @@ Rules: index every foreign key, never correlate a subquery per row, paginate eve
 
 ### 4.2 Tags (facets)
 
+**Item types** (`[types]` in `library.toml`, `tags::TYPE`): what kind of thing an item is
+(Adventure, Map, Monster, Character option). A closed list per library: the preset's
+(`types = [...]` with known spellings as `seed.type`, e.g. Subclass = Character option),
+plus the user's own (Settings › Types). Types are tags of the Type group, so they filter,
+browse and search like tags, but only the library's types are applied (its spellings and
+plurals: "maps" finds Maps) and an item has at most one: the user's own choice wins, else
+the strongest source's. Names give the obvious ones (`extract::type_hint`, path signal
+`type`): a `Maps/` folder or a file named as a map is a Map, tokens a Token, handouts a
+Handout, `.mp3` Audio, `.stl` a 3D model; the assistant (§7.5) and the user set the rest.
+`[types] hidden` types (Map, Token) are left out of the lists (`ItemFilter.hide_types`)
+unless the user shows them or filters by that type.
+
 Words, as the owner settled them: a **field** is one value per item, a fact (release
 year, series start year, issue, volume, page count, ISBN, title, subtitle; `items.fields`
 and the suggestion's fields). A **tag** is a label, many per item, shared across items
@@ -981,6 +993,15 @@ tags are stored as signals and resolved exactly like the built-in ones above.
   their source.
 
 ### 6.5 Implementation notes (M2)
+
+**Parts of products** (TTRPG; catalog v8 `items.part_of`). A product's maps, tokens and
+handouts (under `Maps/`, `Tokens/`, `Handouts/` in its folder, or named as one next to it:
+`Tomb of Annihilation - Maps.zip`; `group::is_part`) are not joined into it: each
+document is an item, the pictures of each folder one item (a lone picture one too), with
+`part_of` the product's item, so they are found, tagged and hidden on their own. A part an
+earlier analysis joined into its undecided product is taken out again into a new item
+(`apply_part`; a decided product keeps its files). A generic folder name is told apart
+by its parent's (`Curse of Strahd Maps`). Details shows "Part of" and a product's parts.
 
 What `archivist analyze` / `Library::analyze` actually does (modules `extract`,
 `ontology`, `analyze`, `review` in `archivist-core`):
@@ -1842,6 +1863,38 @@ ignored test rewrites them); covered: listing, reading, the byte budget, encrypt
 entries, the solid cap, truncated and lying headers (errors, no panics), covers and
 ComicInfo through a scanned library, media types by real container. Compressed RAR data
 is not covered by a fixture (only unRAR's own code decompresses it).
+
+### 7.5 The assistant (MCP)
+
+An MCP client the user runs (Claude Code, Claude Desktop) works through the library on the
+user's own subscription: Archivist never calls a model itself, and no API key is involved.
+
+- **Server.** `archivist mcp <library>` (CLI) or the app's executable with the same
+  arguments (`archivist-app mcp <library>`, before any window or single-instance check)
+  speaks MCP over stdio (`mcp` module: JSON-RPC 2.0, one message per line; protocol
+  2025-06-18 and older). Tools: `library_info` (types, tag groups with the values in
+  use, fields, progress, how to answer), `pending_items`, `get_item`, `read_item`,
+  `tag_item`, `skip_item`, `search`. Settings › Assistant shows the `claude mcp add` command
+  and the Claude Desktop configuration for the open library.
+- **Reading** goes through `ReadOnlyLibrary`, so it works while the app has the library
+  open. `read_item` gives the first pages' text of a PDF (the render helper) or EPUB, the
+  pages of a comic, the pictures of a folder (at most 1280 px), and a PDF's first page as
+  a picture when it has little text (a map). Reading file contents needs this computer's
+  permission (`assistant-allowed.json` in the settings folder, by library id; Settings ›
+  Assistant); without it the tools see titles, paths, types and tags only.
+- **Answers** (`assistant::Answer`: type, tags per group, fields, a note) are checked
+  against the library (its types and spellings, active tag groups, known fields, lengths)
+  and queued as files in `.archivist/assistant/inbox/`; the library's one writer applies
+  them (`Library::assistant_import`): the app every 3 s while the library is open and
+  idle (event `assistant://imported`), else the next program that opens it
+  (`archivist assistant-import`). An answer becomes signals of the source
+  `provider:assistant` on the item's main file, so tags follow the tag rules (the user's
+  own win; "Assistant" as their source) and feed suggestions when organizing is on. One
+  that cannot be applied moves to `inbox/failed/` with the reason.
+- **The queue.** An item is pending until an answer for it was applied (`assistant_done`,
+  by the content of its files, catalog v8) or is waiting in the inbox. `Library::
+  assistant_reset` (Settings › Assistant › "Forget the assistant's answers") removes its
+  tags as the user's removals and makes every item pending again.
 
 ## 8. Filing: plan → preview → apply → undo
 

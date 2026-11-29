@@ -7,7 +7,7 @@ import { handleOutcome } from "./openFlow";
 import { useUI } from "./store";
 import { handleTakenOver } from "./useTakenOver";
 
-const lib = (session: number): LibraryInfo => ({ root: "R", name: "Comics", kind: "comics", levels: [], tagLevels: [], template: "", organize: true, warnings: [], session });
+const lib = (session: number): LibraryInfo => ({ root: "R", name: "Comics", kind: "comics", levels: [], tagLevels: [], template: "", organize: true, types: [], hiddenTypes: [], warnings: [], session });
 const backup = { id: "b1", createdAt: "2026-11-20T10:00:00Z", size: 10 };
 
 afterEach(() => {

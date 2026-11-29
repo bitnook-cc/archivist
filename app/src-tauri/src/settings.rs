@@ -23,6 +23,8 @@ pub fn get(config: &LibraryConfig) -> LibrarySettings {
         template: config.schema.template.clone(),
         fallback: config.schema.fallback.clone(),
         organize: config.organize.enabled,
+        types: config.types.list.clone(),
+        hidden_types: config.types.hidden.clone(),
         filing_mode: mode_id(config.filing.mode).to_owned(),
         ignore: config.scan.ignore.clone(),
     }
@@ -96,6 +98,8 @@ pub fn save(library: &mut Library, settings: &LibrarySettings) -> Res<()> {
     let organize_was = library.config().organize.enabled;
     let mut config = library.config().clone();
     config.organize.enabled = settings.organize;
+    config.types.list.clone_from(&settings.types);
+    config.types.hidden.clone_from(&settings.hidden_types);
     config.name = settings.name.trim().to_owned();
     config.schema.levels.clone_from(&settings.levels);
     config.schema.tag_levels.clone_from(&settings.tag_levels);

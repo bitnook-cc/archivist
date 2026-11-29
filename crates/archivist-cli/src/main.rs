@@ -48,6 +48,18 @@ enum Command {
         #[arg(long = "type", default_value = "custom")]
         kind: String,
     },
+    /// Serve the library to an MCP client (Claude Desktop, Claude Code) on stdin and
+    /// stdout: the assistant's tools (design §7.5). Its answers are queued for the
+    /// app (or `archivist assistant-import`) to apply.
+    Mcp {
+        /// The library folder.
+        dir: PathBuf,
+    },
+    /// Apply the assistant's queued answers to the library now.
+    AssistantImport {
+        /// The library folder.
+        dir: PathBuf,
+    },
     /// List recently opened libraries (shared with the app), newest first.
     Recent {
         /// Remove this library folder from the list instead.
@@ -756,6 +768,19 @@ fn run() -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(&groups)?);
             } else {
                 output::print_duplicates(&groups);
+            }
+        }
+        Command::Mcp { dir } => {
+            let renderer = RenderConfig::from_env().filter(RenderConfig::is_available);
+            let stdin = std::io::stdin();
+            archivist_core::mcp::serve(&dir, renderer, stdin.lock(), std::io::stdout())?;
+        }
+        Command::AssistantImport { dir } => {
+            let mut library = open_library(Some(dir))?;
+            let report = library.assistant_import()?;
+            println!("applied {}", report.applied);
+            for failed in &report.failed {
+                println!("failed  {failed}");
             }
         }
         Command::Stats { dir, json } => {

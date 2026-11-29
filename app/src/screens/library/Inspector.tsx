@@ -1,6 +1,6 @@
 import { BookOpen, ChevronRight, Cloud, CloudDownload, FileQuestion, FileText, HelpCircle, PanelRightClose, PanelRightOpen, Pencil, Trash2, TriangleAlert } from "lucide-react";
 import { useState } from "react";
-import { api, type CoverChoice, type Item, type ReadingStatus } from "../../api";
+import { api, type CoverChoice, type Item, type ItemLink, type ReadingStatus } from "../../api";
 import { applyReading, useReader } from "../../state/reader";
 import { invalidateLibrary, useAssignPath, useItem } from "../../api/queries";
 import { clueStrength, clueText, coverSeed, fieldLabel, itemSubtitle, sourceLabel, statusOf } from "../../lib/format";
@@ -148,6 +148,8 @@ function InspectorBody({ item }: { item: Item }) {
 
       <About item={item} />
 
+      {(item.partOf || item.parts.length > 0) && <Parts item={item} />}
+
       <section className="insp__section">
         <ItemFiles item={item} />
         <FreeUp item={item} />
@@ -214,6 +216,40 @@ function OnlineOnly({ item }: { item: Item }) {
         )}
       </div>
     </div>
+  );
+}
+
+/**
+ * The product a map, token sheet or handout belongs to, and a product's own parts (design §6.5):
+ * each opens in Details.
+ */
+function Parts({ item }: { item: Item }) {
+  const select = useUI((s) => s.select);
+  const link = (l: ItemLink) => (
+    <button type="button" className="chip insp__part" onClick={() => select(l.uid)} title={`Show “${l.title}”`}>
+      <span className="insp__part-title">{l.title}</span>
+      {l.itemType && <span className="insp__part-type">{l.itemType}</span>}
+    </button>
+  );
+  return (
+    <section className="insp__section">
+      {item.partOf && (
+        <>
+          <h3>Part of</h3>
+          <div className="insp__parts">{link(item.partOf)}</div>
+        </>
+      )}
+      {item.parts.length > 0 && (
+        <>
+          <h3>Maps and extras</h3>
+          <div className="insp__parts">
+            {item.parts.map((p) => (
+              <span key={p.uid}>{link(p)}</span>
+            ))}
+          </div>
+        </>
+      )}
+    </section>
   );
 }
 

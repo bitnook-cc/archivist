@@ -1,0 +1,188 @@
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { Copy, Eye, EyeOff, Plus, X } from "lucide-react";
+import { useState } from "react";
+import { api, type AssistantStatus, type LibrarySettings } from "../../api";
+import { invalidateLibrary } from "../../api/queries";
+import { plural, pluralType } from "../../lib/format";
+import { useBusy, useUI } from "../../state/store";
+import { Button, IconButton, Switch, TextField, toast } from "../../ui";
+
+interface PaneProps {
+  draft: LibrarySettings;
+  update: (p: Partial<LibrarySettings>) => void;
+}
+
+/**
+ * Settings › Types: the kinds of item this library holds (a closed list, design §4.2), the user's
+ * own added to the preset's, and which ones the lists leave out (maps, tokens).
+ */
+export function TypesPane({ draft, update }: PaneProps) {
+  const [name, setName] = useState("");
+  const types = draft.types ?? [];
+  const hidden = draft.hiddenTypes ?? [];
+  const taken = (n: string) => types.some((t) => t.toLowerCase() === n.trim().toLowerCase());
+  const add = () => {
+    const n = name.trim();
+    if (!n || taken(n)) return;
+    update({ types: [...types, n] });
+    setName("");
+  };
+  const toggleHidden = (t: string) => update({ hiddenTypes: hidden.includes(t) ? hidden.filter((h) => h !== t) : [...hidden, t] });
+  return (
+    <div className="pane">
+      <header className="pane__head">
+        <h2>Types</h2>
+        <p>
+          What kind of thing each item is. Archivist sets the obvious ones from names (a Maps folder holds maps), the assistant and you the rest. An
+          item has one type.
+        </p>
+      </header>
+      <ul role="list" className="rules">
+        {types.length === 0 && <li className="rules__empty">This library has no types yet.</li>}
+        {types.map((t) => {
+          const isHidden = hidden.includes(t);
+          return (
+            <li key={t} className="rule">
+              <span className={isHidden ? "muted" : undefined}>{t}</span>
+              <IconButton
+                label={isHidden ? `Show ${pluralType(t)} in the library` : `Hide ${pluralType(t)} from the library`}
+                icon={isHidden ? <EyeOff size={14} /> : <Eye size={14} />}
+                size="sm"
+                active={isHidden}
+                onClick={() => toggleHidden(t)}
+              />
+              <IconButton
+                label={`Remove the type ${t}`}
+                icon={<X size={14} />}
+                size="sm"
+                onClick={() => update({ types: types.filter((x) => x !== t), hiddenTypes: hidden.filter((h) => h !== t) })}
+              />
+            </li>
+          );
+        })}
+      </ul>
+      <form
+        className="rules__add"
+        onSubmit={(e) => {
+          e.preventDefault();
+          add();
+        }}
+      >
+        <TextField aria-label="A new type" value={name} onChange={(e) => setName(e.target.value)} placeholder="Sea chart" wrapClassName="rules__field" />
+        <Button type="submit" icon={<Plus size={15} />} disabled={!name.trim() || taken(name)}>
+          Add
+        </Button>
+      </form>
+      <p className="field__hint">Hidden types stay out of the lists and the search until you choose Show them, or pick the type under Browse by.</p>
+    </div>
+  );
+}
+
+const quote = (s: string) => (/[\s"]/.test(s) ? `"${s.replace(/"/g, '\\"')}"` : s);
+
+function copy(text: string, what: string) {
+  navigator.clipboard
+    ?.writeText(text)
+    .then(() => toast({ tone: "success", title: `Copied ${what}` }))
+    .catch((e) => toast({ tone: "error", title: "Couldn’t copy that", description: String(e) }));
+}
+
+/**
+ * Settings › Assistant (design §7.5): an MCP client such as Claude works through the library's items
+ * and describes them. Shows how to connect it, lets it read the files on this computer (or not), how
+ * far it got, and forgets its answers.
+ */
+export function AssistantPane() {
+  const library = useUI((s) => s.library)!;
+  const qc = useQueryClient();
+  const busy = useBusy();
+  const key = ["lib", library.root, "assistant"];
+  const status = useQuery({ queryKey: key, queryFn: () => api.assistantStatus(), refetchInterval: 5000 });
+  const [saving, setSaving] = useState(false);
+  const [resetting, setResetting] = useState(false);
+  const set = (s: AssistantStatus) => qc.setQueryData(key, s);
+
+  const allow = (on: boolean) => {
+    setSaving(true);
+    api
+      .assistantAllow(on)
+      .then(set)
+      .catch((e) => toast({ tone: "error", title: "Couldn’t change that", description: String(e) }))
+      .finally(() => setSaving(false));
+  };
+  const reset = () => {
+    setResetting(true);
+    api
+      .assistantReset()
+      .then((n) => {
+        toast({ tone: "success", title: "Forgot the assistant’s answers", description: `${plural(n, "tag")} removed. Every item is to do again.` });
+        void invalidateLibrary();
+      })
+      .catch((e) => toast({ tone: "error", title: "Couldn’t do that", description: String(e) }))
+      .finally(() => setResetting(false));
+  };
+
+  const s = status.data;
+  const code = s ? `claude mcp add archivist -- ${[s.command, ...s.args].map(quote).join(" ")}` : "";
+  const desktop = s ? JSON.stringify({ mcpServers: { archivist: { command: s.command, args: s.args } } }, null, 2) : "";
+  const left = s ? s.progress.items - s.progress.done - s.progress.queued : 0;
+  return (
+    <div className="pane">
+      <header className="pane__head">
+        <h2>Assistant</h2>
+        <p>
+          Let Claude (or another MCP client) work through this library and describe each item: its type, tags such as what a map shows, and details like the
+          series. Its answers apply right away and are marked as the assistant’s, so you can take them all back.
+        </p>
+      </header>
+      {s && (
+        <>
+          <div className="lookups__auto">
+            <div>
+              <span className="field__label">Let the assistant read this library’s files</span>
+              <p className="field__hint">
+                On this computer only. Off, it sees titles, folders, types and tags, but not what’s inside the files. On, it reads the first pages of a
+                document, or sees the pictures of a map.
+              </p>
+            </div>
+            <Switch label="Let the assistant read this library’s files" checked={s.allowed} onChange={(v) => !saving && allow(v)} />
+          </div>
+          <p className="assistant__progress" role="status">
+            {s.progress.items === 0
+              ? "Nothing to describe yet."
+              : left > 0
+                ? `${plural(s.progress.done, "item")} of ${s.progress.items} described, ${left} to do.`
+                : `Every item is described (${s.progress.items}).`}
+            {s.progress.queued > 0 && ` ${s.progress.queued} waiting to be applied.`}
+          </p>
+          <div className="field">
+            <span className="field__label">Claude Code</span>
+            <p className="field__hint">Run this once in a terminal, then ask Claude Code to “work through the pending items in Archivist”.</p>
+            <div className="assistant__code">
+              <code data-selectable>{code}</code>
+              <IconButton label="Copy the command" icon={<Copy size={14} />} size="sm" onClick={() => copy(code, "the command")} />
+            </div>
+          </div>
+          <div className="field">
+            <span className="field__label">Claude Desktop</span>
+            <p className="field__hint">Add this to Claude Desktop’s configuration (Settings › Developer › Edit Config), then restart Claude Desktop.</p>
+            <div className="assistant__code">
+              <pre data-selectable>{desktop}</pre>
+              <IconButton label="Copy the configuration" icon={<Copy size={14} />} size="sm" onClick={() => copy(desktop, "the configuration")} />
+            </div>
+          </div>
+          <div className="field">
+            <span className="field__label">Start over</span>
+            <p className="field__hint">Takes away every tag and detail the assistant gave, and puts every item back on its list.</p>
+            <div>
+              <Button variant="secondary" onClick={reset} loading={resetting} disabled={busy || s.progress.done === 0}>
+                Forget the assistant’s answers
+              </Button>
+            </div>
+          </div>
+        </>
+      )}
+      {status.isError && <p className="muted">Couldn’t read the assistant’s status: {String(status.error)}</p>}
+    </div>
+  );
+}

@@ -105,6 +105,7 @@ fn content_filter(query: &InsideQuery) -> ContentFilter {
         node_id: query.node_id,
         search: None,
         tags: query.tags.clone(),
+        hide_types: Vec::new(),
         sort: None,
         cursor: None,
         limit: None,

@@ -71,6 +71,7 @@ pub fn base_filter(query: &ItemQuery) -> ItemFilter {
             .map(str::to_owned),
         status: list_status(query.list.as_deref().unwrap_or("all")).map(str::to_owned),
         node: query.node_id,
+        hide_types: query.hide_types.clone(),
         ..ItemFilter::default()
     }
 }
@@ -236,6 +237,8 @@ pub fn to_item(d: &ItemDetail) -> Item {
             })
             .collect(),
         details,
+        part_of: d.part_of.clone(),
+        parts: d.parts.clone(),
         cloud: Default::default(),
         cover: None,
     }

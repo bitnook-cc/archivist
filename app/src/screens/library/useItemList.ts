@@ -13,8 +13,10 @@ export function useDebounced<T>(value: T, ms = 180): T {
   return v;
 }
 
-export function queryForView(view: View, search: string, filters: ActiveFilter[] = []): ItemQuery {
+export function queryForView(view: View, search: string, filters: ActiveFilter[] = [], hideTypes: string[] = []): ItemQuery {
   const q: ItemQuery = { search: search.trim() || undefined };
+  // Hidden types (maps, tokens) stay out unless asked for by a Type filter.
+  if (hideTypes.length && !filters.some((f) => f.facet === "type")) q.hideTypes = hideTypes;
   if (view.kind === "list") q.list = view.list;
   if (view.kind === "node") q.nodeId = view.id;
   if (view.kind === "history") q.list = "all";
@@ -28,7 +30,10 @@ export function useViewQuery(): ItemQuery {
   const filters = useUI((s) => s.filters);
   // Searching inside the books leaves the list (and the "Browse by" counts) unfiltered by title.
   const search = useDebounced(useUI((s) => (s.searchScope === "inside" ? "" : s.search)));
-  return useMemo(() => queryForView(view, search, filters), [view, search, filters]);
+  const hidden = useUI((s) => s.library?.hiddenTypes);
+  const showHidden = useUI((s) => s.showHiddenTypes);
+  const hideTypes = useMemo(() => (showHidden ? [] : (hidden ?? [])), [showHidden, hidden]);
+  return useMemo(() => queryForView(view, search, filters, hideTypes), [view, search, filters, hideTypes]);
 }
 
 /** Flattened, infinitely-loaded item list for the current view. */

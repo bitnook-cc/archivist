@@ -2,6 +2,7 @@
 //! All filesystem access happens here in Rust; the webview has none.
 //! The command contract is `app/src/api/COMMANDS.md`.
 
+mod assistant;
 mod cloud;
 mod clues;
 mod detail;
@@ -1504,6 +1505,9 @@ fn with_commands<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
             item_assign_path,
             item_unplace,
             items_forget_missing,
+            assistant::assistant_status,
+            assistant::assistant_allow,
+            assistant::assistant_reset,
             attachment_decide,
             facets_list,
             facet_add,
@@ -1575,6 +1579,20 @@ fn with_commands<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
         ])
 }
 
+/// `archivist-app mcp <library>`: the assistant's MCP server (design §7.5), started by
+/// an MCP client. Returns the exit code, or `None` when not started that way.
+pub fn run_mcp_if_asked() -> Option<i32> {
+    let mut args = std::env::args_os().skip(1);
+    if args.next()? != "mcp" {
+        return None;
+    }
+    let Some(root) = args.next() else {
+        eprintln!("usage: archivist-app mcp <library folder>");
+        return Some(2);
+    };
+    Some(assistant::serve_mcp(std::path::Path::new(&root)))
+}
+
 pub fn run() {
     let builder = tauri::Builder::default()
         // First, so a second launch hands over before anything else starts: it brings
@@ -1600,6 +1618,7 @@ pub fn run() {
             // Search indexes of libraries not opened for 90 days go (§4.6).
             indexing::forget_old_indexes();
             smoke::start(app.handle());
+            assistant::start(app.handle());
             app.manage(RecentStore::user());
             let menu = menu::build(app.handle())?;
             app.set_menu(menu)?;

@@ -68,6 +68,13 @@ const PRESET_SCHEMA: Record<string, { levels: string[]; template: string }> = {
   books: { levels: ["author", "series"], template: "{author}/{series?}/{title}.{ext}" },
   custom: { levels: ["category"], template: "{category}/{file}" },
 };
+/** The item types of each preset (`[types]`), like the presets in the repo. */
+const PRESET_TYPES: Record<string, string[]> = {
+  ttrpg: ["Rulebook", "Adventure", "Sourcebook", "Bestiary", "Monster", "Character option", "Map", "Token", "Handout", "Character sheet", "GM screen", "Art", "Audio", "3D model", "Other"],
+  books: ["Novel", "Short stories", "Nonfiction", "Reference", "Comic", "Magazine", "Other"],
+};
+const typesOf = (kind: string) => ({ types: [...(PRESET_TYPES[kind] ?? [])], hiddenTypes: kind === "ttrpg" ? ["Token"] : [] });
+
 const TYPE_LABELS: Record<string, string> = {
   publisher: "Publisher", series: "Series", system: "Game system", edition: "Edition",
   category: "Category", product: "Product", author: "Author", genre: "Genre",
@@ -109,6 +116,9 @@ const DEMO = new Set(
     .map((x) => x.trim())
     .filter(Boolean),
 );
+
+/** Libraries whose files the assistant may read (Settings › Assistant). */
+const assistantAllowed = new Set<string>();
 
 const recent: RecentLibrary[] = [
   { root: "D:\\Libraries\\Comics", name: "My Comics", kind: "comics", openedAt: new Date(Date.now() - 36e5 * 3).toISOString(), itemCount: 2003, available: true },
@@ -492,6 +502,8 @@ function openSession(info: LibraryInfo, lib: MLibrary) {
       template: info.template,
       fallback: "_Unsorted/{original_path}",
       organize: info.organize,
+      types: [...info.types],
+      hiddenTypes: [...info.hiddenTypes],
       filingMode: "move",
       ignore: ["**/Scans in progress/**", "**/*.part"],
     },
@@ -990,7 +1002,7 @@ export const mockBackend: Backend = {
   async libraryCreate(root, name, kind, organize) {
     await delay(300);
     const schema = PRESET_SCHEMA[kind] ?? PRESET_SCHEMA.custom;
-    const info: LibraryInfo = { root, name, kind, ...schema, tagLevels: [], organize: organize ?? false, warnings: warningsFor(root), session: nextSession++ };
+    const info: LibraryInfo = { root, name, kind, ...schema, tagLevels: [], organize: organize ?? false, ...typesOf(kind), warnings: warningsFor(root), session: nextSession++ };
     openSession(info, emptyLibrary(kind));
     // Like the app: the first scan starts by itself.
     setTimeout(() => mockBackend.scanStart().catch(() => undefined), 300);
@@ -1007,7 +1019,7 @@ export const mockBackend: Backend = {
     const schema = PRESET_SCHEMA[kind] ?? PRESET_SCHEMA.custom;
     if (known && !known.available) throw new Error("That folder can't be found. If it's on an external drive, check that the drive is connected.");
     if (filing) throw new Error("Archivist is organizing your files right now. Please wait until it's finished.");
-    const info: LibraryInfo = { root, name: known?.name ?? root.split(/[\\/]/).pop() ?? "Library", kind, ...schema, tagLevels: [], organize: !DEMO.has("catalog"), warnings: warningsFor(root), session: nextSession++ };
+    const info: LibraryInfo = { root, name: known?.name ?? root.split(/[\\/]/).pop() ?? "Library", kind, ...schema, tagLevels: [], organize: !DEMO.has("catalog"), ...typesOf(kind), warnings: warningsFor(root), session: nextSession++ };
     DEMO.delete("took-over");    openSession(info, kind === "ttrpg" ? buildTtrpg(false) : buildComics(1950, false));
     // Like the app: opening a library checks for changes and sorts anything new, unless
     // an organize was interrupted (the user decides first).
@@ -1140,6 +1152,8 @@ export const mockBackend: Backend = {
         .filter((x) => !!x.n)
         .map(({ t, n }) => ({ id: n!.id, facet: n!.type, name: n!.name, source: t.source })),
       details: { ...(it.details ?? {}) },
+      partOf: null,
+      parts: [],
       cloud: itemCloud(need(), it),
       cover: coverStatus(it),
     };
@@ -1353,6 +1367,31 @@ export const mockBackend: Backend = {
     if (parent == null) return null;
     acceptOne(lib, it, parent);
     return parent;
+  },
+
+  async assistantStatus() {
+    await delay(60);
+    const s = need();
+    const items = s.lib.items.filter((i) => !i.missing && !i.onlineOnly).length;
+    return {
+      allowed: assistantAllowed.has(s.info.root),
+      progress: { items, done: Math.floor(items * 0.3), queued: 0 },
+      command: String.raw`C:\Users\you\AppData\Local\archivist\archivist-app.exe`,
+      args: ["mcp", s.info.root],
+    };
+  },
+  async assistantAllow(allow) {
+    const s = need();
+    if (allow) assistantAllowed.add(s.info.root);
+    else assistantAllowed.delete(s.info.root);
+    return mockBackend.assistantStatus();
+  },
+  async assistantReset() {
+    await delay(120);
+    return 12;
+  },
+  async onAssistantImported() {
+    return () => undefined;
   },
 
   async itemsForgetMissing(uids) {
@@ -1637,7 +1676,7 @@ export const mockBackend: Backend = {
     await delay(200);
     const s = need();
     s.settings = JSON.parse(JSON.stringify(settings)) as LibrarySettings;
-    s.info = { ...s.info, name: settings.name, levels: settings.levels, tagLevels: settings.tagLevels ?? [], template: settings.template, organize: settings.organize };
+    s.info = { ...s.info, name: settings.name, levels: settings.levels, tagLevels: settings.tagLevels ?? [], template: settings.template, organize: settings.organize, types: settings.types, hiddenTypes: settings.hiddenTypes };
     if (!settings.organize) dropProposals(s.lib);
     const r = recent.find((x) => x.root === s.info.root);
     if (r) r.name = settings.name;

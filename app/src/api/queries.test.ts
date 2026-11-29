@@ -3,7 +3,7 @@ import { useUI } from "../state/store";
 import { forgetLibrary, keys, queryClient } from "./queries";
 import type { LibraryInfo } from "./types";
 
-const lib = (root: string): LibraryInfo => ({ root, name: root, kind: "comics", levels: ["publisher", "series"], tagLevels: [], template: "", organize: true, warnings: [], session: 1 });
+const lib = (root: string): LibraryInfo => ({ root, name: root, kind: "comics", levels: ["publisher", "series"], tagLevels: [], template: "", organize: true, types: [], hiddenTypes: [], warnings: [], session: 1 });
 
 describe("query cache per library (F4)", () => {
   it("keys every library query by its root", () => {

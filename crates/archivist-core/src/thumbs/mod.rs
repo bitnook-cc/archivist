@@ -765,7 +765,7 @@ fn encode_sizes(image: &DynamicImage) -> std::result::Result<Vec<(ThumbSize, Vec
 }
 
 /// JPEG bytes of `image`, flattened onto white when it has transparency.
-fn encode_jpeg(image: &DynamicImage) -> std::result::Result<Vec<u8>, String> {
+pub(crate) fn encode_jpeg(image: &DynamicImage) -> std::result::Result<Vec<u8>, String> {
     let rgb = if image.color().has_alpha() {
         let rgba = image.to_rgba8();
         let mut rgb = image::RgbImage::new(rgba.width(), rgba.height());

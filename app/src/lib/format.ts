@@ -95,6 +95,7 @@ export function statusOf(status: string): { label: string; tone: Tone } {
 }
 
 export function sourceLabel(source: string) {
+  if (source === "provider:assistant") return "Assistant";
   if (source.startsWith("provider:")) return "Look-up";
   return (
     {
@@ -250,4 +251,18 @@ export function tagSourceLabel(source: string, names?: Record<string, string>): 
       user: "Added by you",
     }[source] ?? "Read from the file"
   );
+}
+
+/** The plural of an item type, like the core's (`tags::plural`): "Map" → "Maps", "Bestiary" → "Bestiaries". */
+export function pluralType(name: string) {
+  const lower = name.toLowerCase();
+  if (/[^aeiou]y$/.test(lower)) return `${name.slice(0, -1)}ies`;
+  if (/(s|x|z|ch|sh)$/.test(lower)) return `${name}es`;
+  return `${name}s`;
+}
+
+/** "Maps", "Maps and Tokens", "Maps, Tokens and Handouts". */
+export function listWords(words: string[]) {
+  if (words.length <= 1) return words.join("");
+  return `${words.slice(0, -1).join(", ")} and ${words[words.length - 1]}`;
 }

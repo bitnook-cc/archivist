@@ -1,4 +1,4 @@
-import { Archive, ChevronRight, EyeOff, FileSearch, FolderTree, GripVertical, Plus, Settings2, Sparkles, Tag, Tags, X } from "lucide-react";
+import { Archive, Bot, ChevronRight, EyeOff, FileSearch, FolderTree, GripVertical, Plus, Settings2, Shapes, Sparkles, Tag, Tags, X } from "lucide-react";
 import { useEffect, useState, type DragEvent, type ReactNode } from "react";
 import type { LibrarySettings } from "../../api";
 import { api } from "../../api";
@@ -12,6 +12,7 @@ import { useUI } from "../../state/store";
 import { Button, Dialog, DropdownMenu, ExamplePath, IconButton, Loading, Segmented, TextField, toast } from "../../ui";
 import logo from "../../../app-icon.svg";
 import { LookupsPane } from "./LookupsPane";
+import { AssistantPane, TypesPane } from "./AssistantPane";
 import { SearchPane } from "./SearchPane";
 import { TagsPane } from "./TagsPane";
 import { askDeleteLibrary } from "./DeleteLibrary";
@@ -19,13 +20,15 @@ import "./settings.css";
 
 // Look-ups (tag providers) take effect right away, outside the draft: each one needs
 // "Allow on this computer" (D1), and its definition lives in library.toml.
-type Section = "general" | "folders" | "tags" | "ignore" | "lookups" | "search" | "backups";
+type Section = "general" | "folders" | "types" | "tags" | "ignore" | "lookups" | "assistant" | "search" | "backups";
 const SECTIONS: { id: Section; label: string; icon: ReactNode }[] = [
   { id: "general", label: "General", icon: <Settings2 size={16} /> },
   { id: "folders", label: "Folder structure", icon: <FolderTree size={16} /> },
+  { id: "types", label: "Types", icon: <Shapes size={16} /> },
   { id: "tags", label: "Tags", icon: <Tag size={16} /> },
   { id: "ignore", label: "Skipped files", icon: <EyeOff size={16} /> },
   { id: "lookups", label: "Look-ups", icon: <Sparkles size={16} /> },
+  { id: "assistant", label: "Assistant", icon: <Bot size={16} /> },
   { id: "search", label: "Search inside files", icon: <FileSearch size={16} /> },
   { id: "backups", label: "Backups", icon: <Archive size={16} /> },
 ];
@@ -120,9 +123,11 @@ export function SettingsSheet() {
           <div className="settings__pane">
             {section === "general" && <General draft={draft} update={update} />}
             {section === "folders" && <Folders draft={draft} update={update} />}
+            {section === "types" && <TypesPane draft={draft} update={update} />}
             {section === "ignore" && <Ignore draft={draft} update={update} />}
             {section === "tags" && <TagsPane />}
             {section === "lookups" && <LookupsPane />}
+            {section === "assistant" && <AssistantPane />}
             {section === "search" && <SearchPane />}
             {section === "backups" && <Backups />}
           </div>

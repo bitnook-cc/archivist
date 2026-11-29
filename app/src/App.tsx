@@ -12,6 +12,7 @@ import { useLookupEvents } from "./state/useLookupEvents";
 import { useCloudEvents } from "./state/cloud";
 import { useIndexEvents } from "./state/indexing";
 import { useScanEvents } from "./state/useScanEvents";
+import { useAssistantEvents } from "./state/useAssistantEvents";
 import { useTakenOver } from "./state/useTakenOver";
 import { useUpdates } from "./state/updates";
 import { ErrorBoundary, ToastViewport, TooltipProvider } from "./ui";
@@ -42,6 +43,7 @@ export function App() {
   const library = useUI((s) => s.library);
   useMenuEvents();
   useScanEvents();
+  useAssistantEvents();
   useTakenOver();
   useLookupEvents();
   useCloudEvents();

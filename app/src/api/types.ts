@@ -18,6 +18,10 @@ export interface LibraryInfo {
    * library is a searchable catalog of its files and the organizing views stay hidden.
    */
   organize: boolean;
+  /** The kinds of item this library holds (`[types]`, a closed list; design §4.2), in order. */
+  types: string[];
+  /** Types left out of the lists unless shown (Map, Token). */
+  hiddenTypes: string[];
   /** What the user should know about this library, found when it was opened. */
   warnings: LibraryWarning[];
   /**
@@ -379,6 +383,10 @@ export interface Item extends ItemSummary {
    * "year" (release year), "series_year" (series start year), "pages", "issue", "volume", "isbn", "subtitle".
    */
   details: Record<string, string>;
+  /** The product this item is a part of (a map of an adventure; design §6.5). */
+  partOf: ItemLink | null;
+  /** Its parts: the maps, tokens and handouts of a product. */
+  parts: ItemLink[];
   /** What Details can offer for its files: download them, or free up space. */
   cloud: ItemCloud;
   /** Its own cover and an online one, and which is shown; null: no file on this computer. */
@@ -529,6 +537,8 @@ export interface ItemQuery {
    * Tag filters (`FacetValue.key`s, "t:12" / "d:1990" / "f:PDF"): values of one group are ORed, groups are ANDed.
    */
   tags?: string[];
+  /** Item types left out (the library's hidden types, unless shown). */
+  hideTypes?: string[];
   sort?: "title" | "added" | "size";
   /** Opaque keyset cursor from a previous page. */
   cursor?: string | null;
@@ -765,6 +775,9 @@ export interface LibrarySettings {
   fallback: string;
   /** Suggest places and organize files (see `LibraryInfo.organize`). */
   organize: boolean;
+  /** Item types, in order, and the hidden ones. */
+  types: string[];
+  hiddenTypes: string[];
   filingMode: "move" | "catalog-only";
   ignore: string[];
 }
@@ -957,4 +970,40 @@ export interface IndexDeleted {
   bytes: number;
   /** Indexes in use right now, left alone. */
   busy: number;
+}
+
+/** Another item, named: a product or one of its parts. */
+export interface ItemLink {
+  uid: string;
+  title: string;
+  /** Its item type ("Map"), if it has one. */
+  itemType: string | null;
+}
+
+// ---- The assistant (an MCP client such as Claude; design §7.5) ---------------------------
+
+export interface AssistantProgress {
+  /** Items with files on disk. */
+  items: number;
+  /** Of them, described by the assistant. */
+  done: number;
+  /** Answers waiting to be applied. */
+  queued: number;
+}
+
+/** Settings › Assistant. */
+export interface AssistantStatus {
+  /** This computer lets the assistant read the library's files. */
+  allowed: boolean;
+  progress: AssistantProgress;
+  /** The executable an MCP client starts, and its arguments (`mcp <library folder>`). */
+  command: string;
+  args: string[];
+}
+
+/** `assistant://imported`: the assistant's answers were applied to the open library. */
+export interface AssistantImported {
+  session: number;
+  applied: number;
+  failed: string[];
 }

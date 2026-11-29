@@ -161,6 +161,7 @@ pub struct ItemDetail {
 
 /// Another item, named: a product or one of its parts.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ItemLink {
     pub uid: String,
     pub title: String,

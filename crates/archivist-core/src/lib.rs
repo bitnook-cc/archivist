@@ -22,6 +22,7 @@ macro_rules! excluded_items_sql {
 pub(crate) use excluded_items_sql;
 
 pub mod analyze;
+pub mod assistant;
 pub mod attach;
 pub(crate) mod attempt;
 pub mod backup;
@@ -39,6 +40,7 @@ pub mod interrupt;
 pub mod journal;
 pub mod library;
 pub mod lock;
+pub mod mcp;
 pub mod ontology;
 pub mod plan;
 pub mod preset;

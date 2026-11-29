@@ -9,6 +9,8 @@ import type {
   CloudScope,
   Facet,
   FacetCounts,
+  AssistantImported,
+  AssistantStatus,
   FilingResult,
   ForgetReport,
   OpenOutcome,
@@ -127,6 +129,15 @@ export interface Backend {
    * omitted) and delete the items left without a file. Files on disk are never touched.
    */
   itemsForgetMissing(uids?: string[]): Promise<ForgetReport>;
+
+  /** Settings › Assistant: permission to read files, progress, and how an MCP client starts the server. */
+  assistantStatus(): Promise<AssistantStatus>;
+  /** Let the assistant read the open library's files on this computer, or not. */
+  assistantAllow(allow: boolean): Promise<AssistantStatus>;
+  /** Forget every answer of the assistant (its tags go; every item is pending again). Resolves to the tags removed. */
+  assistantReset(): Promise<number>;
+  /** The assistant's answers were applied. */
+  onAssistantImported(cb: (e: AssistantImported) => void): Promise<Unlisten>;
   /** Keep a late file in (or add it to) its item, or make it an item of its own. Resolves to the item it belongs to. */
   attachmentDecide(hash: string, keep: boolean): Promise<string>;
 

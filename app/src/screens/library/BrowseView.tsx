@@ -1,8 +1,8 @@
-import { CheckCircle2, Copy, FileQuestion, FolderOpen, FolderSearch, LayoutGrid, List, RefreshCw, SearchX, Sparkles, Tags, Trash2, TriangleAlert, Wand2, X } from "lucide-react";
+import { CheckCircle2, Copy, EyeOff, FileQuestion, FolderOpen, FolderSearch, LayoutGrid, List, RefreshCw, SearchX, Sparkles, Tags, Trash2, TriangleAlert, Wand2, X } from "lucide-react";
 import { forwardRef, useCallback, useMemo } from "react";
 import { api, type ItemSummary } from "../../api";
 import { useStats, useTree } from "../../api/queries";
-import { plural } from "../../lib/format";
+import { listWords, plural, pluralType } from "../../lib/format";
 import { mod, useBusy, useUI, type SearchScope, type View } from "../../state/store";
 import { Button, EmptyState, IconButton, Loading, SearchField, Segmented, toast, Tooltip, Truncate, Toolbar } from "../../ui";
 import { ItemGrid } from "./ItemGrid";
@@ -15,6 +15,8 @@ import { useItemList } from "./useItemList";
 import { canRead, useReader } from "../../state/reader";
 import { focusFirstHit, InsideResults } from "./InsideResults";
 import { askRemoveMissing } from "./RemoveMissing";
+
+const EMPTY: string[] = [];
 
 const LIST_TITLES: Record<string, string> = {
   all: "All items",
@@ -72,6 +74,9 @@ export const BrowseView = forwardRef<HTMLInputElement>(function BrowseView(_prop
   const lookupDone = useUI((s) => s.lookupDone);
   // Off, the library is a searchable catalog: nothing asks to be reviewed or organized.
   const organize = useUI((s) => s.library?.organize ?? false);
+  const hiddenTypes = useUI((s) => s.library?.hiddenTypes ?? EMPTY);
+  const showHidden = useUI((s) => s.showHiddenTypes);
+  const setShowHidden = useUI((s) => s.setShowHiddenTypes);
   const nudge = organize && (stats.data?.review ?? 0) > 0 && !busy && view.kind === "list" && view.list === "all" && !search && !inside;
   const ready = organize ? (stats.data?.toOrganize ?? 0) + (stats.data?.accepted ?? 0) : 0;
   const missingList = view.kind === "list" && view.list === "missing" && !search && !inside && list.total > 0;
@@ -209,6 +214,15 @@ export const BrowseView = forwardRef<HTMLInputElement>(function BrowseView(_prop
               Clear
             </button>
           )}
+        </div>
+      )}
+      {hiddenTypes.length > 0 && !inside && (
+        <div className="hidden-types" role="status">
+          <EyeOff size={13} aria-hidden />
+          <span>{showHidden ? "Showing every type of item." : `${listWords(hiddenTypes.map(pluralType))} are hidden.`}</span>
+          <button type="button" className="link" onClick={() => setShowHidden(!showHidden)}>
+            {showHidden ? "Hide them again" : "Show them"}
+          </button>
         </div>
       )}
       <ScanBanner />

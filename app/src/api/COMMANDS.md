@@ -307,6 +307,11 @@ schema levels minus a last level that names the item itself (TTRPG `product` is 
 | `item_assign_path` | `{ uid: string, names: string[], teach?: string[] }` | `number \| null` (leaf) — place any item under a path of names, creating missing places (confirmed) | ✅ |
 | `item_unplace` | `{ uid: string }` | `null` — take back a placement that waits for Organize (status `accepted`; the "Undo" after placing): the item is undecided again and gets a suggestion; places created for it stay | ✅ |
 | `items_forget_missing` | `{ uids?: string[] }` (omitted: every item with a missing file, "Remove all") | `ForgetReport` `{ items, files }` — "Remove from library": forget the missing files of these items and delete the items left without a file (reading progress, tags and suggestion go too); nothing on disk changes, a file that comes back is a new item. Refused while an organize was interrupted | ✅ |
+| `assistant_status` | – | `AssistantStatus` `{ allowed, progress: { items, done, queued }, command, args }` — Settings › Assistant: whether the assistant may read the files on this computer, how far it got, and the executable + arguments an MCP client starts (`mcp <library>`; design §7.5) | ✅ |
+| `assistant_allow` | `{ allow: boolean }` | `AssistantStatus` — let the assistant read the open library's files on this computer, or not | ✅ |
+| `assistant_reset` | – | `number` (tags removed) — forget every answer of the assistant: its tags go as the user's removals, every item is pending again | ✅ |
+
+Event `assistant://imported` `{ session, applied, failed: string[] }`: the app applied answers the assistant queued (every 3 s while the library is open and idle); the lists and Details follow, failures are said once.
 | `attachment_decide` | `{ hash: string, keep: boolean }` (from `Proposals.attachments`) | `string` (uid of the item the file belongs to now) — `keep`: an `added` file stays in its item, an `offered` one is joined to it; otherwise the file becomes (or stays) an item of its own, grouped by hand so analysis leaves it alone | ✅ |
 
 Proposal ids are item ids (one pending suggestion per item). `proposal_accept` with `nodeId: null`
@@ -437,6 +442,8 @@ template path (0 in catalog-only mode).
   "fallback": "_Unsorted/{original_path}",
   "organize": false,                      // suggest places and organize; turning it on or off
                                           // suggests again (no file read) or drops suggestions
+  "types": ["Rulebook", "Adventure", "Map"], // the library's item types (closed list, design §4.2)
+  "hiddenTypes": ["Map"],                 // left out of the lists unless shown
   "filingMode": "move" | "catalog-only",
   "ignore": ["**/Scans in progress/**"] }
 ```
