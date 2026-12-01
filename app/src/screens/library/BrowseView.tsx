@@ -12,6 +12,7 @@ import { ScanBanner } from "./ScanBanner";
 import { SelectionBar } from "./CloudActions";
 import { AskLookupsButton } from "./AskLookups";
 import { LookupHint } from "./LookupBanner";
+import { AssistantHint } from "./AssistantHint";
 import { useItemList } from "./useItemList";
 import { canRead, useReader } from "../../state/reader";
 import { focusFirstHit, InsideResults } from "./InsideResults";
@@ -246,6 +247,7 @@ export const BrowseView = forwardRef<HTMLInputElement>(function BrowseView(_prop
       )}
       {/* The look-up hint waits until no other bar is showing (the scan banner wins). */}
       {organize && !nudge && !scan && !scanNotice && !lookup && !lookupDone?.result && <LookupHint />}
+      {!nudge && !scan && !scanNotice && !lookup && !lookupDone?.result && <AssistantHint />}
       <div className="browse__body">{inside ? <InsideResults /> : body}</div>
     </>
   );

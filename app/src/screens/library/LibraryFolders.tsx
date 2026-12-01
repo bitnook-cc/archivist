@@ -79,11 +79,12 @@ export function LibraryFolders() {
       <Fragment key={n.path}>
         <SidebarItem
           label={n.name}
-          icon={depth === 0 ? <Folder size={15} /> : undefined}
+          icon={<Folder size={15} />}
           count={n.items}
           depth={depth}
           dataKey={n.path}
           title={n.path}
+          alignLeaf
           active={view.kind === "folder" && view.path === n.path}
           onClick={() => go({ kind: "folder", path: n.path })}
           expanded={kids ? isOpen : undefined}
