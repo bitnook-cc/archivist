@@ -15,6 +15,13 @@ pub struct LibraryInfo {
     /// The levels that are tag groups (facets) rather than places.
     pub tag_levels: Vec<String>,
     pub template: String,
+    /// Archivist suggests places and organizes files (`[organize] enabled`); off, the
+    /// library is a searchable catalog and the organizing views stay hidden.
+    pub organize: bool,
+    /// The kinds of item this library holds (`[types] list`), and those left out of its
+    /// lists unless shown.
+    pub types: Vec<String>,
+    pub hidden_types: Vec<String>,
     /// What the user should know about this library (location, conflict copies, a
     /// taken-over or uncleanly closed session), found when it was opened.
     pub warnings: Vec<archivist_core::LibraryWarning>,
@@ -210,6 +217,11 @@ pub struct ItemQuery {
     /// Tag filters: `t:<node id>`, `d:<decade>` or `f:<file type>` (values of one group ORed, groups
     /// ANDed).
     pub tags: Vec<String>,
+    /// Item types left out (the library's hidden types, unless the user shows them).
+    #[serde(default)]
+    pub hide_types: Vec<String>,
+    /// Only items with a file under this folder of the library (`D&D/5e`).
+    pub folder: Option<String>,
     pub sort: Option<String>,
     pub cursor: Option<String>,
     pub limit: Option<usize>,
@@ -332,6 +344,9 @@ pub struct InsideQuery {
     pub node_id: Option<i64>,
     /// `t:<node id>`, `d:<decade>` or `f:<file type>`, as in [`ItemQuery::tags`].
     pub tags: Vec<String>,
+    /// Only items with a file under this folder, as in [`ItemQuery::folder`].
+    #[serde(default)]
+    pub folder: Option<String>,
     /// `unmarked`, `reading` or `read`.
     pub reading: Option<String>,
     /// Only this item: "more in this book".
@@ -489,6 +504,9 @@ pub struct Item {
     pub tags: Vec<ItemTag>,
     /// Details (one value per item): the item's fields over the suggested ones.
     pub details: BTreeMap<String, String>,
+    /// The product this item is a part of (a map of an adventure), and its own parts.
+    pub part_of: Option<archivist_core::catalog::ItemLink>,
+    pub parts: Vec<archivist_core::catalog::ItemLink>,
     /// Download / free up space for its files (filled in by `item_get`).
     pub cloud: ItemCloud,
     /// Its own cover and an online one (downloaded by a look-up for books without
@@ -569,6 +587,11 @@ pub struct LibrarySettings {
     pub tag_levels: Vec<String>,
     pub template: String,
     pub fallback: String,
+    /// Suggest places and organize files (see [`LibraryInfo::organize`]).
+    pub organize: bool,
+    /// Item types, in order, and the hidden ones (`[types]`).
+    pub types: Vec<String>,
+    pub hidden_types: Vec<String>,
     pub filing_mode: String,
     pub ignore: Vec<String>,
 }

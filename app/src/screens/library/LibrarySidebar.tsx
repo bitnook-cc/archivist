@@ -1,5 +1,5 @@
 import { useQueryClient } from "@tanstack/react-query";
-import { Check, ChevronsUpDown, Copy, FileQuestion, FolderOpen, FolderX, History, Inbox, Layers, Plus, Settings, Sparkles, Unplug } from "lucide-react";
+import { Check, ChevronsUpDown, Clock, Copy, FileQuestion, FolderOpen, FolderTree, FolderX, History, Inbox, Layers, Plus, Settings, Sparkles, Unplug } from "lucide-react";
 import { Fragment, useMemo } from "react";
 import { type OntologyNode } from "../../api";
 import { keys, useRecent, useStats, useTree } from "../../api/queries";
@@ -12,6 +12,7 @@ import logo from "../../../app-icon.svg";
 import { DropdownMenu, IconButton, Sidebar, SidebarItem, SidebarSection, Truncate, type MenuEntry } from "../../ui";
 import { UpdateNotice } from "../UpdateNotice";
 import { BrowseBy } from "./BrowseBy";
+import { LibraryFolders } from "./LibraryFolders";
 
 function pluralLevel(id: string) {
   const l = levelLabel(id);
@@ -27,6 +28,7 @@ export function LibrarySidebar() {
   const expanded = useUI((s) => s.expanded);
   const toggleExpanded = useUI((s) => s.toggleExpanded);
   const openSheet = useUI((s) => s.openSheet);
+  const openSettings = useUI((s) => s.openSettings);
   const qc = useQueryClient();
   const recent = useRecent();
   // This library first if the recent list does not have it (it always should).
@@ -142,15 +144,20 @@ export function LibrarySidebar() {
     >
       <SidebarSection>
         <SidebarItem label="All items" icon={<Layers size={16} />} count={s?.all} active={isList("all")} onClick={() => go({ kind: "list", list: "all" })} />
-        <SidebarItem
-          label="Needs review"
-          icon={<Sparkles size={16} />}
-          count={s?.review}
-          countTone="accent"
-          active={isList("review")}
-          onClick={() => go({ kind: "list", list: "review" })}
-        />
-        <SidebarItem label="Unsorted" icon={<Inbox size={16} />} count={s?.unsorted} active={isList("unsorted")} onClick={() => go({ kind: "list", list: "unsorted" })} />
+        <SidebarItem label="Recent" icon={<Clock size={16} />} active={isList("recent")} onClick={() => go({ kind: "list", list: "recent" })} />
+        {library.organize && (
+          <>
+            <SidebarItem
+              label="Needs review"
+              icon={<Sparkles size={16} />}
+              count={s?.review}
+              countTone="accent"
+              active={isList("review")}
+              onClick={() => go({ kind: "list", list: "review" })}
+            />
+            <SidebarItem label="Unsorted" icon={<Inbox size={16} />} count={s?.unsorted} active={isList("unsorted")} onClick={() => go({ kind: "list", list: "unsorted" })} />
+          </>
+        )}
         {!!s?.duplicates && (
           <SidebarItem label="Duplicates" icon={<Copy size={16} />} count={s.duplicates} active={isList("duplicates")} onClick={() => go({ kind: "list", list: "duplicates" })} />
         )}
@@ -163,6 +170,17 @@ export function LibrarySidebar() {
         <SidebarSection title={hierTypes[0] ? pluralLevel(hierTypes[0].id) : "Folders"}>
           {roots.map((n) => renderNode(n, 0))}
         </SidebarSection>
+      ) : !library.organize ? (
+        // A searchable catalog; organizing is there when wanted.
+        <div className="sidebar-hint">
+          <FolderTree size={16} />
+          <p>
+            Archivist can suggest folders for your files and tidy them up.{" "}
+            <button type="button" className="link" onClick={() => openSettings("general")}>
+              Organize this library…
+            </button>
+          </p>
+        </div>
       ) : (
         tree.isSuccess && (
           <div className="sidebar-hint">
@@ -171,6 +189,8 @@ export function LibrarySidebar() {
           </div>
         )
       )}
+
+      <LibraryFolders />
 
       <BrowseBy />
     </Sidebar>

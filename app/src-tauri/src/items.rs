@@ -71,6 +71,8 @@ pub fn base_filter(query: &ItemQuery) -> ItemFilter {
             .map(str::to_owned),
         status: list_status(query.list.as_deref().unwrap_or("all")).map(str::to_owned),
         node: query.node_id,
+        hide_types: query.hide_types.clone(),
+        folder: query.folder.clone(),
         ..ItemFilter::default()
     }
 }
@@ -236,6 +238,8 @@ pub fn to_item(d: &ItemDetail) -> Item {
             })
             .collect(),
         details,
+        part_of: d.part_of.clone(),
+        parts: d.parts.clone(),
         cloud: Default::default(),
         cover: None,
     }
@@ -245,10 +249,48 @@ pub fn item_get(catalog: &Catalog, uid: &str) -> Res<Item> {
     detail(catalog, uid).map(|d| to_item(&d))
 }
 
+/// Items read most recently in the Recent list (and File › Open Recent Document).
+pub const RECENT_ITEMS: usize = 100;
+
+/// The Recent list: the items read most recently, newest first, in one page; a title
+/// search narrows it.
+fn recent(catalog: &Catalog, query: &ItemQuery) -> Res<ItemPage> {
+    let words: Vec<String> = query
+        .search
+        .as_deref()
+        .unwrap_or_default()
+        .split_whitespace()
+        .map(str::to_lowercase)
+        .collect();
+    let items = catalog
+        .recent_items(RECENT_ITEMS)
+        .map_err(db_err)?
+        .into_iter()
+        .filter(|row| {
+            let title = row.title.to_lowercase();
+            words.iter().all(|w| title.contains(w.as_str()))
+        })
+        .map(|row| {
+            let path = crumbs(&row.path);
+            let mut summary = to_summary(&catalog.item_detail(row).map_err(db_err)?);
+            summary.path = path;
+            Ok(summary)
+        })
+        .collect::<Res<Vec<_>>>()?;
+    Ok(ItemPage {
+        total: items.len() as u64,
+        items,
+        next_cursor: None,
+    })
+}
+
 /// One page of the browser's list. Filtering (search, tags, smart lists), sorting and
 /// counting all happen in the catalog's SQL with keyset pagination; only the rows of
 /// this page are looked at one by one (S15).
 pub fn items_query(catalog: &Catalog, query: &ItemQuery) -> Res<ItemPage> {
+    if query.list.as_deref() == Some("recent") {
+        return recent(catalog, query);
+    }
     let limit = query.limit.unwrap_or(DEFAULT_PAGE).clamp(1, MAX_PAGE);
     let filter = list_filter(query)?;
     let stale = || "This list is out of date. Please refresh.".to_owned();

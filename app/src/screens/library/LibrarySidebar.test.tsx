@@ -98,3 +98,25 @@ describe("collapsed details", () => {
     expect(useUI.getState().inspectorOpen).toBe(true);
   });
 });
+
+describe("organizing", () => {
+  it("is offered, not expected: Review and Unsorted appear only once it is on", async () => {
+    const stats = { all: 12, review: 3, unsorted: 9, duplicates: 0, missing: 0, toOrganize: 0, accepted: 0 };
+    setBackend(backend({ libraryStats: vi.fn(async () => stats), ontologyTree: vi.fn(async () => ({ types: [], nodes: [] })) } as unknown as Partial<Backend>));
+    useUI.setState({ library: { ...library, organize: false } });
+    show();
+    expect(await screen.findByRole("button", { name: "Organize this library…" })).toBeTruthy();
+    expect(screen.queryByText("Needs review")).toBeNull();
+    expect(screen.queryByText("Unsorted")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Organize this library…" }));
+    expect(useUI.getState().sheet).toBe("settings");
+    expect(useUI.getState().settingsSection).toBe("general");
+
+    cleanup();
+    useUI.setState({ library: { ...library, organize: true }, sheet: null });
+    show();
+    expect(await screen.findByText("Needs review")).toBeTruthy();
+    expect(screen.getByText("Unsorted")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Organize this library…" })).toBeNull();
+  });
+});

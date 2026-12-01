@@ -10,6 +10,8 @@ export type OpenProblem = { root: string; outcome: Exclude<OpenOutcome, { kind: 
 export type View =
   | { kind: "list"; list: SmartList }
   | { kind: "node"; id: number }
+  /** A folder of the library on disk ("D&D/5e"): everything with a file under it. */
+  | { kind: "folder"; path: string }
   | { kind: "history" };
 
 /** A tag the item list is filtered by ("Browse by" value or a chip in the Details panel). */
@@ -29,7 +31,7 @@ export type Sheet = null | "create" | "organize" | "settings" | "preview";
 /** What the search box searches: titles (the item list) or the text inside the books. */
 export type SearchScope = "titles" | "inside";
 
-const load = <T,>(key: string, fallback: T): T => {
+export const load = <T,>(key: string, fallback: T): T => {
   try {
     const v = localStorage.getItem(`archivist.${key}`);
     return v ? (JSON.parse(v) as T) : fallback;
@@ -37,7 +39,7 @@ const load = <T,>(key: string, fallback: T): T => {
     return fallback;
   }
 };
-const save = (key: string, v: unknown) => {
+export const save = (key: string, v: unknown) => {
   try {
     localStorage.setItem(`archivist.${key}`, JSON.stringify(v));
   } catch {
@@ -91,12 +93,17 @@ interface UIState {
   lookup: LookupProgress | null;
   /** How the last look-up run went (shown until dismissed). */
   lookupDone: LookupProgress | null;
-  /** The settings section to show when the settings sheet opens next (then cleared). */
+  /** The settings section shown (or to show when the settings sheet opens next); null: General. */
   settingsSection: string | null;
+  /** The settings sheet has unsaved changes. */
+  settingsDirty: boolean;
   /** Settings › Look-ups: the look-up whose login or key to ask for when it opens (then cleared). */
   settingsLookup: string | null;
   /** Tag filters on the current view: values of one group are ORed, groups ANDed. Cleared when the view changes. */
   filters: ActiveFilter[];
+  /** Show the library's hidden item types (maps, tokens) in the lists for now. */
+  showHiddenTypes: boolean;
+  setShowHiddenTypes: (show: boolean) => void;
   /** "Browse by" groups the user collapsed (by group id), remembered. */
   browseCollapsed: Record<string, boolean>;
 
@@ -284,11 +291,15 @@ export const useUI = create<UIState>((set, get) => ({
   lookup: null,
   lookupDone: null,
   settingsSection: null,
+  settingsDirty: false,
   settingsLookup: null,
   filters: [],
+  showHiddenTypes: false,
+  setShowHiddenTypes: (showHiddenTypes) => set({ showHiddenTypes }),
   browseCollapsed: load<Record<string, boolean>>("browseCollapsed", {}),
 
   openLibrary: (library, opts) => {
+    set({ showHiddenTypes: false });
     setSession(library.session);
     set({
       library,

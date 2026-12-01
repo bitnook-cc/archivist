@@ -4,6 +4,7 @@ import { convertFileSrc, invoke as tauriInvoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { currentSession } from "./session";
 import type { Backend, MenuId } from "./backend";
+import { epubLoader, type EpubEntry } from "./epub";
 import type {
   BackupRef,
   BackupRestored,
@@ -12,7 +13,10 @@ import type {
   CloudProgress,
   Facet,
   FacetCounts,
+  AssistantImported,
+  AssistantStatus,
   FilingResult,
+  ForgetReport,
   IndexDeleted,
   IndexEntry,
   IndexList,
@@ -35,6 +39,7 @@ import type {
   Proposals,
   OutlineItem,
   PageFind,
+  FindPages,
   ReaderBook,
   ReaderContent,
   InsideResults,
@@ -44,6 +49,11 @@ import type {
   Lookups,
   LookupProgress,
   TagValue,
+  BulkTagReport,
+  FolderInfo,
+  SelectionTag,
+  SubfolderTag,
+  TagRule,
   ThumbReady,
   UpdateInfo,
 } from "./types";
@@ -80,7 +90,7 @@ export const tauriBackend: Backend = {
   presets: () => invoke<PresetInfo[]>("presets"),
   pickFolder: (title) => invoke<string | null>("folder_pick", { title }),
 
-  libraryCreate: (root, name, kind) => invoke<LibraryInfo>("library_create", { root, name, kind }),
+  libraryCreate: (root, name, kind, organize) => invoke<LibraryInfo>("library_create", { root, name, kind, organize: organize ?? false }),
   libraryOpen: (root, force) => invoke<OpenOutcome>("library_open", { root, force: force ?? null }),
   libraryRestoreBackup: (root, id, force) => invoke<OpenOutcome>("library_restore_backup", { root, id, force: force ?? null }),
   libraryNewCatalog: (root, force) => invoke<OpenOutcome>("library_new_catalog", { root, force: force ?? null }),
@@ -125,6 +135,11 @@ export const tauriBackend: Backend = {
   proposalReject: (ids) => invoke<number>("proposal_reject", { ids }),
   itemAssignPath: (uid, names, teach) => invoke<number | null>("item_assign_path", { uid, names, teach: teach ?? [] }),
   itemUnplace: (uid) => invoke<void>("item_unplace", { uid }),
+  itemsForgetMissing: (uids) => invoke<ForgetReport>("items_forget_missing", { uids: uids ?? null }),
+  assistantStatus: () => invoke<AssistantStatus>("assistant_status"),
+  assistantAllow: (allow) => invoke<AssistantStatus>("assistant_allow", { allow }),
+  assistantReset: () => invoke<number>("assistant_reset"),
+  onAssistantImported: (cb) => listen<AssistantImported>("assistant://imported", (e) => cb(e.payload)),
   attachmentDecide: (hash, keep) => invoke<string>("attachment_decide", { hash, keep }),
 
   facetsList: () => invoke<Facet[]>("facets_list"),
@@ -137,6 +152,15 @@ export const tauriBackend: Backend = {
   itemTagRemove: (uid, id) => invoke<void>("item_tag_remove", { uid, id }),
   tagsRemoveSource: (source) => invoke<number>("tags_remove_source", { source }),
   tagSourceCounts: () => invoke<Record<string, number>>("tag_source_counts"),
+  foldersList: () => invoke<FolderInfo[]>("folders_list"),
+  openFolder: (path) => invoke<void>("open_folder", { path }),
+  selectionTags: (uids) => invoke<SelectionTag[]>("selection_tags", { uids }),
+  itemsTagAdd: (uids, facet, name) => invoke<{ tag: ItemTag; report: BulkTagReport }>("items_tag_add", { uids, facet, name }),
+  itemsTagRemove: (uids, id) => invoke<number>("items_tag_remove", { uids, id }),
+  subfolderTags: (folder, facet) => invoke<SubfolderTag[]>("subfolder_tags", { folder, facet }),
+  foldersTag: (facet, folders, keep) => invoke<BulkTagReport>("folders_tag", { facet, folders, keep }),
+  tagRulesList: () => invoke<TagRule[]>("tag_rules_list"),
+  tagRuleRemove: (id, keepTags) => invoke<number>("tag_rule_remove", { id, keepTags }),
 
   planBuild: () => invoke<PlanPreview>("plan_build"),
   planApply: (planId, exclude) => invoke<FilingResult>("plan_apply", { planId, exclude: exclude ?? [] }),
@@ -207,6 +231,7 @@ export const tauriBackend: Backend = {
   readerOpenContent: (hash, at) => invoke<ReaderContent>("reader_open_content", { hash, at }),
   searchInside: (query) => invoke<InsideResults>("search_inside", { query }),
   readerFind: (token, page, terms) => invoke<PageFind>("reader_find", { token, page, terms }),
+  readerFindPages: (token, terms, from, until) => invoke<FindPages>("reader_find_pages", { token, terms, from, until: until ?? null }),
   readerOutline: (token) => invoke<OutlineItem[]>("reader_outline", { token }),
 
   readerClose: (token) => invoke<void>("reader_close", { token }),
@@ -215,7 +240,17 @@ export const tauriBackend: Backend = {
   // Pages come from the reader's own URI scheme, scoped to the open book's token:
   // archivist-page://localhost/<token>%2F<n> (Windows: http://archivist-page.localhost/…).
   readerPageUrl: (book, page, width) => convertFileSrc(`${book.token}/${page}`, PAGE_SCHEME) + (width ? `?w=${Math.round(width)}` : ""),
-  readerBookUrl: (book) => convertFileSrc(`${book.token}/book`, PAGE_SCHEME),
+  readerEpubLoader: async (book) => {
+    const url = (page: string) => convertFileSrc(`${book.token}/${page}`, PAGE_SCHEME);
+    const failed = async (res: Response) => new Error((await res.text()) || "The book couldn't be read.");
+    const res = await fetch(url("entries"));
+    if (!res.ok) throw await failed(res);
+    return epubLoader((await res.json()) as EpubEntry[], async (name) => {
+      const file = await fetch(`${url("entry")}?n=${encodeURIComponent(name)}`);
+      if (!file.ok) throw await failed(file);
+      return file;
+    });
+  },
   itemSetReading: (uid, reading) => invoke<{ reading: ReadingStatus }>("item_set_reading", { uid, reading }),
   itemSetCover: (uid, choice) => invoke<void>("item_set_cover", { uid, choice }),
 
@@ -232,8 +267,10 @@ export const tauriBackend: Backend = {
   indexDeleteForRoot: (root) => invoke<number>("index_delete_for_root", { root }),
 
   async onMenu(cb) {
-    const ids: MenuId[] = ["new-library", "open-library", "close-library", "delete-library", "rescan", "settings", "find", "toggle-inspector"];
+    const ids: MenuId[] = ["new-library", "open-library", "close-library", "delete-library", "rescan", "settings", "find", "toggle-inspector", "back", "forward"];
     const offs = await Promise.all(ids.map((id) => listen(`menu://${id}`, () => cb(id))));
     return () => offs.forEach((off) => off());
   },
+  menuSetRecentDocuments: (items) => invoke<void>("menu_set_recent_documents", { items }),
+  onOpenDocument: (cb) => listen<string>("menu://open-document", (e) => cb(e.payload)),
 };

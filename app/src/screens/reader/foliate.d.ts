@@ -8,8 +8,8 @@ declare module "foliate-js/view.js" {
 
   export interface FoliateBook {
     toc?: TocItem[];
-    /** The spine, in order. */
-    sections?: unknown[];
+    /** The spine, in order. `createDocument` parses one (no scripts run, nothing is loaded). */
+    sections?: { createDocument?(): Promise<Document>; linear?: string }[];
     metadata?: { title?: unknown; language?: unknown };
     /** Fires `data` with `{ data, type, name }` for every resource before it is handed to the renderer. */
     transformTarget?: EventTarget;
@@ -50,6 +50,19 @@ declare module "foliate-js/view.js" {
   }
 
   export function makeBook(file: Blob | string): Promise<FoliateBook>;
+}
+
+declare module "foliate-js/epub.js" {
+  import type { FoliateBook } from "foliate-js/view.js";
+  /** An EPUB read through `loader`, one file at a time (`EpubLoader` in api/epub.ts). */
+  export class EPUB {
+    constructor(loader: {
+      loadText(name: string): Promise<string> | null;
+      loadBlob(name: string, type?: string): Promise<Blob> | null;
+      getSize(name: string): number;
+    });
+    init(): Promise<FoliateBook>;
+  }
 }
 
 declare module "foliate-js/overlayer.js" {

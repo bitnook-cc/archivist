@@ -22,14 +22,17 @@ macro_rules! excluded_items_sql {
 pub(crate) use excluded_items_sql;
 
 pub mod analyze;
+pub mod assistant;
 pub mod attach;
 pub(crate) mod attempt;
 pub mod backup;
+pub mod bulk;
 pub mod catalog;
 pub mod cloud;
 pub mod delete;
 pub mod extract;
 pub mod filing;
+pub mod forget;
 pub mod format;
 pub mod hash;
 pub mod home;
@@ -38,6 +41,7 @@ pub mod interrupt;
 pub mod journal;
 pub mod library;
 pub mod lock;
+pub mod mcp;
 pub mod ontology;
 pub mod plan;
 pub mod preset;
@@ -58,17 +62,19 @@ pub use analyze::{
 };
 pub use attach::Attachment;
 pub use backup::BackupInfo;
+pub use bulk::{BulkTagReport, FolderInfo, FolderTag, SelectionTag, SubfolderTag, TagRule};
 pub use catalog::{
     Catalog, ContentFilter, ContentState, ItemCursor, ItemFilter, ItemList, ItemSort, SortKey,
 };
 pub use delete::DeleteReport;
 pub use extract::unpack;
 pub use filing::{FilingProgress, FilingReport, FilingSink};
+pub use forget::ForgetReport;
 pub use hash::ContentHash;
 pub use journal::{history_at, iso_utc, HistoryEntry, Journal, JournalState};
 pub use library::{
     BackupConfig, FilingConfig, FilingMode, Library, LibraryConfig, LibraryWarning,
-    LocationWarning, OpenOptions, ScanConfig, Schema, META_DIR,
+    LocationWarning, OpenOptions, OrganizeConfig, ScanConfig, Schema, META_DIR,
 };
 pub use ontology::{NodeInfo, PathNode, TreeNode};
 pub use plan::{Collision, Move, Plan, PlanScope};

@@ -23,6 +23,8 @@ export interface HitPage {
   /** Its matched words. */
   highlight: string[];
   snippet?: string;
+  /** How many matches it has (the reader's own find counts them). */
+  matches?: number;
 }
 
 /**
@@ -242,4 +244,64 @@ export function firstMatchFrom(starts: number[], offset: number): number {
   if (!starts.length) return 0;
   const i = starts.findIndex((s) => s >= offset);
   return i === -1 ? starts.length - 1 : i;
+}
+
+// ---- The reader's own find (Ctrl+F): the whole book, no index needed ----------------------------
+
+/** How the reader's own search of the book is going. */
+export interface BookFind {
+  /** The words searched for (empty: nothing searched yet). */
+  terms: string[];
+  /** The matching places found so far, in reading order (a PDF page, an EPUB chapter). */
+  pages: HitPage[];
+  /** Pages or chapters searched so far, of `total`. */
+  done: number;
+  total: number;
+  /** Still searching. */
+  searching: boolean;
+  failed: boolean;
+}
+
+/** Where a matching place is in the book: its page, or its chapter's spine index. */
+export const placeOf = (p: HitPage) => ("page" in p.at ? p.at.page : p.at.spine);
+
+/** `pages` with `more` added, in reading order (the search goes round from where the reader is). */
+export function addPlaces(pages: readonly HitPage[], more: readonly HitPage[]): HitPage[] {
+  return [...pages, ...more].sort((a, b) => placeOf(a) - placeOf(b));
+}
+
+/**
+ * One count for the whole book: the match shown (`current` on the place at `here`) among all of
+ * them, in reading order; `index` is null when the place on screen has none.
+ */
+export function bookMatch(pages: readonly HitPage[], here: number | null, current: number): { index: number | null; total: number } {
+  let before = 0;
+  let index: number | null = null;
+  for (const p of pages) {
+    const n = p.matches ?? 1;
+    if (placeOf(p) === here) index = before + Math.min(current, n - 1);
+    before += n;
+  }
+  return { index, total: before };
+}
+
+/** "3 of 47" (of the matches found so far), "47 matches" off them, or null before any. */
+export function bookMatchText(m: { index: number | null; total: number }): string | null {
+  if (!m.total) return null;
+  if (m.index == null) return `${m.total.toLocaleString()} ${m.total === 1 ? "match" : "matches"}`;
+  return `${(m.index + 1).toLocaleString()} of ${m.total.toLocaleString()}`;
+}
+
+/** What the find bar says about the book's search, or null when its counts say enough. */
+export function bookFindMessage(f: BookFind | null, unit: "page" | "chapter"): string | null {
+  if (!f || !f.terms.length) return null;
+  if (f.failed) return "Couldn’t search this book.";
+  if (f.searching) return `Searching ${unit} ${Math.min(f.done + 1, f.total).toLocaleString()} of ${f.total.toLocaleString()}…`;
+  if (!f.pages.length) return unit === "page" ? "Not found in this book. A scanned PDF has no text to search." : "Not found in this book.";
+  return null;
+}
+/** The first matching place at or after `from` (page, or spine index), else the first of all. */
+export function firstFrom(pages: readonly HitPage[], from: number): HitPage | undefined {
+  const pos = (p: HitPage) => ("page" in p.at ? p.at.page : p.at.spine);
+  return pages.find((p) => pos(p) >= from) ?? pages[0];
 }

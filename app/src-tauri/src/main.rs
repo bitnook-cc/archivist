@@ -6,5 +6,9 @@ fn main() {
     // archive helper, this process reads one RAR / 7z request and exits; otherwise it
     // becomes the helper for this app's archive reads.
     archivist_core::unpack::init();
+    // Started by an MCP client (Claude) as the assistant's server: no window.
+    if let Some(code) = archivist_app_lib::run_mcp_if_asked() {
+        std::process::exit(code);
+    }
     archivist_app_lib::run()
 }

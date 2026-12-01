@@ -760,7 +760,9 @@ fn ttrpg_fixture() {
     archivist_core::home::isolate_for_tests();
     let (_dir, mut library) = ttrpg_library();
     let report = analyze(&mut library);
-    assert_eq!(report.items, TTRPG.len());
+    // Maps and handouts are items of their own: the Curse of Strahd maps folder, its
+    // Tarokka handout, the Tomb of Annihilation maps and the Dead Planet handout.
+    assert_eq!(report.items, TTRPG.len() + 4);
 
     let (hits, total) = score(&library, TTRPG);
     assert!(
@@ -808,22 +810,39 @@ fn ttrpg_fixture() {
     // Seed entries nobody uses are not in the ontology.
     assert!(!systems.contains(&"Traveller"), "{systems:?}");
     assert!(!tree.iter().any(|(_, p, _)| p == "D&D/4e"));
-    // Everything analysis made is proposed until reviewed.
-    assert!(tree.iter().all(|(_, _, status)| status == "proposed"));
+    // Every place analysis made is proposed until reviewed (types are tags, known).
+    assert!(tree
+        .iter()
+        .filter(|(t, ..)| t != archivist_core::tags::TYPE)
+        .all(|(_, _, status)| status == "proposed"));
 
-    // Product grouping with roles.
-    for (extra, main) in TTRPG_EXTRAS {
-        assert_eq!(uid_of(&library, extra), uid_of(&library, main), "{extra}");
+    // Maps, tokens and handouts are parts of their product: items of their own, linked.
+    for (part, main) in TTRPG_EXTRAS {
+        let part = uid_of(&library, part);
+        let main = uid_of(&library, main);
+        assert_ne!(part, main);
+        let detail = library.catalog().item_get(&part).unwrap().unwrap();
+        assert_eq!(detail.part_of.map(|p| p.uid), Some(main), "{part}");
     }
     let uid = uid_of(
         &library,
         "D&D 5e/Adventures/Curse of Strahd/Curse of Strahd.pdf",
     );
     let detail = library.catalog().item_get(&uid).unwrap().unwrap();
-    assert_eq!(detail.blobs.len(), 4);
+    assert_eq!(detail.blobs.len(), 1);
     assert_eq!(detail.blobs[0].role, "main");
-    assert!(detail.blobs[0].preferred);
-    assert!(detail.blobs[1..].iter().all(|b| b.role == "extra"));
+    let parts: Vec<(&str, Option<&str>)> = detail
+        .parts
+        .iter()
+        .map(|p| (p.title.as_str(), p.item_type.as_deref()))
+        .collect();
+    assert_eq!(
+        parts,
+        [
+            ("Curse of Strahd Maps", Some("Map")),
+            ("Tarokka Deck", Some("Handout"))
+        ]
+    );
     let s = library.catalog().suggestion_get(&uid).unwrap().unwrap();
     assert_eq!(s.fields["product"], "Curse of Strahd");
     assert!(!s.reasons.is_empty());
@@ -866,7 +885,7 @@ fn user_correction_survives_reanalysis_and_teaches_aliases() {
     let report = library
         .analyze(&NoProgress, &AtomicBool::new(false))
         .unwrap();
-    assert_eq!(report.items, TTRPG.len() - 1);
+    assert_eq!(report.items, TTRPG.len() + 3);
     let detail = library.catalog().item_get(&uid).unwrap().unwrap();
     assert_eq!(detail.item.status, "accepted");
     assert_eq!(detail.item.leaf_node, Some(leaf));
@@ -949,7 +968,14 @@ fn correction_alias_converges_similar_items() {
             .unwrap();
         let other = uid_of(&library, "Homebrew/Kingdoms of Ash - Bestiary.pdf");
         let s = library.catalog().suggestion_get(&other).unwrap().unwrap();
-        let systems = library.catalog().ontology_tree().unwrap();
+        // Places only, not the type tag "Core rules" the file names give.
+        let systems: Vec<_> = library
+            .catalog()
+            .ontology_tree()
+            .unwrap()
+            .into_iter()
+            .filter(|n| n.type_id == "system")
+            .collect();
         if teach {
             assert_eq!(path_of(&s), "Ashen Realms/Bestiaries");
             // The old proposed system was pruned: nothing uses it any more.
@@ -1536,4 +1562,58 @@ fn cancel_mid_extraction_stops_stuck_pdf_helpers() {
     let uid = uid_of(&library, "hang 0.pdf");
     let detail = library.catalog().item_get(&uid).unwrap().unwrap();
     assert!(!detail.signals.iter().any(|s| s.source == "pdfinfo"));
+}
+
+/// Organizing off (`[organize] enabled = false`): files are still grouped into items, but
+/// no place is suggested; turning it on suggests, turning it off again drops them.
+#[test]
+fn without_organizing_nothing_is_suggested() {
+    archivist_core::home::isolate_for_tests();
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    for (series, n) in [("Saga", 1), ("Saga", 2)] {
+        let xml = format!(
+            "<?xml version=\"1.0\"?><ComicInfo><Series>{series}</Series><Number>{n}</Number>\
+             <Publisher>Image</Publisher><Year>2012</Year></ComicInfo>"
+        );
+        write(
+            root,
+            &format!("Image/{series}/{series} v0{n}.cbz"),
+            &cbz(Some(&xml), &format!("{series}{n}")),
+        );
+    }
+    // Two pictures in one folder are one item.
+    write(root, "Art/Sketches/1.png", b"one");
+    write(root, "Art/Sketches/2.png", b"two");
+    let mut library = Library::create(root, "Comics", "comics").unwrap();
+    let mut config = library.config().clone();
+    config.organize.enabled = false;
+    library.save_config(config).unwrap();
+
+    let report = analyze(&mut library);
+    assert_eq!(report.suggestions, 0);
+    assert!(all_suggestions(&library).is_empty());
+    assert_eq!(items(&library).len(), 3, "the picture folder is one item");
+    assert!(items(&library).iter().all(|i| i.status == "inbox"));
+
+    let mut config = library.config().clone();
+    config.organize.enabled = true;
+    library.save_config(config).unwrap();
+    analyze(&mut library);
+    assert!(all_suggestions(&library)
+        .iter()
+        .any(|s| path_of(s) == "Image/Saga"));
+
+    let mut config = library.config().clone();
+    config.organize.enabled = false;
+    library.save_config(config).unwrap();
+    library.refresh_suggestions().unwrap();
+    assert!(all_suggestions(&library).is_empty());
+    assert!(items(&library).iter().all(|i| i.status == "inbox"));
+    let mut nodes = Vec::new();
+    flatten(&library.catalog().ontology_tree().unwrap(), "", &mut nodes);
+    assert!(
+        nodes.iter().all(|(_, _, status)| status != "proposed"),
+        "proposed places are dropped with their suggestions: {nodes:?}"
+    );
 }

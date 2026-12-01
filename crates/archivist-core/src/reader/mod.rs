@@ -1,7 +1,7 @@
 //! The in-app reader's file side (design §9.1): pages of comic archives, image files
 //! and folders of images ([`comic`]), PDF pages drawn by the `archivist-render` helper in its
-//! long-lived `--serve` mode ([`pdf`]), and EPUB files handed whole to the webview's
-//! EPUB renderer ([`epub_bytes`]).
+//! long-lived `--serve` mode ([`pdf`]), and the files inside EPUBs, handed one at a time
+//! to the webview's EPUB renderer ([`epub_entries`], [`epub_entry`]).
 //!
 //! Everything here is bounded like the cover readers: the same per-entry size limit,
 //! a byte budget for what is being decoded at once ([`BUDGET`]), a memory cap on the
@@ -47,8 +47,19 @@ impl BookKind {
 /// ([`cache::PageCache`]).
 pub(crate) use crate::extract::BUDGET;
 
-/// Largest EPUB handed to the webview (read whole into memory).
-pub const MAX_EPUB_BYTES: u64 = 200 * 1024 * 1024;
+/// Largest single file inside an EPUB handed to the webview (a chapter, a picture, a
+/// font): the cover readers' per-entry limit. The book itself has no size limit, since
+/// it is never read whole.
+pub const MAX_EPUB_ENTRY_BYTES: u64 = crate::thumbs::cover::MAX_ENTRY_BYTES;
+
+/// One file inside an EPUB.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct EpubEntry {
+    /// `/`-separated, as the book's own references name it.
+    pub name: String,
+    /// Uncompressed size, as the archive states it.
+    pub size: u64,
+}
 
 /// Why a page (or a book) cannot be shown.
 #[derive(Debug, thiserror::Error)]
@@ -83,22 +94,38 @@ impl From<crate::extract::ReadError> for ReaderError {
     }
 }
 
-/// The bytes of the EPUB at `path`, for the webview's renderer (it unpacks the book
-/// itself, inside a locked-down frame). Refused when larger than [`MAX_EPUB_BYTES`]
-/// or not a ZIP.
-pub fn epub_bytes(path: &Path) -> Result<Vec<u8>, ReaderError> {
-    let size = std::fs::metadata(path)?.len();
-    if size > MAX_EPUB_BYTES {
-        return Err(ReaderError::Unreadable(format!(
-            "the book is larger than {} MB",
-            MAX_EPUB_BYTES / (1024 * 1024)
-        )));
-    }
-    let _permit = BUDGET.acquire(size);
-    let bytes = std::fs::read(path)?;
-    if !bytes.starts_with(b"PK\x03\x04") {
+/// The files inside the EPUB at `path`, for the webview's renderer, which asks for them
+/// one at a time ([`epub_entry`]) and lays the book out itself, inside a locked-down
+/// frame. Only the ZIP's directory is read, with its limits
+/// ([`crate::extract::open_zip_file`]). Refused when the file is not a ZIP.
+pub fn epub_entries(path: &Path) -> Result<Vec<EpubEntry>, ReaderError> {
+    use crate::extract::archive::{list, sniff, Container};
+    if sniff(path)? != Some(Container::Zip) {
         return Err(ReaderError::Unreadable("not an EPUB (ZIP) file".into()));
     }
+    Ok(list(path, Container::Zip)?
+        .into_iter()
+        .map(|e| EpubEntry {
+            name: e.name,
+            size: e.size,
+        })
+        .collect())
+}
+
+/// The bytes of the file `name` inside the EPUB at `path`: at most
+/// [`MAX_EPUB_ENTRY_BYTES`], read within the shared [`BUDGET`].
+pub fn epub_entry(path: &Path, name: &str) -> Result<Vec<u8>, ReaderError> {
+    use crate::extract::archive::{read, sniff, Container};
+    if sniff(path)? != Some(Container::Zip) {
+        return Err(ReaderError::Unreadable("not an EPUB (ZIP) file".into()));
+    }
+    let (bytes, _permit) = read(
+        path,
+        Container::Zip,
+        name,
+        MAX_EPUB_ENTRY_BYTES,
+        Some(&BUDGET),
+    )?;
     Ok(bytes)
 }
 
@@ -143,17 +170,64 @@ mod tests {
     }
 
     #[test]
-    fn epubs_must_be_zips_within_the_cap() {
+    fn epubs_are_read_one_entry_at_a_time() {
         let dir = tempfile::tempdir().unwrap();
         let good = dir.path().join("a.epub");
-        std::fs::write(&good, b"PK\x03\x04rest").unwrap();
-        assert_eq!(epub_bytes(&good).unwrap(), b"PK\x03\x04rest");
+        std::fs::write(
+            &good,
+            crate::thumbs::test_images::zip_bytes(&[
+                ("mimetype", b"application/epub+zip"),
+                ("OEBPS/ch1.xhtml", b"<html>one</html>"),
+            ]),
+        )
+        .unwrap();
+        let names: Vec<_> = epub_entries(&good)
+            .unwrap()
+            .into_iter()
+            .map(|e| (e.name, e.size))
+            .collect();
+        assert_eq!(
+            names,
+            [("mimetype".into(), 20), ("OEBPS/ch1.xhtml".into(), 16)]
+        );
+        assert_eq!(
+            epub_entry(&good, "OEBPS/ch1.xhtml").unwrap(),
+            b"<html>one</html>"
+        );
+        assert!(matches!(
+            epub_entry(&good, "OEBPS/none.xhtml"),
+            Err(ReaderError::Unreadable(_))
+        ));
+
         let bad = dir.path().join("b.epub");
         std::fs::write(&bad, b"<html>").unwrap();
-        assert!(matches!(epub_bytes(&bad), Err(ReaderError::Unreadable(_))));
         assert!(matches!(
-            epub_bytes(&dir.path().join("gone.epub")),
+            epub_entries(&bad),
+            Err(ReaderError::Unreadable(_))
+        ));
+        assert!(matches!(
+            epub_entry(&bad, "mimetype"),
+            Err(ReaderError::Unreadable(_))
+        ));
+        assert!(matches!(
+            epub_entries(&dir.path().join("gone.epub")),
             Err(ReaderError::Io(_))
+        ));
+    }
+
+    #[test]
+    fn an_epub_entry_over_the_cap_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("big.epub");
+        let big = vec![b'a'; (MAX_EPUB_ENTRY_BYTES + 1) as usize];
+        std::fs::write(
+            &path,
+            crate::thumbs::test_images::zip_bytes(&[("OEBPS/big.xhtml", &big)]),
+        )
+        .unwrap();
+        assert!(matches!(
+            epub_entry(&path, "OEBPS/big.xhtml"),
+            Err(ReaderError::Unreadable(_))
         ));
     }
 

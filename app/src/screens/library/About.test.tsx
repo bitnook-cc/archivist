@@ -38,6 +38,8 @@ const item = {
   details: { year: "2012", series_year: "2012", publisher: "Image", pages: "160" },
   cloud: { download: null, freeUp: null, useFinder: false },
   cover: null,
+  partOf: null,
+  parts: [],
 } as Item;
 
 function fakeBackend(overrides: Partial<Backend> = {}) {
@@ -69,7 +71,7 @@ afterEach(() => {
 describe("About section", () => {
   it("shows details with plain labels and tags grouped by their group", async () => {
     fakeBackend();
-    useUI.setState({ library: { root: "R", name: "L", kind: "comics", levels: ["publisher", "series"], tagLevels: [], template: "", warnings: [], session: 1 } });
+    useUI.setState({ library: { root: "R", name: "L", kind: "comics", levels: ["publisher", "series"], tagLevels: [], template: "", organize: true, types: [], hiddenTypes: [], warnings: [], session: 1 } });
     render(wrap(<About item={item} />));
     expect(await screen.findByText("Genre")).toBeTruthy();
     expect(screen.getByText("Release year")).toBeTruthy();

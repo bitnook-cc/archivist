@@ -2,6 +2,8 @@ id = "books"
 label = "Books"
 description = "Author › Series › Book"
 extensions = ["epub", "pdf", "mobi", "azw3", "jpg", "jpeg", "png", "gif", "webp"]
+# Item types (closed list): every item has at most one; more can be added in settings.
+types = ["Novel", "Short stories", "Nonfiction", "Reference", "Comic", "Magazine", "Other"]
 
 [schema]
 levels = ["author", "series"]

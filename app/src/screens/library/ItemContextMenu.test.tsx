@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { setBackend, type Backend, type FileEntry, type Item, type ItemSummary } from "../../api";
 import { useToasts } from "../../ui";
 import { fileToShow, ItemContextMenu } from "./ItemContextMenu";
+import { RemoveMissingDialog, useRemoveMissing } from "./RemoveMissing";
 
 const file = (path: string, more: Partial<FileEntry> = {}): FileEntry =>
   ({ hash: "b3:00", path, size: 1, role: "main", preferred: false, mediaType: "application/pdf", state: "present", format: "PDF", namedAs: null, ...more }) as FileEntry;
@@ -28,6 +29,7 @@ function show(onActivate = vi.fn()) {
 
 afterEach(() => {
   cleanup();
+  useRemoveMissing.setState({ target: null });
   useToasts.setState({ toasts: [] });
 });
 
@@ -76,5 +78,46 @@ describe("fileToShow", () => {
     expect(fileToShow([file("a.jpg", { role: "extra" }), file("b.pdf")])?.path).toBe("b.pdf");
     expect(fileToShow([file("b.pdf", { preferred: true, state: "missing" }), file("c.zip", { role: "extra" })])?.path).toBe("c.zip");
     expect(fileToShow([file("b.pdf", { state: "missing" })])).toBeUndefined();
+  });
+});
+
+describe("removing a missing item", () => {
+  it("is offered only for an item whose files are gone, and asks first", async () => {
+    const itemsForgetMissing = vi.fn(async () => ({ items: 1, files: 1 }));
+    setBackend({ itemsForgetMissing } as unknown as Backend);
+    const missing = [{ uid: "u1", title: "Curse of Strahd", missing: true }, { uid: "u2", title: "Saga v01", missing: false }] as ItemSummary[];
+    render(
+      <>
+        <ItemContextMenu items={missing} onActivate={vi.fn()}>
+          <div role="listbox">
+            <div role="option" id="item-u1">Curse of Strahd</div>
+            <div role="option" id="item-u2">Saga v01</div>
+          </div>
+        </ItemContextMenu>
+        <RemoveMissingDialog />
+      </>,
+    );
+    fireEvent.contextMenu(screen.getByText("Saga v01"));
+    await screen.findByRole("menuitem", { name: "Open" });
+    expect(screen.queryByRole("menuitem", { name: /Remove from library/ })).toBeNull();
+    fireEvent.keyDown(document.activeElement ?? document.body, { key: "Escape" });
+    cleanup();
+    render(
+      <>
+        <ItemContextMenu items={missing} onActivate={vi.fn()}>
+          <div role="listbox">
+            <div role="option" id="item-u1">Curse of Strahd</div>
+          </div>
+        </ItemContextMenu>
+        <RemoveMissingDialog />
+      </>,
+    );
+    fireEvent.contextMenu(screen.getByText("Curse of Strahd"));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Remove from library…" }));
+    expect(await screen.findByRole("dialog", { name: "Remove “Curse of Strahd” from the library?" })).toBeTruthy();
+    expect(itemsForgetMissing).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Remove" }));
+    await waitFor(() => expect(itemsForgetMissing).toHaveBeenCalledWith(["u1"]));
+    await waitFor(() => expect(useToasts.getState().toasts.slice(-1)[0]?.title).toBe("Removed 1 item from the library"));
   });
 });

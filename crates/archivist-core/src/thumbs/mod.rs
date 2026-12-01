@@ -55,7 +55,8 @@ pub const THUMB_DIR: &str = "thumbs";
 /// Bump when cover selection or rendering changes: "no cover" markers of older
 /// versions are retried. (Existing thumbnails are kept; delete the folder to redo them.)
 /// 3: PDF page rendering, so PDFs that had no cover are tried again.
-pub const THUMB_VERSION: u32 = 3;
+/// 4: PDFs over 200 MB are rendered (they were refused before), so they are tried again.
+pub const THUMB_VERSION: u32 = 4;
 /// Written after the version in a PDF's "no cover" marker when no renderer was set:
 /// retried once one is.
 const UNRENDERED: &str = "unrendered";
@@ -764,7 +765,7 @@ fn encode_sizes(image: &DynamicImage) -> std::result::Result<Vec<(ThumbSize, Vec
 }
 
 /// JPEG bytes of `image`, flattened onto white when it has transparency.
-fn encode_jpeg(image: &DynamicImage) -> std::result::Result<Vec<u8>, String> {
+pub(crate) fn encode_jpeg(image: &DynamicImage) -> std::result::Result<Vec<u8>, String> {
     let rgb = if image.color().has_alpha() {
         let rgba = image.to_rgba8();
         let mut rgb = image::RgbImage::new(rgba.width(), rgba.height());

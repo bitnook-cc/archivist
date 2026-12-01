@@ -75,7 +75,14 @@ fn run<R: Runtime>(app: &AppHandle<R>, root: PathBuf) -> Result<(), String> {
                     }
                 };
                 match book.kind.as_str() {
-                    "epub" => checks.push((item.title.clone(), base("book"), "fetch")),
+                    "epub" => {
+                        checks.push((format!("{} files", item.title), base("entries"), "fetch"));
+                        checks.push((
+                            format!("{} container", item.title),
+                            format!("{}?n=META-INF%2Fcontainer.xml", base("entry")),
+                            "fetch",
+                        ));
+                    }
                     "pdf" => {
                         for p in 0..book.pages.min(2) {
                             checks.push((

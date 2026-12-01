@@ -1,13 +1,14 @@
 // Downloading online-only files and freeing up space: the confirmation (with the free-space and
 // "being read" questions), the progress banner, and the buttons that start a request.
 import { useQuery } from "@tanstack/react-query";
-import { Cloud, CloudDownload, HardDriveDownload, TriangleAlert, X } from "lucide-react";
+import { Cloud, CloudDownload, HardDriveDownload, Tag, TriangleAlert, X } from "lucide-react";
 import { useEffect, useState } from "react";
 import { api, type CloudAction, type CloudPlan, type CloudScope } from "../../api";
 import { libKey } from "../../api/queries";
 import { confirmText, downloadAllLabel, downloadSomeLabel, freeUpSomeLabel, inUseText, progressText } from "../../lib/cloud";
 import { plural } from "../../lib/format";
 import { askCloud, useCloud } from "../../state/cloud";
+import { askTagging } from "../../state/tagging";
 import { useUI } from "../../state/store";
 import { Button, Dialog, IconButton, Loading, ProgressBar, toast } from "../../ui";
 
@@ -40,7 +41,7 @@ export function DownloadAllButton() {
   );
 }
 
-/** Several items selected: "12 selected · Download 12 files (860 MB) · Free up 2.1 GB". */
+/** Several items selected: "12 selected · Add tag… · Remove tag… · Download 12 files (860 MB) · Free up 2.1 GB". */
 export function SelectionBar() {
   const selection = useUI((s) => s.selection);
   const select = useUI((s) => s.select);
@@ -52,6 +53,12 @@ export function SelectionBar() {
   return (
     <div className="selection-bar" role="region" aria-label="Selected items">
       <span className="selection-bar__count">{plural(selection.length, "item")} selected</span>
+      <Button size="sm" variant="secondary" icon={<Tag size={14} />} onClick={() => askTagging({ kind: "add", uids: selection })}>
+        Add tag…
+      </Button>
+      <Button size="sm" variant="ghost" icon={<X size={14} />} onClick={() => askTagging({ kind: "remove", uids: selection })}>
+        Remove tag…
+      </Button>
       {!running && !!download.data?.files && (
         <Button size="sm" variant="secondary" icon={<CloudDownload size={14} />} onClick={() => askCloud("download", scope)}>
           {downloadSomeLabel(download.data.files, download.data.bytes)}

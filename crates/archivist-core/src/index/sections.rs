@@ -16,10 +16,9 @@
 //! make the outline. The section's text is cleaned with [`clean::clean_section`].
 //!
 //! EPUBs are read in this process from an already opened file
-//! ([`crate::cloud::open_local`]), with the reader's limits: at most
-//! [`crate::reader::MAX_EPUB_BYTES`], the ZIP directory limits of
-//! [`crate::extract::open_zip_file`], at most [`MAX_SPINE`] spine items and
-//! [`MAX_DOC_BYTES`] per spine document. A spine document listed in
+//! ([`crate::cloud::open_local`]), one spine document at a time, so the book's own
+//! size doesn't matter: the ZIP directory limits of [`crate::extract::open_zip_file`],
+//! at most [`MAX_SPINE`] spine items and [`MAX_DOC_BYTES`] per spine document. A spine document listed in
 //! `META-INF/encryption.xml` (DRM) declines the book.
 
 use super::clean;
@@ -655,13 +654,6 @@ pub(crate) fn epub_sections(
     file: File,
     cancel: &AtomicBool,
 ) -> Result<Option<Sections>, ReadError> {
-    let size = file.metadata()?.len();
-    if size > crate::reader::MAX_EPUB_BYTES {
-        return Err(ReadError::Bad(format!(
-            "the book is larger than {} MB",
-            crate::reader::MAX_EPUB_BYTES / (1024 * 1024)
-        )));
-    }
     let mut archive = crate::extract::open_zip_file(file)?;
     let container = entry_text(&mut archive, "META-INF/container.xml")?
         .ok_or_else(|| ReadError::Bad("not an EPUB (no META-INF/container.xml)".into()))?;

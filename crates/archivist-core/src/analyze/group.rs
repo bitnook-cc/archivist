@@ -49,6 +49,9 @@ pub(crate) struct Group {
     pub anchor: Option<usize>,
     /// A folder of images: the item is named after its folder.
     pub images: bool,
+    /// A part of a product (a map, tokens, a handout): the product's main file. The
+    /// group is an item of its own, linked to the product's item, never joined into it.
+    pub part_of: Option<usize>,
 }
 
 impl Group {
@@ -57,8 +60,26 @@ impl Group {
             members,
             anchor: None,
             images: false,
+            part_of: None,
         }
     }
+
+    /// A part of the product whose main file is `product`.
+    fn part(members: Vec<(usize, &'static str)>, product: usize) -> Group {
+        Group {
+            part_of: Some(product),
+            ..Group::of(members)
+        }
+    }
+}
+
+/// Item types whose files are parts of a product rather than the product itself.
+const PART_TYPES: &[&str] = &["Map", "Token", "Handout"];
+
+/// Whether the file at `rel` (relative to its product folder, or a bare file name) is a
+/// part of the product: under `Maps/`, `Tokens/`, `Handouts/`, or named as one.
+pub(crate) fn is_part(rel: &str) -> bool {
+    crate::extract::type_hint(rel).is_some_and(|t| PART_TYPES.contains(&t))
 }
 
 /// Role of the images of a folder item other than its main one.
@@ -83,7 +104,11 @@ pub(crate) fn is_cover_image(name: &str) -> bool {
 /// The title of an item that is a folder of images: the folder's name with `_` and
 /// `.` as spaces (like a file name's title, but nothing is an extension).
 pub(crate) fn folder_title(dir: &str) -> String {
-    let name = dir.rsplit('/').next().unwrap_or(dir);
+    let (parent, name) = split_path(dir);
+    // `Curse of Strahd/Maps` is "Curse of Strahd Maps": "Maps" alone says little.
+    if !parent.is_empty() && EXTRA_DIRS.contains(&normalize_text(name).as_str()) {
+        return format!("{} {}", folder_title(parent), folder_title(name));
+    }
     let cleaned = name
         .replace(['_', '.'], " ")
         .split_whitespace()
@@ -386,6 +411,8 @@ pub(crate) fn plan(
 ) -> Vec<Group> {
     let mut groups = Vec::new();
     let mut grouped: HashSet<usize> = HashSet::new();
+    // Pictures that are parts of a product (in its `Maps/`), with the product's main file.
+    let mut part_images: BTreeMap<usize, usize> = BTreeMap::new();
 
     if products {
         // 1. Product folders.
@@ -404,14 +431,32 @@ pub(crate) fn plan(
             let Some(&main_index) = members.iter().find(|&&i| files[i].path == main_path) else {
                 continue;
             };
+            let prefix = format!("{dir}/");
+            let rel = |i: usize| {
+                files[i]
+                    .path
+                    .strip_prefix(&prefix)
+                    .unwrap_or(&files[i].path)
+            };
+            // Maps, tokens and handouts are items of their own, parts of the product:
+            // a document alone, pictures per folder (below).
+            let (parts, own): (Vec<usize>, Vec<usize>) = members
+                .iter()
+                .copied()
+                .filter(|&i| i != main_index)
+                .partition(|&i| is_part(rel(i)));
+            for i in parts {
+                grouped.insert(i);
+                if is_image_name(split_path(&files[i].path).1) {
+                    part_images.insert(i, main_index);
+                } else {
+                    groups.push(Group::part(vec![(i, "main")], main_index));
+                }
+            }
             let mut group = vec![(main_index, "main")];
-            group.extend(
-                members
-                    .iter()
-                    .filter(|&&i| i != main_index)
-                    .map(|&i| (i, "extra")),
-            );
-            grouped.extend(members);
+            group.extend(own.iter().map(|&i| (i, "extra")));
+            grouped.insert(main_index);
+            grouped.extend(own);
             if group.len() > 1 {
                 groups.push(Group::of(group));
             }
@@ -468,6 +513,12 @@ pub(crate) fn plan(
             };
             let mut members: BTreeMap<usize, Vec<(usize, &'static str)>> = BTreeMap::new();
             for &i in owner.keys() {
+                // `Curse of Strahd - Maps.pdf` is a part of `Curse of Strahd.pdf`.
+                if is_part(split_path(&files[i].path).1) {
+                    grouped.insert(i);
+                    groups.push(Group::part(vec![(i, "main")], root(i)));
+                    continue;
+                }
                 members.entry(root(i)).or_default().push((i, "extra"));
             }
             for (main, mut extras) in members {
@@ -517,7 +568,26 @@ pub(crate) fn plan(
             groups.push(Group::of(group));
         }
     }
-    groups.extend(gather_images(files, &grouped));
+    // Parts that are pictures: gathered per folder like any pictures, each folder (or a
+    // lone picture) an item linked to its product.
+    let claimed: HashSet<usize> = grouped
+        .iter()
+        .copied()
+        .filter(|i| !part_images.contains_key(i))
+        .collect();
+    for mut group in gather_images(files, &claimed) {
+        group.part_of = group
+            .members
+            .iter()
+            .find_map(|(i, _)| part_images.get(i).copied());
+        for (i, _) in &group.members {
+            part_images.remove(i);
+        }
+        groups.push(group);
+    }
+    for (image, main) in part_images {
+        groups.push(Group::part(vec![(image, "main")], main));
+    }
     attach_lone_images(files, &mut groups);
     groups
 }
@@ -616,6 +686,7 @@ fn gather_images(files: &[FileRef], claimed: &HashSet<usize>) -> Vec<Group> {
             members,
             anchor: anchor.filter(|&a| files[a].item != files[main].item),
             images: true,
+            part_of: None,
         });
     }
     groups
@@ -686,37 +757,39 @@ mod tests {
         let dirs = DirIndex::new(f.iter().map(|f| f.path.as_str()));
         let groups = plan(&f, &dirs, true, &no_classifier);
         let got = names(&f, &groups);
-        assert!(got.contains(&vec![
-            (
-                "D&D 5e/Adventures/Curse of Strahd/Curse of Strahd.pdf".into(),
-                "main"
-            ),
-            (
-                "D&D 5e/Adventures/Curse of Strahd/Maps/castle.jpg".into(),
-                "extra"
-            ),
-            (
-                "D&D 5e/Adventures/Curse of Strahd/Maps/village.jpg".into(),
-                "extra"
-            ),
-        ]));
-        assert!(got.contains(&vec![
-            ("D&D 5e/Adventures/Tomb of Annihilation.pdf".into(), "main"),
-            (
-                "D&D 5e/Adventures/Tomb of Annihilation - Maps.zip".into(),
-                "extra"
-            ),
-            (
-                "D&D 5e/Adventures/Tomb of Annihilation - Player Handouts.pdf".into(),
-                "extra"
-            ),
-        ]));
-        assert!(got.contains(&vec![
-            ("Mothership/Dead Planet/Dead_Planet.pdf".into(), "main"),
-            ("Mothership/Dead Planet/Handouts/h1.png".into(), "extra"),
-        ]));
+        // Maps, tokens and handouts are items of their own, parts of their product:
+        // pictures per folder, documents alone. Nothing else joins these products.
+        let part = |first: &str| -> Option<String> {
+            groups
+                .iter()
+                .find(|g| f[g.members[0].0].path == first)
+                .and_then(|g| g.part_of)
+                .map(|i| f[i].path.clone())
+        };
+        assert!(got.contains(&owned(&[
+            ("D&D 5e/Adventures/Curse of Strahd/Maps/castle.jpg", "main"),
+            ("D&D 5e/Adventures/Curse of Strahd/Maps/village.jpg", PAGE),
+        ])));
+        assert_eq!(
+            part("D&D 5e/Adventures/Curse of Strahd/Maps/castle.jpg").as_deref(),
+            Some("D&D 5e/Adventures/Curse of Strahd/Curse of Strahd.pdf")
+        );
+        for doc in [
+            "D&D 5e/Adventures/Tomb of Annihilation - Maps.zip",
+            "D&D 5e/Adventures/Tomb of Annihilation - Player Handouts.pdf",
+        ] {
+            assert!(got.contains(&owned(&[(doc, "main")])), "{doc}: {got:#?}");
+            assert_eq!(
+                part(doc).as_deref(),
+                Some("D&D 5e/Adventures/Tomb of Annihilation.pdf")
+            );
+        }
+        assert_eq!(
+            part("Mothership/Dead Planet/Handouts/h1.png").as_deref(),
+            Some("Mothership/Dead Planet/Dead_Planet.pdf")
+        );
         // A quickstart is its own product, and a classifier folder is not a product.
-        assert_eq!(got.len(), 3, "{got:#?}");
+        assert_eq!(got.len(), 4, "{got:#?}");
     }
 
     #[test]
@@ -730,12 +803,10 @@ mod tests {
         ]);
         let dirs = DirIndex::new(f.iter().map(|f| f.path.as_str()));
         let got = names(&f, &plan(&f, &dirs, true, &no_classifier));
+        // Only the map is gathered (as a part); the adventures stay their own items.
         assert_eq!(
             got,
-            vec![vec![
-                ("Frobnitz RPG/Frobnitz RPG.pdf".into(), "main"),
-                ("Frobnitz RPG/Maps/World.png".into(), "extra"),
-            ]],
+            vec![owned(&[("Frobnitz RPG/Maps/World.png", "main")])],
             "{got:#?}"
         );
     }
@@ -930,9 +1001,8 @@ mod tests {
             got,
             vec![
                 owned(&[
-                    ("Frobnitz RPG/Frobnitz RPG.pdf", "main"),
-                    ("Frobnitz RPG/Maps/a.png", "extra"),
-                    ("Frobnitz RPG/Maps/b.png", "extra"),
+                    ("Frobnitz RPG/Maps/a.png", "main"),
+                    ("Frobnitz RPG/Maps/b.png", PAGE)
                 ]),
                 owned(&[("Loose Art/x.png", "main"), ("Loose Art/y.png", PAGE)]),
             ]

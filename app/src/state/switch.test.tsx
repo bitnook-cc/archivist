@@ -29,6 +29,9 @@ const lib = (root: string, session: number): LibraryInfo => ({
   levels: ["publisher", "series"],
   tagLevels: [],
   template: "",
+  organize: true,
+  types: [],
+  hiddenTypes: [],
   warnings: [],
   session,
 });

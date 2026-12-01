@@ -1,12 +1,13 @@
 // Settings › Tags: the library's tag groups ("Genre", "Writer", your own), their values, rename,
 // merge and remove. Changes apply right away (not part of the settings draft).
-import { CalendarRange, ChevronRight, Pencil, Plus, Trash2 } from "lucide-react";
+import { CalendarRange, ChevronRight, Folder, Pencil, Plus, Trash2 } from "lucide-react";
 import { useState, type FormEvent } from "react";
 import type { Facet, TagValue } from "../../api";
-import { useFacetAdd, useFacetRemove, useFacetRename, useFacets, useNodeMerge, useNodeRename, useTagValues, settle } from "../../api/queries";
+import { useFacetAdd, useFacetRemove, useFacetRename, useFacets, useNodeMerge, useNodeRename, useTagRuleRemove, useTagRules, useTagValues, settle } from "../../api/queries";
 import { plural } from "../../lib/format";
 import { useBusy } from "../../state/store";
-import { Button, IconButton, Loading, TextField, toast } from "../../ui";
+import { BUSY_HINT } from "../../state/store";
+import { Button, DropdownMenu, IconButton, Loading, TextField, toast } from "../../ui";
 
 const failed = (title: string) => (e: unknown) => toast({ tone: "error", title, description: String(e) });
 
@@ -53,7 +54,63 @@ export function TagsPane() {
           Add group
         </Button>
       </form>
+      <FolderRules />
     </div>
+  );
+}
+
+/** Folder rules: "Everything in D&D is Game system D&D", files added later too (design §4.2). */
+function FolderRules() {
+  const rules = useTagRules();
+  const facets = useFacets();
+  const remove = useTagRuleRemove();
+  const busy = useBusy();
+  const groupLabel = (id: string) => facets.data?.find((f) => f.id === id)?.label ?? id;
+  const drop = (id: number, value: string, keepTags: boolean) =>
+    settle(remove.mutateAsync({ id, keepTags }), {
+      onSuccess: (n) =>
+        toast({
+          tone: "success",
+          title: "Removed the folder rule",
+          description: keepTags ? `${plural(n, "item")} keep “${value}” as your own tag.` : `“${value}” was taken off ${plural(n, "item")}.`,
+        }),
+      onError: failed("Couldn’t remove that rule"),
+    });
+  return (
+    <section className="folder-rules" aria-labelledby="folder-rules-title">
+      <h3 id="folder-rules-title">Folder rules</h3>
+      <p className="muted">
+        Everything in a folder gets a tag, files added later too. Add one from a folder’s right-click menu in the sidebar (Tag everything in this folder, or Tag by subfolder).
+      </p>
+      {rules.isLoading ? (
+        <Loading />
+      ) : !rules.data?.length ? (
+        <p className="folder-rules__empty">No folder rules yet.</p>
+      ) : (
+        <ul className="folder-rules__list" role="list">
+          {rules.data.map((r) => (
+            <li key={r.id} className="folder-rules__row">
+              <Folder size={14} aria-hidden className="folder-rules__icon" />
+              <span className="folder-rules__folder" title={r.folder}>
+                {r.folder}
+              </span>
+              <span className="folder-rules__tag">
+                {groupLabel(r.facet)}: <strong>{r.value}</strong>
+              </span>
+              <span className="tag-group__meta">{plural(r.items, "item")}</span>
+              <DropdownMenu
+                align="end"
+                trigger={<IconButton size="sm" label={`Remove the rule for ${r.folder}`} icon={<Trash2 size={14} />} disabled={busy || remove.isPending} title={busy ? BUSY_HINT : undefined} />}
+                items={[
+                  { label: "Remove the rule, keep its tags", onSelect: () => drop(r.id, r.value, true) },
+                  { label: "Remove the rule and its tags", danger: true, onSelect: () => drop(r.id, r.value, false) },
+                ]}
+              />
+            </li>
+          ))}
+        </ul>
+      )}
+    </section>
   );
 }
 

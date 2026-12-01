@@ -1,3 +1,4 @@
+import type { EpubLoader } from "./epub";
 import type {
   BackupRef,
   BackupRestored,
@@ -8,7 +9,10 @@ import type {
   CloudScope,
   Facet,
   FacetCounts,
+  AssistantImported,
+  AssistantStatus,
   FilingResult,
+  ForgetReport,
   OpenOutcome,
   HistoryEntry,
   Item,
@@ -33,6 +37,7 @@ import type {
   IndexProgress,
   OutlineItem,
   PageFind,
+  FindPages,
   ReaderBook,
   ReaderContent,
   InsideQuery,
@@ -48,6 +53,12 @@ import type {
   LookupScope,
   ServicePage,
   TagValue,
+  BulkTagReport,
+  FolderInfo,
+  FolderTag,
+  SelectionTag,
+  SubfolderTag,
+  TagRule,
   ThumbReady,
   UpdateInfo,
 } from "./types";
@@ -63,7 +74,8 @@ export interface Backend {
   /** Native folder dialog (shown by the core; library commands only accept folders picked here or on the recent list). */
   pickFolder(title: string): Promise<string | null>;
 
-  libraryCreate(root: string, name: string, kind: string): Promise<LibraryInfo>;
+  /** `organize`: suggest places and organize files (off by default: a searchable catalog). */
+  libraryCreate(root: string, name: string, kind: string, organize?: boolean): Promise<LibraryInfo>;
   /** `force`: open even though another computer seems to have it open. */
   libraryOpen(root: string, force?: boolean): Promise<OpenOutcome>;
   /** Restore the newest-or-chosen backup of a library that couldn't be opened, then open it. */
@@ -119,6 +131,20 @@ export interface Backend {
   itemAssignPath(uid: string, names: string[], teach?: string[]): Promise<number | null>;
   /** Take back a placement that waits for Organize; the item gets a suggestion again. */
   itemUnplace(uid: string): Promise<void>;
+  /**
+   * "Remove from library": forget the missing files of these items (of every item with one when
+   * omitted) and delete the items left without a file. Files on disk are never touched.
+   */
+  itemsForgetMissing(uids?: string[]): Promise<ForgetReport>;
+
+  /** Settings › Assistant: permission to read files, progress, and how an MCP client starts the server. */
+  assistantStatus(): Promise<AssistantStatus>;
+  /** Let the assistant read the open library's files on this computer, or not. */
+  assistantAllow(allow: boolean): Promise<AssistantStatus>;
+  /** Forget every answer of the assistant (its tags go; every item is pending again). Resolves to the tags removed. */
+  assistantReset(): Promise<number>;
+  /** The assistant's answers were applied. */
+  onAssistantImported(cb: (e: AssistantImported) => void): Promise<Unlisten>;
   /** Keep a late file in (or add it to) its item, or make it an item of its own. Resolves to the item it belongs to. */
   attachmentDecide(hash: string, keep: boolean): Promise<string>;
 
@@ -145,6 +171,24 @@ export interface Backend {
   tagsRemoveSource(source: string): Promise<number>;
   /** Applied tags per source (e.g. { "provider:comicvine": 120, "comicinfo": 840 }). */
   tagSourceCounts(): Promise<Record<string, number>>;
+
+  /** The library's folders on disk that hold items, by path, with how many items are under each. */
+  foldersList(): Promise<FolderInfo[]>;
+  /** Open a folder of the library (one `foldersList` gives) in the file manager. */
+  openFolder(path: string): Promise<void>;
+  /** The tags the items `uids` have, and on how many of them (most common first). */
+  selectionTags(uids: string[]): Promise<SelectionTag[]>;
+  /** Tag the items `uids` as the user (a type replaces each item's type). */
+  itemsTagAdd(uids: string[], facet: string, name: string): Promise<{ tag: ItemTag; report: BulkTagReport }>;
+  /** Remove a tag from the items `uids`; it stays removed. Resolves to how many had it. */
+  itemsTagRemove(uids: string[], id: number): Promise<number>;
+  /** "Tag by subfolder": what each folder directly in `folder` ("" = the library folder) would get in `facet`. */
+  subfolderTags(folder: string, facet: string): Promise<SubfolderTag[]>;
+  /** Tag everything under each folder with its value. `keep`: as folder rules, so files added later get it too. */
+  foldersTag(facet: string, folders: FolderTag[], keep: boolean): Promise<BulkTagReport>;
+  tagRulesList(): Promise<TagRule[]>;
+  /** Remove a folder rule; its tags go too unless `keepTags` (then they become the user's). Resolves to how many items had them. */
+  tagRuleRemove(id: number, keepTags: boolean): Promise<number>;
 
   planBuild(): Promise<PlanPreview>;
   /** Resolves when finished. `exclude`: item uids to leave out. */
@@ -232,6 +276,8 @@ export interface Backend {
   searchInside(query: InsideQuery): Promise<InsideResults>;
   /** Where `terms` are on page `page` of an open PDF (no matches for other books). */
   readerFind(token: string, page: number, terms: string[]): Promise<PageFind>;
+  /** The reader's own find (no index needed): the pages of an open PDF with `terms`, from page `from` up to `until` (the end), for a moment; call again from `next`. */
+  readerFindPages(token: string, terms: string[], from: number, until?: number): Promise<FindPages>;
   /** The bookmarks of an open PDF, for the contents panel (empty for other books, or when there are none). */
   readerOutline(token: string): Promise<OutlineItem[]>;
   /** Close a book: its page URLs stop working. */
@@ -243,8 +289,8 @@ export interface Backend {
   readerSetRtl(token: string, rtl: boolean): Promise<void>;
   /** URL of page `page` (from 0); PDFs are drawn `width` device pixels wide. */
   readerPageUrl(book: ReaderBook, page: number, width?: number): string;
-  /** URL of the whole EPUB file of an open book. */
-  readerBookUrl(book: ReaderBook): string;
+  /** The files of an open EPUB, read one at a time as the renderer asks for them. */
+  readerEpubLoader(book: ReaderBook): Promise<EpubLoader>;
   /** Set an item's reading status (Details). */
   itemSetReading(uid: string, reading: ReadingStatus): Promise<{ reading: ReadingStatus }>;
   /** Choose which cover an item shows (Details): its file's own or the online one. */
@@ -274,6 +320,10 @@ export interface Backend {
 
   /** Native menu items (`menu://<id>` events), e.g. "new-library", "settings". */
   onMenu(cb: (id: MenuId) => void): Promise<Unlisten>;
+  /** Fill File › Open Recent Document (the most recently read first). */
+  menuSetRecentDocuments(items: { uid: string; title: string }[]): Promise<void>;
+  /** File › Open Recent Document: a document to open. */
+  onOpenDocument(cb: (uid: string) => void): Promise<Unlisten>;
 }
 
 export type MenuId =
@@ -284,4 +334,6 @@ export type MenuId =
   | "rescan"
   | "settings"
   | "find"
-  | "toggle-inspector";
+  | "toggle-inspector"
+  | "back"
+  | "forward";

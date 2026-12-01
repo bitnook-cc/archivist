@@ -101,6 +101,16 @@ impl ReadOnlyLibrary {
     }
 
     /// The library folder.
+    /// The catalog, for the read queries of this crate ([`crate::assistant`]).
+    pub(crate) fn catalog_ref(&self) -> &Catalog {
+        &self.catalog
+    }
+
+    /// The library's `.archivist/` folder.
+    pub fn meta_dir(&self) -> PathBuf {
+        self.root.join(META_DIR)
+    }
+
     pub fn root(&self) -> &Path {
         &self.root
     }

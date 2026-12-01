@@ -1,6 +1,6 @@
-import { BookOpen, ChevronRight, Cloud, CloudDownload, FileText, HelpCircle, PanelRightClose, PanelRightOpen, Pencil, TriangleAlert } from "lucide-react";
+import { BookOpen, ChevronRight, Cloud, CloudDownload, FileQuestion, FileText, HelpCircle, PanelRightClose, PanelRightOpen, Pencil, Trash2, TriangleAlert } from "lucide-react";
 import { useState } from "react";
-import { api, type CoverChoice, type Item, type ReadingStatus } from "../../api";
+import { api, type CoverChoice, type Item, type ItemLink, type ReadingStatus } from "../../api";
 import { applyReading, useReader } from "../../state/reader";
 import { invalidateLibrary, useAssignPath, useItem } from "../../api/queries";
 import { clueStrength, clueText, coverSeed, fieldLabel, itemSubtitle, sourceLabel, statusOf } from "../../lib/format";
@@ -12,6 +12,7 @@ import { downloadItemLabel, freeUpItemLabel, USE_FINDER } from "../../lib/cloud"
 import { AskLookupsButton } from "./AskLookups";
 import { About } from "./About";
 import { ItemFiles } from "./ItemFiles";
+import { askRemoveMissing } from "./RemoveMissing";
 
 export function Inspector() {
   const uid = useUI((s) => s.selectedUid);
@@ -59,6 +60,7 @@ function InspectorBody({ item }: { item: Item }) {
   const assign = useAssignPath();
   const [picking, setPicking] = useState(false);
   const status = statusOf(item.status);
+  const organize = useUI((s) => s.library?.organize ?? false);
 
   return (
     <div className="insp" key={item.uid}>
@@ -77,12 +79,15 @@ function InspectorBody({ item }: { item: Item }) {
         </div>
       </div>
       {item.onlineOnly && !item.missing && <OnlineOnly item={item} />}
+      {item.missing && <MissingNote item={item} />}
       {item.readKind && !item.missing && <ReadButton item={item} />}
 
+      {/* Off, organizing shows only where an item was already put; it offers nothing to change. */}
+      {(organize || item.path.length > 0) && (
       <section className="insp__section">
         <div className="insp__section-head">
-          <h3>{item.status === "proposed" ? "Suggested place" : "Place in library"}</h3>
-          {item.path.length > 0 && (
+          <h3>{item.status === "proposed" && organize ? "Suggested place" : "Place in library"}</h3>
+          {organize && item.path.length > 0 && (
             <button type="button" className="link insp__change" disabled={busy || assign.isPending} title={busy ? BUSY_HINT : undefined} onClick={() => setPicking(true)}>
               Change…
             </button>
@@ -115,12 +120,13 @@ function InspectorBody({ item }: { item: Item }) {
             </Button>
           </>
         )}
-        {(item.status === "inbox" || item.status === "proposed") && !item.onlineOnly && (
+        {(item.status === "inbox" || item.status === "proposed") && !item.onlineOnly && organize && (
           <div className="insp__ask">
             <AskLookupsButton scope={{ kind: "items", uids: [item.uid] }} count={1} single size="sm" />
           </div>
         )}
       </section>
+      )}
       <HierarchyPicker
         open={picking}
         onOpenChange={setPicking}
@@ -142,12 +148,14 @@ function InspectorBody({ item }: { item: Item }) {
 
       <About item={item} />
 
+      {(item.partOf || item.parts.length > 0) && <Parts item={item} />}
+
       <section className="insp__section">
         <ItemFiles item={item} />
         <FreeUp item={item} />
       </section>
 
-      {item.signals.length > 0 && <WhyHere item={item} />}
+      {organize && item.signals.length > 0 && <WhyHere item={item} />}
     </div>
   );
 }
@@ -206,6 +214,63 @@ function OnlineOnly({ item }: { item: Item }) {
             {fraction != null ? `Downloading… ${Math.round(fraction * 100)}%` : downloadItemLabel(bytes)}
           </Button>
         )}
+      </div>
+    </div>
+  );
+}
+
+/**
+ * The product a map, token sheet or handout belongs to, and a product's own parts (design §6.5):
+ * each opens in Details.
+ */
+function Parts({ item }: { item: Item }) {
+  const select = useUI((s) => s.select);
+  const link = (l: ItemLink) => (
+    <button type="button" className="chip insp__part" onClick={() => select(l.uid)} title={`Show “${l.title}”`}>
+      <span className="insp__part-title">{l.title}</span>
+      {l.itemType && <span className="insp__part-type">{l.itemType}</span>}
+    </button>
+  );
+  return (
+    <section className="insp__section">
+      {item.partOf && (
+        <>
+          <h3>Part of</h3>
+          <div className="insp__parts">{link(item.partOf)}</div>
+        </>
+      )}
+      {item.parts.length > 0 && (
+        <>
+          <h3>Maps and extras</h3>
+          <div className="insp__parts">
+            {item.parts.map((p) => (
+              <span key={p.uid}>{link(p)}</span>
+            ))}
+          </div>
+        </>
+      )}
+    </section>
+  );
+}
+
+/** A file of this item is gone from disk: Archivist can forget it ("Remove from library…"). */
+function MissingNote({ item }: { item: Item }) {
+  const busy = useBusy();
+  return (
+    <div className="insp__cloud">
+      <FileQuestion size={14} aria-hidden className="insp__cloud-icon" />
+      <div className="insp__cloud-body">
+        <span>Not in the library folder any more: moved or deleted outside Archivist. If it comes back, the next scan finds it.</span>
+        <Button
+          size="sm"
+          variant="secondary"
+          icon={<Trash2 size={14} />}
+          disabled={busy}
+          title={busy ? BUSY_HINT : undefined}
+          onClick={() => askRemoveMissing({ uids: [item.uid], count: 1, title: item.title })}
+        >
+          Remove from library…
+        </Button>
       </div>
     </div>
   );

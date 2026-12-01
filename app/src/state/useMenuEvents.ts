@@ -5,6 +5,8 @@ import { openLibraryAt } from "./openFlow";
 import { toast } from "../ui";
 import { ORGANIZING_HINT, useUI } from "./store";
 import { askDeleteLibrary } from "../screens/settings/DeleteLibrary";
+import { useReader } from "./reader";
+import { goBack, goForward } from "./navigation";
 
 /** Close the open library; false (with a toast) if that isn't possible right now. */
 async function closeOpen(): Promise<boolean> {
@@ -38,6 +40,11 @@ export async function handleMenu(id: MenuId) {
       break;
     }
     case "close-library":
+      // Ctrl+W with a document shown closes its tab, not the library.
+      if (useReader.getState().active) {
+        useReader.getState().close();
+        return;
+      }
       if (!s.library) return;
       await closeOpen();
       break;
@@ -57,6 +64,12 @@ export async function handleMenu(id: MenuId) {
       break;
     case "toggle-inspector":
       if (s.library) s.toggleInspector();
+      break;
+    case "back":
+      goBack();
+      break;
+    case "forward":
+      goForward();
       break;
   }
 }

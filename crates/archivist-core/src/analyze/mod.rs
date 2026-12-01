@@ -169,13 +169,16 @@ fn is_classifier(vocab: &Vocab, name: &str) -> bool {
 }
 
 /// Run a full analysis. Usually called through [`crate::Library::analyze`]. PDF details
-/// need the PDF helper (`renderer`).
+/// need the PDF helper (`renderer`). Without `suggest` (organizing is off), files are
+/// still grouped into items, but no places are suggested and any left are dropped.
+#[allow(clippy::too_many_arguments)]
 pub fn analyze(
     catalog: &mut Catalog,
     root: &Path,
     schema: &Schema,
     seed: &BTreeMap<String, Vec<SeedNode>>,
     renderer: Option<&crate::thumbs::RenderConfig>,
+    suggest: bool,
     progress: &dyn AnalysisSink,
     cancel: &AtomicBool,
 ) -> Result<AnalyzeReport> {
@@ -187,7 +190,7 @@ pub fn analyze(
         report.cancelled = true;
         return Ok(report);
     }
-    resolve_rounds(catalog, schema, seed, progress, cancel, report)
+    resolve_rounds(catalog, schema, seed, suggest, progress, cancel, report)
 }
 
 /// Suggest again for every undecided item, from the signals already stored (nothing is
@@ -198,11 +201,13 @@ pub fn refresh(
     catalog: &mut Catalog,
     schema: &Schema,
     seed: &BTreeMap<String, Vec<SeedNode>>,
+    suggest: bool,
 ) -> Result<AnalyzeReport> {
     resolve_rounds(
         catalog,
         schema,
         seed,
+        suggest,
         &crate::scan::NoProgress,
         &AtomicBool::new(false),
         AnalyzeReport::default(),
@@ -214,6 +219,7 @@ fn resolve_rounds(
     catalog: &mut Catalog,
     schema: &Schema,
     seed: &BTreeMap<String, Vec<SeedNode>>,
+    suggest: bool,
     progress: &dyn AnalysisSink,
     cancel: &AtomicBool,
     mut report: AnalyzeReport,
@@ -237,7 +243,8 @@ fn resolve_rounds(
     let mut rounds = 0;
     loop {
         rounds += 1;
-        let Some(round) = analyze_round(&tx, &levels, products, seed, progress, cancel)? else {
+        let Some(round) = analyze_round(&tx, &levels, products, seed, suggest, progress, cancel)?
+        else {
             report.cancelled = true;
             return Ok(report);
         };
@@ -290,12 +297,14 @@ struct Round {
 }
 
 /// One round: group files into items, build evidence, resolve, write proposed nodes
-/// and suggestions, prune unused proposed nodes. `None` when cancelled.
+/// and suggestions, prune unused proposed nodes. Without `suggest`, only the grouping,
+/// and every suggestion left from before is dropped. `None` when cancelled.
 fn analyze_round(
     tx: &Connection,
     levels: &[LevelSpec],
     products: bool,
     seed: &BTreeMap<String, Vec<SeedNode>>,
+    suggest: bool,
     progress: &dyn AnalysisSink,
     cancel: &AtomicBool,
 ) -> Result<Option<Round>> {
@@ -329,6 +338,12 @@ fn analyze_round(
     drop(vocab);
     if cancel.load(Ordering::Relaxed) {
         return Ok(None);
+    }
+    if !suggest {
+        // Organizing is off: no places, and none left from when it was on.
+        drop_suggestions_except(tx, &HashSet::new())?;
+        round.pruned = prune_proposed(tx)?;
+        return Ok(Some(round));
     }
 
     // Evidence per item.
@@ -483,6 +498,14 @@ fn analyze_round(
     // Undecided items analysis no longer sees (no file present, none online) keep no
     // suggestion and no `proposed` status (review C33).
     let analyzed: HashSet<i64> = outcomes.iter().map(|o| o.item_id).collect();
+    drop_suggestions_except(tx, &analyzed)?;
+    round.pruned = prune_proposed(tx)?;
+    Ok(Some(round))
+}
+
+/// Drop the suggestion of every undecided item not in `keep`, and put it back in the
+/// inbox.
+fn drop_suggestions_except(tx: &Connection, keep: &HashSet<i64>) -> Result<()> {
     let stale: Vec<i64> = tx
         .prepare(
             "SELECT i.id FROM items i JOIN suggestions s ON s.item_id = i.id
@@ -491,7 +514,7 @@ fn analyze_round(
         .query_map([], |r| r.get(0))?
         .collect::<rusqlite::Result<Vec<i64>>>()?
         .into_iter()
-        .filter(|id| !analyzed.contains(id))
+        .filter(|id| !keep.contains(id))
         .collect();
     for id in stale {
         tx.prepare_cached("DELETE FROM suggestions WHERE item_id = ?1")?
@@ -499,8 +522,7 @@ fn analyze_round(
         tx.prepare_cached("UPDATE items SET status = 'inbox' WHERE id = ?1")?
             .execute([id])?;
     }
-    round.pruned = prune_proposed(tx)?;
-    Ok(Some(round))
+    Ok(())
 }
 
 /// Write the nodes on the way to `last` that are not in the catalog yet, as proposed
@@ -597,6 +619,9 @@ fn load_files(conn: &Connection) -> Result<Vec<group::FileRef>> {
 /// folder of images that is one item already). An undecided folder of images is
 /// named after its folder, unless its title is no longer the one a file name gave it.
 fn apply_group(conn: &Connection, files: &[group::FileRef], g: &group::Group) -> Result<usize> {
+    if let Some(product) = g.part_of {
+        return apply_part(conn, files, g, product);
+    }
     let Some(&(main, _)) = g.members.first() else {
         return Ok(0);
     };
@@ -666,6 +691,122 @@ fn apply_group(conn: &Connection, files: &[group::FileRef], g: &group::Group) ->
         name_after_folder(conn, target, dir)?;
     }
     Ok(sources.len())
+}
+
+/// A part of a product (a map, tokens, a handout; [`group::is_part`]) is an item of its
+/// own, linked to the product's item (`items.part_of`). A part an earlier analysis put
+/// into its undecided product's item is taken out again into a new item; its other
+/// files (the pictures of its folder) join that item. Decided items keep their files.
+/// Returns how many files moved.
+fn apply_part(
+    conn: &Connection,
+    files: &[group::FileRef],
+    g: &group::Group,
+    product: usize,
+) -> Result<usize> {
+    let Some(&(main_index, _)) = g.members.first() else {
+        return Ok(0);
+    };
+    let main = &files[main_index];
+    let item_of = |hash: &ContentHash| -> Result<Option<i64>> {
+        Ok(conn
+            .prepare_cached("SELECT item_id FROM blobs WHERE hash = ?1")?
+            .query_row([hash], |r| r.get::<_, Option<i64>>(0))
+            .optional()?
+            .flatten())
+    };
+    let Some(mut target) = item_of(&main.hash)? else {
+        return Ok(0);
+    };
+    let members: HashSet<ContentHash> = g.members.iter().map(|(i, _)| files[*i].hash).collect();
+    let holds_others = |item: i64| -> Result<bool> {
+        let hashes: Vec<ContentHash> = conn
+            .prepare_cached("SELECT hash FROM blobs WHERE item_id = ?1")?
+            .query_map([item], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(hashes.iter().any(|h| !members.contains(h)))
+    };
+    let mut moved = 0;
+    if main.groupable && holds_others(target)? {
+        let title = if g.images {
+            group::folder_title(main.path.rsplit_once('/').map_or("", |(dir, _)| dir))
+        } else {
+            crate::scan::title_from_path(&main.path)
+        };
+        conn.execute(
+            "INSERT INTO items(uid, title) VALUES (?1, ?2)",
+            params![uuid::Uuid::new_v4().to_string(), title],
+        )?;
+        target = conn.last_insert_rowid();
+    }
+    let mut left: Vec<i64> = Vec::new();
+    for &(index, role) in &g.members {
+        let file = &files[index];
+        let Some(current) = item_of(&file.hash)? else {
+            continue;
+        };
+        if current == target || !file.groupable {
+            continue;
+        }
+        if index == main_index {
+            conn.execute(
+                "UPDATE blobs SET preferred = 0 WHERE item_id = ?1",
+                [target],
+            )?;
+        }
+        conn.execute(
+            "UPDATE blobs SET item_id = ?2, role = ?3, preferred = ?4 WHERE hash = ?1",
+            params![file.hash, target, role, index == main_index],
+        )?;
+        moved += 1;
+        if !left.contains(&current) {
+            left.push(current);
+        }
+    }
+    for item in left {
+        let empty = !conn
+            .prepare_cached("SELECT 1 FROM blobs WHERE item_id = ?1")?
+            .exists([item])?
+            && !conn
+                .prepare_cached("SELECT 1 FROM locations WHERE item_id = ?1")?
+                .exists([item])?;
+        if empty {
+            // Its files all went into the part: it is the part now.
+            conn.execute(
+                "INSERT INTO item_redirects(old_uid, new_uid)
+                 SELECT s.uid, t.uid FROM items s, items t WHERE s.id = ?1 AND t.id = ?2
+                 ON CONFLICT(old_uid) DO UPDATE SET new_uid = excluded.new_uid",
+                params![item, target],
+            )?;
+            conn.execute("DELETE FROM items_fts WHERE rowid = ?1", [item])?;
+            conn.execute("DELETE FROM items WHERE id = ?1", [item])?;
+        } else {
+            // The product keeps a preferred file of its own.
+            conn.execute(
+                "UPDATE blobs SET preferred = 1 WHERE hash = (
+                   SELECT hash FROM blobs WHERE item_id = ?1
+                   ORDER BY role = 'main' DESC, hash LIMIT 1)
+                 AND NOT EXISTS (SELECT 1 FROM blobs WHERE item_id = ?1 AND preferred = 1)",
+                [item],
+            )?;
+            crate::catalog::refresh_fts(conn, [item])?;
+        }
+    }
+    if moved > 0 {
+        crate::catalog::refresh_fts(conn, [target])?;
+    }
+    if g.images && main.groupable {
+        let dir = main.path.rsplit_once('/').map_or("", |(dir, _)| dir);
+        name_after_folder(conn, target, dir)?;
+    }
+    // Linked to the product's item (whatever item that is now).
+    if let Some(product_item) = item_of(&files[product].hash)?.filter(|&p| p != target) {
+        conn.execute(
+            "UPDATE items SET part_of = ?2 WHERE id = ?1 AND part_of IS NOT ?2",
+            params![target, product_item],
+        )?;
+    }
+    Ok(moved)
 }
 
 /// Title the undecided item `item` after its folder `dir`, unless its title is not one

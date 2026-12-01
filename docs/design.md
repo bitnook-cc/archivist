@@ -322,6 +322,9 @@ item     = "volume"                         # what a leaf item is called in the 
 template = "{publisher}/{series}/{series} v{volume:02} ({year}).{ext}"
 fallback = "_Unsorted/{original_path}"      # where items with missing levels go
 
+[organize]
+enabled   = false         # suggest places and organize (§6); off: a searchable catalog
+
 [filing]
 mode      = "move"        # "move" | "catalog-only" (never touch files)
 inbox     = "_Inbox"
@@ -406,9 +409,9 @@ not synced: the folder is disposable (`Thumbs::clear`, CLI `archivist thumbs --c
   JPEG/PNG/GIF/WebP files are their own cover. CBR / CB7 (and plain RAR / 7z): the same
   page choice as CBZ, by the container sniffed from the file (a `.cbr` that is a ZIP is
   read as a ZIP), the chosen entry extracted into memory by the archive helper (§6.5).
-  Decoded images are turned by their EXIF orientation. `THUMB_VERSION` is 3 (2: CBR /
-  CB7; 3: page rendering), so earlier "no cover" files are retried; existing thumbnails
-  are kept.
+  Decoded images are turned by their EXIF orientation. `THUMB_VERSION` is 4 (2: CBR /
+  CB7; 3: page rendering; 4: PDFs over 200 MB rendered, which an earlier build marked as
+  having no cover), so earlier "no cover" files are retried; existing thumbnails are kept.
 - **Rendering** (`thumbs::render`, crate `archivist-render`). PDFs are untrusted and
   PDFium (Chrome's PDF engine, C++) is not memory-safe, so it never runs in the app's
   process: a `RenderConfig` (helper executable + PDFium library path, set with
@@ -544,6 +547,15 @@ Consequences (all intended):
 - **Filing verification is exact:** before each move the source must match the catalog
   stat, else a rehash must equal the expected hash; cross-volume copies are
   BLAKE3-verified before the source is deleted (§8.1).
+- **A vanished file is remembered until the user says otherwise.** Its locations become
+  `missing` and its item stays (in the Missing list), so a file that comes back (a drive
+  plugged in again, a sync finishing) rejoins it. "Remove from library"
+  (`Library::forget_missing`, module `forget`) forgets a blob whose every location is
+  missing, with those location rows and its signals, and deletes an item left with no
+  blob and no placeholder (reading progress, tags and suggestion go with it; another
+  file of a kept item becomes the preferred one). Files left out by the scan rules,
+  online-only placeholders that still exist and files present elsewhere are never
+  touched. Refused while an interrupted Organize waits.
 
 Costs and mitigations:
 
@@ -767,6 +779,47 @@ Rules: index every foreign key, never correlate a subquery per row, paginate eve
 
 ### 4.2 Tags (facets)
 
+**Item types** (`[types]` in `library.toml`, `tags::TYPE`): what kind of thing an item is
+(Adventure, Map, Monster, Character option). A closed list per library: the preset's
+(`types = [...]` with known spellings as `seed.type`, e.g. Subclass = Character option),
+plus the user's own (Settings › Types). Types are tags of the Type group, so they filter,
+browse and search like tags, but only the library's types are applied (its spellings and
+plurals: "maps" finds Maps) and an item has at most one: the user's own choice wins, else
+the strongest source's. Names give the obvious ones (`extract::type_hint`, path signal
+`type`): a `Maps/` folder or a file named as a map is a Map, tokens a Token, handouts a
+Handout, `.mp3` Audio, `.stl` a 3D model; the assistant (§7.5) and the user set the rest.
+`[types] hidden` types (Map, Token) are left out of the lists (`ItemFilter.hide_types`)
+unless the user shows them or filters by that type. TTRPG types tell the game's own rules
+(**Core rules**: core rulebooks, quickstarts, starter sets) from books that add to them
+(**Supplement**: expansions, sourcebooks, setting books); names give those too. A library
+from before types had a "Product type" group: when it is opened, its tags become types
+(those that are one of the library's types, unless the item has a type) and the group
+is deleted (`tags::fold_product_type`).
+
+TTRPG types also include **Setting** (a world to play in, tied to a system or not),
+**Magazine** (Knock!, zines) and **GM advice** (running and designing games, any system).
+
+**Tagging many items** (`crate::bulk`): libraries are laid out in many ways, so Archivist
+never guesses what a folder means (no game system from a "D&D" folder). The TTRPG
+groups **Game system** and **Edition** are filled by the user, the assistant or a
+look-up, and the user can tag many items at once:
+
+- a **selection** (the selection bar's Add tag… and Remove tag…), as the user's own tags;
+- **everything in a folder**: the sidebar's **Folders** are the library's own folders on
+  disk (`Catalog::folders`, from file paths, organized or not); a folder lists everything
+  under it (`ItemFilter.folder`) and its menu tags it all;
+- **Tag by subfolder**: each folder directly inside one gets a tag named after it, after
+  a review: one row per subfolder with the proposed value (an existing value or preset
+  spelling it matches, "Dungeons and Dragons" → D&D; an edition is named with the system
+  of the folder above, "D&D 5e"; otherwise the name, marked new and unticked when others
+  are known), its item count, editable and skippable.
+
+Folder tagging can **keep tagging**: a folder rule (`tag_rules`, Settings › Tags) gives
+everything under the folder the tag, files added later too. Tag sync applies rules with
+the source `folder`, above files and look-ups (a rule's type beats a type from names);
+the user's own tags and removals still win. Removing a rule removes its tags, or keeps
+them as the user's own.
+
 Words, as the owner settled them: a **field** is one value per item, a fact (release
 year, series start year, issue, volume, page count, ISBN, title, subtitle; `items.fields`
 and the suggestion's fields). A **tag** is a label, many per item, shared across items
@@ -913,6 +966,17 @@ are the item's files with roles, placed under the product folder keeping their n
 scan → extract signals → resolve to nodes → propose ontology → user review → assign items → plan
 ```
 
+**Organizing is optional** (`[organize] enabled`, `OrganizeConfig`). Off, a library is a
+searchable catalog of its files: a scan still records every file, extracts its signals,
+groups files into items (§6.5), tags them (§4.2), draws covers and indexes text (§6.6),
+but analysis suggests no places, and drops any suggestions and unused proposed places left
+from when it was on (`analyze(.., suggest: false)`). Nothing waits for review or for
+Organize. Turning it on suggests places right away from the stored signals
+(`Library::refresh_suggestions`, no file is read); turning it off drops them again. Items
+already placed or filed keep their place. The app creates libraries with organizing off
+(the "Suggest folders and organize" switch when creating, or Library Settings › General);
+a `library.toml` without the section, the CLI and `Library::create` keep it on.
+
 ### 6.1 Signal extraction (offline, always on)
 
 | Source        | Gives |
@@ -958,6 +1022,15 @@ tags are stored as signals and resolved exactly like the built-in ones above.
   their source.
 
 ### 6.5 Implementation notes (M2)
+
+**Parts of products** (TTRPG; catalog v8 `items.part_of`). A product's maps, tokens and
+handouts (under `Maps/`, `Tokens/`, `Handouts/` in its folder, or named as one next to it:
+`Tomb of Annihilation - Maps.zip`; `group::is_part`) are not joined into it: each
+document is an item, the pictures of each folder one item (a lone picture one too), with
+`part_of` the product's item, so they are found, tagged and hidden on their own. A part an
+earlier analysis joined into its undecided product is taken out again into a new item
+(`apply_part`; a decided product keeps its files). A generic folder name is told apart
+by its parent's (`Curse of Strahd Maps`). Details shows "Part of" and a product's parts.
 
 What `archivist analyze` / `Library::analyze` actually does (modules `extract`,
 `ontology`, `analyze`, `review` in `archivist-core`):
@@ -1344,8 +1417,9 @@ background scheduling (below) and "Inside books" search (below and §9).
   that spine document's text content (text and CDATA under `<body>` in document order,
   without `script`, `style` and what the reader's sanitiser drops with its content), the
   text the reader's `textNodes` and foliate's search walk. `h1`–`h3` give the heading
-  path and the outline. Limits: the reader's 200 MB per EPUB, the ZIP directory limits,
-  10,000 spine items, 32 MB per spine document; spine documents listed in
+  path and the outline. The book is read one spine document at a time, so its own size
+  doesn't matter. Limits: the ZIP directory limits, 10,000 spine items, 32 MB per spine
+  document; spine documents listed in
   `META-INF/encryption.xml` decline the book (DRM).
 - **Worker** (`index::Worker`, on `ReadOnlyLibrary` + the index lock; never writes the
   catalog). Reconcile: a hash is live with a `present` or `pending` location; indexed
@@ -1819,6 +1893,38 @@ entries, the solid cap, truncated and lying headers (errors, no panics), covers 
 ComicInfo through a scanned library, media types by real container. Compressed RAR data
 is not covered by a fixture (only unRAR's own code decompresses it).
 
+### 7.5 The assistant (MCP)
+
+An MCP client the user runs (Claude Code, Claude Desktop) works through the library on the
+user's own subscription: Archivist never calls a model itself, and no API key is involved.
+
+- **Server.** `archivist mcp <library>` (CLI) or the app's executable with the same
+  arguments (`archivist-app mcp <library>`, before any window or single-instance check)
+  speaks MCP over stdio (`mcp` module: JSON-RPC 2.0, one message per line; protocol
+  2025-06-18 and older). Tools: `library_info` (types, tag groups with the values in
+  use, fields, progress, how to answer), `pending_items`, `get_item`, `read_item`,
+  `tag_item`, `skip_item`, `search`. Settings › Assistant shows the `claude mcp add` command
+  and the Claude Desktop configuration for the open library.
+- **Reading** goes through `ReadOnlyLibrary`, so it works while the app has the library
+  open. `read_item` gives the first pages' text of a PDF (the render helper) or EPUB, the
+  pages of a comic, the pictures of a folder (at most 1280 px), and a PDF's first page as
+  a picture when it has little text (a map). Reading file contents needs this computer's
+  permission (`assistant-allowed.json` in the settings folder, by library id; Settings ›
+  Assistant); without it the tools see titles, paths, types and tags only.
+- **Answers** (`assistant::Answer`: type, tags per group, fields, a note) are checked
+  against the library (its types and spellings, active tag groups, known fields, lengths)
+  and queued as files in `.archivist/assistant/inbox/`; the library's one writer applies
+  them (`Library::assistant_import`): the app every 3 s while the library is open and
+  idle (event `assistant://imported`), else the next program that opens it
+  (`archivist assistant-import`). An answer becomes signals of the source
+  `provider:assistant` on the item's main file, so tags follow the tag rules (the user's
+  own win; "Assistant" as their source) and feed suggestions when organizing is on. One
+  that cannot be applied moves to `inbox/failed/` with the reason.
+- **The queue.** An item is pending until an answer for it was applied (`assistant_done`,
+  by the content of its files, catalog v8) or is waiting in the inbox. `Library::
+  assistant_reset` (Settings › Assistant › "Forget the assistant's answers") removes its
+  tags as the user's removals and makes every item pending again.
+
 ## 8. Filing: plan → preview → apply → undo
 
 1. **Plan:** for every assigned item render target paths; produce a list of moves plus
@@ -2075,8 +2181,20 @@ Screens:
    no toggle for it. Right-clicking an item in the grid or the list offers **Open** and
    **Show in folder** (the item's preferred file, else its main or any file on disk,
    selected in Explorer or Finder); an "Inside books" hit offers **Open at this page** and
-   **Show in folder** for the exact file that matched. Every file row in Details has the
-   same Show in folder button.
+   **Show in folder** for the exact file that matched. Every file row in Details shows the
+   file’s full path from the library folder (wrapping, selectable, with a copy button)
+   and the same Open and Show in folder buttons.
+   With organizing off (§6), the sidebar has no Needs review and Unsorted lists (it offers
+   "Organize this library…", which opens Settings › General instead of the folder tree's
+   hint), the toolbar no Organize button or review nudge, and Details no suggested place,
+   "Choose a place…", look-up button or "Why here?" (a place an item already has stays
+   shown, read-only).
+   **Missing files.** An item whose file is gone from disk shows "Not in the library
+   folder any more" in Details with **Remove from library…**; its right-click menu has the
+   same entry, and the Missing list has **Remove all…**. After a confirmation, the core
+   forgets the missing files and deletes the items left without one, with their reading
+   progress and tags (`Library::forget_missing`, design §4.1). Nothing on disk changes; a
+   file that comes back is found by the next scan as a new item.
 3. **Analyze:** progress, then ontology review and item review (§6.4).
 4. **Plan:** before/after tree diff, errors, apply, with progress and cancel.
 5. **History:** applied plans with undo.
@@ -2176,6 +2294,21 @@ Comics (CBZ / CBR / CB7 and other ZIP / RAR / 7z archives of images), single pic
 folders of images (§6.5), PDFs and EPUBs open in the app. Everything else still opens in
 its own app.
 
+**Tabs and Recent.** Every document opens in a tab (`state/reader.ts`, `ReaderTabs`): a
+strip at the top of the window lists **Library** (Home) and the open documents. The
+reader stays full-window below it; Home shows the library as it was, with every tab still
+open where it was (its book stays open, only the tab shown takes the keyboard). Opening an
+item that has a tab shows that tab; a search hit gets a tab of its own. At most 6 tabs
+(the oldest closes; the backend keeps 8 books, 6 PDFs, open). Esc goes Home, the tab's
+close button or Ctrl+W closes it (File › Close Library's Ctrl+W closes the tab while one
+shows), Ctrl+Tab / Ctrl+Shift+Tab move between tabs. A library's open tabs are kept on this computer (local storage, by library
+folder) and come back when it opens again, on Home; each restored tab opens its book
+when first shown. **Recent** (below All items in the
+sidebar, list `recent`) lists the items read most recently, newest first, by when the
+reader last saved a position (`Catalog::recent_items`, up to 100; a title search narrows
+it); File › Open Recent Document lists the first 10 (`menu_set_recent_documents`, kept in
+step by the webview; choosing one emits `menu://open-document` with its uid).
+
 **UI.** **Read** (or **Continue reading** with "42% read") in the Details panel, and
 double-click or Enter on a cover, open a full-window reader *over* the library: the grid
 underneath is never unmounted, so Esc returns to exactly the same scroll position,
@@ -2228,9 +2361,11 @@ a **token**: 128 random bits. Pages are then plain `<img>` URLs on the custom
 **`archivist-page`** scheme (`register_asynchronous_uri_scheme_protocol`, answered on
 their own thread): `archivist-page://localhost/<token>/<n>` (Windows:
 `http://archivist-page.localhost/…`, the `/` percent-encoded by `convertFileSrc`),
-`?w=<px>` for PDFs, `<token>/book` for an EPUB's file. A request reaches only the book its
-token names; tokens die on `reader_close`, when newer books push old ones out (at most 4
-open books, of them 2 PDFs) and when the library closes. Only `GET`, only the main
+`?w=<px>` for PDFs; an EPUB is never sent whole: `<token>/entries` lists its files (JSON,
+`[{name, size}]`) and `<token>/entry?n=<name>` is one of them (at most
+`MAX_EPUB_ENTRY_BYTES`, 64 MB, read within the shared byte budget). A request reaches only the book its
+token names; tokens die on `reader_close`, when newer books push old ones out (at most 8
+open books, of them 6 PDFs: one per reader tab) and when the library closes. Only `GET`, only the main
 window; responses carry `nosniff`, `default-src 'none'; sandbox` and `private,
 max-age=3600` (a token's pages never change). If the file moved meanwhile (Organize), the
 book is found again by its hash and read from there.
@@ -2343,8 +2478,9 @@ unmarked item "Reading", and `reader_progress` for it saves no position and no s
 (reaching its last page does not mark it read); the reader sends none. Only opening the
 book normally (from the library or Details) records reading.
 
-**EPUB sandboxing.** The EPUB file is fetched whole through its token and unpacked by
-foliate-js in the webview (zip.js without workers); its chapters render in iframes from
+**EPUB sandboxing.** The EPUB's files are fetched one at a time through its token, as
+foliate-js asks for them (its `EPUB` class over our loader, `api/epub.ts`; the app unzips
+each entry, so no book is ever held whole and EPUBs have no size limit); its chapters render in iframes from
 `blob:` URLs, which inherit the app's CSP. Four locks: (1) the CSP allows scripts only
 from the app (`script-src 'self'`, no `blob:`, no inline), so book scripts never run;
 (2) the page frames have no `allow-scripts` where the engine allows it (Chromium, i.e.

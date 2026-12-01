@@ -1,4 +1,4 @@
-import { Archive, ChevronRight, EyeOff, FileSearch, FolderTree, GripVertical, Plus, Settings2, Sparkles, Tag, Tags, X } from "lucide-react";
+import { Archive, Bot, ChevronRight, EyeOff, FileSearch, FolderTree, GripVertical, Plus, Settings2, Shapes, Sparkles, Tag, Tags, X } from "lucide-react";
 import { useEffect, useState, type DragEvent, type ReactNode } from "react";
 import type { LibrarySettings } from "../../api";
 import { api } from "../../api";
@@ -12,6 +12,7 @@ import { useUI } from "../../state/store";
 import { Button, Dialog, DropdownMenu, ExamplePath, IconButton, Loading, Segmented, TextField, toast } from "../../ui";
 import logo from "../../../app-icon.svg";
 import { LookupsPane } from "./LookupsPane";
+import { AssistantPane, TypesPane } from "./AssistantPane";
 import { SearchPane } from "./SearchPane";
 import { TagsPane } from "./TagsPane";
 import { askDeleteLibrary } from "./DeleteLibrary";
@@ -19,13 +20,15 @@ import "./settings.css";
 
 // Look-ups (tag providers) take effect right away, outside the draft: each one needs
 // "Allow on this computer" (D1), and its definition lives in library.toml.
-type Section = "general" | "folders" | "tags" | "ignore" | "lookups" | "search" | "backups";
+type Section = "general" | "folders" | "types" | "tags" | "ignore" | "lookups" | "assistant" | "search" | "backups";
 const SECTIONS: { id: Section; label: string; icon: ReactNode }[] = [
   { id: "general", label: "General", icon: <Settings2 size={16} /> },
   { id: "folders", label: "Folder structure", icon: <FolderTree size={16} /> },
+  { id: "types", label: "Types", icon: <Shapes size={16} /> },
   { id: "tags", label: "Tags", icon: <Tag size={16} /> },
   { id: "ignore", label: "Skipped files", icon: <EyeOff size={16} /> },
   { id: "lookups", label: "Look-ups", icon: <Sparkles size={16} /> },
+  { id: "assistant", label: "Assistant", icon: <Bot size={16} /> },
   { id: "search", label: "Search inside files", icon: <FileSearch size={16} /> },
   { id: "backups", label: "Backups", icon: <Archive size={16} /> },
 ];
@@ -39,16 +42,10 @@ export function SettingsSheet() {
   const save = useSaveSettings();
   const version = useVersion();
   const [draft, setDraft] = useState<LibrarySettings | null>(null);
-  const [section, setSection] = useState<Section>("general");
+  // The section shown lives in the store, so Back and Forward can go through them (state/navigation.ts).
   const wanted = useUI((s) => s.settingsSection);
-
-  // Opened at a section ("Review them in Settings"): show it once.
-  useEffect(() => {
-    if (open && wanted && SECTIONS.some((x) => x.id === wanted)) {
-      setSection(wanted as Section);
-      useUI.setState({ settingsSection: null });
-    }
-  }, [open, wanted]);
+  const section: Section = SECTIONS.some((x) => x.id === wanted) ? (wanted as Section) : "general";
+  const setSection = (settingsSection: Section) => useUI.setState({ settingsSection });
 
   useEffect(() => {
     // A JSON copy: structuredClone needs Safari 15.4, the build targets Safari 15 (F9).
@@ -57,6 +54,10 @@ export function SettingsSheet() {
   }, [open, settings.data]);
 
   const dirty = !!draft && !!settings.data && JSON.stringify(draft) !== JSON.stringify(settings.data);
+  // Back and Forward don't leave unsaved changes behind.
+  useEffect(() => {
+    useUI.setState({ settingsDirty: open && dirty });
+  }, [open, dirty]);
   const update = (patch: Partial<LibrarySettings>) => setDraft((d) => (d ? { ...d, ...patch } : d));
 
   function onSave() {
@@ -120,9 +121,11 @@ export function SettingsSheet() {
           <div className="settings__pane">
             {section === "general" && <General draft={draft} update={update} />}
             {section === "folders" && <Folders draft={draft} update={update} />}
+            {section === "types" && <TypesPane draft={draft} update={update} />}
             {section === "ignore" && <Ignore draft={draft} update={update} />}
             {section === "tags" && <TagsPane />}
             {section === "lookups" && <LookupsPane />}
+            {section === "assistant" && <AssistantPane />}
             {section === "search" && <SearchPane />}
             {section === "backups" && <Backups />}
           </div>
@@ -171,22 +174,41 @@ function General({ draft, update }: PaneProps) {
         <p className="settings__path" data-selectable>{library.root}</p>
       </div>
       <div className="field">
-        <span className="field__label">When you organize</span>
+        <span className="field__label">Organizing</span>
         <Segmented
-          label="When you organize"
-          value={draft.filingMode}
-          onChange={(v) => update({ filingMode: v })}
+          label="Organizing"
+          value={draft.organize ? "on" : "off"}
+          onChange={(v) => update({ organize: v === "on" })}
           options={[
-            { value: "move", label: "Move files into folders" },
-            { value: "catalog-only", label: "Only sort inside Archivist" },
+            { value: "off", label: "Off" },
+            { value: "on", label: "Suggest folders and organize" },
           ]}
         />
         <p className="field__hint">
-          {draft.filingMode === "move"
-            ? "Files are moved on disk to match your folder structure. Everything can be undone."
-            : "Files never move. The folders exist only inside Archivist."}
+          {draft.organize
+            ? "Archivist suggests a place for every item. You review the suggestions, then organize when you’re ready."
+            : "Archivist keeps a searchable list of your files and leaves them where they are. Turn this on whenever you want help sorting them."}
         </p>
       </div>
+      {draft.organize && (
+        <div className="field">
+          <span className="field__label">When you organize</span>
+          <Segmented
+            label="When you organize"
+            value={draft.filingMode}
+            onChange={(v) => update({ filingMode: v })}
+            options={[
+              { value: "move", label: "Move files into folders" },
+              { value: "catalog-only", label: "Only sort inside Archivist" },
+            ]}
+          />
+          <p className="field__hint">
+            {draft.filingMode === "move"
+              ? "Files are moved on disk to match your folder structure. Everything can be undone."
+              : "Files never move. The folders exist only inside Archivist."}
+          </p>
+        </div>
+      )}
       <div className="field settings__delete">
         <span className="field__label">Delete library</span>
         <p className="field__hint">Archivist forgets this library and everything it knows about it. Your files and folders stay where they are.</p>

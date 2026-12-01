@@ -11,6 +11,16 @@ body,
   height: 100%;
 }
 
+/* The open documents' tabs (when any) sit above the screen. */
+#root {
+  display: flex;
+  flex-direction: column;
+}
+.app-switch {
+  flex: 1;
+  min-height: 0;
+}
+
 /* Another library is opening: the one still on screen takes no input (S13). */
 .app-switch.is-switching {
   cursor: progress;

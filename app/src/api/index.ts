@@ -3,6 +3,7 @@ import { tauriBackend } from "./tauri";
 
 export * from "./types";
 export type { Backend, MenuId, Unlisten } from "./backend";
+export type { EpubEntry, EpubLoader } from "./epub";
 
 /** True when running inside the Tauri webview. */
 export const isTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;

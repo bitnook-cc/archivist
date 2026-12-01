@@ -155,13 +155,13 @@ fn c18_chained_supplements_become_one_item() {
     for files in [
         [
             "Big_Book.pdf",
-            "Big_Book_Maps.pdf",
-            "Big_Book_Maps_Player.png",
+            "Big_Book_Errata.pdf",
+            "Big_Book_Errata_Player.png",
         ],
         // The other processing order: the chain's tail sorts first.
         [
-            "Big Zed - Maps - Player.png",
-            "Big Zed - Maps.pdf",
+            "Big Zed - Errata - Player.png",
+            "Big Zed - Errata.pdf",
             "Big Zed.pdf",
         ],
     ] {
@@ -485,12 +485,8 @@ fn c9_files_added_to_an_accepted_product_can_be_undone() {
     analyze(&mut lib);
     assert_eq!(lib.catalog_mut().accept_all(0.0).unwrap(), 1);
     let product = uid_of(&lib, &main);
-    write(dir.path(), &format!("{STRAHD}/Maps/castle.jpg"), b"castle");
-    write(
-        dir.path(),
-        &format!("{STRAHD}/Maps/village.jpg"),
-        b"village",
-    );
+    write(dir.path(), &format!("{STRAHD}/Art/castle.jpg"), b"castle");
+    write(dir.path(), &format!("{STRAHD}/Art/village.jpg"), b"village");
     scan(&mut lib);
     analyze(&mut lib);
     assert_eq!(blob_count(&lib, &product), 3);
@@ -523,7 +519,7 @@ fn c9_files_added_to_an_accepted_product_can_be_undone() {
     assert_eq!(blob_count(&lib, &product), 2);
     analyze(&mut lib);
     assert_eq!(blob_count(&lib, &product), 2);
-    assert_eq!(uid_of(&lib, &format!("{STRAHD}/Maps/village.jpg")), own);
+    assert_eq!(uid_of(&lib, &format!("{STRAHD}/Art/village.jpg")), own);
     assert!(lib.catalog().attachments_list().unwrap().is_empty());
     let item = lib.catalog().item_get(&product).unwrap().unwrap();
     assert_eq!(item.item.status, "accepted");
@@ -534,7 +530,7 @@ fn c9_files_added_to_an_accepted_product_can_be_undone() {
 fn c9_late_files_of_a_hand_grouped_product_are_offered() {
     archivist_core::home::isolate_for_tests();
     let main = format!("{STRAHD}/Curse of Strahd.pdf");
-    let castle = format!("{STRAHD}/Maps/castle.jpg");
+    let castle = format!("{STRAHD}/Art/castle.jpg");
     let (dir, mut lib) = library("ttrpg", &[&main, &castle]);
     scan(&mut lib);
     analyze(&mut lib);
@@ -552,8 +548,8 @@ fn c9_late_files_of_a_hand_grouped_product_are_offered() {
         .item_split(&product, &[castle_hash])
         .unwrap();
 
-    let village = format!("{STRAHD}/Maps/village.jpg");
-    let handout = format!("{STRAHD}/Handouts/letter.png");
+    let village = format!("{STRAHD}/Art/village.jpg");
+    let handout = format!("{STRAHD}/Extras/letter.png");
     write(dir.path(), &village, b"village");
     write(dir.path(), &handout, b"letter");
     scan(&mut lib);
@@ -563,7 +559,7 @@ fn c9_late_files_of_a_hand_grouped_product_are_offered() {
     let offered = lib.catalog().attachments_list().unwrap();
     let mut paths: Vec<&str> = offered.iter().map(|a| a.path.as_str()).collect();
     paths.sort_unstable();
-    assert_eq!(paths, [handout.as_str(), village.as_str()], "{offered:?}");
+    assert_eq!(paths, [village.as_str(), handout.as_str()], "{offered:?}");
     assert!(offered
         .iter()
         .all(|a| a.state == "offered" && a.item_uid == product && a.file_item_uid.is_some()));

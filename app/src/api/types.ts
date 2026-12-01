@@ -13,6 +13,15 @@ export interface LibraryInfo {
   /** The levels that are tag groups (facets) rather than places, e.g. ["universe"]. */
   tagLevels: string[];
   template: string;
+  /**
+   * Archivist suggests places and organizes files. Off (the default for new libraries), the
+   * library is a searchable catalog of its files and the organizing views stay hidden.
+   */
+  organize: boolean;
+  /** The kinds of item this library holds (`[types]`, a closed list; design §4.2), in order. */
+  types: string[];
+  /** Types left out of the lists unless shown (Map, Token). */
+  hiddenTypes: string[];
   /** What the user should know about this library, found when it was opened. */
   warnings: LibraryWarning[];
   /**
@@ -255,6 +264,8 @@ export interface InsideQuery {
   nodeId?: number;
   /** As `ItemQuery.tags`: `t:<tag id>`, `d:<decade>`, `f:<file type>`. */
   tags?: string[];
+  /** As `ItemQuery.folder`. */
+  folder?: string;
   reading?: ReadingStatus;
   /** Only this item: "more in this book". */
   itemUid?: string;
@@ -352,6 +363,14 @@ export interface PageFind {
   truncated: boolean;
 }
 
+/** `reader_find_pages`: the pages of an open PDF with matches (from `from` up to `until`), searched for a moment at a time. */
+export interface FindPages {
+  found: { page: number; matches: number }[];
+  /** The page to carry on from, or null when the book was searched to the end. */
+  next: number | null;
+  pages: number;
+}
+
 /** `reader_progress`: where the reader is. */
 export interface ReaderPosition {
   /** Page index as text, or an EPUB CFI. */
@@ -374,6 +393,10 @@ export interface Item extends ItemSummary {
    * "year" (release year), "series_year" (series start year), "pages", "issue", "volume", "isbn", "subtitle".
    */
   details: Record<string, string>;
+  /** The product this item is a part of (a map of an adventure; design §6.5). */
+  partOf: ItemLink | null;
+  /** Its parts: the maps, tokens and handouts of a product. */
+  parts: ItemLink[];
   /** What Details can offer for its files: download them, or free up space. */
   cloud: ItemCloud;
   /** Its own cover and an online one, and which is shown; null: no file on this computer. */
@@ -495,6 +518,60 @@ export interface TagValue {
   count: number;
 }
 
+/** A folder of the library on disk that holds items (directly or in subfolders). */
+export interface FolderInfo {
+  /** "/"-separated from the library folder ("D&D/5e"). */
+  path: string;
+  /** Items with a file under it. */
+  items: number;
+}
+
+/** A tag the selected items have, and on how many of them. */
+export interface SelectionTag {
+  id: number;
+  facet: string;
+  name: string;
+  count: number;
+}
+
+/** "Tag by subfolder": what one subfolder would be tagged with. */
+export interface SubfolderTag {
+  folder: string;
+  /** An existing value or known spelling the folder's name matches, else the name itself. */
+  value: string;
+  /** Whether the library or its preset already knows `value`. */
+  known: boolean;
+  items: number;
+}
+
+/** One folder and the value its items get. */
+export interface FolderTag {
+  folder: string;
+  value: string;
+}
+
+/** What tagging many items did. */
+export interface BulkTagReport {
+  /** Items that now have a tag they didn't have. */
+  tagged: number;
+  /** Items covered. */
+  items: number;
+  /** Folder rules added. */
+  rules: number;
+}
+
+/** A folder rule: everything under `folder` has the tag, files added later too. */
+export interface TagRule {
+  id: number;
+  folder: string;
+  facet: string;
+  /** The tag value's id and name. */
+  node: number;
+  value: string;
+  /** Items under the folder now. */
+  items: number;
+}
+
 /** "Browse by": one tag group with its values for the current list and filters. */
 export interface FacetCounts {
   id: string;
@@ -513,7 +590,7 @@ export interface FacetValue {
   count: number;
 }
 
-export type SmartList = "all" | "review" | "unsorted" | "duplicates" | "missing";
+export type SmartList = "all" | "recent" | "review" | "unsorted" | "duplicates" | "missing";
 
 export interface ItemQuery {
   list?: SmartList;
@@ -524,6 +601,10 @@ export interface ItemQuery {
    * Tag filters (`FacetValue.key`s, "t:12" / "d:1990" / "f:PDF"): values of one group are ORed, groups are ANDed.
    */
   tags?: string[];
+  /** Item types left out (the library's hidden types, unless shown). */
+  hideTypes?: string[];
+  /** Only items with a file under this folder of the library ("D&D/5e"). */
+  folder?: string;
   sort?: "title" | "added" | "size";
   /** Opaque keyset cursor from a previous page. */
   cursor?: string | null;
@@ -758,8 +839,21 @@ export interface LibrarySettings {
   tagLevels: string[];
   template: string;
   fallback: string;
+  /** Suggest places and organize files (see `LibraryInfo.organize`). */
+  organize: boolean;
+  /** Item types, in order, and the hidden ones. */
+  types: string[];
+  hiddenTypes: string[];
   filingMode: "move" | "catalog-only";
   ignore: string[];
+}
+
+/** `items_forget_missing`: what "Remove from library" removed. */
+export interface ForgetReport {
+  /** Items deleted because none of their files is left. */
+  items: number;
+  /** Missing files forgotten. */
+  files: number;
 }
 
 // ---- Look-ups (tag providers) ----------------------------------------------------------
@@ -942,4 +1036,40 @@ export interface IndexDeleted {
   bytes: number;
   /** Indexes in use right now, left alone. */
   busy: number;
+}
+
+/** Another item, named: a product or one of its parts. */
+export interface ItemLink {
+  uid: string;
+  title: string;
+  /** Its item type ("Map"), if it has one. */
+  itemType: string | null;
+}
+
+// ---- The assistant (an MCP client such as Claude; design §7.5) ---------------------------
+
+export interface AssistantProgress {
+  /** Items with files on disk. */
+  items: number;
+  /** Of them, described by the assistant. */
+  done: number;
+  /** Answers waiting to be applied. */
+  queued: number;
+}
+
+/** Settings › Assistant. */
+export interface AssistantStatus {
+  /** This computer lets the assistant read the library's files. */
+  allowed: boolean;
+  progress: AssistantProgress;
+  /** The executable an MCP client starts, and its arguments (`mcp <library folder>`). */
+  command: string;
+  args: string[];
+}
+
+/** `assistant://imported`: the assistant's answers were applied to the open library. */
+export interface AssistantImported {
+  session: number;
+  applied: number;
+  failed: string[];
 }

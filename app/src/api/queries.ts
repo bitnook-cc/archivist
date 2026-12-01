@@ -5,7 +5,7 @@ import { QueryClient, useInfiniteQuery, useMutation, useQuery, useQueryClient } 
 import { adoptingIfNeeded } from "../state/adopt";
 import { useUI } from "../state/store";
 import { api } from "./index";
-import type { ItemQuery, LibrarySettings, Lookups } from "./types";
+import type { FolderTag, ItemQuery, LibrarySettings, Lookups } from "./types";
 
 export const queryClient = new QueryClient({
   defaultOptions: {
@@ -33,6 +33,10 @@ export const keys = {
   facetCounts: (root: string, q: ItemQuery, facet?: string, limit?: number) => [...libKey(root), "facetCounts", q, facet ?? null, limit ?? null] as const,
   tagValues: (root: string, facet: string, search: string) => [...libKey(root), "tagValues", facet, search] as const,
   tagSources: (root: string) => [...libKey(root), "tagSources"] as const,
+  folders: (root: string) => [...libKey(root), "folders"] as const,
+  selectionTags: (root: string, uids: string[]) => [...libKey(root), "selectionTags", uids] as const,
+  subfolderTags: (root: string, folder: string, facet: string) => [...libKey(root), "subfolderTags", folder, facet] as const,
+  tagRules: (root: string) => [...libKey(root), "tagRules"] as const,
 };
 
 /** Refresh everything that belongs to the open library. */
@@ -99,8 +103,31 @@ export function useTagSources(enabled = true) {
   return useQuery({ queryKey: keys.tagSources(useRoot()), queryFn: () => api.tagSourceCounts(), enabled });
 }
 
+/** The library's folders on disk. */
+export function useFolders(enabled = true) {
+  return useQuery({ queryKey: keys.folders(useRoot()), queryFn: () => api.foldersList(), enabled });
+}
+
+export function useSelectionTags(uids: string[], enabled = true) {
+  return useQuery({ queryKey: keys.selectionTags(useRoot(), uids), queryFn: () => api.selectionTags(uids), enabled: enabled && uids.length > 0 });
+}
+
+export function useSubfolderTags(folder: string | null, facet: string | null) {
+  return useQuery({
+    queryKey: keys.subfolderTags(useRoot(), folder ?? "", facet ?? ""),
+    queryFn: () => api.subfolderTags(folder!, facet!),
+    enabled: folder != null && !!facet,
+    // A new review starts from what the folders say now.
+    staleTime: 0,
+  });
+}
+
+export function useTagRules(enabled = true) {
+  return useQuery({ queryKey: keys.tagRules(useRoot()), queryFn: () => api.tagRulesList(), enabled });
+}
+
 const PAGE = 400;
-const sameView = (a: ItemQuery, b: ItemQuery) => a.list === b.list && a.nodeId === b.nodeId;
+const sameView = (a: ItemQuery, b: ItemQuery) => a.list === b.list && a.nodeId === b.nodeId && a.folder === b.folder;
 
 export function useItems(q: ItemQuery) {
   return useInfiniteQuery({
@@ -149,6 +176,12 @@ export const useJournalStrays = () => {
 };
 export const useItemTagAdd = () => useLibMutation(({ uid, facet, name }: { uid: string; facet: string; name: string }) => api.itemTagAdd(uid, facet, name));
 export const useItemTagRemove = () => useLibMutation(({ uid, id }: { uid: string; id: number }) => api.itemTagRemove(uid, id));
+export const useItemsTagAdd = () =>
+  useLibMutation(({ uids, facet, name }: { uids: string[]; facet: string; name: string }) => api.itemsTagAdd(uids, facet, name));
+export const useItemsTagRemove = () => useLibMutation(({ uids, id }: { uids: string[]; id: number }) => api.itemsTagRemove(uids, id));
+export const useFoldersTag = () =>
+  useLibMutation(({ facet, folders, keep }: { facet: string; folders: FolderTag[]; keep: boolean }) => api.foldersTag(facet, folders, keep));
+export const useTagRuleRemove = () => useLibMutation(({ id, keepTags }: { id: number; keepTags: boolean }) => api.tagRuleRemove(id, keepTags));
 export const useFacetAdd = () => useLibMutation((label: string) => api.facetAdd(label));
 export const useFacetRename = () => useLibMutation(({ id, label }: { id: string; label: string }) => api.facetRename(id, label));
 export const useFacetRemove = () => useLibMutation((id: string) => api.facetRemove(id));

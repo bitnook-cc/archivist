@@ -401,7 +401,8 @@ fn c9_late_additions_join_an_accepted_product() {
     scan(&mut lib);
     analyze(&mut lib);
     assert_eq!(lib.catalog_mut().accept_all(0.0).unwrap(), 1);
-    write(dir.path(), &format!("{base}/Maps/castle.jpg"), b"castle");
+    // (A late map would be a part of its own: design §6.5.)
+    write(dir.path(), &format!("{base}/Art/castle.jpg"), b"castle");
     write(
         dir.path(),
         &format!("{base}/Curse of Strahd - Errata.pdf"),

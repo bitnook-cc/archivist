@@ -104,25 +104,22 @@ export function demoPdfFind(title: string, page: number, terms: string[]) {
   return { matches, truncated: false };
 }
 
-// ---- A tiny EPUB, built as a ZIP of stored entries ------------------------------------------
-
-const crcTable = (() => {
-  const t = new Uint32Array(256);
-  for (let n = 0; n < 256; n++) {
-    let c = n;
-    for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
-    t[n] = c >>> 0;
+/**
+ * `reader_find_pages` on a demo PDF: a term is on about one page in three (which depends on the term),
+ * three pages per call so the progress shows. Terms containing "xyz" are nowhere.
+ */
+export function demoPdfFindPages(pages: number, terms: string[], from: number, until = pages) {
+  const words = terms.map((t) => t.trim()).filter((t) => t && !/xyz/i.test(t));
+  const found: { page: number; matches: number }[] = [];
+  const stop = Math.min(pages, until);
+  const end = Math.min(stop, from + 3);
+  for (let page = from; page < end; page++) {
+    const n = words.length ? demoPdfFind("", page, words).matches.length : 0;
+    if (n && words.some((w) => hue(`${w}:${page}`) % 3 === 0)) found.push({ page, matches: n });
   }
-  return t;
-})();
-
-function crc32(bytes: Uint8Array) {
-  let c = 0xffffffff;
-  for (const b of bytes) c = crcTable[(c ^ b) & 0xff] ^ (c >>> 8);
-  return (c ^ 0xffffffff) >>> 0;
+  return { found, next: end < stop ? end : null, pages };
 }
 
-/** A ZIP of stored (uncompressed) files, in order. */
 /**
  * `reader_outline` of a demo PDF: the title page, then "Chapter k" where each chapter's heading is
  * drawn (pages 1, 4, 7, …), each with a section on its second page, and one bookmark pointing nowhere.
@@ -135,52 +132,6 @@ export function demoPdfOutline(pages: number): { title: string; depth: number; p
     if (n + 1 < pages) out.push({ title: `Rules of chapter ${k}`, depth: 1, page: n + 1 });
   }
   out.push({ title: "Online resources", depth: 0, page: null });
-  return out;
-}
-
-export function storedZip(files: [string, string][]): Uint8Array {
-  const enc = new TextEncoder();
-  const parts: Uint8Array[] = [];
-  const central: Uint8Array[] = [];
-  let offset = 0;
-  for (const [name, text] of files) {
-    const nameBytes = enc.encode(name);
-    const data = enc.encode(text);
-    const crc = crc32(data);
-    const local = new DataView(new ArrayBuffer(30));
-    local.setUint32(0, 0x04034b50, true);
-    local.setUint16(4, 20, true);
-    local.setUint32(14, crc, true);
-    local.setUint32(18, data.length, true);
-    local.setUint32(22, data.length, true);
-    local.setUint16(26, nameBytes.length, true);
-    parts.push(new Uint8Array(local.buffer), nameBytes, data);
-    const dir = new DataView(new ArrayBuffer(46));
-    dir.setUint32(0, 0x02014b50, true);
-    dir.setUint16(4, 20, true);
-    dir.setUint16(6, 20, true);
-    dir.setUint32(16, crc, true);
-    dir.setUint32(20, data.length, true);
-    dir.setUint32(24, data.length, true);
-    dir.setUint16(28, nameBytes.length, true);
-    dir.setUint32(42, offset, true);
-    central.push(new Uint8Array(dir.buffer), nameBytes);
-    offset += 30 + nameBytes.length + data.length;
-  }
-  const dirSize = central.reduce((a, p) => a + p.length, 0);
-  const end = new DataView(new ArrayBuffer(22));
-  end.setUint32(0, 0x06054b50, true);
-  end.setUint16(8, files.length, true);
-  end.setUint16(10, files.length, true);
-  end.setUint32(12, dirSize, true);
-  end.setUint32(16, offset, true);
-  const all = [...parts, ...central, new Uint8Array(end.buffer)];
-  const out = new Uint8Array(all.reduce((a, p) => a + p.length, 0));
-  let at = 0;
-  for (const p of all) {
-    out.set(p, at);
-    at += p.length;
-  }
   return out;
 }
 
@@ -205,8 +156,8 @@ ${script}
 </section></body></html>`;
 }
 
-/** A three-chapter EPUB 3 (one chapter carries a script, which must not run). */
-export function demoEpub(title: string): Uint8Array {
+/** The files of a three-chapter EPUB 3 (one chapter carries a script, which must not run). */
+export function demoEpubFiles(title: string): [string, string][] {
   const chapters = ["The First Box", "Rain on the Skylight", "A Thing Put Right"];
   // The chapter with the script declares a type with a parameter, which foliate hands over
   // unparsed (as a Blob): the reader must clean it all the same (F10).
@@ -215,7 +166,7 @@ export function demoEpub(title: string): Uint8Array {
     .join("");
   const spine = chapters.map((_, i) => `<itemref idref="c${i + 1}"/>`).join("");
   const nav = chapters.map((c, i) => `<li><a href="c${i + 1}.xhtml">${c}</a></li>`).join("");
-  return storedZip([
+  return [
     ["mimetype", "application/epub+zip"],
     [
       "META-INF/container.xml",
@@ -231,7 +182,7 @@ export function demoEpub(title: string): Uint8Array {
     ],
     ["OEBPS/style.css", "h1 { font-size: 1.6em; margin: 1.2em 0 0.8em; } p { text-indent: 1.4em; margin: 0 0 0.4em; }"],
     ...chapters.map((c, i): [string, string] => [`OEBPS/c${i + 1}.xhtml`, chapter(i, c, i === 1)]),
-  ]);
+  ];
 }
 
 /** The reader an item's file opens in, by its name. */

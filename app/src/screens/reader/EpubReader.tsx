@@ -8,8 +8,11 @@ import { BottomBar, keyForControl, OptionRow, OptionsPanel, TopBar, useChrome } 
 import { clickZone } from "./nav";
 import { epubPrefs, FONT_SIZES, saveEpubPrefs, type EpubPrefs, type EpubTheme } from "./prefs";
 import { frameSandbox, transformResource } from "./sanitize";
-import { collectMatches, firstMatchFrom, hitChapters, matchKey, offsetOf, rangeAtOffset, stepMatch, type Hit, type HitPage } from "./find";
-import { FindBar, type FindStatus } from "./FindBar";
+import { addPlaces, bookFindMessage, bookMatch, bookMatchText, cleanTerms, collectMatches, firstMatchFrom, hitChapters, matchKey, offsetOf, rangeAtOffset, stepMatch, type BookFind, type Hit, type HitPage } from "./find";
+import { navKey } from "../../state/navigation";
+import { isMac } from "../../state/store";
+import { BookFindBar, FindBar, type FindStatus } from "./FindBar";
+import { useActiveRef } from "./active";
 
 /** Colours of a hit's matches in the book (the current one stronger). */
 const HIT = "rgba(255, 196, 0, 0.9)";
@@ -104,6 +107,8 @@ export function EpubReader({ book, hit, onProgress, onClose }: { book: ReaderBoo
   const [optionsOpen, setOptionsOpen] = useState(false);
   const [where, setWhere] = useState<{ fraction: number; chapter?: string; href?: string }>({ fraction: 0 });
   const chrome = useChrome();
+  // Tabs not shown keep their book open but take no keys.
+  const shownRef = useActiveRef();
   // Re-render when the app switches between light and dark ("Like the app").
   const [, setSchemeTick] = useState(0);
   const prefsRef = useRef(prefs);
@@ -131,7 +136,15 @@ export function EpubReader({ book, hit, onProgress, onClose }: { book: ReaderBoo
   // The ranges marked in the active chapter (they live as long as that chapter's document).
   const marks = useRef<{ spine: number; ranges: Range[]; current: number; fixed: boolean }>({ spine: -1, ranges: [], current: 0, fixed: false });
   const marked = useRef(false);
-  const chapters = useMemo(() => hitChapters(hit?.pages), [hit?.pages]);
+  // The reader's own find (Ctrl+F): the words searched chapter by chapter, whether or not the book
+  // was indexed. `findFocus` is null while its field is closed.
+  const [findText, setFindText] = useState("");
+  const [findFocus, setFindFocus] = useState<number | null>(null);
+  const [bookFind, setBookFind] = useState<BookFind | null>(null);
+  const findRun = useRef(0);
+  const bookRef = useRef<FoliateView["book"] | null>(null);
+  const matchingPlaces = bookFind ? bookFind.pages : hit?.pages;
+  const chapters = useMemo(() => hitChapters(matchingPlaces), [matchingPlaces]);
   const showMatches = findOpen && !!hitAt && section === hitAt.spine && find.count > 0;
   const findRef = useRef<{ active: boolean; step: (dir: 1 | -1) => void }>({ active: showMatches, step: () => undefined });
 
@@ -227,7 +240,9 @@ export function EpubReader({ book, hit, onProgress, onClose }: { book: ReaderBoo
     (dir: 1 | -1, fromEnd = false) => {
       const view = viewRef.current;
       const here = sectionRef.current ?? (activeRef.current && "spine" in activeRef.current.at ? activeRef.current.at.spine : -1);
-      const target = dir > 0 ? chapters.find((c) => c.spine > here) : [...chapters].reverse().find((c) => c.spine < here);
+      // The reader's own find goes round the book: after the last match, the first.
+      const round = bookFind && chapters.length ? chapters[dir > 0 ? 0 : chapters.length - 1] : undefined;
+      const target = (dir > 0 ? chapters.find((c) => c.spine > here) : [...chapters].reverse().find((c) => c.spine < here)) ?? (round && round.spine !== here ? round : undefined);
       if (!view || !target || !("spine" in target.page.at)) return false;
       const { spine, offset } = target.page.at;
       clearMarks();
@@ -241,7 +256,85 @@ export function EpubReader({ book, hit, onProgress, onClose }: { book: ReaderBoo
         .catch(() => setFind({ status: "failed", count: 0, current: 0 }));
       return true;
     },
-    [chapters, clearMarks, markHits],
+    [chapters, clearMarks, markHits, bookFind],
+  );
+
+  /** Show matching place `p` (its chapter) and mark its words there. */
+  const showFound = useCallback(
+    (p: HitPage) => {
+      const view = viewRef.current;
+      if (!view || !("spine" in p.at)) return;
+      const { spine, offset } = p.at;
+      clearMarks();
+      activeRef.current = p;
+      setActive(p);
+      setFind({ status: p.highlight.length ? "searching" : "done", count: 0, current: 0 });
+      setFindOpen(true);
+      void view.renderer
+        .goTo({ index: spine, anchor: (doc: Document) => rangeAtOffset(doc, offset) ?? 0 })
+        .then(() => {
+          marked.current = true;
+          return markHits(true);
+        })
+        .catch(() => setFind({ status: "failed", count: 0, current: 0 }));
+    },
+    [clearMarks, markHits],
+  );
+
+  /**
+   * Search every chapter for `text` (Enter in the find field): from the chapter on screen to the
+   * end, then round from the start. The first match found is shown at once; the count grows as the
+   * search goes on.
+   */
+  const findInBook = useCallback(
+    async (text: string) => {
+      const run = ++findRun.current;
+      const terms = cleanTerms([text]);
+      const sections = bookRef.current?.sections ?? [];
+      if (!terms.length || !sections.length) {
+        setBookFind(null);
+        return;
+      }
+      const total = sections.length;
+      const from = Math.min(Math.max(0, sectionRef.current ?? 0), total - 1);
+      let found: HitPage[] = [];
+      let shown = false;
+      setBookFind({ terms, pages: [], done: 0, total, searching: true, failed: false });
+      try {
+        const [{ searchMatcher }, { textWalker }] = await Promise.all([import("foliate-js/search.js"), import("foliate-js/text-walker.js")]);
+        for (let n = 0; n < total; n++) {
+          const i = (from + n) % total;
+          let doc: Document | undefined;
+          try {
+            doc = await sections[i].createDocument?.();
+          } catch {
+            doc = undefined; // a chapter that can't be read is passed over
+          }
+          if (findRun.current !== run) return;
+          let place: HitPage | null = null;
+          if (doc?.body) {
+            const lang = doc.documentElement?.lang || "en";
+            const ranges = collectMatches(terms, (term, whole) =>
+              Array.from(searchMatcher(textWalker, { defaultLocale: lang, matchCase: false, matchDiacritics: false, matchWholeWords: whole })(doc, term), (m) => m.range),
+            );
+            if (ranges.length) {
+              place = { at: { spine: i, offset: offsetOf(doc, ranges[0].startContainer, ranges[0].startOffset) }, highlight: terms, matches: ranges.length };
+              found = addPlaces(found, [place]);
+            }
+          }
+          setBookFind({ terms, pages: found, done: n + 1, total, searching: n < total - 1, failed: false });
+          if (!shown && place) {
+            shown = true;
+            showFound(place);
+          }
+          // Let the page draw between chapters.
+          await new Promise((r) => setTimeout(r, 0));
+        }
+      } catch {
+        if (findRun.current === run) setBookFind({ terms, pages: found, done: 0, total, searching: false, failed: true });
+      }
+    },
+    [showFound],
   );
 
   /** Up / Down through the chapter's matches, then on to the next chapter with matches. */
@@ -261,6 +354,30 @@ export function EpubReader({ book, hit, onProgress, onClose }: { book: ReaderBoo
     setFind((f) => ({ ...f, count: 0 }));
   }, [clearMarks]);
 
+  const closeBookFind = useCallback(() => {
+    findRun.current++;
+    setFindFocus(null);
+    setBookFind(null);
+    closeFind();
+    activeRef.current = null;
+    setActive(null);
+  }, [closeFind]);
+  const openBookFind = useCallback(() => {
+    setFindFocus((n) => (n ?? 0) + 1);
+    setFindOpen(true);
+  }, []);
+  const openFindRef = useRef(openBookFind);
+  openFindRef.current = openBookFind;
+  const closeFindRef = useRef<(() => void) | null>(null);
+  closeFindRef.current = findFocus != null ? closeBookFind : null;
+
+  /** Enter in the find field: search for new words, or go on to the next (Shift: previous) match. */
+  const submitFind = (dir: 1 | -1) => {
+    const terms = cleanTerms([findText]);
+    if (bookFind && terms.join(" ").toLowerCase() === bookFind.terms.join(" ").toLowerCase()) stepThrough(dir);
+    else void findInBook(findText);
+  };
+
   const next = useCallback(() => viewRef.current?.next(), []);
   const prev = useCallback(() => viewRef.current?.prev(), []);
   const left = useCallback(() => viewRef.current?.goLeft(), []);
@@ -269,6 +386,12 @@ export function EpubReader({ book, hit, onProgress, onClose }: { book: ReaderBoo
   /** Keys, wheel and clicks, from the app's window and from inside the book's frames. */
   const onKey = useCallback(
     (e: KeyboardEvent) => {
+      // Ctrl/⌘+F: find in this book (also from View › Find).
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === "f") {
+        e.preventDefault();
+        openFindRef.current();
+        return;
+      }
       if (e.altKey || e.ctrlKey || e.metaKey) return;
       // In the hit's section, Up / Down (and Enter) move between its matches; Left / Right turn pages.
       const dir = findRef.current.active ? matchKey(e) : null;
@@ -306,11 +429,18 @@ export function EpubReader({ book, hit, onProgress, onClose }: { book: ReaderBoo
 
   useEffect(() => {
     const onWindowKey = (e: KeyboardEvent) => {
+      if (!shownRef.current) return;
+      // Esc closes the find first (then the reader).
+      if (e.key === "Escape" && closeFindRef.current && !e.defaultPrevented) {
+        e.preventDefault();
+        closeFindRef.current();
+        return;
+      }
       if (!keyForControl(e)) onKey(e);
     };
     window.addEventListener("keydown", onWindowKey);
     return () => window.removeEventListener("keydown", onWindowKey);
-  }, [onKey]);
+  }, [onKey, shownRef]);
 
   // Open the book.
   useEffect(() => {
@@ -321,12 +451,13 @@ export function EpubReader({ book, hit, onProgress, onClose }: { book: ReaderBoo
     (async () => {
       // Read by foliate when it creates a page's frame (patched in at build time, vite.config.ts).
       (globalThis as { __archivistFrameSandbox?: string }).__archivistFrameSandbox = frameSandbox(navigator.userAgent);
-      const { makeBook } = await import("foliate-js/view.js");
-      const res = await fetch(api.readerBookUrl(book));
-      if (!res.ok) throw new Error((await res.text()) || "The book couldn't be read.");
-      const file = new File([await res.blob()], "book.epub", { type: "application/epub+zip" });
-      const bookObj = await makeBook(file);
+      // The book's files are read one at a time as they are needed, never the whole file.
+      // view.js defines the <foliate-view> element the book is shown in.
+      const [{ EPUB }, loader] = await Promise.all([import("foliate-js/epub.js"), api.readerEpubLoader(book), import("foliate-js/view.js")]);
+      if (cancelled) return;
+      const bookObj = await new EPUB(loader).init();
       opened = bookObj;
+      bookRef.current = bookObj;
       if (cancelled) {
         bookObj.destroy?.();
         return;
@@ -350,8 +481,13 @@ export function EpubReader({ book, hit, onProgress, onClose }: { book: ReaderBoo
       view.addEventListener("load", (e) => {
         const { doc } = (e as CustomEvent<{ doc: Document }>).detail;
         doc.addEventListener("keydown", (ke) => {
-          if (ke.key === "Escape") window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
-          else onKey(ke);
+          if (ke.key === "Escape" && closeFindRef.current) closeFindRef.current();
+          else if (ke.key === "Escape") window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+          // Back and Forward work from inside the book too (state/navigation.ts).
+          else if (navKey(ke, isMac)) {
+            ke.preventDefault();
+            window.dispatchEvent(new KeyboardEvent("keydown", { key: ke.key, altKey: ke.altKey, metaKey: ke.metaKey }));
+          } else onKey(ke);
         });
         doc.addEventListener("mousemove", () => chromeRef.current.show());
         let lastWheel = 0;
@@ -404,12 +540,12 @@ export function EpubReader({ book, hit, onProgress, onClose }: { book: ReaderBoo
       // A search hit opens at its spine item, at the character offset in that document's text.
       const atHit = initialAt && initialAt.spine >= 0 && initialAt.spine < (bookObj.sections?.length ?? 0) ? initialAt : null;
       marked.current = false;
+      // Coming back to the active chapter loads its document anew: its words are found again.
+      view.addEventListener("create-overlay", (e) => {
+        const place = activeRef.current;
+        if (marked.current && place && "spine" in place.at && (e as CustomEvent<{ index: number }>).detail.index === place.at.spine) setTimeout(() => void markHits(false), 0);
+      });
       if (atHit) {
-        // Coming back to the active chapter loads its document anew: its words are found again.
-        view.addEventListener("create-overlay", (e) => {
-          const place = activeRef.current;
-          if (marked.current && place && "spine" in place.at && (e as CustomEvent<{ index: number }>).detail.index === place.at.spine) setTimeout(() => void markHits(false), 0);
-        });
         await view.renderer.goTo({ index: atHit.spine, anchor: (doc) => rangeAtOffset(doc, atHit.offset) ?? 0 });
       } else {
         await view.init({ lastLocation: book.position?.startsWith("epubcfi(") ? book.position : null, showTextStart: !book.position });
@@ -528,7 +664,18 @@ export function EpubReader({ book, hit, onProgress, onClose }: { book: ReaderBoo
         </nav>
       )}
       <div ref={hostRef} className="reader__epub-host" aria-label={`${book.title}, ${percent}`} />
-      {findOpen && hitAt && state.state === "ready" && (hit?.newerVersion || section === hitAt.spine || chapters.length > 1) && (
+      {findFocus != null && state.state === "ready" ? (
+        <BookFindBar
+          value={findText}
+          onChange={setFindText}
+          onSubmit={submitFind}
+          focus={findFocus}
+          count={bookMatchText(bookMatch(bookFind?.pages ?? [], hitAt && section === hitAt.spine && find.status === "done" ? hitAt.spine : null, find.current))}
+          message={bookFindMessage(bookFind, "chapter")}
+          onStep={bookFind?.pages.length ? stepThrough : null}
+          onClose={closeBookFind}
+        />
+      ) : findOpen && hitAt && state.state === "ready" && (hit?.newerVersion || section === hitAt.spine || chapters.length > 1) && (
         <FindBar
           status={find.status}
           count={section === hitAt.spine ? find.count : 0}

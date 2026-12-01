@@ -9,7 +9,7 @@ use crate::{
     dto::{Facet, FacetCounts, FacetValue, ItemQuery, ItemTag, TagValue},
     items::{base_filter, db_err},
 };
-use archivist_core::{Catalog, Error, ItemList, Library};
+use archivist_core::{BulkTagReport, Catalog, Error, FolderTag, ItemList, Library};
 
 type Res<T> = Result<T, String>;
 
@@ -156,6 +156,61 @@ pub fn item_tag_add(library: &mut Library, uid: &str, facet: &str, name: &str) -
         name: tag.name,
         source: tag.source,
     })
+}
+
+/// The tag spellings the library knows (its preset's, and its types), as
+/// [`Library::seed`] gives them, without the write connection.
+pub fn seed_of(
+    config: &archivist_core::LibraryConfig,
+) -> std::collections::BTreeMap<String, Vec<archivist_core::SeedNode>> {
+    let mut seed = archivist_core::Preset::get(&config.kind)
+        .map(|p| p.seed)
+        .unwrap_or_default();
+    archivist_core::tags::seed_types(&mut seed, &config.types.list);
+    seed
+}
+
+/// What tagging a selection did: the tag, and how many items got it.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ItemsTagged {
+    pub tag: ItemTag,
+    pub report: BulkTagReport,
+}
+
+pub fn items_tag_add(
+    library: &mut Library,
+    uids: &[String],
+    facet: &str,
+    name: &str,
+) -> Res<ItemsTagged> {
+    if name.trim().is_empty() {
+        return Err("Type a name for the tag.".into());
+    }
+    if uids.is_empty() {
+        return Err("Select the items to tag first.".into());
+    }
+    let (tag, report) = library.items_tag_add(uids, facet, name).map_err(tag_err)?;
+    Ok(ItemsTagged {
+        tag: ItemTag {
+            id: tag.id,
+            facet: tag.facet,
+            name: tag.name,
+            source: tag.source,
+        },
+        report,
+    })
+}
+
+pub fn folders_tag(
+    library: &mut Library,
+    facet: &str,
+    folders: &[FolderTag],
+    keep: bool,
+) -> Res<BulkTagReport> {
+    if let Some(f) = folders.iter().find(|f| f.value.trim().is_empty()) {
+        return Err(format!("Type a tag for the folder {}.", f.folder));
+    }
+    library.folders_tag(facet, folders, keep).map_err(tag_err)
 }
 
 pub fn facet_add(library: &mut Library, label: &str) -> Res<Facet> {

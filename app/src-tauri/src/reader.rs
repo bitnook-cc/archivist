@@ -7,7 +7,8 @@
 //! under a fresh token: 128 random bits, known only to the webview that asked. Pages
 //! are then served as `archivist-page://localhost/<token>/<n>` (Windows:
 //! `http://archivist-page.localhost/<token>/<n>`; PDFs take `?w=<pixels>`; an EPUB is
-//! `<token>/book`). A request can only reach the book its token names, and the token
+//! never sent whole: `<token>/entries` lists its files, `<token>/entry?n=<name>` is one
+//! of them, at most `MAX_EPUB_ENTRY_BYTES`). A request can only reach the book its token names, and the token
 //! dies with `reader_close`, when another book pushes the oldest out
 //! ([`MAX_BOOKS`], [`MAX_PDFS`]) and when the library closes. Nothing else of the
 //! filesystem is reachable this way.
@@ -39,10 +40,11 @@ use tauri::{
 
 /// The URI scheme pages are served on.
 pub const SCHEME: &str = "archivist-page";
-/// Books open at once (the oldest is closed when another opens).
-pub const MAX_BOOKS: usize = 4;
-/// PDFs open at once: each has a helper process.
-pub const MAX_PDFS: usize = 2;
+/// Books open at once (the oldest is closed when another opens): one per reader tab (the
+/// app keeps at most 6) and a couple more for tabs being opened and closed.
+pub const MAX_BOOKS: usize = 8;
+/// PDFs open at once: each has a helper process (which ends itself when idle).
+pub const MAX_PDFS: usize = 6;
 /// Default width of a PDF page when the request names none.
 const DEFAULT_WIDTH: u32 = 1200;
 
@@ -522,6 +524,83 @@ pub fn find(
     }
 }
 
+/// One page of an open PDF where the terms were found, and how often.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct FoundPage {
+    pub page: u64,
+    pub matches: u64,
+}
+
+/// [`find_pages`]: the pages searched in one go, and where to carry on.
+#[derive(Debug, Clone, Default, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FindPages {
+    pub found: Vec<FoundPage>,
+    /// The page to search from next, or None when the book was searched to the end.
+    pub next: Option<u64>,
+    pub pages: u64,
+}
+
+/// Time spent in one [`find_pages`] call before answering with what was found so far, so
+/// the reader shows progress and a new search is not kept waiting.
+const FIND_PAGES_BUDGET: std::time::Duration = std::time::Duration::from_millis(150);
+
+/// Search open book `token` for `terms` page by page from page `from` up to (not
+/// including) `until` (the end of the book when None), for as long as
+/// [`FIND_PAGES_BUDGET`] allows: the reader's own find, which needs no index. A PDF's
+/// pages are searched by its helper; other books have no text here (an EPUB is searched
+/// in the webview, a comic has none).
+pub fn find_pages(
+    state: &AppState,
+    token: &str,
+    terms: &[String],
+    from: u64,
+    until: Option<u64>,
+) -> Result<FindPages, String> {
+    let session = state.with(|open| open.books.get(token).ok_or_else(|| CLOSED.to_owned()))?;
+    let Book::Pdf(book) = &session.book else {
+        return Ok(FindPages::default());
+    };
+    let pages = book.page_count();
+    let end = until.map_or(pages, |u| {
+        usize::try_from(u).unwrap_or(usize::MAX).min(pages)
+    });
+    let start = Instant::now();
+    let mut out = FindPages {
+        pages: pages as u64,
+        ..FindPages::default()
+    };
+    let mut page = usize::try_from(from).unwrap_or(usize::MAX);
+    let mut failures = 0;
+    while page < end {
+        // Searched outside the state lock, like a page is drawn.
+        match book.find(page, terms) {
+            Ok(found) if !found.matches.is_empty() => out.found.push(FoundPage {
+                page: page as u64,
+                matches: found.matches.len() as u64,
+            }),
+            Ok(_) => {}
+            Err(ReaderError::OutOfRange(_)) => break,
+            // A page the helper can't search is passed over; a few in a row end the search.
+            Err(e) => {
+                failures += 1;
+                if failures >= 3 {
+                    return Err(reader_err(e));
+                }
+                page += 1;
+                continue;
+            }
+        }
+        failures = 0;
+        page += 1;
+        if start.elapsed() >= FIND_PAGES_BUDGET {
+            break;
+        }
+    }
+    out.next = (page < end).then_some(page as u64);
+    Ok(out)
+}
+
 /// The bookmarks of open book `token`: a PDF's from its helper (read once, kept);
 /// nothing for other books. A helper that cannot answer (an older one, or one that
 /// stopped) gives no outline rather than an error: the contents button just stays off.
@@ -570,15 +649,9 @@ fn open_chosen(
             ))
         }
         BookKind::Epub => {
-            // Checked now, so a book that can't be shown says so before the reader opens.
-            let size = std::fs::metadata(&chosen.abs)
-                .map_err(|e| reader_err(e.into()))?
-                .len();
-            if size > archivist_core::reader::MAX_EPUB_BYTES {
-                return Err(reader_err(ReaderError::Unreadable(
-                    "the book is too large".into(),
-                )));
-            }
+            // Its directory read now, so a book that can't be shown says so before the
+            // reader opens. The book's size doesn't matter: its files are served one at a time.
+            archivist_core::reader::epub_entries(&chosen.abs).map_err(reader_err)?;
             Book::Epub(Mutex::new(chosen.abs.clone()))
         }
     };
@@ -843,10 +916,19 @@ fn may_have_moved(outcome: &Result<Response<Vec<u8>>, ReaderError>, session: &Se
     }
 }
 
+/// The `n=` of a request's query, `%xx`-decoded: the file of an EPUB asked for.
+fn entry_name(query: Option<&str>) -> Option<String> {
+    query?
+        .split('&')
+        .find_map(|kv| kv.strip_prefix("n="))
+        .map(|n| decode(&n.replace('+', " ")))
+}
+
 fn serve_once(
     session: &Session,
     page: &str,
     width: Option<u32>,
+    query: Option<&str>,
 ) -> Result<Response<Vec<u8>>, ReaderError> {
     match &session.book {
         Book::Comic(book) => {
@@ -863,13 +945,24 @@ fn serve_once(
             let drawn = book.page(n, width.unwrap_or(DEFAULT_WIDTH))?;
             Ok(bytes("image/jpeg", drawn.bytes.to_vec()))
         }
+        // The renderer lists the book's files (`entries`), then asks for each as it needs
+        // it (`entry?n=<name>`): the book is never read whole.
         Book::Epub(path) => {
-            if page != "book" {
-                return Err(ReaderError::OutOfRange(0));
-            }
             let path = lock(path).clone();
-            let data = archivist_core::reader::epub_bytes(&path)?;
-            Ok(bytes("application/epub+zip", data))
+            match page {
+                "entries" => {
+                    let entries = archivist_core::reader::epub_entries(&path)?;
+                    let json = serde_json::to_vec(&entries)
+                        .map_err(|e| ReaderError::Unreadable(e.to_string()))?;
+                    Ok(bytes("application/json", json))
+                }
+                "entry" => {
+                    let name = entry_name(query).ok_or(ReaderError::OutOfRange(0))?;
+                    let data = archivist_core::reader::epub_entry(&path, &name)?;
+                    Ok(bytes("application/octet-stream", data))
+                }
+                _ => Err(ReaderError::OutOfRange(0)),
+            }
         }
     }
 }
@@ -889,9 +982,9 @@ pub fn respond<R: Runtime>(app: &AppHandle<R>, request: &Request<Vec<u8>>) -> Re
     let Ok(session) = session else {
         return plain(StatusCode::NOT_FOUND, CLOSED);
     };
-    let mut outcome = serve_once(&session, &page, width);
+    let mut outcome = serve_once(&session, &page, width, uri.query());
     if may_have_moved(&outcome, &session) && relocate(app, &session) {
-        outcome = serve_once(&session, &page, width);
+        outcome = serve_once(&session, &page, width, uri.query());
     }
     match outcome {
         Ok(response) => response,

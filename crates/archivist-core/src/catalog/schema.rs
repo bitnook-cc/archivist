@@ -4,7 +4,35 @@
 //! Never edit a released migration: append a new one instead.
 
 /// All migrations, oldest first. `MIGRATIONS.len()` is the current schema version.
-pub const MIGRATIONS: &[&str] = &[V1, V2, V3, V4, V5, V6, V7];
+pub const MIGRATIONS: &[&str] = &[V1, V2, V3, V4, V5, V6, V7, V8, V9];
+
+/// Folder rules (design §4.2, `crate::bulk`): everything under `folder` (a path in the
+/// library, `/`-separated, no slashes at the ends) has the tag `node_id`, also files
+/// added later. The rule goes with its tag value.
+const V9: &str = r#"
+CREATE TABLE tag_rules (
+  id      INTEGER PRIMARY KEY,
+  folder  TEXT NOT NULL,
+  node_id INTEGER NOT NULL REFERENCES nodes ON DELETE CASCADE,
+  created INTEGER NOT NULL,
+  UNIQUE(folder, node_id)
+);
+CREATE INDEX tag_rules_node ON tag_rules(node_id);
+"#;
+
+/// Parts of products (design §6.5): a map, token sheet or handout of a TTRPG product is
+/// an item of its own, `part_of` the product's item (set by analysis; dropped with it).
+/// `assistant_done`: items the assistant (an MCP client, design §7.5) has looked at, by
+/// the content of their main file, with when and what it said.
+const V8: &str = r#"
+ALTER TABLE items ADD COLUMN part_of INTEGER REFERENCES items ON DELETE SET NULL;
+CREATE INDEX items_part_of ON items(part_of) WHERE part_of IS NOT NULL;
+CREATE TABLE assistant_done (
+  hash   BLOB PRIMARY KEY,
+  done   INTEGER NOT NULL,
+  answer TEXT NOT NULL
+) WITHOUT ROWID;
+"#;
 
 /// Online covers (design §3, Thumbnails): which cover an item shows. `NULL` = automatic
 /// (the file's own, else an online one), `file` or `online` (`thumbs::CoverChoice`).

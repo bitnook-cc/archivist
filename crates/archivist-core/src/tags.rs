@@ -36,6 +36,12 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 pub const DECADE: &str = "decade";
 /// Label of [`DECADE`].
 pub const DECADE_LABEL: &str = "Decade";
+/// The closed tag group of item types ("Adventure", "Map"; `[types]` in
+/// `library.toml`): only the library's types are applied, and an item has at most one
+/// (the strongest source's; the user's own choice always wins).
+pub const TYPE: &str = "type";
+/// Label of [`TYPE`].
+pub const TYPE_LABEL: &str = "Type";
 /// `item_tags.source` of tags the user added.
 pub const SOURCE_USER: &str = "user";
 /// `item_tags.state` of a tag on the item.
@@ -109,24 +115,192 @@ pub(crate) fn seed_facets(conn: &Connection, defs: &[FacetDef]) -> Result<()> {
             |r| r.get(0),
         )
         .optional()?;
-    if seeded.is_some() {
-        return Ok(());
+    // The groups added before (by id; "1": before they were listed, so a group the
+    // preset gained since, Topics, arrives, and one the user removed comes back once).
+    let done: HashSet<String> = match seeded.as_deref() {
+        None | Some("1") => HashSet::new(),
+        Some(list) => serde_json::from_str(list).unwrap_or_default(),
+    };
+    let first = seeded.is_none();
+    let mut position: i64 = conn.query_row(
+        "SELECT coalesce(max(position), -1) + 1 FROM node_types WHERE facet = 1",
+        [],
+        |r| r.get(0),
+    )?;
+    for (index, def) in defs.iter().enumerate() {
+        if done.contains(&def.id) {
+            continue;
+        }
+        if first {
+            conn.execute(
+                "INSERT INTO node_types(id, label, parent_type, hierarchical, facet, position)
+                 VALUES (?1, ?2, NULL, 0, 1, ?3)
+                 ON CONFLICT(id) DO UPDATE SET facet = 1, position = excluded.position,
+                   label = excluded.label",
+                params![def.id, def.label, index as i64],
+            )?;
+        } else {
+            // Later: only groups this catalog does not have, after the others; a group
+            // the user renamed keeps its name.
+            let added = conn.execute(
+                "INSERT INTO node_types(id, label, parent_type, hierarchical, facet, position)
+                 VALUES (?1, ?2, NULL, 0, 1, ?3) ON CONFLICT(id) DO NOTHING",
+                params![def.id, def.label, position],
+            )?;
+            position += i64::try_from(added).unwrap_or(0);
+        }
     }
-    for (position, def) in defs.iter().enumerate() {
-        conn.execute(
-            "INSERT INTO node_types(id, label, parent_type, hierarchical, facet, position)
-             VALUES (?1, ?2, NULL, 0, 1, ?3)
-             ON CONFLICT(id) DO UPDATE SET facet = 1, position = excluded.position,
-               label = excluded.label",
-            params![def.id, def.label, position as i64],
-        )?;
-    }
+    let mut ids: Vec<String> = done
+        .into_iter()
+        .chain(defs.iter().map(|d| d.id.clone()))
+        .collect();
+    ids.sort();
+    ids.dedup();
     conn.execute(
-        "INSERT INTO meta(key, value) VALUES (?1, '1')
-         ON CONFLICT(key) DO UPDATE SET value = '1'",
-        [META_FACETS_SEEDED],
+        "INSERT INTO meta(key, value) VALUES (?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![
+            META_FACETS_SEEDED,
+            serde_json::to_string(&ids).expect("ids serialize")
+        ],
     )?;
     Ok(())
+}
+
+/// The [`TYPE`] group exists while the library has types (first among the groups).
+pub(crate) fn ensure_type_facet(conn: &Connection, has_types: bool) -> Result<()> {
+    if has_types {
+        conn.execute(
+            "INSERT INTO node_types(id, label, parent_type, hierarchical, facet, position)
+             VALUES (?1, ?2, NULL, 0, 1, -1)
+             ON CONFLICT(id) DO UPDATE SET facet = 1, hierarchical = 0",
+            params![TYPE, TYPE_LABEL],
+        )?;
+    }
+    Ok(())
+}
+
+/// Tag groups of the ttrpg preset that only people (by hand, by folder or rule, see
+/// [`crate::bulk`]) and providers fill: an item's game system and its edition ("D&D 5e").
+pub const GAME_SYSTEM: &str = "game_system";
+pub const GAME_EDITION: &str = "game_edition";
+
+/// The tag group libraries had before item types ("Product type"): its tags become
+/// types and the group goes, so the same values don't show twice.
+pub const PRODUCT_TYPE: &str = "product_type";
+
+/// Fold the old "Product type" group into Type (once types exist): each item's product
+/// type that is one of the library's types (`types`: the `seed.type` vocabulary, see
+/// [`seed_types`]) becomes its type, unless it has one already; then the group, its
+/// values and its other tags are deleted. Nothing to do when there is no such group.
+pub(crate) fn fold_product_type(conn: &Connection, types: &[SeedNode]) -> Result<()> {
+    if types.is_empty() || !is_facet(conn, PRODUCT_TYPE)? {
+        return Ok(());
+    }
+    let index = SeedIndex::new(&BTreeMap::from([(TYPE.to_owned(), types.to_vec())]));
+    let rows: Vec<(i64, String, String, String, i64)> = conn
+        .prepare(
+            "SELECT t.item_id, n.name, t.source, t.state, t.added FROM item_tags t
+             JOIN nodes n ON n.id = t.node_id
+             WHERE n.type_id = ?1 ORDER BY t.item_id, t.source <> 'user', t.added, n.id",
+        )?
+        .query_map([PRODUCT_TYPE], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    let typed: HashSet<i64> = conn
+        .prepare(
+            "SELECT t.item_id FROM item_tags t JOIN nodes n ON n.id = t.node_id
+             WHERE n.type_id = ?1",
+        )?
+        .query_map([TYPE], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let items: HashSet<i64> = rows.iter().map(|r| r.0).collect();
+    let mut done: HashSet<i64> = typed;
+    for (item, value, source, state, added) in rows {
+        if state != APPLIED || done.contains(&item) {
+            continue;
+        }
+        let Some((name, _)) = index.get(TYPE, &normalize_name(&value)).cloned() else {
+            continue;
+        };
+        let node = match ontology::find_sibling(conn, TYPE, None, &name)? {
+            Some(id) => id,
+            None => ontology::insert_node(conn, TYPE, None, &name, CONFIRMED)?,
+        };
+        conn.execute(
+            "INSERT OR IGNORE INTO item_tags(item_id, node_id, source, state, added)
+             VALUES (?1, ?2, ?3, 'applied', ?4)",
+            params![item, node, source, added],
+        )?;
+        done.insert(item);
+    }
+    conn.execute(
+        "DELETE FROM item_tags WHERE node_id IN (SELECT id FROM nodes WHERE type_id = ?1)",
+        [PRODUCT_TYPE],
+    )?;
+    conn.execute(
+        "DELETE FROM node_rejections WHERE type_id = ?1",
+        [PRODUCT_TYPE],
+    )?;
+    conn.execute("DELETE FROM nodes WHERE type_id = ?1", [PRODUCT_TYPE])?;
+    conn.execute("DELETE FROM node_types WHERE id = ?1", [PRODUCT_TYPE])?;
+    let mut items: Vec<i64> = items.into_iter().collect();
+    items.sort_unstable();
+    refresh_fts(conn, items)?;
+    ontology::bump_rev(conn)?;
+    Ok(())
+}
+
+/// The library's types as the `seed.type` vocabulary: the preset's spellings of a type
+/// it knows, and every type's plural ("Maps" is a Map). Types the library does not list
+/// are dropped, so nothing outside the list is ever applied.
+pub fn seed_types(seed: &mut BTreeMap<String, Vec<SeedNode>>, types: &[String]) {
+    let known = seed.remove(TYPE).unwrap_or_default();
+    if types.is_empty() {
+        return;
+    }
+    let nodes = types
+        .iter()
+        .map(|name| {
+            let mut node = known
+                .iter()
+                .find(|n| n.name.eq_ignore_ascii_case(name))
+                .cloned()
+                .unwrap_or_default();
+            node.name.clone_from(name);
+            let plural = plural(name);
+            if !plural.eq_ignore_ascii_case(name)
+                && !node.aliases.iter().any(|a| a.eq_ignore_ascii_case(&plural))
+            {
+                node.aliases.push(plural);
+            }
+            node
+        })
+        .collect();
+    seed.insert(TYPE.to_owned(), nodes);
+}
+
+/// The English plural of a type name's last word ("Map" → "Maps", "Bestiary" →
+/// "Bestiaries", "Character option" → "Character options").
+pub fn plural(name: &str) -> String {
+    let lower = name.to_lowercase();
+    let consonant_y = lower.ends_with('y')
+        && !lower
+            .chars()
+            .rev()
+            .nth(1)
+            .is_some_and(|c| "aeiou".contains(c));
+    if consonant_y {
+        format!("{}ies", &name[..name.len() - 1])
+    } else if ["s", "x", "z", "ch", "sh"]
+        .iter()
+        .any(|e| lower.ends_with(e))
+    {
+        format!("{name}es")
+    } else {
+        format!("{name}s")
+    }
 }
 
 /// Whether `id` is a tag group of this catalog (active or not).
@@ -152,7 +326,7 @@ fn active_facet_ids(conn: &Connection) -> Result<HashSet<String>> {
     Ok(active_facets(conn)?.into_iter().map(|(id, _)| id).collect())
 }
 
-fn require_active(conn: &Connection, facet: &str) -> Result<()> {
+pub(crate) fn require_active(conn: &Connection, facet: &str) -> Result<()> {
     if active_facet_ids(conn)?.contains(facet) {
         Ok(())
     } else {
@@ -171,7 +345,7 @@ pub fn decade_name(decade: i64) -> String {
 /// file name, look-ups).
 pub fn source_rank(source: &str) -> u8 {
     match source {
-        SOURCE_USER => 0,
+        SOURCE_USER | crate::bulk::SOURCE_FOLDER => 0,
         "comicinfo" | "opf" => 1,
         "pdfinfo" => 2,
         "filename" => 3,
@@ -260,6 +434,45 @@ fn is_junk(norm: &str) -> bool {
     )
 }
 
+/// Tag groups of people and companies credited with an item.
+const CREATOR_FACETS: &[&str] = &["writer", "author", "designer", "artist"];
+
+/// What file metadata puts where a name belongs but is not one ("Owner").
+const NOT_NAMES: &[&str] = &[
+    "owner",
+    "user",
+    "admin",
+    "administrator",
+    "author",
+    "tournament coordinator",
+];
+
+/// A creator's name as file metadata gives it, cleaned: `None` for an email or web
+/// address, a copyright line or a placeholder ("Owner"); " et al." and anything after
+/// " | " trimmed ("Catalyst Game Labs | www.catalystgamelabs.com").
+fn clean_creator(text: &str) -> Option<String> {
+    let text = text.split(" | ").next().unwrap_or_default().trim();
+    let lower = text.to_lowercase();
+    let text = [" et al.", " et al", ", et al."]
+        .iter()
+        .find_map(|suffix| {
+            lower
+                .ends_with(suffix)
+                .then(|| &text[..text.len() - suffix.len()])
+        })
+        .unwrap_or(text)
+        .trim()
+        .trim_end_matches(',');
+    let lower = text.to_lowercase();
+    let junk = lower.contains('@')
+        || lower.contains("http")
+        || lower.contains("www.")
+        || lower.contains("copyright")
+        || lower.contains('©')
+        || NOT_NAMES.contains(&normalize_name(text).as_str());
+    (!junk && !text.is_empty()).then(|| text.to_owned())
+}
+
 /// Whitespace collapsed, clipped, a value written all in lower case title-cased
 /// (`horror` → `Horror`); `None` for empty or meaningless values.
 fn clean_value(facet: &str, raw: &str) -> Option<String> {
@@ -271,6 +484,8 @@ fn clean_value(facet: &str, raw: &str) -> Option<String> {
         .join(" ");
     let text = if facet == "language" {
         language_name(&text)
+    } else if CREATOR_FACETS.contains(&facet) {
+        clean_creator(&text)?
     } else {
         text
     };
@@ -320,7 +535,7 @@ impl SeedIndex {
         SeedIndex { by_facet }
     }
 
-    fn get(&self, facet: &str, norm: &str) -> Option<&(String, Vec<String>)> {
+    pub(crate) fn get(&self, facet: &str, norm: &str) -> Option<&(String, Vec<String>)> {
         self.by_facet.get(facet)?.get(norm)
     }
 }
@@ -440,8 +655,11 @@ fn known_genres(conn: &Connection, seeds: &SeedIndex) -> Result<HashSet<String>>
         .map(|m| m.keys().cloned().collect())
         .unwrap_or_default();
     let mut stmt = conn.prepare_cached(
+        // Genres the user gave an item, not every value a file once put there (a
+        // subject that became a genre would keep itself one).
         "SELECT a.alias FROM node_aliases a JOIN nodes n ON n.id = a.node_id
-         WHERE n.type_id = 'genre'",
+         WHERE n.type_id = 'genre' AND EXISTS (SELECT 1 FROM item_tags t
+           WHERE t.node_id = n.id AND t.source = 'user' AND t.state = 'applied')",
     )?;
     for alias in stmt.query_map([], |r| r.get::<_, String>(0))? {
         out.insert(alias?);
@@ -483,8 +701,10 @@ fn facets_for(key: &str) -> &'static [&'static str] {
         "publisher" => &["publisher"],
         "designer" => &["designer"],
         "level_range" => &["level_range"],
-        "product_type" => &["product_type"],
+        "type" | "product_type" => &[TYPE, "product_type"],
         "edition_era" => &["edition_era"],
+        GAME_SYSTEM => &[GAME_SYSTEM],
+        GAME_EDITION => &[GAME_EDITION],
         _ => &[],
     }
 }
@@ -509,16 +729,17 @@ fn candidates(
         let fallback = fallback.filter(|f| active(f))?;
         Some((fallback.to_owned(), text.to_owned()))
     };
+    // A PDF's Author is who made the file ("Owner", a login name, "Copyright 2024
+    // Paizo Inc."), not a reliable credit: it stays a detail, never a tag.
+    if source == "pdfinfo" && facets_for(key).iter().any(|f| CREATOR_FACETS.contains(f)) {
+        return Vec::new();
+    }
     match key {
-        // EPUB subjects: a known genre is a genre, others are subjects (books) or
-        // genres.
+        // EPUB subjects: a known genre is a genre; others are subjects (books), topics
+        // (TTRPG), or nothing.
         "subject" if source == "opf" => {
-            let fallback = if active("subjects") {
-                "subjects"
-            } else {
-                "genre"
-            };
-            genre_or(&subject_value(value), Some(fallback))
+            let fallback = ["subjects", "topics"].into_iter().find(|f| active(f));
+            genre_or(&subject_value(value), fallback)
                 .into_iter()
                 .collect()
         }
@@ -576,6 +797,12 @@ pub(crate) fn sync(
     }
     let seeds = SeedIndex::new(seed);
     let genres = known_genres(conn, &seeds)?;
+    // The closed type list: spellings of the library's types only.
+    let types: HashSet<String> = seeds
+        .by_facet
+        .get(TYPE)
+        .map(|m| m.keys().cloned().collect())
+        .unwrap_or_default();
     let scope = items.map(json_ids);
     let scoped = |sql: &str, column: &str| match &scope {
         Some(_) => format!("{sql} AND {column} IN (SELECT value FROM json_each(?1))"),
@@ -620,6 +847,9 @@ pub(crate) fn sync(
                 continue;
             }
             for (facet, value) in candidates(&source, &key, &value, &facets, &genres) {
+                if facet == TYPE && !types.contains(&normalize_name(&value)) {
+                    continue;
+                }
                 let Some(node) = resolver.node(conn, &facet, &value, provider)? else {
                     continue;
                 };
@@ -635,6 +865,35 @@ pub(crate) fn sync(
                         e.insert((rank, source.clone()));
                     }
                 }
+            }
+        }
+    }
+
+    // Folder rules (`crate::bulk`): everything under the folder has the rule's tag,
+    // above what any file or look-up says.
+    {
+        let rules: Vec<(i64, String, String, String)> = conn
+            .prepare_cached(
+                "SELECT r.node_id, n.type_id, n.name, r.folder FROM tag_rules r
+                 JOIN nodes n ON n.id = r.node_id ORDER BY r.id",
+            )?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        let in_scope: Option<HashSet<i64>> = items.map(|ids| ids.iter().copied().collect());
+        for (node, facet, name, folder) in rules {
+            if !facets.contains(&facet)
+                || (facet == TYPE && !types.contains(&normalize_name(&name)))
+            {
+                continue;
+            }
+            for item in crate::bulk::items_under(conn, &folder)? {
+                if in_scope.as_ref().is_some_and(|s| !s.contains(&item)) {
+                    continue;
+                }
+                wanted
+                    .entry(item)
+                    .or_default()
+                    .insert(node, (0, crate::bulk::SOURCE_FOLDER.to_owned()));
             }
         }
     }
@@ -663,6 +922,30 @@ pub(crate) fn sync(
             None => stmt.query_map([], map)?.collect::<rusqlite::Result<_>>()?,
         };
         existing.extend(rows);
+    }
+
+    // One type per item: the user's own, else the strongest source's.
+    let type_nodes: HashSet<i64> = conn
+        .prepare_cached("SELECT id FROM nodes WHERE type_id = ?1")?
+        .query_map([TYPE], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    if !type_nodes.is_empty() {
+        let user_typed: HashSet<i64> = existing
+            .iter()
+            .filter(|((_, node), (source, state))| {
+                type_nodes.contains(node) && state == APPLIED && source == SOURCE_USER
+            })
+            .map(|((item, _), _)| *item)
+            .collect();
+        for (item, nodes) in &mut wanted {
+            let best = nodes
+                .iter()
+                .filter(|(node, _)| type_nodes.contains(node))
+                .min_by(|a, b| (a.1 .0, &a.1 .1, a.0).cmp(&(b.1 .0, &b.1 .1, b.0)))
+                .map(|(node, _)| *node);
+            let keep_type = (!user_typed.contains(item)).then_some(best).flatten();
+            nodes.retain(|node, _| !type_nodes.contains(node) || Some(*node) == keep_type);
+        }
     }
 
     let now = unix_now();
@@ -940,38 +1223,8 @@ impl Catalog {
     ) -> Result<ItemTag> {
         let tx = self.conn_mut().transaction()?;
         let item = item_id(&tx, uid)?;
-        require_active(&tx, facet)?;
-        let seeds = SeedIndex::new(seed);
-        let mut resolver = Resolver {
-            seeds: &seeds,
-            cache: HashMap::new(),
-            created: 0,
-            user: true,
-            confirmed: HashSet::new(),
-        };
-        let node = resolver
-            .node(&tx, facet, name, false)?
-            .ok_or_else(|| Error::InvalidOntology("tag names cannot be empty".into()))?;
-        tx.execute(
-            "INSERT INTO item_tags(item_id, node_id, source, state, added)
-             VALUES (?1, ?2, 'user', 'applied', ?3)
-             ON CONFLICT(item_id, node_id) DO UPDATE SET source = 'user', state = 'applied'",
-            params![item, node, unix_now()],
-        )?;
-        refresh_fts(&tx, [item])?;
-        ontology::bump_rev(&tx)?;
-        let tag = tx.query_row(
-            "SELECT id, type_id, name FROM nodes WHERE id = ?1",
-            [node],
-            |r| {
-                Ok(ItemTag {
-                    id: r.get(0)?,
-                    facet: r.get(1)?,
-                    name: r.get(2)?,
-                    source: SOURCE_USER.into(),
-                })
-            },
-        )?;
+        let (node, _) = add_user_tag(&tx, &[item], facet, name, seed)?;
+        let tag = tag_of(&tx, node, SOURCE_USER)?;
         tx.commit()?;
         Ok(tag)
     }
@@ -981,20 +1234,7 @@ impl Catalog {
     pub fn item_tag_remove(&mut self, uid: &str, node: i64) -> Result<()> {
         let tx = self.conn_mut().transaction()?;
         let item = item_id(&tx, uid)?;
-        if !tx
-            .prepare_cached("SELECT 1 FROM nodes WHERE id = ?1")?
-            .exists([node])?
-        {
-            return Err(Error::NodeNotFound(node));
-        }
-        tx.execute(
-            "INSERT INTO item_tags(item_id, node_id, source, state, added)
-             VALUES (?1, ?2, 'user', 'removed', ?3)
-             ON CONFLICT(item_id, node_id) DO UPDATE SET state = 'removed'",
-            params![item, node, unix_now()],
-        )?;
-        refresh_fts(&tx, [item])?;
-        ontology::bump_rev(&tx)?;
+        remove_user_tag(&tx, &[item], node)?;
         tx.commit()?;
         Ok(())
     }
@@ -1176,7 +1416,130 @@ fn facet_slug(label: &str) -> String {
     }
 }
 
-fn item_id(conn: &Connection, uid: &str) -> Result<i64> {
+/// Tag `items` with value `name` of `facet` as the user (see
+/// [`Catalog::item_tag_add`]): returns the tag's node and how many items it was new on.
+/// For [`TYPE`] it replaces each item's other type.
+pub(crate) fn add_user_tag(
+    tx: &Connection,
+    items: &[i64],
+    facet: &str,
+    name: &str,
+    seed: &BTreeMap<String, Vec<SeedNode>>,
+) -> Result<(i64, usize)> {
+    let node = user_node(tx, facet, name, seed)?;
+    let now = unix_now();
+    let mut had = tx.prepare_cached(
+        "SELECT 1 FROM item_tags WHERE item_id = ?1 AND node_id = ?2 AND state = 'applied'",
+    )?;
+    let mut replace_type = tx.prepare_cached(
+        "DELETE FROM item_tags WHERE item_id = ?1 AND node_id != ?2 AND state = 'applied'
+           AND node_id IN (SELECT id FROM nodes WHERE type_id = ?3)",
+    )?;
+    let mut insert = tx.prepare_cached(
+        "INSERT INTO item_tags(item_id, node_id, source, state, added)
+         VALUES (?1, ?2, 'user', 'applied', ?3)
+         ON CONFLICT(item_id, node_id) DO UPDATE SET source = 'user', state = 'applied'",
+    )?;
+    let mut added = 0;
+    for &item in items {
+        if !had.exists(params![item, node])? {
+            added += 1;
+        }
+        if facet == TYPE {
+            // One type per item: the chosen one replaces any other.
+            replace_type.execute(params![item, node, TYPE])?;
+        }
+        insert.execute(params![item, node, now])?;
+    }
+    drop((had, replace_type, insert));
+    refresh_fts(tx, items.iter().copied())?;
+    ontology::bump_rev(tx)?;
+    Ok((node, added))
+}
+
+/// The node of value `name` of `facet` as the user names it: an existing value (by
+/// name or alias, then the seed's spellings), else a new confirmed one; a rejection
+/// of it is lifted. Types must be one of the library's.
+pub(crate) fn user_node(
+    tx: &Connection,
+    facet: &str,
+    name: &str,
+    seed: &BTreeMap<String, Vec<SeedNode>>,
+) -> Result<i64> {
+    require_active(tx, facet)?;
+    let seeds = SeedIndex::new(seed);
+    // Types are a closed list (`[types]`): only the library's own.
+    if facet == TYPE
+        && !seeds
+            .by_facet
+            .get(TYPE)
+            .is_some_and(|m| m.contains_key(&normalize_name(name)))
+    {
+        return Err(Error::Conflict(format!(
+            "'{}' is not one of this library's types",
+            name.trim()
+        )));
+    }
+    let mut resolver = Resolver {
+        seeds: &seeds,
+        cache: HashMap::new(),
+        created: 0,
+        user: true,
+        confirmed: HashSet::new(),
+    };
+    resolver
+        .node(tx, facet, name, false)?
+        .ok_or_else(|| Error::InvalidOntology("tag names cannot be empty".into()))
+}
+
+/// Remove tag `node` from `items` as the user: tombstones, so it stays removed
+/// whatever the files or a look-up say later. Returns how many items had it.
+pub(crate) fn remove_user_tag(tx: &Connection, items: &[i64], node: i64) -> Result<usize> {
+    if !tx
+        .prepare_cached("SELECT 1 FROM nodes WHERE id = ?1")?
+        .exists([node])?
+    {
+        return Err(Error::NodeNotFound(node));
+    }
+    let mut had = tx.prepare_cached(
+        "SELECT 1 FROM item_tags WHERE item_id = ?1 AND node_id = ?2 AND state = 'applied'",
+    )?;
+    let mut tomb = tx.prepare_cached(
+        "INSERT INTO item_tags(item_id, node_id, source, state, added)
+         VALUES (?1, ?2, 'user', 'removed', ?3)
+         ON CONFLICT(item_id, node_id) DO UPDATE SET state = 'removed'",
+    )?;
+    let now = unix_now();
+    let mut removed = 0;
+    for &item in items {
+        if had.exists(params![item, node])? {
+            removed += 1;
+        }
+        tomb.execute(params![item, node, now])?;
+    }
+    drop((had, tomb));
+    refresh_fts(tx, items.iter().copied())?;
+    ontology::bump_rev(tx)?;
+    Ok(removed)
+}
+
+/// Tag `node` as shown on an item, with `source`.
+pub(crate) fn tag_of(conn: &Connection, node: i64, source: &str) -> Result<ItemTag> {
+    Ok(conn.query_row(
+        "SELECT id, type_id, name FROM nodes WHERE id = ?1",
+        [node],
+        |r| {
+            Ok(ItemTag {
+                id: r.get(0)?,
+                facet: r.get(1)?,
+                name: r.get(2)?,
+                source: source.into(),
+            })
+        },
+    )?)
+}
+
+pub(crate) fn item_id(conn: &Connection, uid: &str) -> Result<i64> {
     conn.prepare_cached(
         "SELECT id FROM items WHERE uid = ?1
          UNION ALL
@@ -1195,6 +1558,69 @@ mod tests {
 
     fn set(ids: &[&str]) -> HashSet<String> {
         ids.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn a_pdf_author_is_no_credit() {
+        let ttrpg = set(&["genre", "designer", "topics"]);
+        let comics = set(&["genre", "writer"]);
+        let none = HashSet::new();
+        assert!(candidates("pdfinfo", "author", "Srm", &ttrpg, &none).is_empty());
+        assert!(candidates("pdfinfo", "author", "Grant Morrison", &comics, &none).is_empty());
+        // EPUB and ComicInfo creators still are.
+        assert_eq!(
+            candidates("opf", "author", "Keith Baker", &ttrpg, &none),
+            [("designer".to_owned(), "Keith Baker".to_owned())]
+        );
+        assert_eq!(
+            candidates("comicinfo", "writer", "Grant Morrison", &comics, &none),
+            [("writer".to_owned(), "Grant Morrison".to_owned())]
+        );
+    }
+
+    #[test]
+    fn creator_names_are_cleaned() {
+        let c = |raw: &str| clean_value("designer", raw);
+        assert_eq!(c("Emanoel Melo et al.").as_deref(), Some("Emanoel Melo"));
+        assert_eq!(
+            c("Catalyst Game Labs | www.catalystgamelabs.com").as_deref(),
+            Some("Catalyst Game Labs")
+        );
+        for junk in [
+            "Owner",
+            "Tournament Coordinator",
+            "Copyright 2024 Paizo Inc.",
+            "© Chaosium",
+            "Tobiashartranft@gmail.com",
+            "www.example.com",
+            "Administrator",
+        ] {
+            assert_eq!(c(junk), None, "{junk}");
+        }
+        assert_eq!(c("Sandy Petersen").as_deref(), Some("Sandy Petersen"));
+        // Only creators: a genre called "Owner" would stay (cleaned like any value).
+        assert_eq!(clean_value("genre", "Owner").as_deref(), Some("Owner"));
+    }
+
+    #[test]
+    fn epub_subjects_are_genres_only_when_known() {
+        let genres = set(&["horror"]);
+        let ttrpg = set(&["genre", "topics"]);
+        let books = set(&["genre", "subjects"]);
+        let neither = set(&["genre"]);
+        assert_eq!(
+            candidates("opf", "subject", "Horror", &ttrpg, &genres),
+            [("genre".to_owned(), "Horror".to_owned())]
+        );
+        assert_eq!(
+            candidates("opf", "subject", "GUMSHOE", &ttrpg, &genres),
+            [("topics".to_owned(), "GUMSHOE".to_owned())]
+        );
+        assert_eq!(
+            candidates("opf", "subject", "GUMSHOE", &books, &genres),
+            [("subjects".to_owned(), "GUMSHOE".to_owned())]
+        );
+        assert!(candidates("opf", "subject", "GUMSHOE", &neither, &genres).is_empty());
     }
 
     #[test]

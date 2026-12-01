@@ -29,6 +29,11 @@ pub struct ItemFilter {
     pub decades: Vec<i64>,
     /// Items with a file of one of these types (`PDF`, `CBZ`; see [`crate::format`]).
     pub formats: Vec<String>,
+    /// Items with a file under this folder of the library (`D&D/5e`, see
+    /// [`crate::bulk`]); `None` or `""` for all.
+    pub folder: Option<String>,
+    /// Leave out items of these item types (`[types] hidden`: Map, Token), by name.
+    pub hide_types: Vec<String>,
     /// Smart list the items belong to.
     pub list: ItemList,
     /// Order of the results (and the shape of the cursor).
@@ -151,6 +156,20 @@ pub struct ItemDetail {
     pub tags: Vec<crate::tags::ItemTag>,
     /// The pending suggestion with its reasons.
     pub suggestion: Option<Suggestion>,
+    /// The product this item is a part of (a map of an adventure; design §6.5).
+    pub part_of: Option<ItemLink>,
+    /// Its parts (the maps, tokens and handouts of a product), by title.
+    pub parts: Vec<ItemLink>,
+}
+
+/// Another item, named: a product or one of its parts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ItemLink {
+    pub uid: String,
+    pub title: String,
+    /// Its item type (`Map`), if it has one.
+    pub item_type: Option<String>,
 }
 
 impl ItemDetail {
@@ -264,6 +283,8 @@ impl ContentFilter {
             tags,
             decades,
             formats,
+            folder,
+            hide_types,
             list,
             sort: _,
         } = &self.items;
@@ -273,6 +294,8 @@ impl ContentFilter {
             && tags.is_empty()
             && decades.is_empty()
             && formats.is_empty()
+            && folder.as_deref().is_none_or(str::is_empty)
+            && hide_types.is_empty()
             && *list == ItemList::All
             && self.reading.is_none()
             && self.item_uids.is_empty()
@@ -514,6 +537,32 @@ fn filter_sql(filter: &ItemFilter, args: &mut Vec<Value>) -> String {
                 GROUP BY t.item_id
                 HAVING count(DISTINCT n.type_id) = (SELECT count(DISTINCT type_id) FROM nodes
                   WHERE id IN (SELECT value FROM json_each(?{k}))))"
+        );
+    }
+    if let Some(folder) = filter
+        .folder
+        .as_deref()
+        .map(crate::bulk::folder_key)
+        .filter(|f| !f.is_empty())
+    {
+        args.push(Value::Text(folder));
+        sql += &format!(
+            " AND r.id IN (SELECT item_id FROM ({}) WHERE {})",
+            crate::bulk::ITEM_PATHS_SQL,
+            crate::bulk::under_sql(args.len())
+        );
+    }
+    if !filter.hide_types.is_empty() {
+        args.push(Value::Text(
+            serde_json::to_string(&filter.hide_types).expect("names serialize"),
+        ));
+        let k = args.len();
+        sql += &format!(
+            " AND r.id NOT IN (
+                SELECT t.item_id FROM item_tags t JOIN nodes n ON n.id = t.node_id
+                WHERE t.state = 'applied' AND n.type_id = '{}'
+                  AND n.name IN (SELECT value FROM json_each(?{k})))",
+            crate::tags::TYPE
         );
     }
     if !filter.decades.is_empty() {
@@ -860,6 +909,26 @@ impl Catalog {
 
     /// An item with its blobs, their locations and signals, its free tags and its
     /// pending suggestion, or `None` if `uid` is unknown.
+    /// The items read most recently (where the reader saved a position), newest first, at
+    /// most `limit`: File › Open Recent Document and the Recent list.
+    pub fn recent_items(&self, limit: usize) -> Result<Vec<ItemSummary>> {
+        let uids: Vec<String> = self
+            .conn()
+            .prepare_cached(
+                "SELECT i.uid FROM reading_progress p JOIN items i ON i.id = p.item_id
+                 ORDER BY p.updated DESC, i.id DESC LIMIT ?1",
+            )?
+            .query_map([limit as i64], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        let mut out = Vec::with_capacity(uids.len());
+        for uid in uids {
+            if let Some(item) = self.item_summary(&uid)? {
+                out.push(item);
+            }
+        }
+        Ok(out)
+    }
+
     pub fn item_get(&self, uid: &str) -> Result<Option<ItemDetail>> {
         let Some(item) = self.item_summary(uid)? else {
             return Ok(None);
@@ -933,6 +1002,29 @@ impl Catalog {
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let tags = crate::tags::item_tags(conn, item.id)?;
         let suggestion = self.suggestion_get(uid)?;
+        let link = |r: &rusqlite::Row<'_>| -> rusqlite::Result<ItemLink> {
+            Ok(ItemLink {
+                uid: r.get(0)?,
+                title: r.get(1)?,
+                item_type: r.get(2)?,
+            })
+        };
+        const TYPE_OF: &str = "(SELECT n.name FROM item_tags t JOIN nodes n ON n.id = t.node_id
+             WHERE t.item_id = i.id AND t.state = 'applied' AND n.type_id = 'type' LIMIT 1)";
+        let part_of = conn
+            .prepare_cached(&format!(
+                "SELECT i.uid, i.title, {TYPE_OF} FROM items i
+                 WHERE i.id = (SELECT part_of FROM items WHERE id = ?1)"
+            ))?
+            .query_row([item.id], link)
+            .optional()?;
+        let parts = conn
+            .prepare_cached(&format!(
+                "SELECT i.uid, i.title, {TYPE_OF} FROM items i WHERE i.part_of = ?1
+                 ORDER BY i.sort_title, i.id"
+            ))?
+            .query_map([item.id], link)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(ItemDetail {
             fields: item.fields.clone(),
             item,
@@ -941,6 +1033,8 @@ impl Catalog {
             signals,
             tags,
             suggestion,
+            part_of,
+            parts,
         })
     }
 

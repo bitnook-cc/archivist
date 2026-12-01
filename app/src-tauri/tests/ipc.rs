@@ -92,12 +92,17 @@ impl Harness {
         path.to_string_lossy().into_owned()
     }
 
-    /// Create a library at `root` (picked) and wait for its first scan.
+    /// Create a library at `root` (picked), organizing on, and wait for its first scan.
     fn create(&self, root: &std::path::Path, kind: &str) -> Value {
+        self.create_with(root, kind, true)
+    }
+
+    /// Create a library at `root` (picked) and wait for its first scan.
+    fn create_with(&self, root: &std::path::Path, kind: &str, organize: bool) -> Value {
         let root_s = self.pick(root);
         let info = self.ok(
             "library_create",
-            json!({ "root": root_s, "name": "Lib", "kind": kind }),
+            json!({ "root": root_s, "name": "Lib", "kind": kind, "organize": organize }),
         );
         let events = self.wait_scan();
         assert_eq!(events.last().unwrap()["phase"], "done", "{events:?}");
@@ -266,7 +271,7 @@ fn create_scan_browse_reopen() {
     // Create → the first scan starts by itself (scan_start meanwhile is a no-op).
     let info = h.ok(
         "library_create",
-        json!({ "root": root_s, "name": "Test Comics", "kind": "comics" }),
+        json!({ "root": root_s, "name": "Test Comics", "kind": "comics", "organize": true }),
     );
     assert_eq!(info["levels"], json!(["publisher", "series"]));
     assert!(info["warnings"].is_array());
@@ -536,7 +541,7 @@ fn scan_analyze_review() {
     let root_s = h.pick(&root);
     h.ok(
         "library_create",
-        json!({ "root": root_s, "name": "Comics", "kind": "comics" }),
+        json!({ "root": root_s, "name": "Comics", "kind": "comics", "organize": true }),
     );
     let events = h.wait_scan();
     let done = events.last().unwrap();
@@ -2526,7 +2531,7 @@ fn books_that_cannot_be_read_here_say_why() {
 }
 
 #[test]
-fn an_epub_is_served_whole_to_its_token() {
+fn an_epub_is_served_file_by_file_to_its_token() {
     let tmp = tempfile::tempdir().unwrap();
     let (root, ..) = reader_library(tmp.path());
     let h = Harness::new(&tmp.path().join("config"));
@@ -2535,9 +2540,32 @@ fn an_epub_is_served_whole_to_its_token() {
     let book = h.ok("reader_open", json!({ "uid": uid }));
     assert_eq!(book["kind"], "epub");
     assert_eq!(book["pages"], 0);
-    let (status, mime, body) = reader_get(&h.app, &page_url(&book["token"], "book"));
-    assert_eq!((status, mime.as_str()), (200, "application/epub+zip"));
-    assert_eq!(body, fs::read(root.join("Books/Tiny Book.epub")).unwrap());
+    // The list of its files, then each file on its own.
+    let (status, mime, body) = reader_get(&h.app, &page_url(&book["token"], "entries"));
+    assert_eq!((status, mime.as_str()), (200, "application/json"));
+    let entries: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        entries,
+        json!([
+            { "name": "mimetype", "size": 20 },
+            { "name": "META-INF/container.xml", "size": 12 },
+        ])
+    );
+    let entry = |name: &str| {
+        reader_get(
+            &h.app,
+            &format!("{}?n={name}", page_url(&book["token"], "entry")),
+        )
+    };
+    let (status, _, body) = entry("META-INF%2Fcontainer.xml");
+    assert_eq!((status, body.as_slice()), (200, b"<container/>".as_slice()));
+    assert_eq!(entry("mimetype").2, b"application/epub+zip");
+    assert_eq!(entry("OEBPS%2Fnone.xhtml").0, 422, "not in the book");
+    assert_eq!(
+        reader_get(&h.app, &page_url(&book["token"], "entry")).0,
+        404
+    );
+    assert_eq!(reader_get(&h.app, &page_url(&book["token"], "book")).0, 404);
     assert_eq!(reader_get(&h.app, &page_url(&book["token"], "0")).0, 404);
     // EPUB positions are CFIs.
     let out = h.ok(
@@ -2798,6 +2826,18 @@ fn content_opens_the_exact_file_at_a_position() {
         json!({ "token": out["book"]["token"], "page": 1, "terms": ["grapple"] }),
     );
     assert_eq!(found, json!({ "matches": [], "truncated": false }));
+    // The reader's own find has nothing to search in a comic either.
+    let pages = h.ok(
+        "reader_find_pages",
+        json!({ "token": out["book"]["token"], "terms": ["grapple"], "from": 0 }),
+    );
+    assert_eq!(pages, json!({ "found": [], "next": null, "pages": 0 }));
+    assert!(h
+        .call(
+            "reader_find_pages",
+            json!({ "token": "0123456789abcdef0123456789abcdef", "terms": ["a"], "from": 0 })
+        )
+        .is_err());
     assert!(h
         .call(
             "reader_find",
@@ -3500,4 +3540,66 @@ fn walk(root: &std::path::Path) -> Vec<std::path::PathBuf> {
     }
     out.sort();
     out
+}
+
+/// A library made in the app is a searchable catalog: nothing waits for review until
+/// organizing is turned on in its settings, and turning it off drops the suggestions.
+#[test]
+fn organizing_is_opt_in() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("Comics");
+    comics_fixture(&root);
+    let h = Harness::new(&tmp.path().join("config"));
+    let info = h.create_with(&root, "comics", false);
+    assert_eq!(info["organize"], false);
+    let stats = h.ok("library_stats", json!({}));
+    assert!(stats["all"].as_u64().unwrap() > 0);
+    assert_eq!(stats["review"], 0, "nothing suggested: {stats}");
+
+    let mut settings = h.ok("settings_get", json!({}));
+    assert_eq!(settings["organize"], false);
+    settings["organize"] = json!(true);
+    let info = h.ok("settings_save", json!({ "settings": settings }));
+    assert_eq!(info["organize"], true);
+    assert!(
+        h.ok("library_stats", json!({}))["review"].as_u64().unwrap() > 0,
+        "suggestions right away, from what the scan already read"
+    );
+
+    settings["organize"] = json!(false);
+    h.ok("settings_save", json!({ "settings": settings }));
+    assert_eq!(h.ok("library_stats", json!({}))["review"], 0);
+}
+
+/// "Remove from library" forgets missing files and deletes items left without one.
+#[test]
+fn missing_items_can_be_removed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("Comics");
+    comics_fixture(&root);
+    let h = Harness::new(&tmp.path().join("config"));
+    h.create_with(&root, "comics", false);
+    let all = h.ok("library_stats", json!({}))["all"].as_u64().unwrap();
+    for rel in [
+        "Image/Saga/Saga v01 (2012).cbz",
+        "DC Comics/Batman/Batman v01.cbz",
+    ] {
+        fs::remove_file(root.join(rel)).unwrap();
+    }
+    h.ok("scan_start", json!({}));
+    h.wait_scan();
+    assert_eq!(h.ok("library_stats", json!({}))["missing"], 2);
+    let missing = h.ok("items_query", json!({ "query": { "list": "missing" } }));
+    let first = missing["items"][0]["uid"].clone();
+
+    let report = h.ok("items_forget_missing", json!({ "uids": [first] }));
+    assert_eq!(report, json!({ "items": 1, "files": 1 }));
+    assert!(h.call("item_get", json!({ "uid": first })).is_err());
+    let report = h.ok("items_forget_missing", json!({}));
+    assert_eq!(report, json!({ "items": 1, "files": 1 }));
+    let stats = h.ok("library_stats", json!({}));
+    assert_eq!(
+        (stats["missing"].clone(), stats["all"].as_u64().unwrap()),
+        (json!(0), all - 2)
+    );
 }

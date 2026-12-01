@@ -22,6 +22,9 @@ pub fn get(config: &LibraryConfig) -> LibrarySettings {
         tag_levels: config.schema.tag_levels.clone(),
         template: config.schema.template.clone(),
         fallback: config.schema.fallback.clone(),
+        organize: config.organize.enabled,
+        types: config.types.list.clone(),
+        hidden_types: config.types.hidden.clone(),
         filing_mode: mode_id(config.filing.mode).to_owned(),
         ignore: config.scan.ignore.clone(),
     }
@@ -88,9 +91,15 @@ fn save_err(e: archivist_core::Error) -> String {
 }
 
 /// Validate `settings` and make them the library's config. `kind` is not changed.
+/// Turning organizing on or off suggests places again from what is already known (no file
+/// is read), or drops the suggestions.
 pub fn save(library: &mut Library, settings: &LibrarySettings) -> Res<()> {
     let mode = validate(settings)?;
+    let organize_was = library.config().organize.enabled;
     let mut config = library.config().clone();
+    config.organize.enabled = settings.organize;
+    config.types.list.clone_from(&settings.types);
+    config.types.hidden.clone_from(&settings.hidden_types);
     config.name = settings.name.trim().to_owned();
     config.schema.levels.clone_from(&settings.levels);
     config.schema.tag_levels.clone_from(&settings.tag_levels);
@@ -102,6 +111,19 @@ pub fn save(library: &mut Library, settings: &LibrarySettings) -> Res<()> {
         .iter()
         .map(|p| p.trim().to_owned())
         .collect();
+    library.save_config(config).map_err(save_err)?;
+    if settings.organize != organize_was {
+        library.refresh_suggestions().map_err(|e| {
+            format!("The settings were saved, but suggestions couldn't be updated ({e}).")
+        })?;
+    }
+    Ok(())
+}
+
+/// A new library made in the app starts as a searchable catalog: organizing is opt-in.
+pub fn start_without_organizing(library: &mut Library) -> Res<()> {
+    let mut config = library.config().clone();
+    config.organize.enabled = false;
     library.save_config(config).map_err(save_err)
 }
 
