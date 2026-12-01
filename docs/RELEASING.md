@@ -18,6 +18,7 @@ What a release contains:
 | `Archivist_<version>_x64-setup.exe` (NSIS) | Windows; installs for the current user, no admin rights |
 | `Archivist_<version>_x64_en-US.msi` | Windows; per-machine install (needs admin), for managed PCs |
 | `latest.json`, `*.sig`, `Archivist.app.tar.gz` | Auto-update (only when update signing is set up) |
+| `SHA256SUMS.txt` | The SHA-256 of every file above (`scripts/release-checksums.sh`, run after both builds; it can also be run by hand on an existing release) |
 
 Each installer includes the PDF page renderer (the `archivist-render` helper and the
 PDFium library; see [PDF page covers](#pdf-page-covers-pdfium)). The same helper draws the
