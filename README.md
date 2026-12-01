@@ -1,46 +1,159 @@
 <p align="center"><img src="app/app-icon.svg" width="112" alt="Archivist logo"></p>
 
-# Archivist
+<h1 align="center">Archivist</h1>
 
-A desktop app (macOS and Windows) that turns any folder into an organized document
-library: comics, tabletop RPGs, books, or your own hierarchy. It analyzes the files,
-builds a tag ontology, and files everything according to a schema such as
-*Publisher › Series › Volume* or *Game system › Edition › Category › Product*.
+<p align="center">
+  <strong>A calm home for your comics, game books and documents.</strong><br>
+  Archivist turns any folder of PDFs, EPUBs and comics into a library you can browse, tag, read and search, on macOS and Windows.
+</p>
 
-**Status:** 1.0. The design is in [docs/design.md](docs/design.md); the review that
-preceded the release is in [docs/review.md](docs/review.md).
+<p align="center">
+  <a href="https://github.com/bitnook-cc/archivist/releases/latest"><strong>Download the latest release</strong></a>
+  ·
+  <a href="#features">Features</a>
+  ·
+  <a href="#for-developers">Build from source</a>
+  ·
+  <a href="LICENSE">MIT License</a>
+</p>
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/library-comics-dark.png">
+    <img src="docs/images/library-comics.png" alt="A comics library in Archivist: publishers and folders in the sidebar, covers in a grid, and the details of the selected volume" width="900">
+  </picture>
+</p>
+
+## What it does
+
+Most collections start as a folder that grew: downloads, bundles, a dozen naming styles,
+the same book twice. Archivist reads that folder and makes it a library, **without locking
+your files away**. They stay ordinary files in ordinary folders. Archivist keeps its catalog
+next to them, in a small `.archivist` folder.
+
+- **See everything.** Covers, series, volumes, editions and tags for every file, and the
+  folders as they are on disk.
+- **Read in the app.** PDFs, EPUBs, comics and images open in tabs, and the app remembers
+  your place.
+- **Find anything.** Search titles, search inside every book, or press Ctrl+F in an open
+  document.
+- **Tag in bulk.** Tag a selection, a whole folder, or each subfolder by its name, after a
+  quick review.
+- **Organize, if you want.** Archivist can suggest a tidy folder structure such as
+  *Publisher › Series › Volume* and move files there for you, with a preview and undo.
+  Organizing is optional: a library works just as well with your own folders.
+
+Built-in library types: **Comics** (Publisher › Series › Volume), **Tabletop RPGs** (Game
+system › Edition › Category › Product), **Books** (Author › Series › Book), or a **Custom**
+hierarchy of your own.
 
 ## Features
 
-- **Libraries in any folder.** A library keeps its configuration and catalog in
-  `.archivist/` inside the folder, so it can be moved, copied or synced (Dropbox,
-  OneDrive, iCloud Drive) and is opened from one computer at a time. Automatic catalog
-  snapshots, with restore.
-- **Fast, content-addressed scans.** Files are identified by their BLAKE3 hash: renames,
-  moves, duplicates and cloud placeholders are recognized, and rescans with a warm stat
-  cache take seconds.
-- **Analysis and review.** Metadata from ComicInfo, EPUB OPF and PDF info plus folder
-  and file names becomes a proposed tag hierarchy and a suggested place for every item.
-  You confirm, rename, merge or reject places, and accept suggestions one by one or all
-  the confident ones at once.
-- **Organize with undo.** A preview shows every move; files are moved with no-replace
-  semantics through a crash-safe journal and can be put back. An interrupted run is
-  offered for finishing or putting back.
-- **Covers.** Thumbnails from CBZ, EPUB, PDF and image files, cached by content. Books
-  without a cover of their own can get one from Open Library (by ISBN) when you run that
-  look-up; you choose per item which cover to show.
-- **Look-ups (optional).** Ask Open Library, an OpenAI-compatible AI model (Ollama,
-  LM Studio, OpenAI, …) or your own script about your files. A look-up defined in a
-  library runs only after you allowed it on this computer; API keys stay in the system
-  keychain.
-- **Search inside books (CLI, first milestone).** `archivist index` reads the text of
-  your PDFs into a search index on this computer; `archivist search` finds pages across
-  the library, filtered by place, tags, type or reading status, and cites the exact
-  file and page.
-- **Desktop app and CLI.** Everything the app does, the `archivist` command does too.
-- **Updates.** The app checks quietly once a day and offers "Restart to update".
+### Browse by what's in the books, or by folder
 
-## Run the app
+<img src="docs/images/library-folders.png" alt="A tabletop RPG library: game systems and folders in the sidebar, the D&D folder's books in a grid, and the details panel" width="900">
+
+- Covers come from inside each file (CBZ, CBR and CB7 comics, EPUB, PDF, images). Books without a cover of
+  their own can get one from Open Library.
+- The sidebar lists your publishers, game systems or authors, and the library's real
+  folders on disk.
+- Tag filters, reading status (Not started / Reading / Read), duplicates and missing files
+  are each a click away.
+- Back and forward work as in a browser: the mouse's back and forward buttons,
+  Alt+← / Alt+→ (⌘[ / ⌘] on a Mac), or the View menu.
+
+### Tag many items at once
+
+<img src="docs/images/tag-by-subfolder.png" alt="Tag by subfolder: each subfolder of D&D becomes an edition tag, with editable values and item counts, before anything is applied" width="900">
+
+- **Add or remove a tag** on everything you selected.
+- **Tag a folder:** everything inside it gets the tag.
+- **Tag by subfolder:** each folder inside becomes a tag of its own, such as a game system
+  or an edition. You review the names first: names Archivist recognizes are matched, and
+  unknown ones are left out until you tick them.
+- **Keep tagging new files:** a folder rule tags files added later as well. Rules are
+  listed in Settings › Tags.
+
+Nothing is guessed silently. Your own tags always win, and a tag you removed stays removed.
+
+### Read, and find words inside any document
+
+<img src="docs/images/reader-find.png" alt="An EPUB open in the reader with Find in this book: “the library” is highlighted, 1 of 4" width="900">
+
+- PDFs, EPUBs, comics and images open in **tabs**. They stay open per library and come back
+  when you open it again.
+- **Ctrl+F finds words in the open document**, whether or not it has been indexed. You get
+  one count for the whole book, and the first match shows while the rest of the book is
+  still being searched.
+- **Search inside books** across the whole library: Archivist reads the text of your PDFs
+  and eBooks once, in the background, and takes you straight to the page. The text stays
+  on your computer.
+
+### Review, then organize, with undo
+
+<img src="docs/images/review.png" alt="Needs review: Archivist sorted 11 items and 5 look right, each with its suggested place, and Accept 5 in one go" width="900">
+
+- Archivist reads ComicInfo, EPUB and PDF metadata plus file and folder names, then
+  suggests a place for every item. Accept the confident ones in one go, and check the rest
+  one by one.
+- Organizing shows every move before it happens. Files are never overwritten, an
+  interrupted run can be finished or put back, and every run can be undone.
+- Files are recognized by their content: renames, moves, duplicates and cloud placeholders
+  (Dropbox, OneDrive, iCloud) are handled, and rescans take seconds.
+
+### Let Claude describe your items (optional)
+
+<img src="docs/images/settings-assistant.png" alt="Settings › Assistant: let the assistant read the library's files, progress, and the command to connect Claude Code or Claude Desktop" width="900">
+
+Archivist includes an [MCP](https://modelcontextprotocol.io) server. Connect Claude Code or
+Claude Desktop (Settings › Assistant has the command and the configuration to copy), and
+Claude works through your library: what each item is, what a map shows, its series and more.
+
+- The assistant's answers are marked as its own, so you can take them all back.
+- It reads file contents only if you allow it, and only on your computer.
+
+Online **look-ups** are optional too: Open Library, an OpenAI-compatible model (Ollama,
+LM Studio, OpenAI, …) or your own script. A look-up runs only after you allowed it on this
+computer. API keys stay in the system keychain.
+
+### Yours, on your computer
+
+- A library is a folder you choose. You can move it, copy it or sync it with Dropbox,
+  OneDrive or iCloud Drive, and open it from one computer at a time.
+- Catalog snapshots are taken automatically and can be restored.
+- No account and no cloud service: nothing leaves your computer unless you turn on a
+  look-up or connect the assistant.
+- Everything the app does, the `archivist` command-line tool does too.
+
+## Install
+
+Download the installer for your system from the
+[latest release](https://github.com/bitnook-cc/archivist/releases/latest):
+
+| System | File |
+|---|---|
+| macOS 11 or newer (Apple Silicon and Intel) | `Archivist_<version>_universal.dmg` |
+| Windows 10/11, for your user only (no admin rights) | `Archivist_<version>_x64-setup.exe` |
+| Windows, for all users of a PC (managed installs) | `Archivist_<version>_x64_en-US.msi` |
+
+Open Archivist, choose **Create a library**, pick the folder with your files and a library
+type. The first scan reads your files. Nothing is moved unless you choose to organize.
+
+---
+
+## For developers
+
+The design is in [docs/design.md](docs/design.md); releases are described in
+[docs/RELEASING.md](docs/RELEASING.md).
+
+### Prerequisites
+
+- Rust (stable, via [rustup](https://rustup.rs))
+- Node.js 20+
+- Windows: Visual Studio Build Tools with the C++ workload; WebView2 (preinstalled on Windows 11)
+- macOS: Xcode Command Line Tools (`xcode-select --install`)
+
+### Run the app
 
 ```sh
 cd app
@@ -48,10 +161,29 @@ npm install
 npm run tauri dev        # the desktop app with hot reload
 ```
 
-`npm run dev` alone runs the frontend in a browser against an in-memory mock (for UI
-work; `?demo=interrupted,lookups,…` switches are listed in `app/src/api/mock/index.ts`).
+`npm run dev` alone runs the frontend in a browser against an in-memory mock with demo
+libraries (for UI work; `?demo=interrupted,lookups,…` switches are listed in
+`app/src/api/mock/index.ts`).
 
-## CLI quickstart
+### Test
+
+```sh
+cd app && npm install && npm run build   # the shell's tests need the built frontend once
+cd .. && cargo test --workspace          # core, CLI and app-shell tests
+cd app && npm test && npm run lint
+```
+
+### Release build
+
+```sh
+cd app
+npm run tauri build      # .dmg/.app on macOS, .msi/NSIS installer on Windows
+```
+
+Installers built this way need the PDF helper for PDF covers and pages; see
+[docs/RELEASING.md](docs/RELEASING.md).
+
+### CLI quickstart
 
 ```sh
 cargo install --path crates/archivist-cli      # or: cargo run -p archivist-cli -- <command>
@@ -85,7 +217,7 @@ Search inside books needs the PDF helper (`ARCHIVIST_PDFIUM` and
 `%LOCALAPPDATA%\Archivist\indexes` on Windows, `~/Library/Caches/Archivist/indexes` on
 macOS, `~/.cache/archivist/indexes` on Linux.
 
-## Where settings live
+### Where settings live
 
 - **Per library:** `.archivist/library.toml` (schema, filing, skip rules, look-up
   definitions) and the catalog, inside the library folder.
@@ -100,34 +232,25 @@ macOS, `~/.cache/archivist/indexes` on Linux.
 - **API keys:** the system keychain (macOS Keychain, Windows Credential Manager).
 - Window size and position are kept by the app itself.
 
-## Layout
+### Layout
 
 | Path | What |
 |------|------|
 | `crates/archivist-core` | all domain logic (no UI) |
 | `crates/archivist-cli` | `archivist` command-line tool |
+| `crates/archivist-render` | the PDF helper (PDFium): covers, reader pages, text |
 | `app/` | Tauri 2 desktop app: React + TypeScript frontend, `src-tauri/` Rust shell |
 | `presets/` | built-in library types |
-| `docs/` | design, review, release notes |
+| `docs/` | design, review, release notes, README images |
 
-## Prerequisites
+The screenshots in `docs/images` are taken from the demo libraries of `npm run dev`.
 
-- Rust (stable, via [rustup](https://rustup.rs))
-- Node.js 20+
-- Windows: Visual Studio Build Tools with the C++ workload; WebView2 (preinstalled on Windows 11)
-- macOS: Xcode Command Line Tools (`xcode-select --install`)
+## License
 
-## Develop
+Archivist is released under the [MIT License](LICENSE).
 
-```sh
-cd app && npm install && npm run build   # the shell's tests need the built frontend once
-cd .. && cargo test --workspace          # core, CLI and app-shell tests
-cd app && npm test && npm run lint
-```
-
-## Release build
-
-```sh
-cd app
-npm run tauri build      # .dmg/.app on macOS, .msi/NSIS installer on Windows
-```
+The installers also contain third-party components under their own licenses, among them
+[PDFium](https://pdfium.googlesource.com/pdfium/) (BSD-3-Clause, with its notices shipped
+in the app) and the UnRAR library used to read CBR comics (the
+[UnRAR license](https://www.rarlab.com/license.htm), which allows using it to read RAR
+archives but not to recreate RAR compression).

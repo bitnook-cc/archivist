@@ -7,7 +7,8 @@
 #   scripts/build-render-helper.sh [<target triple> | universal-apple-darwin]
 #
 # Without an argument: this machine's triple. `universal-apple-darwin` builds both
-# Apple targets and joins them with lipo (both rust targets must be installed).
+# Apple targets, keeps each under its own triple and joins them with lipo (both
+# rust targets must be installed).
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -28,6 +29,11 @@ build() {
 if [ "$target" = "universal-apple-darwin" ]; then
   arm="$(build aarch64-apple-darwin)"
   intel="$(build x86_64-apple-darwin)"
+  # `tauri build --target universal-apple-darwin` builds the app once per architecture,
+  # and each build looks for the sidecar of its own triple; the bundle then takes the
+  # joined one.
+  cp "$arm" "$out/archivist-render-aarch64-apple-darwin"
+  cp "$intel" "$out/archivist-render-x86_64-apple-darwin"
   lipo -create -output "$out/archivist-render-universal-apple-darwin" "$arm" "$intel"
   echo "$out/archivist-render-universal-apple-darwin"
 else

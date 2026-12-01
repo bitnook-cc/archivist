@@ -88,7 +88,7 @@ function LookupResultBanner() {
 
 const hintKey = (root: string) => `archivist.lookupHint.${root}`;
 
-function hintDismissed(root: string) {
+export function hintDismissed(root: string) {
   try {
     return localStorage.getItem(hintKey(root)) === "1";
   } catch {

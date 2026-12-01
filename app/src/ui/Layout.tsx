@@ -67,9 +67,14 @@ export interface SidebarItemProps {
   dataKey?: string;
   /** Shown when hovering the row (e.g. a folder's full path). */
   title?: string;
+  /**
+   * In a tree where some rows at this level expand and others don't: keep the room of the
+   * expand arrow, so rows of one level line up whether they have children or not.
+   */
+  alignLeaf?: boolean;
 }
 
-export function SidebarItem({ label, icon, count, countTone, active, onClick, depth = 0, expanded, onToggle, muted, dataKey, title }: SidebarItemProps) {
+export function SidebarItem({ label, icon, count, countTone, active, onClick, depth = 0, expanded, onToggle, muted, dataKey, title, alignLeaf }: SidebarItemProps) {
   const expandable = expanded !== undefined;
   return (
     <li className="sidebar__li" data-key={dataKey} title={title}>
@@ -88,7 +93,7 @@ export function SidebarItem({ label, icon, count, countTone, active, onClick, de
           >
             <ChevronRight size={12} />
           </button>
-        ) : depth > 0 ? (
+        ) : depth > 0 || alignLeaf ? (
           <span className="sidebar__disclosure-spacer" />
         ) : null}
         <button
