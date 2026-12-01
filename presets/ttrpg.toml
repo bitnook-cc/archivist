@@ -4,7 +4,7 @@ description = "Game system › Edition › Category › Product › Files"
 extensions = ["pdf", "epub", "zip", "jpg", "jpeg", "png", "gif", "webp", "mp3", "wav", "ogg", "stl"]
 # Item types (closed list, design §4.2): every item has at most one. The user can add
 # more in Library settings; known spellings are the `seed.type` entries below.
-types = ["Rulebook", "Adventure", "Sourcebook", "Bestiary", "Monster", "Character option", "Map", "Token", "Handout", "Character sheet", "GM screen", "Art", "Audio", "3D model", "Other"]
+types = ["Core rules", "Supplement", "Setting", "Adventure", "Bestiary", "Monster", "Character option", "Map", "Token", "Handout", "Character sheet", "GM screen", "GM advice", "Magazine", "Art", "Audio", "3D model", "Other"]
 
 [schema]
 levels = ["system", "edition", "category", "product"]
@@ -249,6 +249,16 @@ aliases = ["Quickstart", "Quick Start", "Quick-Start Rules", "Starter Sets", "St
 # never decide folders unless a group is made a folder level. A group whose id is a
 # folder level only becomes a tag group when it stops being a level.
 # ---------------------------------------------------------------------------------
+# Filled by people, not guessed from folders: tag a selection or a folder, or "Tag by
+# subfolder" (design §4.2), whether or not files are organized by them.
+[[facets]]
+id = "game_system"
+label = "Game system"
+
+[[facets]]
+id = "game_edition"
+label = "Edition"
+
 [[facets]]
 id = "genre"
 label = "Genre / Setting"
@@ -356,17 +366,33 @@ aliases = ["Mech"]
 name = "Comedy"
 aliases = ["Humor", "Humour"]
 
+# The game's own rules (core books, quickstarts) vs. books that add to them.
 [[seed.type]]
-name = "Rulebook"
-aliases = ["Core Rulebook", "Core Rules", "Core Book", "Quickstart", "Quick Start", "Starter Set", "Player's Handbook", "Dungeon Master's Guide", "GM Guide"]
+name = "Core rules"
+aliases = ["Rulebook", "Core Rulebook", "Core Rules", "Core Book", "Corebook", "Basic Rules", "Quickstart", "Quick Start", "Quick-Start Rules", "Starter Set", "Beginner Box", "Player's Handbook", "Dungeon Master's Guide", "Game Master's Guide", "GM Guide", "Keeper Rulebook"]
 
 [[seed.type]]
 name = "Adventure"
 aliases = ["Module", "Scenario", "Campaign", "One-shot", "One Shot", "Adventure Path"]
 
 [[seed.type]]
-name = "Sourcebook"
-aliases = ["Supplement", "Setting Book", "Setting", "Zine", "Fanzine"]
+name = "Supplement"
+aliases = ["Sourcebook", "Expansion", "Expansion Rules", "Rules Expansion", "Splatbook"]
+
+# A world to play in, tied to a game system or not.
+[[seed.type]]
+name = "Setting"
+aliases = ["Campaign Setting", "Setting Book", "Setting Guide", "Gazetteer", "World Book"]
+
+# Issues of a magazine or zine (Knock!, Dragon).
+[[seed.type]]
+name = "Magazine"
+aliases = ["Zine", "Fanzine", "Periodical"]
+
+# Books on running and designing games, for any system.
+[[seed.type]]
+name = "GM advice"
+aliases = ["GM Tips", "Game Mastering", "Adventure Design", "Game Design"]
 
 [[seed.type]]
 name = "Bestiary"

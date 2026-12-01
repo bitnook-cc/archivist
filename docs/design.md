@@ -789,7 +789,36 @@ the strongest source's. Names give the obvious ones (`extract::type_hint`, path 
 `type`): a `Maps/` folder or a file named as a map is a Map, tokens a Token, handouts a
 Handout, `.mp3` Audio, `.stl` a 3D model; the assistant (§7.5) and the user set the rest.
 `[types] hidden` types (Map, Token) are left out of the lists (`ItemFilter.hide_types`)
-unless the user shows them or filters by that type.
+unless the user shows them or filters by that type. TTRPG types tell the game's own rules
+(**Core rules**: core rulebooks, quickstarts, starter sets) from books that add to them
+(**Supplement**: expansions, sourcebooks, setting books); names give those too. A library
+from before types had a "Product type" group: when it is opened, its tags become types
+(those that are one of the library's types, unless the item has a type) and the group
+is deleted (`tags::fold_product_type`).
+
+TTRPG types also include **Setting** (a world to play in, tied to a system or not),
+**Magazine** (Knock!, zines) and **GM advice** (running and designing games, any system).
+
+**Tagging many items** (`crate::bulk`): libraries are laid out in many ways, so Archivist
+never guesses what a folder means (no game system from a "D&D" folder). The TTRPG
+groups **Game system** and **Edition** are filled by the user, the assistant or a
+look-up, and the user can tag many items at once:
+
+- a **selection** (the selection bar's Add tag… and Remove tag…), as the user's own tags;
+- **everything in a folder**: the sidebar's **Folders** are the library's own folders on
+  disk (`Catalog::folders`, from file paths, organized or not); a folder lists everything
+  under it (`ItemFilter.folder`) and its menu tags it all;
+- **Tag by subfolder**: each folder directly inside one gets a tag named after it, after
+  a review: one row per subfolder with the proposed value (an existing value or preset
+  spelling it matches, "Dungeons and Dragons" → D&D; an edition is named with the system
+  of the folder above, "D&D 5e"; otherwise the name, marked new and unticked when others
+  are known), its item count, editable and skippable.
+
+Folder tagging can **keep tagging**: a folder rule (`tag_rules`, Settings › Tags) gives
+everything under the folder the tag, files added later too. Tag sync applies rules with
+the source `folder`, above files and look-ups (a rule's type beats a type from names);
+the user's own tags and removals still win. Removing a rule removes its tags, or keeps
+them as the user's own.
 
 Words, as the owner settled them: a **field** is one value per item, a fact (release
 year, series start year, issue, volume, page count, ISBN, title, subtitle; `items.fields`
@@ -2152,8 +2181,9 @@ Screens:
    no toggle for it. Right-clicking an item in the grid or the list offers **Open** and
    **Show in folder** (the item's preferred file, else its main or any file on disk,
    selected in Explorer or Finder); an "Inside books" hit offers **Open at this page** and
-   **Show in folder** for the exact file that matched. Every file row in Details has the
-   same Show in folder button.
+   **Show in folder** for the exact file that matched. Every file row in Details shows the
+   file’s full path from the library folder (wrapping, selectable, with a copy button)
+   and the same Open and Show in folder buttons.
    With organizing off (§6), the sidebar has no Needs review and Unsorted lists (it offers
    "Organize this library…", which opens Settings › General instead of the folder tree's
    hint), the toolbar no Organize button or review nudge, and Details no suggested place,

@@ -632,6 +632,33 @@ fn reveal_path<R: Runtime>(
     open_with(&app, abs, true)
 }
 
+/// Open a folder of the library in the file manager: only one that holds catalogued
+/// items (the sidebar's Folders).
+#[tauri::command(async)]
+fn open_folder<R: Runtime>(
+    app: AppHandle<R>,
+    state: State<'_, AppState>,
+    path: String,
+) -> CmdResult<()> {
+    let abs = state.with(|open| {
+        files::check(&path)?;
+        let known = open
+            .read()
+            .folders()
+            .map_err(items::db_err)?
+            .iter()
+            .any(|f| f.path == path);
+        if !known {
+            return Err("That folder isn't part of this library.".into());
+        }
+        files::resolve(&open.root, &path)
+    })?;
+    if !abs.is_dir() {
+        return Err("That folder can't be found. It may have been moved or deleted.".into());
+    }
+    open_with(&app, abs, false)
+}
+
 // ---- Cloud files: download / free up space (design §3) ----------------------------
 
 /// What downloading (or freeing up) the files of `scope` would do, for the confirmation.
@@ -714,6 +741,20 @@ fn reader_find(
     terms: Vec<String>,
 ) -> CmdResult<archivist_core::reader::PageFind> {
     reader::find(&state, &token, page, &terms)
+}
+
+/// Search an open PDF for `terms` from page `from` up to `until` (the end when null), for
+/// a moment at a time (the reader's own find, without the index); call again from `next`
+/// until it is None.
+#[tauri::command(async)]
+fn reader_find_pages(
+    state: State<'_, AppState>,
+    token: String,
+    terms: Vec<String>,
+    from: u64,
+    until: Option<u64>,
+) -> CmdResult<reader::FindPages> {
+    reader::find_pages(&state, &token, &terms, from, until)
 }
 
 /// The bookmarks (table of contents) of an open PDF, read by the PDF helper; empty for
@@ -852,6 +893,94 @@ fn item_tag_remove(
                 .item_tag_remove(&uid, id)
                 .map_err(tags::tag_err)
         })
+    })
+}
+
+// ---- Tagging many items (design §4.2) ------------------------------------------------
+
+/// The library's folders on disk that hold items, with how many items are under each.
+#[tauri::command(async)]
+fn folders_list(state: State<'_, AppState>) -> CmdResult<Vec<archivist_core::FolderInfo>> {
+    state.with(|open| open.read().folders().map_err(tags::tag_err))
+}
+
+/// The tags the selected items have, and on how many of them.
+#[tauri::command(async)]
+fn selection_tags(
+    state: State<'_, AppState>,
+    uids: Vec<String>,
+) -> CmdResult<Vec<archivist_core::SelectionTag>> {
+    state.with(|open| open.read().selection_tags(&uids).map_err(tags::tag_err))
+}
+
+#[tauri::command(async)]
+fn items_tag_add(
+    state: State<'_, AppState>,
+    session: Option<u64>,
+    uids: Vec<String>,
+    facet: String,
+    name: String,
+) -> CmdResult<tags::ItemsTagged> {
+    state.with_session(session, |open| {
+        open.write(|lib| tags::items_tag_add(lib, &uids, &facet, &name))
+    })
+}
+
+#[tauri::command(async)]
+fn items_tag_remove(
+    state: State<'_, AppState>,
+    session: Option<u64>,
+    uids: Vec<String>,
+    id: i64,
+) -> CmdResult<usize> {
+    state.with_session(session, |open| {
+        open.write(|lib| lib.items_tag_remove(&uids, id).map_err(tags::tag_err))
+    })
+}
+
+/// "Tag by subfolder": what each folder directly in `folder` would be tagged with.
+#[tauri::command(async)]
+fn subfolder_tags(
+    state: State<'_, AppState>,
+    folder: String,
+    facet: String,
+) -> CmdResult<Vec<archivist_core::SubfolderTag>> {
+    state.with(|open| {
+        let seed = tags::seed_of(&open.config);
+        open.read()
+            .subfolder_tags(&folder, &facet, &seed)
+            .map_err(tags::tag_err)
+    })
+}
+
+/// Tag everything under each folder; with `keep`, as folder rules.
+#[tauri::command(async)]
+fn folders_tag(
+    state: State<'_, AppState>,
+    session: Option<u64>,
+    facet: String,
+    folders: Vec<archivist_core::FolderTag>,
+    keep: bool,
+) -> CmdResult<archivist_core::BulkTagReport> {
+    state.with_session(session, |open| {
+        open.write(|lib| tags::folders_tag(lib, &facet, &folders, keep))
+    })
+}
+
+#[tauri::command(async)]
+fn tag_rules_list(state: State<'_, AppState>) -> CmdResult<Vec<archivist_core::TagRule>> {
+    state.with(|open| open.read().tag_rules().map_err(tags::tag_err))
+}
+
+#[tauri::command(async)]
+fn tag_rule_remove(
+    state: State<'_, AppState>,
+    session: Option<u64>,
+    id: i64,
+    keep_tags: bool,
+) -> CmdResult<usize> {
+    state.with_session(session, |open| {
+        open.write(|lib| lib.tag_rule_remove(id, keep_tags).map_err(tags::tag_err))
     })
 }
 
@@ -1520,6 +1649,15 @@ fn with_commands<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
             item_tag_remove,
             tags_remove_source,
             tag_source_counts,
+            folders_list,
+            open_folder,
+            selection_tags,
+            items_tag_add,
+            items_tag_remove,
+            subfolder_tags,
+            folders_tag,
+            tag_rules_list,
+            tag_rule_remove,
             plan_build,
             plan_apply,
             plan_undo,
@@ -1544,6 +1682,7 @@ fn with_commands<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
             reader_open_content,
             search_inside,
             reader_find,
+            reader_find_pages,
             reader_outline,
             reader_close,
             reader_progress,

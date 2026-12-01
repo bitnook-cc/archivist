@@ -72,6 +72,7 @@ pub fn base_filter(query: &ItemQuery) -> ItemFilter {
         status: list_status(query.list.as_deref().unwrap_or("all")).map(str::to_owned),
         node: query.node_id,
         hide_types: query.hide_types.clone(),
+        folder: query.folder.clone(),
         ..ItemFilter::default()
     }
 }

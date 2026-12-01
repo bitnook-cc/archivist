@@ -968,7 +968,14 @@ fn correction_alias_converges_similar_items() {
             .unwrap();
         let other = uid_of(&library, "Homebrew/Kingdoms of Ash - Bestiary.pdf");
         let s = library.catalog().suggestion_get(&other).unwrap().unwrap();
-        let systems = library.catalog().ontology_tree().unwrap();
+        // Places only, not the type tag "Core rules" the file names give.
+        let systems: Vec<_> = library
+            .catalog()
+            .ontology_tree()
+            .unwrap()
+            .into_iter()
+            .filter(|n| n.type_id == "system")
+            .collect();
         if teach {
             assert_eq!(path_of(&s), "Ashen Realms/Bestiaries");
             // The old proposed system was pruned: nothing uses it any more.

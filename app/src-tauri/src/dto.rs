@@ -220,6 +220,8 @@ pub struct ItemQuery {
     /// Item types left out (the library's hidden types, unless the user shows them).
     #[serde(default)]
     pub hide_types: Vec<String>,
+    /// Only items with a file under this folder of the library (`D&D/5e`).
+    pub folder: Option<String>,
     pub sort: Option<String>,
     pub cursor: Option<String>,
     pub limit: Option<usize>,
@@ -342,6 +344,9 @@ pub struct InsideQuery {
     pub node_id: Option<i64>,
     /// `t:<node id>`, `d:<decade>` or `f:<file type>`, as in [`ItemQuery::tags`].
     pub tags: Vec<String>,
+    /// Only items with a file under this folder, as in [`ItemQuery::folder`].
+    #[serde(default)]
+    pub folder: Option<String>,
     /// `unmarked`, `reading` or `read`.
     pub reading: Option<String>,
     /// Only this item: "more in this book".

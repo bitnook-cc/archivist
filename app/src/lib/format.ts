@@ -248,6 +248,7 @@ export function tagSourceLabel(source: string, names?: Record<string, string>): 
       opf: "Read from the eBook’s details",
       pdfinfo: "Read from the PDF’s details",
       filename: "From the file name",
+      folder: "From a folder rule (Settings › Tags)",
       user: "Added by you",
     }[source] ?? "Read from the file"
   );

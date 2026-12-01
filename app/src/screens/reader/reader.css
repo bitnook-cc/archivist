@@ -489,6 +489,28 @@
   font-variant-numeric: tabular-nums;
 }
 
+.reader__find[role="search"] .reader__find-count {
+  min-width: 5.5em;
+  text-align: right;
+  color: var(--text-2);
+}
+
+.reader__find-input {
+  width: 260px;
+  max-width: 100%;
+  height: 28px;
+  padding: 0 var(--space-2);
+  border: 1px solid var(--reader-bar-border);
+  border-radius: var(--radius-sm);
+  background: var(--bg);
+  color: var(--text);
+  font: inherit;
+}
+.reader__find-input:focus {
+  outline: 2px solid var(--accent);
+  outline-offset: -1px;
+}
+
 .reader__find-snippet {
   margin: 0;
   padding-left: var(--space-2);

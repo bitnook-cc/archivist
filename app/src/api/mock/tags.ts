@@ -31,8 +31,9 @@ export const PRESET_FACETS: Record<string, MFacet[]> = {
     { id: "language", label: "Language" },
   ],
   ttrpg: [
+    { id: "game_system", label: "Game system" },
+    { id: "game_edition", label: "Edition" },
     { id: "genre", label: "Genre / Setting" },
-    { id: "product_type", label: "Product type" },
     { id: "designer", label: "Designer" },
     { id: "level_range", label: "Level range" },
     { id: "edition_era", label: "Edition era" },
@@ -111,8 +112,8 @@ export function decorate(lib: MLibrary) {
       details.pages = String(r.int(96, 340));
     } else if (lib.kind === "ttrpg") {
       const cat = it.fields.category ?? "";
-      const type = /adventure|scenario/i.test(cat) ? "Adventure" : /core/i.test(cat) ? "Core rulebook" : /setting/i.test(cat) ? "Setting" : "Supplement";
-      add("product_type", type, r.chance(0.6) ? "pdfinfo" : "user");
+      const type = /adventure|scenario/i.test(cat) ? "Adventure" : /core/i.test(cat) ? "Core rules" : "Supplement";
+      if (it.fields.system && r.chance(0.5)) add("game_system", it.fields.system, "user");
       if (r.chance(0.4)) add("designer", r.pick(DESIGNERS), "pdfinfo");
       if (type === "Adventure" && r.chance(0.7)) {
         const lo = r.int(1, 5);

@@ -37,6 +37,7 @@ import type {
   IndexProgress,
   OutlineItem,
   PageFind,
+  FindPages,
   ReaderBook,
   ReaderContent,
   InsideQuery,
@@ -52,6 +53,12 @@ import type {
   LookupScope,
   ServicePage,
   TagValue,
+  BulkTagReport,
+  FolderInfo,
+  FolderTag,
+  SelectionTag,
+  SubfolderTag,
+  TagRule,
   ThumbReady,
   UpdateInfo,
 } from "./types";
@@ -165,6 +172,24 @@ export interface Backend {
   /** Applied tags per source (e.g. { "provider:comicvine": 120, "comicinfo": 840 }). */
   tagSourceCounts(): Promise<Record<string, number>>;
 
+  /** The library's folders on disk that hold items, by path, with how many items are under each. */
+  foldersList(): Promise<FolderInfo[]>;
+  /** Open a folder of the library (one `foldersList` gives) in the file manager. */
+  openFolder(path: string): Promise<void>;
+  /** The tags the items `uids` have, and on how many of them (most common first). */
+  selectionTags(uids: string[]): Promise<SelectionTag[]>;
+  /** Tag the items `uids` as the user (a type replaces each item's type). */
+  itemsTagAdd(uids: string[], facet: string, name: string): Promise<{ tag: ItemTag; report: BulkTagReport }>;
+  /** Remove a tag from the items `uids`; it stays removed. Resolves to how many had it. */
+  itemsTagRemove(uids: string[], id: number): Promise<number>;
+  /** "Tag by subfolder": what each folder directly in `folder` ("" = the library folder) would get in `facet`. */
+  subfolderTags(folder: string, facet: string): Promise<SubfolderTag[]>;
+  /** Tag everything under each folder with its value. `keep`: as folder rules, so files added later get it too. */
+  foldersTag(facet: string, folders: FolderTag[], keep: boolean): Promise<BulkTagReport>;
+  tagRulesList(): Promise<TagRule[]>;
+  /** Remove a folder rule; its tags go too unless `keepTags` (then they become the user's). Resolves to how many items had them. */
+  tagRuleRemove(id: number, keepTags: boolean): Promise<number>;
+
   planBuild(): Promise<PlanPreview>;
   /** Resolves when finished. `exclude`: item uids to leave out. */
   planApply(planId: string, exclude?: string[]): Promise<FilingResult>;
@@ -251,6 +276,8 @@ export interface Backend {
   searchInside(query: InsideQuery): Promise<InsideResults>;
   /** Where `terms` are on page `page` of an open PDF (no matches for other books). */
   readerFind(token: string, page: number, terms: string[]): Promise<PageFind>;
+  /** The reader's own find (no index needed): the pages of an open PDF with `terms`, from page `from` up to `until` (the end), for a moment; call again from `next`. */
+  readerFindPages(token: string, terms: string[], from: number, until?: number): Promise<FindPages>;
   /** The bookmarks of an open PDF, for the contents panel (empty for other books, or when there are none). */
   readerOutline(token: string): Promise<OutlineItem[]>;
   /** Close a book: its page URLs stop working. */
@@ -307,4 +334,6 @@ export type MenuId =
   | "rescan"
   | "settings"
   | "find"
-  | "toggle-inspector";
+  | "toggle-inspector"
+  | "back"
+  | "forward";

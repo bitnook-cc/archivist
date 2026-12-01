@@ -43,9 +43,9 @@ import type {
 } from "../types";
 import { coverArt } from "./covers";
 import { createIndexMock } from "./indexing";
-import { demoComicPage, demoEpubFiles, demoPdfFind, demoPdfOutline, demoPdfPage, kindOf } from "./reader";
+import { demoComicPage, demoEpubFiles, demoPdfFind, demoPdfFindPages, demoPdfOutline, demoPdfPage, kindOf } from "./reader";
 import { epubLoader } from "../epub";
-import { buildComics, buildTtrpg, emptyLibrary, fakeHash, markFreshNodes, rng, type MItem, type MLibrary } from "./data";
+import { buildComics, buildTtrpg, emptyLibrary, fakeHash, markFreshNodes, rng, type MItem, type MLibrary, type MNode } from "./data";
 import { applied, decorate, DECADE, facetCounts, itemDecade, matchesTags } from "./tags";
 import { mockSearchInside } from "./search";
 
@@ -70,7 +70,7 @@ const PRESET_SCHEMA: Record<string, { levels: string[]; template: string }> = {
 };
 /** The item types of each preset (`[types]`), like the presets in the repo. */
 const PRESET_TYPES: Record<string, string[]> = {
-  ttrpg: ["Rulebook", "Adventure", "Sourcebook", "Bestiary", "Monster", "Character option", "Map", "Token", "Handout", "Character sheet", "GM screen", "Art", "Audio", "3D model", "Other"],
+  ttrpg: ["Core rules", "Supplement", "Setting", "Adventure", "Bestiary", "Monster", "Character option", "Map", "Token", "Handout", "Character sheet", "GM screen", "GM advice", "Magazine", "Art", "Audio", "3D model", "Other"],
   books: ["Novel", "Short stories", "Nonfiction", "Reference", "Comic", "Magazine", "Other"],
 };
 const typesOf = (kind: string) => ({ types: [...(PRESET_TYPES[kind] ?? [])], hiddenTypes: kind === "ttrpg" ? ["Token"] : [] });
@@ -553,6 +553,41 @@ function interruptedJournal(lib: MLibrary): MJournal {
 }
 
 /** Items of a list / node / search, before tag filters. */
+/** Whether an item has a file under `folder` ("" = anywhere). */
+function inFolder(it: MItem, folder: string) {
+  const f = folder.replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+  return !f || it.files.some((x) => x.path.startsWith(`${f}/`));
+}
+
+/** The node of value `name` in `facet`, created when new (case-insensitive match). */
+function tagNode(s: Session, facet: string, name: string) {
+  const clean = name.trim().replace(/\s+/g, " ");
+  if (!clean) throw new Error("Please type a tag.");
+  if (!(s.lib.facets ?? []).some((f) => f.id === facet)) throw new Error("That tag group no longer exists. Try refreshing.");
+  if (facet === "type" && !s.settings.types.some((t) => t.toLowerCase() === clean.toLowerCase()))
+    throw new Error(`“${clean}” is not one of this library’s types.`);
+  let node = [...s.lib.nodes.values()].find((n) => n.type === facet && n.parentId == null && n.name.toLowerCase() === clean.toLowerCase());
+  if (!node) {
+    node = { id: s.lib.nextNodeId++, type: facet, name: clean, parentId: null, status: "confirmed" };
+    s.lib.nodes.set(node.id, node);
+  }
+  return node;
+}
+
+/** Give `it` tag `node` from `source`; a type replaces the item's type. Returns whether it is new on the item. */
+function giveTag(s: Session, it: MItem, node: MNode, source: string) {
+  const tags = (it.itags ??= []);
+  if (node.type === "type") it.itags = tags.filter((t) => t.id === node.id || t.removed || s.lib.nodes.get(t.id)?.type !== "type");
+  const had = it.itags.find((t) => t.id === node.id);
+  if (had && !had.removed) {
+    if (source === "user") had.source = "user";
+    return false;
+  }
+  if (had) Object.assign(had, { removed: false, source });
+  else it.itags.push({ id: node.id, source });
+  return true;
+}
+
 function baseList(lib: MLibrary, q: ItemQuery): MItem[] {
   let list = lib.items;
   switch (q.list ?? "all") {
@@ -566,6 +601,7 @@ function baseList(lib: MLibrary, q: ItemQuery): MItem[] {
     if (node && (lib.facets ?? []).some((f) => f.id === node.type)) list = list.filter((i) => applied(i).some((t) => t.id === q.nodeId));
     else list = list.filter((i) => isUnder(lib, i.leaf, q.nodeId!));
   }
+  if (q.folder) list = list.filter((i) => inFolder(i, q.folder!));
   if (q.search?.trim()) {
     const terms = q.search.toLowerCase().split(/\s+/).filter(Boolean);
     list = list.filter((i) => {
@@ -1523,6 +1559,131 @@ export const mockBackend: Backend = {
     for (const it of need().lib.items) for (const t of applied(it)) out[t.source] = (out[t.source] ?? 0) + 1;
     return out;
   },
+  async foldersList() {
+    await delay(60);
+    const under = new Map<string, Set<string>>();
+    for (const it of need().lib.items)
+      for (const f of it.files) {
+        const parts = f.path.split("/").slice(0, -1);
+        for (let i = 1; i <= parts.length; i++) {
+          const key = parts.slice(0, i).join("/");
+          if (!under.has(key)) under.set(key, new Set());
+          under.get(key)!.add(it.uid);
+        }
+      }
+    return [...under.entries()].map(([path, items]) => ({ path, items: items.size })).sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+  },
+  async openFolder(path) {
+    await delay(40);
+    if (!(await this.foldersList()).some((f) => f.path === path)) throw new Error("That folder isn't part of this library.");
+  },
+  async selectionTags(uids) {
+    await delay(40);
+    const { lib } = need();
+    const want = new Set(uids);
+    const counts = new Map<number, number>();
+    for (const it of lib.items) if (want.has(it.uid)) for (const t of applied(it)) counts.set(t.id, (counts.get(t.id) ?? 0) + 1);
+    return [...counts.entries()]
+      .map(([id, count]) => ({ id, count, facet: lib.nodes.get(id)?.type ?? "", name: lib.nodes.get(id)?.name ?? "" }))
+      .filter((t) => (lib.facets ?? []).some((f) => f.id === t.facet))
+      .sort((a, b) => b.count - a.count || collator.compare(a.name, b.name));
+  },
+  async itemsTagAdd(uids, facet, name) {
+    await delay(150);
+    const s = needIdle();
+    if (uids.length === 0) throw new Error("Select the items to tag first.");
+    const node = tagNode(s, facet, name);
+    const want = new Set(uids);
+    let tagged = 0;
+    let items = 0;
+    for (const it of s.lib.items)
+      if (want.has(it.uid)) {
+        items++;
+        if (giveTag(s, it, node, "user")) tagged++;
+      }
+    return { tag: { id: node.id, facet, name: node.name, source: "user" }, report: { tagged, items, rules: 0 } };
+  },
+  async itemsTagRemove(uids, id) {
+    await delay(150);
+    const want = new Set(uids);
+    let n = 0;
+    for (const it of needIdle().lib.items) {
+      if (!want.has(it.uid)) continue;
+      const t = it.itags?.find((x) => x.id === id);
+      if (t && !t.removed) n++;
+      if (t) Object.assign(t, { removed: true, source: "user" });
+      else (it.itags ??= []).push({ id, source: "user", removed: true });
+    }
+    return n;
+  },
+  async subfolderTags(folder, facet) {
+    await delay(120);
+    const s = need();
+    const prefix = folder ? `${folder}/` : "";
+    const all = await this.foldersList();
+    const parent = folder.split("/").pop() ?? "";
+    const known = (f: string, name: string) =>
+      [...s.lib.nodes.values()].find((n) => n.parentId == null && (n.type === f || (f === "game_system" && n.type === "system")) && n.name.toLowerCase() === name.toLowerCase())?.name;
+    const system = parent ? known("game_system", parent) : undefined;
+    return all
+      .filter((f) => f.path.startsWith(prefix) && f.path.length > prefix.length && !f.path.slice(prefix.length).includes("/"))
+      .map((f) => {
+        const name = f.path.slice(prefix.length);
+        const match = known(facet, name);
+        let value = match ?? name.replace(/_/g, " ").replace(/\s+/g, " ").trim();
+        if (facet === "game_edition" && system && !value.toLowerCase().startsWith(system.toLowerCase())) value = `${system} ${value}`;
+        return { folder: f.path, value, known: match != null, items: f.items };
+      });
+  },
+  async foldersTag(facet, folders, keep) {
+    await delay(300);
+    const s = needIdle();
+    const covered = new Set<string>();
+    let tagged = 0;
+    let rules = 0;
+    for (const f of folders) {
+      const node = tagNode(s, facet, f.value);
+      if (keep) {
+        const list = (s.lib.tagRules ??= []);
+        if (!list.some((r) => r.folder === f.folder && r.node === node.id)) {
+          list.push({ id: (list[list.length - 1]?.id ?? 0) + 1, folder: f.folder, node: node.id });
+          rules++;
+        }
+      }
+      for (const it of s.lib.items)
+        if (inFolder(it, f.folder)) {
+          covered.add(it.uid);
+          if (giveTag(s, it, node, keep ? "folder" : "user")) tagged++;
+        }
+    }
+    return { tagged, items: covered.size, rules };
+  },
+  async tagRulesList() {
+    await delay(50);
+    const { lib } = need();
+    return (lib.tagRules ?? []).flatMap((r) => {
+      const node = lib.nodes.get(r.node);
+      if (!node) return [];
+      return [{ id: r.id, folder: r.folder, facet: node.type, node: node.id, value: node.name, items: lib.items.filter((i) => inFolder(i, r.folder)).length }];
+    });
+  },
+  async tagRuleRemove(id, keepTags) {
+    await delay(150);
+    const { lib } = needIdle();
+    const rule = lib.tagRules?.find((r) => r.id === id);
+    if (!rule) throw new Error("That folder rule no longer exists.");
+    lib.tagRules = lib.tagRules!.filter((r) => r.id !== id);
+    let n = 0;
+    for (const it of lib.items) {
+      if (!inFolder(it, rule.folder)) continue;
+      const t = it.itags?.find((x) => x.id === rule.node && x.source === "folder" && !x.removed);
+      if (!t) continue;
+      n++;
+      if (keepTags) t.source = "user";
+      else it.itags = it.itags!.filter((x) => x !== t);
+    }
+    return n;
+  },
 
   async planBuild() {
     await delay(500);
@@ -1885,6 +2046,13 @@ export const mockBackend: Backend = {
     if (!book) throw new Error("This book was closed. Please open it again.");
     if (book.kind !== "pdf") return { matches: [], truncated: false };
     return demoPdfFind(book.title, page, terms);
+  },
+  async readerFindPages(token, terms, from, until) {
+    await delay(120);
+    const book = books.get(token);
+    if (!book) throw new Error("This book was closed. Please open it again.");
+    if (book.kind !== "pdf") return { found: [], next: null, pages: 0 };
+    return demoPdfFindPages(book.pages, terms, from, until);
   },
   async readerOutline(token) {
     await delay(60);

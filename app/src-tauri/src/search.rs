@@ -106,6 +106,7 @@ fn content_filter(query: &InsideQuery) -> ContentFilter {
         search: None,
         tags: query.tags.clone(),
         hide_types: Vec::new(),
+        folder: query.folder.clone(),
         sort: None,
         cursor: None,
         limit: None,

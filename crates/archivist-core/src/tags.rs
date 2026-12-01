@@ -180,6 +180,78 @@ pub(crate) fn ensure_type_facet(conn: &Connection, has_types: bool) -> Result<()
     Ok(())
 }
 
+/// Tag groups of the ttrpg preset that only people (by hand, by folder or rule, see
+/// [`crate::bulk`]) and providers fill: an item's game system and its edition ("D&D 5e").
+pub const GAME_SYSTEM: &str = "game_system";
+pub const GAME_EDITION: &str = "game_edition";
+
+/// The tag group libraries had before item types ("Product type"): its tags become
+/// types and the group goes, so the same values don't show twice.
+pub const PRODUCT_TYPE: &str = "product_type";
+
+/// Fold the old "Product type" group into Type (once types exist): each item's product
+/// type that is one of the library's types (`types`: the `seed.type` vocabulary, see
+/// [`seed_types`]) becomes its type, unless it has one already; then the group, its
+/// values and its other tags are deleted. Nothing to do when there is no such group.
+pub(crate) fn fold_product_type(conn: &Connection, types: &[SeedNode]) -> Result<()> {
+    if types.is_empty() || !is_facet(conn, PRODUCT_TYPE)? {
+        return Ok(());
+    }
+    let index = SeedIndex::new(&BTreeMap::from([(TYPE.to_owned(), types.to_vec())]));
+    let rows: Vec<(i64, String, String, String, i64)> = conn
+        .prepare(
+            "SELECT t.item_id, n.name, t.source, t.state, t.added FROM item_tags t
+             JOIN nodes n ON n.id = t.node_id
+             WHERE n.type_id = ?1 ORDER BY t.item_id, t.source <> 'user', t.added, n.id",
+        )?
+        .query_map([PRODUCT_TYPE], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    let typed: HashSet<i64> = conn
+        .prepare(
+            "SELECT t.item_id FROM item_tags t JOIN nodes n ON n.id = t.node_id
+             WHERE n.type_id = ?1",
+        )?
+        .query_map([TYPE], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let items: HashSet<i64> = rows.iter().map(|r| r.0).collect();
+    let mut done: HashSet<i64> = typed;
+    for (item, value, source, state, added) in rows {
+        if state != APPLIED || done.contains(&item) {
+            continue;
+        }
+        let Some((name, _)) = index.get(TYPE, &normalize_name(&value)).cloned() else {
+            continue;
+        };
+        let node = match ontology::find_sibling(conn, TYPE, None, &name)? {
+            Some(id) => id,
+            None => ontology::insert_node(conn, TYPE, None, &name, CONFIRMED)?,
+        };
+        conn.execute(
+            "INSERT OR IGNORE INTO item_tags(item_id, node_id, source, state, added)
+             VALUES (?1, ?2, ?3, 'applied', ?4)",
+            params![item, node, source, added],
+        )?;
+        done.insert(item);
+    }
+    conn.execute(
+        "DELETE FROM item_tags WHERE node_id IN (SELECT id FROM nodes WHERE type_id = ?1)",
+        [PRODUCT_TYPE],
+    )?;
+    conn.execute(
+        "DELETE FROM node_rejections WHERE type_id = ?1",
+        [PRODUCT_TYPE],
+    )?;
+    conn.execute("DELETE FROM nodes WHERE type_id = ?1", [PRODUCT_TYPE])?;
+    conn.execute("DELETE FROM node_types WHERE id = ?1", [PRODUCT_TYPE])?;
+    let mut items: Vec<i64> = items.into_iter().collect();
+    items.sort_unstable();
+    refresh_fts(conn, items)?;
+    ontology::bump_rev(conn)?;
+    Ok(())
+}
+
 /// The library's types as the `seed.type` vocabulary: the preset's spellings of a type
 /// it knows, and every type's plural ("Maps" is a Map). Types the library does not list
 /// are dropped, so nothing outside the list is ever applied.
@@ -254,7 +326,7 @@ fn active_facet_ids(conn: &Connection) -> Result<HashSet<String>> {
     Ok(active_facets(conn)?.into_iter().map(|(id, _)| id).collect())
 }
 
-fn require_active(conn: &Connection, facet: &str) -> Result<()> {
+pub(crate) fn require_active(conn: &Connection, facet: &str) -> Result<()> {
     if active_facet_ids(conn)?.contains(facet) {
         Ok(())
     } else {
@@ -273,7 +345,7 @@ pub fn decade_name(decade: i64) -> String {
 /// file name, look-ups).
 pub fn source_rank(source: &str) -> u8 {
     match source {
-        SOURCE_USER => 0,
+        SOURCE_USER | crate::bulk::SOURCE_FOLDER => 0,
         "comicinfo" | "opf" => 1,
         "pdfinfo" => 2,
         "filename" => 3,
@@ -463,7 +535,7 @@ impl SeedIndex {
         SeedIndex { by_facet }
     }
 
-    fn get(&self, facet: &str, norm: &str) -> Option<&(String, Vec<String>)> {
+    pub(crate) fn get(&self, facet: &str, norm: &str) -> Option<&(String, Vec<String>)> {
         self.by_facet.get(facet)?.get(norm)
     }
 }
@@ -631,6 +703,8 @@ fn facets_for(key: &str) -> &'static [&'static str] {
         "level_range" => &["level_range"],
         "type" | "product_type" => &[TYPE, "product_type"],
         "edition_era" => &["edition_era"],
+        GAME_SYSTEM => &[GAME_SYSTEM],
+        GAME_EDITION => &[GAME_EDITION],
         _ => &[],
     }
 }
@@ -791,6 +865,35 @@ pub(crate) fn sync(
                         e.insert((rank, source.clone()));
                     }
                 }
+            }
+        }
+    }
+
+    // Folder rules (`crate::bulk`): everything under the folder has the rule's tag,
+    // above what any file or look-up says.
+    {
+        let rules: Vec<(i64, String, String, String)> = conn
+            .prepare_cached(
+                "SELECT r.node_id, n.type_id, n.name, r.folder FROM tag_rules r
+                 JOIN nodes n ON n.id = r.node_id ORDER BY r.id",
+            )?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        let in_scope: Option<HashSet<i64>> = items.map(|ids| ids.iter().copied().collect());
+        for (node, facet, name, folder) in rules {
+            if !facets.contains(&facet)
+                || (facet == TYPE && !types.contains(&normalize_name(&name)))
+            {
+                continue;
+            }
+            for item in crate::bulk::items_under(conn, &folder)? {
+                if in_scope.as_ref().is_some_and(|s| !s.contains(&item)) {
+                    continue;
+                }
+                wanted
+                    .entry(item)
+                    .or_default()
+                    .insert(node, (0, crate::bulk::SOURCE_FOLDER.to_owned()));
             }
         }
     }
@@ -1120,58 +1223,8 @@ impl Catalog {
     ) -> Result<ItemTag> {
         let tx = self.conn_mut().transaction()?;
         let item = item_id(&tx, uid)?;
-        require_active(&tx, facet)?;
-        let seeds = SeedIndex::new(seed);
-        // Types are a closed list (`[types]`): only the library's own.
-        if facet == TYPE
-            && !seeds
-                .by_facet
-                .get(TYPE)
-                .is_some_and(|m| m.contains_key(&normalize_name(name)))
-        {
-            return Err(Error::Conflict(format!(
-                "'{}' is not one of this library's types",
-                name.trim()
-            )));
-        }
-        let mut resolver = Resolver {
-            seeds: &seeds,
-            cache: HashMap::new(),
-            created: 0,
-            user: true,
-            confirmed: HashSet::new(),
-        };
-        let node = resolver
-            .node(&tx, facet, name, false)?
-            .ok_or_else(|| Error::InvalidOntology("tag names cannot be empty".into()))?;
-        if facet == TYPE {
-            // One type per item: the chosen one replaces any other.
-            tx.execute(
-                "DELETE FROM item_tags WHERE item_id = ?1 AND node_id != ?2 AND state = 'applied'
-                   AND node_id IN (SELECT id FROM nodes WHERE type_id = ?3)",
-                params![item, node, TYPE],
-            )?;
-        }
-        tx.execute(
-            "INSERT INTO item_tags(item_id, node_id, source, state, added)
-             VALUES (?1, ?2, 'user', 'applied', ?3)
-             ON CONFLICT(item_id, node_id) DO UPDATE SET source = 'user', state = 'applied'",
-            params![item, node, unix_now()],
-        )?;
-        refresh_fts(&tx, [item])?;
-        ontology::bump_rev(&tx)?;
-        let tag = tx.query_row(
-            "SELECT id, type_id, name FROM nodes WHERE id = ?1",
-            [node],
-            |r| {
-                Ok(ItemTag {
-                    id: r.get(0)?,
-                    facet: r.get(1)?,
-                    name: r.get(2)?,
-                    source: SOURCE_USER.into(),
-                })
-            },
-        )?;
+        let (node, _) = add_user_tag(&tx, &[item], facet, name, seed)?;
+        let tag = tag_of(&tx, node, SOURCE_USER)?;
         tx.commit()?;
         Ok(tag)
     }
@@ -1181,20 +1234,7 @@ impl Catalog {
     pub fn item_tag_remove(&mut self, uid: &str, node: i64) -> Result<()> {
         let tx = self.conn_mut().transaction()?;
         let item = item_id(&tx, uid)?;
-        if !tx
-            .prepare_cached("SELECT 1 FROM nodes WHERE id = ?1")?
-            .exists([node])?
-        {
-            return Err(Error::NodeNotFound(node));
-        }
-        tx.execute(
-            "INSERT INTO item_tags(item_id, node_id, source, state, added)
-             VALUES (?1, ?2, 'user', 'removed', ?3)
-             ON CONFLICT(item_id, node_id) DO UPDATE SET state = 'removed'",
-            params![item, node, unix_now()],
-        )?;
-        refresh_fts(&tx, [item])?;
-        ontology::bump_rev(&tx)?;
+        remove_user_tag(&tx, &[item], node)?;
         tx.commit()?;
         Ok(())
     }
@@ -1376,7 +1416,130 @@ fn facet_slug(label: &str) -> String {
     }
 }
 
-fn item_id(conn: &Connection, uid: &str) -> Result<i64> {
+/// Tag `items` with value `name` of `facet` as the user (see
+/// [`Catalog::item_tag_add`]): returns the tag's node and how many items it was new on.
+/// For [`TYPE`] it replaces each item's other type.
+pub(crate) fn add_user_tag(
+    tx: &Connection,
+    items: &[i64],
+    facet: &str,
+    name: &str,
+    seed: &BTreeMap<String, Vec<SeedNode>>,
+) -> Result<(i64, usize)> {
+    let node = user_node(tx, facet, name, seed)?;
+    let now = unix_now();
+    let mut had = tx.prepare_cached(
+        "SELECT 1 FROM item_tags WHERE item_id = ?1 AND node_id = ?2 AND state = 'applied'",
+    )?;
+    let mut replace_type = tx.prepare_cached(
+        "DELETE FROM item_tags WHERE item_id = ?1 AND node_id != ?2 AND state = 'applied'
+           AND node_id IN (SELECT id FROM nodes WHERE type_id = ?3)",
+    )?;
+    let mut insert = tx.prepare_cached(
+        "INSERT INTO item_tags(item_id, node_id, source, state, added)
+         VALUES (?1, ?2, 'user', 'applied', ?3)
+         ON CONFLICT(item_id, node_id) DO UPDATE SET source = 'user', state = 'applied'",
+    )?;
+    let mut added = 0;
+    for &item in items {
+        if !had.exists(params![item, node])? {
+            added += 1;
+        }
+        if facet == TYPE {
+            // One type per item: the chosen one replaces any other.
+            replace_type.execute(params![item, node, TYPE])?;
+        }
+        insert.execute(params![item, node, now])?;
+    }
+    drop((had, replace_type, insert));
+    refresh_fts(tx, items.iter().copied())?;
+    ontology::bump_rev(tx)?;
+    Ok((node, added))
+}
+
+/// The node of value `name` of `facet` as the user names it: an existing value (by
+/// name or alias, then the seed's spellings), else a new confirmed one; a rejection
+/// of it is lifted. Types must be one of the library's.
+pub(crate) fn user_node(
+    tx: &Connection,
+    facet: &str,
+    name: &str,
+    seed: &BTreeMap<String, Vec<SeedNode>>,
+) -> Result<i64> {
+    require_active(tx, facet)?;
+    let seeds = SeedIndex::new(seed);
+    // Types are a closed list (`[types]`): only the library's own.
+    if facet == TYPE
+        && !seeds
+            .by_facet
+            .get(TYPE)
+            .is_some_and(|m| m.contains_key(&normalize_name(name)))
+    {
+        return Err(Error::Conflict(format!(
+            "'{}' is not one of this library's types",
+            name.trim()
+        )));
+    }
+    let mut resolver = Resolver {
+        seeds: &seeds,
+        cache: HashMap::new(),
+        created: 0,
+        user: true,
+        confirmed: HashSet::new(),
+    };
+    resolver
+        .node(tx, facet, name, false)?
+        .ok_or_else(|| Error::InvalidOntology("tag names cannot be empty".into()))
+}
+
+/// Remove tag `node` from `items` as the user: tombstones, so it stays removed
+/// whatever the files or a look-up say later. Returns how many items had it.
+pub(crate) fn remove_user_tag(tx: &Connection, items: &[i64], node: i64) -> Result<usize> {
+    if !tx
+        .prepare_cached("SELECT 1 FROM nodes WHERE id = ?1")?
+        .exists([node])?
+    {
+        return Err(Error::NodeNotFound(node));
+    }
+    let mut had = tx.prepare_cached(
+        "SELECT 1 FROM item_tags WHERE item_id = ?1 AND node_id = ?2 AND state = 'applied'",
+    )?;
+    let mut tomb = tx.prepare_cached(
+        "INSERT INTO item_tags(item_id, node_id, source, state, added)
+         VALUES (?1, ?2, 'user', 'removed', ?3)
+         ON CONFLICT(item_id, node_id) DO UPDATE SET state = 'removed'",
+    )?;
+    let now = unix_now();
+    let mut removed = 0;
+    for &item in items {
+        if had.exists(params![item, node])? {
+            removed += 1;
+        }
+        tomb.execute(params![item, node, now])?;
+    }
+    drop((had, tomb));
+    refresh_fts(tx, items.iter().copied())?;
+    ontology::bump_rev(tx)?;
+    Ok(removed)
+}
+
+/// Tag `node` as shown on an item, with `source`.
+pub(crate) fn tag_of(conn: &Connection, node: i64, source: &str) -> Result<ItemTag> {
+    Ok(conn.query_row(
+        "SELECT id, type_id, name FROM nodes WHERE id = ?1",
+        [node],
+        |r| {
+            Ok(ItemTag {
+                id: r.get(0)?,
+                facet: r.get(1)?,
+                name: r.get(2)?,
+                source: source.into(),
+            })
+        },
+    )?)
+}
+
+pub(crate) fn item_id(conn: &Connection, uid: &str) -> Result<i64> {
     conn.prepare_cached(
         "SELECT id FROM items WHERE uid = ?1
          UNION ALL

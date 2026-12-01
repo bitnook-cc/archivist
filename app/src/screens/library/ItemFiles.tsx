@@ -1,7 +1,7 @@
-import { ChevronRight, Cloud, ExternalLink, FolderSearch, Images, TriangleAlert } from "lucide-react";
+import { ChevronRight, Cloud, Copy, ExternalLink, FolderSearch, Images, TriangleAlert } from "lucide-react";
 import { useState } from "react";
 import { api, type FileEntry, type Item } from "../../api";
-import { basename, dirname, formatBytes, formatNote, plural } from "../../lib/format";
+import { basename, formatBytes, formatNote, plural } from "../../lib/format";
 import { IconButton, toast, Truncate } from "../../ui";
 
 const ROLE_LABEL: Record<string, string> = { "alt-format": "Other format", supplement: "Extra", extra: "Extra", page: "Image" };
@@ -81,10 +81,15 @@ function FileRow({ file }: { file: FileEntry }) {
                 </>
               )}
               <span>{formatBytes(file.size)}</span>
-              <span aria-hidden>·</span>
-              <Truncate>{dirname(file.path) || "Library folder"}</Truncate>
             </>
           )}
+        </div>
+        {/* Where it is, from the library folder: in full, wrapping, and selectable. */}
+        <div className="file__path">
+          <span className="file__path-text" title="Path in the library folder">
+            {file.path}
+          </span>
+          <IconButton label="Copy path" icon={<Copy size={13} />} size="sm" onClick={() => copyPath(file.path)} />
         </div>
       </div>
       <div className="file__actions">
@@ -93,4 +98,11 @@ function FileRow({ file }: { file: FileEntry }) {
       </div>
     </li>
   );
+}
+
+function copyPath(path: string) {
+  navigator.clipboard
+    ?.writeText(path)
+    .then(() => toast({ tone: "success", title: "Copied the path" }))
+    .catch((e) => toast({ tone: "error", title: "Couldn’t copy the path", description: String(e) }));
 }

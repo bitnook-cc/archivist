@@ -63,12 +63,16 @@ export interface SidebarItemProps {
   expanded?: boolean;
   onToggle?: () => void;
   muted?: boolean;
+  /** Set as `data-key` on the row, to tell rows apart in a right-click menu. */
+  dataKey?: string;
+  /** Shown when hovering the row (e.g. a folder's full path). */
+  title?: string;
 }
 
-export function SidebarItem({ label, icon, count, countTone, active, onClick, depth = 0, expanded, onToggle, muted }: SidebarItemProps) {
+export function SidebarItem({ label, icon, count, countTone, active, onClick, depth = 0, expanded, onToggle, muted, dataKey, title }: SidebarItemProps) {
   const expandable = expanded !== undefined;
   return (
-    <li className="sidebar__li">
+    <li className="sidebar__li" data-key={dataKey} title={title}>
       <div
         className={["sidebar__item", active && "is-active", muted && "is-muted"].filter(Boolean).join(" ")}
         style={{ paddingLeft: 8 + depth * 14 }}

@@ -9,6 +9,7 @@ export function insideQueryFor(view: View, filters: ActiveFilter[], text: string
   const q: InsideQuery = { text: text.trim() };
   if (view.kind === "list") q.list = view.list;
   if (view.kind === "node") q.nodeId = view.id;
+  if (view.kind === "folder") q.folder = view.path;
   if (filters.length) q.tags = filters.map((f) => f.key);
   if (reading) q.reading = reading;
   return q;

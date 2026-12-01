@@ -26,6 +26,7 @@ pub mod assistant;
 pub mod attach;
 pub(crate) mod attempt;
 pub mod backup;
+pub mod bulk;
 pub mod catalog;
 pub mod cloud;
 pub mod delete;
@@ -61,6 +62,7 @@ pub use analyze::{
 };
 pub use attach::Attachment;
 pub use backup::BackupInfo;
+pub use bulk::{BulkTagReport, FolderInfo, FolderTag, SelectionTag, SubfolderTag, TagRule};
 pub use catalog::{
     Catalog, ContentFilter, ContentState, ItemCursor, ItemFilter, ItemList, ItemSort, SortKey,
 };

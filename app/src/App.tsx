@@ -8,6 +8,7 @@ import { Welcome } from "./screens/welcome/Welcome";
 import { ReaderTabs } from "./screens/reader/ReaderTabs";
 import { useThumbEvents } from "./state/covers";
 import { useUI } from "./state/store";
+import { useNavigationInput } from "./state/navigation";
 import { useMenuEvents } from "./state/useMenuEvents";
 import { useLookupEvents } from "./state/useLookupEvents";
 import { useCloudEvents } from "./state/cloud";
@@ -44,6 +45,7 @@ export function SwitchGuard({ children }: { children: ReactNode }) {
 export function App() {
   const library = useUI((s) => s.library);
   useMenuEvents();
+  useNavigationInput();
   useScanEvents();
   useAssistantEvents();
   useRecentDocuments();

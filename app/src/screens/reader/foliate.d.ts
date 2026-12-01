@@ -8,8 +8,8 @@ declare module "foliate-js/view.js" {
 
   export interface FoliateBook {
     toc?: TocItem[];
-    /** The spine, in order. */
-    sections?: unknown[];
+    /** The spine, in order. `createDocument` parses one (no scripts run, nothing is loaded). */
+    sections?: { createDocument?(): Promise<Document>; linear?: string }[];
     metadata?: { title?: unknown; language?: unknown };
     /** Fires `data` with `{ data, type, name }` for every resource before it is handed to the renderer. */
     transformTarget?: EventTarget;

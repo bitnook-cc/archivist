@@ -549,6 +549,17 @@ impl Library {
             crate::tags::seed_facets(catalog.conn(), &preset.facets)?;
         }
         crate::tags::ensure_type_facet(catalog.conn(), !config.types.list.is_empty())?;
+        // A library from before item types: its "Product type" tags become types.
+        {
+            let mut seed = Preset::get(&config.kind)
+                .map(|p| p.seed)
+                .unwrap_or_default();
+            crate::tags::seed_types(&mut seed, &config.types.list);
+            let types = seed.remove(crate::tags::TYPE).unwrap_or_default();
+            let tx = catalog.conn_mut().transaction()?;
+            crate::tags::fold_product_type(&tx, &types)?;
+            tx.commit()?;
+        }
         let absolute = std::path::absolute(root).unwrap_or_else(|_| root.to_owned());
         if crate::catalog::is_network_path(&absolute) {
             warnings.push(LibraryWarning::NetworkShare);

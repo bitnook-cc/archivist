@@ -42,16 +42,10 @@ export function SettingsSheet() {
   const save = useSaveSettings();
   const version = useVersion();
   const [draft, setDraft] = useState<LibrarySettings | null>(null);
-  const [section, setSection] = useState<Section>("general");
+  // The section shown lives in the store, so Back and Forward can go through them (state/navigation.ts).
   const wanted = useUI((s) => s.settingsSection);
-
-  // Opened at a section ("Review them in Settings"): show it once.
-  useEffect(() => {
-    if (open && wanted && SECTIONS.some((x) => x.id === wanted)) {
-      setSection(wanted as Section);
-      useUI.setState({ settingsSection: null });
-    }
-  }, [open, wanted]);
+  const section: Section = SECTIONS.some((x) => x.id === wanted) ? (wanted as Section) : "general";
+  const setSection = (settingsSection: Section) => useUI.setState({ settingsSection });
 
   useEffect(() => {
     // A JSON copy: structuredClone needs Safari 15.4, the build targets Safari 15 (F9).
@@ -60,6 +54,10 @@ export function SettingsSheet() {
   }, [open, settings.data]);
 
   const dirty = !!draft && !!settings.data && JSON.stringify(draft) !== JSON.stringify(settings.data);
+  // Back and Forward don't leave unsaved changes behind.
+  useEffect(() => {
+    useUI.setState({ settingsDirty: open && dirty });
+  }, [open, dirty]);
   const update = (patch: Partial<LibrarySettings>) => setDraft((d) => (d ? { ...d, ...patch } : d));
 
   function onSave() {

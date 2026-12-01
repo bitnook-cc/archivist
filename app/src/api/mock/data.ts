@@ -73,6 +73,8 @@ export interface MLibrary {
   nextProposalId: number;
   /** Tag groups of the library (see mock/tags.ts). */
   facets?: MFacet[];
+  /** Folder rules: everything under `folder` has tag `node` (source "folder"). */
+  tagRules?: { id: number; folder: string; node: number }[];
 }
 
 // ---------------------------------------------------------------- comics

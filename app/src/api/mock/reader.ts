@@ -105,6 +105,22 @@ export function demoPdfFind(title: string, page: number, terms: string[]) {
 }
 
 /**
+ * `reader_find_pages` on a demo PDF: a term is on about one page in three (which depends on the term),
+ * three pages per call so the progress shows. Terms containing "xyz" are nowhere.
+ */
+export function demoPdfFindPages(pages: number, terms: string[], from: number, until = pages) {
+  const words = terms.map((t) => t.trim()).filter((t) => t && !/xyz/i.test(t));
+  const found: { page: number; matches: number }[] = [];
+  const stop = Math.min(pages, until);
+  const end = Math.min(stop, from + 3);
+  for (let page = from; page < end; page++) {
+    const n = words.length ? demoPdfFind("", page, words).matches.length : 0;
+    if (n && words.some((w) => hue(`${w}:${page}`) % 3 === 0)) found.push({ page, matches: n });
+  }
+  return { found, next: end < stop ? end : null, pages };
+}
+
+/**
  * `reader_outline` of a demo PDF: the title page, then "Chapter k" where each chapter's heading is
  * drawn (pages 1, 4, 7, …), each with a section on its second page, and one bookmark pointing nowhere.
  */

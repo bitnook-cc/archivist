@@ -29,6 +29,9 @@ pub struct ItemFilter {
     pub decades: Vec<i64>,
     /// Items with a file of one of these types (`PDF`, `CBZ`; see [`crate::format`]).
     pub formats: Vec<String>,
+    /// Items with a file under this folder of the library (`D&D/5e`, see
+    /// [`crate::bulk`]); `None` or `""` for all.
+    pub folder: Option<String>,
     /// Leave out items of these item types (`[types] hidden`: Map, Token), by name.
     pub hide_types: Vec<String>,
     /// Smart list the items belong to.
@@ -280,6 +283,7 @@ impl ContentFilter {
             tags,
             decades,
             formats,
+            folder,
             hide_types,
             list,
             sort: _,
@@ -290,6 +294,7 @@ impl ContentFilter {
             && tags.is_empty()
             && decades.is_empty()
             && formats.is_empty()
+            && folder.as_deref().is_none_or(str::is_empty)
             && hide_types.is_empty()
             && *list == ItemList::All
             && self.reading.is_none()
@@ -532,6 +537,19 @@ fn filter_sql(filter: &ItemFilter, args: &mut Vec<Value>) -> String {
                 GROUP BY t.item_id
                 HAVING count(DISTINCT n.type_id) = (SELECT count(DISTINCT type_id) FROM nodes
                   WHERE id IN (SELECT value FROM json_each(?{k}))))"
+        );
+    }
+    if let Some(folder) = filter
+        .folder
+        .as_deref()
+        .map(crate::bulk::folder_key)
+        .filter(|f| !f.is_empty())
+    {
+        args.push(Value::Text(folder));
+        sql += &format!(
+            " AND r.id IN (SELECT item_id FROM ({}) WHERE {})",
+            crate::bulk::ITEM_PATHS_SQL,
+            crate::bulk::under_sql(args.len())
         );
     }
     if !filter.hide_types.is_empty() {

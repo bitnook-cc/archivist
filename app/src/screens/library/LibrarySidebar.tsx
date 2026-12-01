@@ -12,6 +12,7 @@ import logo from "../../../app-icon.svg";
 import { DropdownMenu, IconButton, Sidebar, SidebarItem, SidebarSection, Truncate, type MenuEntry } from "../../ui";
 import { UpdateNotice } from "../UpdateNotice";
 import { BrowseBy } from "./BrowseBy";
+import { LibraryFolders } from "./LibraryFolders";
 
 function pluralLevel(id: string) {
   const l = levelLabel(id);
@@ -188,6 +189,8 @@ export function LibrarySidebar() {
           </div>
         )
       )}
+
+      <LibraryFolders />
 
       <BrowseBy />
     </Sidebar>

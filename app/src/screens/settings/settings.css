@@ -728,3 +728,40 @@
   overflow-x: auto;
   white-space: pre;
 }
+
+/* Settings › Tags › Folder rules */
+.folder-rules {
+  margin-top: var(--space-6);
+}
+.folder-rules h3 {
+  margin: 0 0 var(--space-1);
+  font-size: var(--text-md);
+}
+.folder-rules__empty {
+  color: var(--text-3);
+  font-size: var(--text-sm);
+}
+.folder-rules__list {
+  list-style: none;
+  margin: var(--space-2) 0 0;
+  padding: 0;
+}
+.folder-rules__row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: 4px 0;
+  border-bottom: 1px solid var(--border);
+}
+.folder-rules__icon {
+  color: var(--text-3);
+  flex-shrink: 0;
+}
+.folder-rules__folder {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.folder-rules__tag {
+  white-space: nowrap;
+}

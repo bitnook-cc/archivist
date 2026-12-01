@@ -1,4 +1,5 @@
 import { ChevronDown, ChevronLeft, ChevronRight, ChevronUp, Info, Search, X } from "lucide-react";
+import { useEffect, useRef } from "react";
 import type { PageMatch } from "../../api";
 import { IconButton } from "../../ui";
 import { findSummary, hitPagesSummary, NEWER_VERSION, rectStyle } from "./find";
@@ -62,6 +63,79 @@ export function FindBar({
       )}
       {none && snippet && <blockquote className="reader__find-snippet">{snippet}</blockquote>}
       <IconButton className="reader__find-close" size="sm" label="Hide" icon={<X size={14} />} onClick={onClose} />
+    </div>
+  );
+}
+
+/**
+ * The reader's own find (Ctrl+F): a field for the words, one count for the whole book ("3 of 47",
+ * growing while the book is searched) with the moves between the matches, and how the search is
+ * going. `focus` changes each time Ctrl+F is pressed, to put the cursor back in the field.
+ */
+export function BookFindBar({
+  value,
+  onChange,
+  onSubmit,
+  focus,
+  count,
+  message,
+  onStep,
+  onClose,
+}: {
+  value: string;
+  onChange: (v: string) => void;
+  /** Enter (1) or Shift+Enter (-1): search for new words, or go on to the next or previous match. */
+  onSubmit: (dir: 1 | -1) => void;
+  focus: number;
+  /** "3 of 47", or null before any match was found. */
+  count: string | null;
+  /** How the search is going, or that it found nothing. */
+  message: string | null;
+  /** To the next or previous match; null when there is none to go to. */
+  onStep: ((dir: 1 | -1) => void) | null;
+  onClose: () => void;
+}) {
+  const field = useRef<HTMLInputElement>(null);
+  useEffect(() => {
+    field.current?.focus();
+    field.current?.select();
+  }, [focus]);
+  return (
+    <div className="reader__find" role="search">
+      <div className="reader__find-row">
+        <Search size={14} aria-hidden />
+        <input
+          ref={field}
+          type="search"
+          className="reader__find-input"
+          aria-label="Find in this book"
+          placeholder="Find in this book"
+          value={value}
+          onChange={(e) => onChange(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" || e.key === "F3") {
+              e.preventDefault();
+              onSubmit(e.shiftKey ? -1 : 1);
+            } else if (e.key === "Escape") {
+              // Esc closes the find, not the reader.
+              e.preventDefault();
+              onClose();
+            } else if ((e.key === "ArrowDown" || e.key === "ArrowUp") && onStep) {
+              e.preventDefault();
+              onStep(e.key === "ArrowDown" ? 1 : -1);
+            }
+          }}
+        />
+        <span className="reader__find-count" aria-live="polite">{count}</span>
+        <IconButton size="sm" label="Previous match" shortcut="⇧↵" icon={<ChevronUp size={15} />} disabled={!onStep} onClick={() => onStep?.(-1)} />
+        <IconButton size="sm" label="Next match" shortcut="↵" icon={<ChevronDown size={15} />} disabled={!onStep} onClick={() => onStep?.(1)} />
+      </div>
+      {message && (
+        <p className="reader__find-note" role="status">
+          {message}
+        </p>
+      )}
+      <IconButton className="reader__find-close" size="sm" label="Close" icon={<X size={14} />} onClick={onClose} />
     </div>
   );
 }

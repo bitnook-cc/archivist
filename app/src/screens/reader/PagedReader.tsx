@@ -8,8 +8,8 @@ import { clickZone, displayOrder, keyMove, pageFromPosition, progressAt, renderW
 import { pagedPrefs, savePagedPrefs } from "./prefs";
 import { useUI } from "../../state/store";
 import { OpenElsewhere } from "./Reader";
-import { matchKey, nextHitPage, startPage, stepMatch, type Hit, type HitPage } from "./find";
-import { FindBar, PageHits, type FindStatus } from "./FindBar";
+import { addPlaces, bookFindMessage, bookMatch, bookMatchText, cleanTerms, matchKey, nextHitPage, startPage, stepMatch, type BookFind, type Hit, type HitPage } from "./find";
+import { BookFindBar, FindBar, PageHits, type FindStatus } from "./FindBar";
 import { currentEntry, outlineTree, type OutlineNode } from "./outline";
 import { useActiveRef } from "./active";
 
@@ -95,15 +95,24 @@ export function PagedReader({
   }));
   const [findOpen, setFindOpen] = useState(() => !!hit && (searched || !!hit.newerVersion));
   const showMatches = findOpen && page === hitPage && find.matches.length > 0;
+  // The reader's own find (Ctrl+F, PDFs): the words searched in the whole book by the PDF helper,
+  // whether or not the book was indexed. `findFocus` is null while its field is closed.
+  const [findText, setFindText] = useState("");
+  const [findFocus, setFindFocus] = useState<number | null>(null);
+  const [bookFind, setBookFind] = useState<BookFind | null>(null);
+  const findRun = useRef(0);
+  const findOpenRef = useRef(false);
+  findOpenRef.current = findFocus != null;
   // The book's matching pages (they arrive after the book opened), by page index.
+  const matchingPages = bookFind ? bookFind.pages : hit?.pages;
   const hitPages = useMemo(() => {
     const out = new Map<number, HitPage>();
-    for (const p of hit?.pages ?? []) {
+    for (const p of matchingPages ?? []) {
       const n = startPage(p.at, book.pages);
       if (n != null && !out.has(n)) out.set(n, p);
     }
     return out;
-  }, [hit?.pages, book.pages]);
+  }, [matchingPages, book.pages]);
   const hitPageList = useMemo(() => [...hitPages.keys()].sort((a, b) => a - b), [hitPages]);
   // Moving back to the previous matching page starts at its last match.
   const fromEnd = useRef(false);
@@ -272,7 +281,9 @@ export function PagedReader({
   /** Go to the book's next (or previous) matching page from the page on screen; false at the end. */
   const stepHitPage = useCallback(
     (dir: 1 | -1, atEnd = false) => {
-      const target = nextHitPage(hitPageList, page, dir);
+      // The reader's own find goes round the book: after the last match, the first.
+      const round = bookFind && hitPageList.length ? (dir > 0 ? hitPageList[0] : hitPageList[hitPageList.length - 1]) : null;
+      const target = nextHitPage(hitPageList, page, dir) ?? (round !== page ? round : null);
       const next = target == null ? undefined : hitPages.get(target);
       if (target == null || !next) return false;
       fromEnd.current = atEnd;
@@ -282,8 +293,80 @@ export function PagedReader({
       jump(target);
       return true;
     },
-    [hitPageList, hitPages, page, kind, jump],
+    [hitPageList, hitPages, page, kind, jump, bookFind],
   );
+
+  /** Show matching page `p` and mark its words there. */
+  const showFound = useCallback(
+    (p: HitPage) => {
+      const n = startPage(p.at, book.pages);
+      if (n == null) return;
+      setActive(p);
+      setFind({ status: p.highlight.length > 0 ? "searching" : "done", matches: [], current: 0 });
+      setFindOpen(true);
+      jump(n);
+    },
+    [book.pages, jump],
+  );
+
+  /**
+   * Search the whole book for `text` (Enter in the find field): from the page on screen to the end,
+   * then round from the start. The first match found is shown at once; the count grows as the
+   * search goes on.
+   */
+  const findInBook = useCallback(
+    (text: string) => {
+      const run = ++findRun.current;
+      const terms = cleanTerms([text]);
+      if (!terms.length) {
+        setBookFind(null);
+        return;
+      }
+      const from = page;
+      const total = book.pages;
+      let found: HitPage[] = [];
+      let done = 0;
+      let shown = false;
+      setBookFind({ terms, pages: [], done: 0, total, searching: true, failed: false });
+      // The pages from here to the end, then from the start up to here.
+      const more = (start: number, until: number, round: boolean): Promise<void> =>
+        api.readerFindPages(book.token, terms, start, until).then((r) => {
+          if (findRun.current !== run) return;
+          const searchedTo = r.next ?? until;
+          done += searchedTo - start;
+          found = addPlaces(found, r.found.map((f) => ({ at: { page: f.page }, highlight: terms, matches: f.matches })));
+          const next = r.next != null ? ([r.next, until, round] as const) : !round && from > 0 ? ([0, from, true] as const) : null;
+          setBookFind({ terms, pages: found, done, total, searching: next != null, failed: false });
+          if (!shown && r.found.length) {
+            shown = true;
+            showFound(found.find((p) => "page" in p.at && p.at.page === r.found[0].page)!);
+          }
+          if (next) return more(...next);
+        });
+      more(from, total, false).catch(() => findRun.current === run && setBookFind({ terms, pages: found, done, total, searching: false, failed: true }));
+    },
+    [book.token, book.pages, page, showFound],
+  );
+
+  /** Enter in the find field: search for new words, or go on to the next (Shift: previous) match. */
+  const submitFind = (dir: 1 | -1) => {
+    const terms = cleanTerms([findText]);
+    if (bookFind && terms.join(" ").toLowerCase() === bookFind.terms.join(" ").toLowerCase()) stepThrough(dir);
+    else findInBook(findText);
+  };
+
+  const closeBookFind = useCallback(() => {
+    findRun.current++;
+    setFindFocus(null);
+    setBookFind(null);
+    setFindOpen(false);
+    setActive(undefined);
+  }, []);
+  const openBookFind = useCallback(() => {
+    if (kind !== "pdf") return;
+    setFindFocus((n) => (n ?? 0) + 1);
+    setFindOpen(true);
+  }, [kind]);
 
   /** Up / Down through the matches of the page, then on to the next matching page. */
   const stepThrough = useCallback(
@@ -308,6 +391,18 @@ export function PagedReader({
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (!activeRef.current) return;
+      // Esc closes the find first (then the reader).
+      if (e.key === "Escape" && findOpenRef.current && !e.defaultPrevented) {
+        e.preventDefault();
+        closeBookFind();
+        return;
+      }
+      // Ctrl/⌘+F: find in this book (also from View › Find).
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === "f" && !e.defaultPrevented) {
+        e.preventDefault();
+        openBookFind();
+        return;
+      }
       if (e.altKey || e.metaKey || keyForControl(e)) return;
       // On the hit's page, Up / Down (and Enter) move between its matches, and on to the book's
       // other matching pages; Left / Right turn pages.
@@ -340,7 +435,7 @@ export function PagedReader({
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [rtl, layout, go, showMatches, findOpen, hitPageList.length, stepThrough, activeRef]);
+  }, [rtl, layout, go, showMatches, findOpen, hitPageList.length, stepThrough, activeRef, openBookFind, closeBookFind]);
 
   useEffect(() => {
     const el = scrollRef.current;
@@ -584,7 +679,18 @@ export function PagedReader({
         {stage.w > 0 && content}
       </div>
 
-      {findOpen && hit && (hit.newerVersion || page === hitPage || hitPageList.length > 1) && (
+      {findFocus != null ? (
+        <BookFindBar
+          value={findText}
+          onChange={setFindText}
+          onSubmit={submitFind}
+          focus={findFocus}
+          count={bookMatchText(bookMatch(bookFind?.pages ?? [], page === hitPage && find.status === "done" ? page : null, find.current))}
+          message={bookFindMessage(bookFind, "page")}
+          onStep={bookFind?.pages.length ? stepThrough : null}
+          onClose={closeBookFind}
+        />
+      ) : findOpen && hit && (hit.newerVersion || page === hitPage || hitPageList.length > 1) && (
         <FindBar
           status={find.status}
           count={page === hitPage ? find.matches.length : 0}

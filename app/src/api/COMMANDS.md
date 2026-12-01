@@ -256,6 +256,15 @@ merge them (the old name stays an alias).
 | `item_tag_remove` | `{ uid, id }` | `null`: removed for good (a tombstone) | ✅ |
 | `tags_remove_source` | `{ source }` (e.g. `"provider:comicvine"`) | `number` of tags removed (for good) | ✅ |
 | `tag_source_counts` | – | `{ [source]: number }` applied tags per source | ✅ |
+| `folders_list` | – | `FolderInfo[]` `{ path, items }`: the library's folders on disk that hold items (`"D&D/5e"`), by path | ✅ |
+| `open_folder` | `{ path }` | `null`: opens one of `folders_list`'s folders in the file manager | ✅ |
+| `selection_tags` | `{ uids }` | `SelectionTag[]` `{ id, facet, name, count }`: tags the items have, on how many | ✅ |
+| `items_tag_add` | `{ uids, facet, name }` | `{ tag: ItemTag, report: BulkTagReport }` (`source: "user"`; a type replaces each item's type) | ✅ |
+| `items_tag_remove` | `{ uids, id }` | `number` of items that had it (removed for good) | ✅ |
+| `subfolder_tags` | `{ folder, facet }` (`""` = the library folder) | `SubfolderTag[]` `{ folder, value, known, items }`: "Tag by subfolder"'s proposal per folder directly inside | ✅ |
+| `folders_tag` | `{ facet, folders: { folder, value }[], keep }` | `BulkTagReport` `{ tagged, items, rules }`. `keep`: as folder rules (source `"folder"`, files added later too), else the user's own tags | ✅ |
+| `tag_rules_list` | – | `TagRule[]` `{ id, folder, facet, node, value, items }` | ✅ |
+| `tag_rule_remove` | `{ id, keepTags }` | `number` of items that had the rule's tag; `keepTags` makes them the user's own | ✅ |
 
 `facet_counts` ("Browse by") counts the items `query` lists (`list`, `nodeId`, `search` and its `tags`
 filters; `duplicates`/`missing` as the core defines them), except that a group's own selected values
@@ -266,7 +275,8 @@ selected values always included; `total` is the number of distinct values. Keys:
 label `"File type"`, name `"PDF"`: items with a file of that type, the `formats` rule above; returned
 only when the list has two types or more, or one is selected; not in `facets_list`, never a folder
 level). `tag_values.search` matches word
-starts of names and aliases (`"sci"` finds Science Fiction). Writes (`facet_add` … `tags_remove_source`)
+starts of names and aliases (`"sci"` finds Science Fiction). `ItemQuery.folder` / `InsideQuery.folder` (`"D&D/5e"`) list only items with a file under that folder.
+Writes (`facet_add` … `tags_remove_source`, `items_tag_*`, `folders_tag`, `tag_rule_remove`)
 are refused while a scan, look-up run or organize is going on, like other changes. Errors are plain
 sentences ("'nope' is not a tag group of this library.", "Type a name for the tag.").
 
@@ -443,7 +453,7 @@ template path (0 in catalog-only mode).
   "fallback": "_Unsorted/{original_path}",
   "organize": false,                      // suggest places and organize; turning it on or off
                                           // suggests again (no file read) or drops suggestions
-  "types": ["Rulebook", "Adventure", "Map"], // the library's item types (closed list, design §4.2)
+  "types": ["Core rules", "Adventure", "Map"], // the library's item types (closed list, design §4.2)
   "hiddenTypes": ["Map"],                 // left out of the lists unless shown
   "filingMode": "move" | "catalog-only",
   "ignore": ["**/Scans in progress/**"] }
@@ -694,6 +704,7 @@ Foundation and File Provider files (Dropbox, OneDrive) are downloaded by reading
 | `reader_set_rtl` | `{ token: string, rtl: boolean }` | `null` — kept for the book's series | ✅ |
 | `reader_open_content` | `{ session?: number, hash: string, at: ContentAt }` | `ReaderContent` — opens a file *of that content*, not the item's preferred one | ✅ |
 | `reader_find` | `{ token: string, page: number, terms: string[] }` | `PageFind` — where the words are on one PDF page | ✅ |
+| `reader_find_pages` | `{ token: string, terms: string[], from: number, until: number \| null }` | `FindPages` — the PDF's pages with the words, from page `from` up to `until` (the end when null), for up to 0.15 s; call again from `next` until it is null. The reader's own find (Ctrl+F): no index needed. Empty for other books | ✅ |
 | `reader_outline` | `{ token: string }` | `OutlineItem[]` — a PDF's bookmarks `{ title, depth, page }` (`page` null when it points nowhere here); empty for other books | ✅ |
 | `search_inside` | `{ session?: number, query: InsideQuery }` | `InsideResults` — pages with the words, grouped by book | ✅ |
 | `item_set_reading` | `{ uid: string, reading: "unmarked" \| "reading" \| "read" }` | `{ "reading": … }` | ✅ |

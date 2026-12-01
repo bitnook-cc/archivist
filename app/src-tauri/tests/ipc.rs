@@ -2826,6 +2826,18 @@ fn content_opens_the_exact_file_at_a_position() {
         json!({ "token": out["book"]["token"], "page": 1, "terms": ["grapple"] }),
     );
     assert_eq!(found, json!({ "matches": [], "truncated": false }));
+    // The reader's own find has nothing to search in a comic either.
+    let pages = h.ok(
+        "reader_find_pages",
+        json!({ "token": out["book"]["token"], "terms": ["grapple"], "from": 0 }),
+    );
+    assert_eq!(pages, json!({ "found": [], "next": null, "pages": 0 }));
+    assert!(h
+        .call(
+            "reader_find_pages",
+            json!({ "token": "0123456789abcdef0123456789abcdef", "terms": ["a"], "from": 0 })
+        )
+        .is_err());
     assert!(h
         .call(
             "reader_find",

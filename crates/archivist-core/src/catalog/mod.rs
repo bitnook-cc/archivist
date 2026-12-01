@@ -476,6 +476,7 @@ mod tests {
                 "reading_progress",
                 "signals",
                 "suggestions",
+                "tag_rules",
             ]
         );
         assert_eq!(
@@ -505,6 +506,7 @@ mod tests {
                 "signals_hash_source",
                 "suggestions_confidence",
                 "suggestions_leaf",
+                "tag_rules_node",
             ]
         );
         let columns = |table: &str| -> Vec<String> {

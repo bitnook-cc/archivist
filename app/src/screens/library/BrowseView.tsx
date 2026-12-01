@@ -1,10 +1,11 @@
 import { CheckCircle2, Clock, Copy, EyeOff, FileQuestion, FolderOpen, FolderSearch, LayoutGrid, List, RefreshCw, SearchX, Sparkles, Tags, Trash2, TriangleAlert, Wand2, X } from "lucide-react";
 import { forwardRef, useCallback, useMemo } from "react";
 import { api, type ItemSummary } from "../../api";
-import { useStats, useTree } from "../../api/queries";
+import { useFolders, useStats, useTree } from "../../api/queries";
 import { listWords, plural, pluralType } from "../../lib/format";
 import { mod, useBusy, useUI, type SearchScope, type View } from "../../state/store";
-import { Button, EmptyState, IconButton, Loading, SearchField, Segmented, toast, Tooltip, Truncate, Toolbar } from "../../ui";
+import { Button, DropdownMenu, EmptyState, IconButton, Loading, SearchField, Segmented, toast, Tooltip, Truncate, Toolbar } from "../../ui";
+import { folderEntries } from "./LibraryFolders";
 import { ItemGrid } from "./ItemGrid";
 import { ItemTable } from "./ItemTable";
 import { ScanBanner } from "./ScanBanner";
@@ -31,6 +32,7 @@ export function useViewTitle(view: View) {
   const tree = useTree();
   if (view.kind === "list") return LIST_TITLES[view.list];
   if (view.kind === "history") return "History";
+  if (view.kind === "folder") return view.path.split("/").pop() || "Library folder";
   return tree.data?.nodes.find((n) => n.id === view.id)?.name ?? "…";
 }
 
@@ -120,6 +122,7 @@ export const BrowseView = forwardRef<HTMLInputElement>(function BrowseView(_prop
       <Toolbar>
         <div className="toolbar__title">
           <Truncate as="h1">{title}</Truncate>
+          {view.kind === "folder" && view.path.includes("/") && <span className="toolbar__count">{view.path.split("/").slice(0, -1).join(" › ")}</span>}
           {!list.isLoading && !inside && <span className="toolbar__count">{plural(list.total, "item")}</span>}
         </div>
         <SearchField
@@ -180,6 +183,7 @@ export const BrowseView = forwardRef<HTMLInputElement>(function BrowseView(_prop
             <AskLookupsButton scope={{ kind: "inbox" }} count={(stats.data?.unsorted ?? 0) + (stats.data?.review ?? 0)} />
           )
         )}
+        {view.kind === "folder" && <FolderTagMenu path={view.path} />}
         {/* Missing files: forget them all at once (each one is also in its right-click menu). */}
         {missingList && (
           <Button variant="secondary" icon={<Trash2 size={15} />} disabled={busy} onClick={() => askRemoveMissing({ count: stats.data?.missing ?? list.total })}>
@@ -246,6 +250,23 @@ export const BrowseView = forwardRef<HTMLInputElement>(function BrowseView(_prop
     </>
   );
 });
+
+/** A folder's "Tag…": tag everything in it, or each subfolder by its name. */
+function FolderTagMenu({ path }: { path: string }) {
+  const folders = useFolders();
+  const hasChildren = (folders.data ?? []).some((f) => f.path.startsWith(`${path}/`));
+  return (
+    <DropdownMenu
+      align="end"
+      trigger={
+        <Button variant="secondary" icon={<Tags size={15} />}>
+          Tag…
+        </Button>
+      }
+      items={folderEntries(path, hasChildren)}
+    />
+  );
+}
 
 function ViewEmpty({ view, scanning, organize }: { view: View; scanning: boolean; organize: boolean }) {
   if (scanning)

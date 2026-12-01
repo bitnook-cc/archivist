@@ -143,7 +143,15 @@ mod tests {
         );
         assert_eq!(
             ids("ttrpg"),
-            ["genre", "topics", "designer", "level_range", "edition_era"]
+            [
+                "game_system",
+                "game_edition",
+                "genre",
+                "topics",
+                "designer",
+                "level_range",
+                "edition_era"
+            ]
         );
         assert_eq!(ids("books"), ["genre", "author", "language", "subjects"]);
         assert_eq!(ids("custom"), ["genre"]);

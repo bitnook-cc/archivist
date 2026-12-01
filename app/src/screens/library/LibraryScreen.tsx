@@ -7,6 +7,7 @@ import { ReviewScreen } from "../review/ReviewScreen";
 import { SettingsSheet } from "../settings/SettingsSheet";
 import { BrowseView } from "./BrowseView";
 import { CloudConfirm } from "./CloudActions";
+import { BulkTagDialogs } from "./BulkTag";
 import { Inspector, InspectorStrip } from "./Inspector";
 import { LibrarySidebar } from "./LibrarySidebar";
 import { QuickPreview } from "./QuickPreview";
@@ -45,7 +46,7 @@ export function LibraryScreen() {
     if (!organize && view.kind === "list" && (view.list === "review" || view.list === "unsorted")) useUI.getState().go({ kind: "list", list: "all" });
   }, [organize, view]);
 
-  const isBrowse = view.kind === "node" || (view.kind === "list" && view.list !== "review");
+  const isBrowse = view.kind === "node" || view.kind === "folder" || (view.kind === "list" && view.list !== "review");
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -96,6 +97,7 @@ export function LibraryScreen() {
       <PendingPrompt />
       <AdoptConfirm />
       <CloudConfirm />
+      <BulkTagDialogs />
       <RemoveMissingDialog />
       <Reader />
     </>

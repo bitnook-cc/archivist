@@ -42,7 +42,8 @@ use std::{
 pub const CONTENT_VERSION: i64 = 4;
 /// Bump when path/filename parsing changes so those signals are recomputed.
 /// 5: item types from names (`type`: a `Maps/` folder is a Map).
-pub const PATH_VERSION: i64 = 5;
+/// 6: core rules and supplements by name ("Core Rulebook", "Expansion").
+pub const PATH_VERSION: i64 = 6;
 
 pub const SOURCE_PATH: &str = "path";
 pub const SOURCE_FILENAME: &str = "filename";
@@ -149,6 +150,65 @@ const TYPE_WORDS: &[(&[&str], &str)] = &[
     (
         &["gm screen", "dm screen", "game master screen"],
         "GM screen",
+    ),
+    (
+        &[
+            "campaign setting",
+            "campaign settings",
+            "setting book",
+            "setting guide",
+            "gazetteer",
+            "gazetteers",
+        ],
+        "Setting",
+    ),
+    (
+        &[
+            "magazine",
+            "magazines",
+            "zine",
+            "zines",
+            "fanzine",
+            "fanzines",
+        ],
+        "Magazine",
+    ),
+    (&["gm advice", "gm tips", "game mastering"], "GM advice"),
+    // The game's own rules vs. books that add to them.
+    (
+        &[
+            "core rulebook",
+            "core rulebooks",
+            "core rule book",
+            "core rules",
+            "corebook",
+            "core book",
+            "basic rules",
+            "quickstart",
+            "quick start",
+            "quick start rules",
+            "quickstarts",
+            "starter set",
+            "starter sets",
+            "beginner box",
+        ],
+        "Core rules",
+    ),
+    (
+        &[
+            "expansion",
+            "expansions",
+            "rules expansion",
+            "sourcebook",
+            "sourcebooks",
+            "source book",
+            "source books",
+            "supplement",
+            "supplements",
+            "splatbook",
+            "splatbooks",
+        ],
+        "Supplement",
     ),
 ];
 

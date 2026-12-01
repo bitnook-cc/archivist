@@ -10,6 +10,8 @@ export type OpenProblem = { root: string; outcome: Exclude<OpenOutcome, { kind: 
 export type View =
   | { kind: "list"; list: SmartList }
   | { kind: "node"; id: number }
+  /** A folder of the library on disk ("D&D/5e"): everything with a file under it. */
+  | { kind: "folder"; path: string }
   | { kind: "history" };
 
 /** A tag the item list is filtered by ("Browse by" value or a chip in the Details panel). */
@@ -91,8 +93,10 @@ interface UIState {
   lookup: LookupProgress | null;
   /** How the last look-up run went (shown until dismissed). */
   lookupDone: LookupProgress | null;
-  /** The settings section to show when the settings sheet opens next (then cleared). */
+  /** The settings section shown (or to show when the settings sheet opens next); null: General. */
   settingsSection: string | null;
+  /** The settings sheet has unsaved changes. */
+  settingsDirty: boolean;
   /** Settings › Look-ups: the look-up whose login or key to ask for when it opens (then cleared). */
   settingsLookup: string | null;
   /** Tag filters on the current view: values of one group are ORed, groups ANDed. Cleared when the view changes. */
@@ -287,6 +291,7 @@ export const useUI = create<UIState>((set, get) => ({
   lookup: null,
   lookupDone: null,
   settingsSection: null,
+  settingsDirty: false,
   settingsLookup: null,
   filters: [],
   showHiddenTypes: false,

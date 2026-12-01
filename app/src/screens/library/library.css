@@ -747,9 +747,26 @@ button.chip:hover {
   gap: 4px;
   color: var(--danger);
 }
+.file__path {
+  display: flex;
+  align-items: flex-start;
+  gap: 2px;
+  margin-top: 2px;
+  font-size: var(--text-sm);
+  color: var(--text-2);
+}
+.file__path-text {
+  flex: 1;
+  min-width: 0;
+  padding-top: 3px;
+  overflow-wrap: anywhere;
+  user-select: text;
+  cursor: text;
+}
 .file__actions {
   display: flex;
   flex-shrink: 0;
+  align-self: flex-start;
 }
 .disclosure {
   display: flex;
@@ -1447,4 +1464,129 @@ button.chip:hover {
 .insp__part-type {
   color: var(--text-3);
   font-size: var(--text-xs);
+}
+
+/* Sidebar › Folders: the library's folders on disk (LibraryFolders.tsx). */
+.sidebar-folders,
+.sidebar-folders + .sidebar__section,
+.sidebar__section + .sidebar-folders {
+  margin-top: var(--space-4);
+}
+.sidebar__heading-actions {
+  display: inline-flex;
+  gap: 2px;
+}
+
+/* Tagging many items (BulkTag.tsx). */
+.bulk-tag {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+.bulk-tag__note {
+  margin: 0;
+  color: var(--text-2);
+  font-size: var(--text-sm);
+}
+.bulk-tag__keep {
+  display: flex;
+  gap: var(--space-2);
+  align-items: flex-start;
+  font-size: var(--text-sm);
+  cursor: pointer;
+}
+.bulk-tag__keep input {
+  margin-top: 3px;
+}
+.bulk-tag__keep small {
+  display: block;
+  color: var(--text-3);
+  font-size: var(--text-xs);
+  margin-top: 2px;
+}
+.bulk-tag__list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+}
+.bulk-tag__row {
+  display: grid;
+  grid-template-columns: minmax(0, 8rem) minmax(0, 1fr) auto auto;
+  gap: var(--space-2);
+  align-items: center;
+  padding: 4px 0;
+  border-bottom: 1px solid var(--border);
+}
+.bulk-tag__group,
+.bulk-tag__count {
+  color: var(--text-3);
+  font-size: var(--text-sm);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.bulk-tag__name {
+  overflow-wrap: anywhere;
+}
+.bulk-tag__tools {
+  display: flex;
+  gap: var(--space-3);
+  font-size: var(--text-sm);
+}
+.bulk-tag__table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: var(--text-sm);
+}
+.bulk-tag__table th {
+  text-align: left;
+  font-weight: var(--weight-semibold);
+  color: var(--text-3);
+  font-size: var(--text-xs);
+  padding: 0 var(--space-2) 4px;
+  border-bottom: 1px solid var(--border);
+}
+.bulk-tag__table td {
+  padding: 3px var(--space-2);
+  border-bottom: 1px solid var(--border);
+  vertical-align: middle;
+}
+.bulk-tag__table tr.is-off .bulk-tag__folder,
+.bulk-tag__table tr.is-off .bulk-tag__num {
+  color: var(--text-3);
+}
+.bulk-tag__check {
+  width: 1.5rem;
+}
+.bulk-tag__folder {
+  overflow-wrap: anywhere;
+  width: 40%;
+}
+.bulk-tag__value {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+.bulk-tag__value .field {
+  flex: 1;
+  margin: 0;
+}
+.bulk-tag__new {
+  width: 2.25em;
+  flex-shrink: 0;
+  font-size: var(--text-xs);
+  color: var(--text-3);
+  white-space: nowrap;
+}
+.bulk-tag__num {
+  text-align: right;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.bulk-tag__summary {
+  margin-right: auto;
+  color: var(--text-3);
+  font-size: var(--text-sm);
 }

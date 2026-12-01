@@ -80,6 +80,11 @@ pub fn build<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
         false,
     )?;
 
+    // No accelerators: the webview handles Alt+Left/Right (Cmd+[ and ]) and the mouse's
+    // back and forward buttons itself (app/src/state/navigation.ts).
+    let back = item(app, "back", "Back", None, false)?;
+    let forward = item(app, "forward", "Forward", None, false)?;
+
     let edit = SubmenuBuilder::new(app, "Edit")
         .undo()
         .redo()
@@ -115,6 +120,9 @@ pub fn build<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
             .item(&delete)
             .build()?;
         let view = SubmenuBuilder::new(app, "View")
+            .item(&back)
+            .item(&forward)
+            .separator()
             .item(&find)
             .item(&inspector)
             .separator()
@@ -142,6 +150,9 @@ pub fn build<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
             .quit()
             .build()?;
         let view = SubmenuBuilder::new(app, "View")
+            .item(&back)
+            .item(&forward)
+            .separator()
             .item(&find)
             .item(&inspector)
             .build()?;
@@ -150,7 +161,7 @@ pub fn build<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
     };
 
     app.manage(LibraryItems(vec![
-        close, delete, rescan, settings, find, inspector,
+        close, delete, rescan, settings, find, inspector, back, forward,
     ]));
     app.manage(RecentDocuments {
         submenu: recent_docs,

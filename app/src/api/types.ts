@@ -264,6 +264,8 @@ export interface InsideQuery {
   nodeId?: number;
   /** As `ItemQuery.tags`: `t:<tag id>`, `d:<decade>`, `f:<file type>`. */
   tags?: string[];
+  /** As `ItemQuery.folder`. */
+  folder?: string;
   reading?: ReadingStatus;
   /** Only this item: "more in this book". */
   itemUid?: string;
@@ -359,6 +361,14 @@ export interface PageFind {
   matches: PageMatch[];
   /** The search stopped early (too many matches, or out of time on the page). */
   truncated: boolean;
+}
+
+/** `reader_find_pages`: the pages of an open PDF with matches (from `from` up to `until`), searched for a moment at a time. */
+export interface FindPages {
+  found: { page: number; matches: number }[];
+  /** The page to carry on from, or null when the book was searched to the end. */
+  next: number | null;
+  pages: number;
 }
 
 /** `reader_progress`: where the reader is. */
@@ -508,6 +518,60 @@ export interface TagValue {
   count: number;
 }
 
+/** A folder of the library on disk that holds items (directly or in subfolders). */
+export interface FolderInfo {
+  /** "/"-separated from the library folder ("D&D/5e"). */
+  path: string;
+  /** Items with a file under it. */
+  items: number;
+}
+
+/** A tag the selected items have, and on how many of them. */
+export interface SelectionTag {
+  id: number;
+  facet: string;
+  name: string;
+  count: number;
+}
+
+/** "Tag by subfolder": what one subfolder would be tagged with. */
+export interface SubfolderTag {
+  folder: string;
+  /** An existing value or known spelling the folder's name matches, else the name itself. */
+  value: string;
+  /** Whether the library or its preset already knows `value`. */
+  known: boolean;
+  items: number;
+}
+
+/** One folder and the value its items get. */
+export interface FolderTag {
+  folder: string;
+  value: string;
+}
+
+/** What tagging many items did. */
+export interface BulkTagReport {
+  /** Items that now have a tag they didn't have. */
+  tagged: number;
+  /** Items covered. */
+  items: number;
+  /** Folder rules added. */
+  rules: number;
+}
+
+/** A folder rule: everything under `folder` has the tag, files added later too. */
+export interface TagRule {
+  id: number;
+  folder: string;
+  facet: string;
+  /** The tag value's id and name. */
+  node: number;
+  value: string;
+  /** Items under the folder now. */
+  items: number;
+}
+
 /** "Browse by": one tag group with its values for the current list and filters. */
 export interface FacetCounts {
   id: string;
@@ -539,6 +603,8 @@ export interface ItemQuery {
   tags?: string[];
   /** Item types left out (the library's hidden types, unless shown). */
   hideTypes?: string[];
+  /** Only items with a file under this folder of the library ("D&D/5e"). */
+  folder?: string;
   sort?: "title" | "added" | "size";
   /** Opaque keyset cursor from a previous page. */
   cursor?: string | null;
