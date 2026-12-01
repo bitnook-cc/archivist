@@ -243,3 +243,16 @@ jobs:
           includeUpdaterJson: true
           updaterJsonPreferNsis: true
           args: ${{ matrix.args }} ${{ steps.config.outputs.args }}
+
+  # SHA256SUMS.txt for the draft: the hash of every file both builds uploaded.
+  checksums:
+    needs: [version, build]
+    if: needs.version.outputs.release == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Add SHA256SUMS.txt to the draft
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: bash scripts/release-checksums.sh "Archivist v${{ needs.version.outputs.version }}" "${GITHUB_REPOSITORY}"
