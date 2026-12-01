@@ -9,7 +9,7 @@ import { useUI } from "../../state/store";
 import { TooltipProvider } from "../../ui";
 import { AssistantHint } from "./AssistantHint";
 
-const library = { root: "D:\Libraries\Tabletop RPGs", name: "Tabletop RPGs", kind: "ttrpg", session: 7, organize: false } as LibraryInfo;
+const library = { root: "D:/Libraries/Tabletop RPGs", name: "Tabletop RPGs", kind: "ttrpg", session: 7, organize: false } as LibraryInfo;
 const status = (done: number, items = 40): AssistantStatus => ({ allowed: false, progress: { items, done, queued: 0 }, command: "archivist", args: ["mcp", library.root] });
 
 function backend(s: AssistantStatus) {
