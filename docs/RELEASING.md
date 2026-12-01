@@ -120,7 +120,8 @@ licences. The workflow prepares both before `tauri build`:
    `win-x64` on Windows.
 2. `scripts/build-render-helper.sh <triple>` builds the helper into
    `app/src-tauri/binaries/archivist-render-<triple>[.exe]` (`universal-apple-darwin`:
-   both Apple targets, joined with `lipo`).
+   both Apple targets, joined with `lipo`, plus each one under its own triple: Tauri
+   builds the app once per architecture and each build looks for its own sidecar).
 3. The helper is run once with `--probe` against the library (fails the job if they
    don't fit together).
 4. `tauri build` gets `--config src-tauri/tauri.render.macos.json` (or
