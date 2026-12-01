@@ -832,6 +832,9 @@ pub mod testing {
         pub delay: Duration,
         /// While set, freeing up is accepted but nothing happens (a slow cloud app).
         pub stall_free_up: AtomicBool,
+        /// While set, a download delivers nothing and waits until it is cancelled (a
+        /// download that is still running whenever a test looks).
+        pub hold_fetch: AtomicBool,
         /// Files that can't be freed up (not in a sync folder).
         pub local_only: Mutex<Vec<PathBuf>>,
         /// Every `keep` and `free_up` call, in order: (`"keep"` | `"free-up"`, path).
@@ -897,6 +900,12 @@ pub mod testing {
                 .get(path)
                 .cloned()
                 .ok_or(io::ErrorKind::NotFound)?;
+            while self.hold_fetch.load(Ordering::Acquire) {
+                if cancel.load(Ordering::Acquire) {
+                    return Ok(false);
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
             let mut sent = 0usize;
             while sent < content.len() {
                 if cancel.load(Ordering::Acquire) {

@@ -331,9 +331,10 @@ fn free_up_makes_an_item_online_only_and_keeps_place_tags_and_progress() {
 #[test]
 fn a_download_can_be_stopped_and_only_one_runs_at_a_time() {
     let tmp = tempfile::tempdir().unwrap();
+    // The first file stays on its way until the download is cancelled: no race with the
+    // download finishing first.
     let fake = FakeCloud {
-        chunk: 1,
-        delay: Duration::from_millis(20),
+        hold_fetch: std::sync::atomic::AtomicBool::new(true),
         ..FakeCloud::new()
     };
     let root = library(
@@ -359,6 +360,17 @@ fn a_download_can_be_stopped_and_only_one_runs_at_a_time() {
     );
     assert_eq!(h.ok("cloud_status", json!({}))["phase"], "running");
 
+    // Cancel once the first file is on its way (the run reports "running" before it asks
+    // the cloud for anything, so a cancel could otherwise come first). The time limit only
+    // ends a broken run.
+    let asked = std::time::Instant::now();
+    while h.fake.calls.lock().unwrap().is_empty() {
+        assert!(
+            asked.elapsed() < Duration::from_secs(10),
+            "the download never started"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
     h.ok("cloud_cancel", json!({}));
     let end = h.wait_cloud().last().cloned().unwrap();
     assert_eq!(end["phase"], "cancelled", "{end}");
