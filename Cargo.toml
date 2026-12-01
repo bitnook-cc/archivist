@@ -9,6 +9,7 @@ version = "0.2.0"
 edition = "2021"
 rust-version = "1.88"
 repository = "https://github.com/bitnook-cc/archivist"
+license = "MIT"
 
 [workspace.dependencies]
 archivist-core = { path = "crates/archivist-core" }
