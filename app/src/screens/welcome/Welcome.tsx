@@ -54,7 +54,7 @@ export function Welcome() {
         <header className="welcome__hero">
           <img src={logo} alt="" className="welcome__logo" width={88} height={88} />
           <h1>Welcome to Archivist</h1>
-          <p>A calm home for your comics, game books and documents.</p>
+          <p>A library manager for your comics, game books and documents.</p>
         </header>
 
         <div className="welcome__actions">
