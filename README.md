@@ -3,7 +3,7 @@
 <h1 align="center">Archivist</h1>
 
 <p align="center">
-  <strong>A calm home for your comics, game books and documents.</strong><br>
+  <strong>A library manager for your comics, game books and documents.</strong><br>
   Archivist turns any folder of PDFs, EPUBs and comics into a library you can browse, tag, read and search, on macOS and Windows.
 </p>
 
@@ -101,20 +101,28 @@ Nothing is guessed silently. Your own tags always win, and a tag you removed sta
 - Files are recognized by their content: renames, moves, duplicates and cloud placeholders
   (Dropbox, OneDrive, iCloud) are handled, and rescans take seconds.
 
-### Let Claude describe your items (optional)
+### Plug in online sources and AI tools (optional)
 
 <img src="docs/images/settings-assistant.png" alt="Settings › Assistant: let the assistant read the library's files, progress, and the command to connect Claude Code or Claude Desktop" width="900">
 
-Archivist includes an [MCP](https://modelcontextprotocol.io) server. Connect Claude Code or
-Claude Desktop (Settings › Assistant has the command and the configuration to copy), and
-Claude works through your library: what each item is, what a map shows, its series and more.
+Archivist can ask other sources about items it couldn't place on its own:
 
-- The assistant's answers are marked as its own, so you can take them all back.
-- It reads file contents only if you allow it, and only on your computer.
+- **[Open Library](https://openlibrary.org)** for books: titles, authors, series and covers.
+- **[Comic Vine](https://comicvine.gamespot.com)** and **[Metron](https://metron.cloud)**
+  for comics: publishers, series and issues.
+- **Any OpenAI-compatible model**, local or online: Ollama, LM Studio, OpenAI and others.
+- **Your own script**, for any other source.
 
-Online **look-ups** are optional too: Open Library, an OpenAI-compatible model (Ollama,
-LM Studio, OpenAI, …) or your own script. A look-up runs only after you allowed it on this
-computer. API keys stay in the system keychain.
+**AI assistants plug in just as easily.** Archivist includes an
+[MCP](https://modelcontextprotocol.io) server, so any AI tool that speaks MCP can work
+through your library: what each item is, what a map shows, its series and more. That
+includes Claude (Claude Desktop and Claude Code), ChatGPT through OpenAI's Codex, and other
+MCP clients. Settings › Assistant has the command and the configuration to copy.
+
+- Suggestions from sources and assistants go through the same review as everything else,
+  and an assistant's answers are marked as its own, so you can take them all back.
+- Nothing runs until you allowed it on this computer. An assistant reads file contents only
+  if you allow it, and API keys stay in the system keychain.
 
 ### Yours, on your computer
 
