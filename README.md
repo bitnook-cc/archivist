@@ -26,11 +26,6 @@
   </picture>
 </p>
 
-## See it in action
-
-A one-and-a-half-minute tour: browsing, tags, back and forward, tagging by subfolder,
-search inside books, find in a document, review and the assistant.
-
 https://github.com/user-attachments/assets/1d91416e-5bd7-461b-8074-ffb697e2a03f
 
 ## What it does
