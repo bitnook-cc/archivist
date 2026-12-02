@@ -10,6 +10,8 @@
 <p align="center">
   <a href="https://github.com/bitnook-cc/archivist/releases/latest"><strong>Download the latest release</strong></a>
   ·
+  <a href="#see-it-in-action">Watch the tour</a>
+  ·
   <a href="#features">Features</a>
   ·
   <a href="#for-developers">Build from source</a>
@@ -23,6 +25,13 @@
     <img src="docs/images/library-comics.png" alt="A comics library in Archivist: publishers and folders in the sidebar, covers in a grid, and the details of the selected volume" width="900">
   </picture>
 </p>
+
+## See it in action
+
+A one-and-a-half-minute tour: browsing, tags, back and forward, tagging by subfolder,
+search inside books, find in a document, review and the assistant.
+
+https://github.com/user-attachments/assets/1d91416e-5bd7-461b-8074-ffb697e2a03f
 
 ## What it does
 

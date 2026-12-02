@@ -39,7 +39,7 @@
     "copyright": "© 2026 bitnook",
     "homepage": "https://github.com/bitnook-cc/archivist",
     "category": "Productivity",
-    "shortDescription": "A calm home for your comics, game books and documents.",
+    "shortDescription": "A library manager for your comics, game books and documents.",
     "longDescription": "Archivist looks through a folder of comics, tabletop RPG books or documents, suggests a tidy place for every file, and moves them only when you say so. Every change can be undone.",
     "createUpdaterArtifacts": false,
     "macOS": {
