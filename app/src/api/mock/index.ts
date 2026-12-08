@@ -10,6 +10,7 @@ import type {
   HistoryEntry,
   Item,
   ItemCloud,
+  McpClient,
   ItemProposal,
   ItemQuery,
   ItemSummary,
@@ -118,6 +119,15 @@ const DEMO = new Set(
 );
 
 /** Libraries whose files the assistant may read (Settings › Assistant). */
+// Settings › Assistant: Claude Desktop is set up for one library (the old way), Claude Code is
+// there, the rest aren't installed.
+const mcpClients: McpClient[] = [
+  { id: "claude-desktop", name: "Claude Desktop", found: true, connection: "outdated", then: "Quit and reopen Claude Desktop to use it." },
+  { id: "claude-code", name: "Claude Code", found: true, connection: "no", then: "Start a new Claude Code session to use it." },
+  { id: "codex", name: "Codex", found: false, connection: "no", then: "Start a new Codex session to use it." },
+  { id: "cursor", name: "Cursor", found: false, connection: "no", then: "Cursor picks it up in Settings › MCP." },
+  { id: "vs-code", name: "VS Code", found: false, connection: "no", then: "Start it from the MCP servers list in VS Code." },
+];
 const assistantAllowed = new Set<string>();
 
 const recent: RecentLibrary[] = [
@@ -177,7 +187,7 @@ const hasCover = (uid: string) => [...uid].reduce((a, c) => a + c.charCodeAt(0),
 const coverable = (it: MItem) => !it.onlineOnly && hasCover(it.uid);
 
 function artFor(lib: MLibrary, it: MItem) {
-  const series = it.fields.series ?? ancestors(lib, it.leaf ?? it.proposal?.leaf ?? null).pop()?.name ?? it.title;
+  const series = it.fields.series ?? ancestors(lib, it.place.length ? it.place : (it.proposal?.place ?? [])).pop()?.name ?? it.title;
   return coverArt(it.title, series, lib.kind);
 }
 
@@ -401,7 +411,7 @@ function startLookups(scope: LookupScope, automatic: boolean) {
       // Like the core: online-only files were never read, so there is nothing to ask about.
       .filter((i) => !i.onlineOnly);
   const total = targets.length;
-  const leaves = s.lib.items.filter((i) => i.leaf != null && i.status === "filed").map((i) => i.leaf!);
+  const places = s.lib.items.filter((i) => i.place.length && i.status === "filed").map((i) => i.place);
   const r = rng(total * 7 + 3);
   let step = 0;
   const per = Math.max(1, Math.ceil(total / 30));
@@ -446,9 +456,9 @@ function startLookups(scope: LookupScope, automatic: boolean) {
           answered.add(it.uid);
           continue;
         }
-        if (!r.chance(0.65) || !leaves.length) continue;
-        const leaf = it.proposal?.leaf ?? r.pick(leaves);
-        const crumbs = ancestors(s.lib, leaf);
+        if (!r.chance(0.65) || !places.length) continue;
+        const place = it.proposal?.place ?? r.pick(places);
+        const crumbs = ancestors(s.lib, place);
         const value = crumbs.map((n) => n.name).join(" › ");
         const leafNode = crumbs[crumbs.length - 1];
         const text =
@@ -460,7 +470,7 @@ function startLookups(scope: LookupScope, automatic: boolean) {
         it.signals = [...it.signals.filter((x) => x.source !== `provider:${lookup.id}`), { source: `provider:${lookup.id}`, key: crumbs[crumbs.length - 1].type, value, confidence: 0.7, text }];
         if (it.status === "inbox") {
           it.status = "proposed";
-          it.proposal = { id: s.lib.nextProposalId++, leaf, confidence: 0.62 + r.next() * 0.15 };
+          it.proposal = { id: s.lib.nextProposalId++, place, confidence: 0.62 + r.next() * 0.15 };
         }
         result.touched++;
         answered.add(it.uid);
@@ -566,9 +576,9 @@ function tagNode(s: Session, facet: string, name: string) {
   if (!(s.lib.facets ?? []).some((f) => f.id === facet)) throw new Error("That tag group no longer exists. Try refreshing.");
   if (facet === "type" && !s.settings.types.some((t) => t.toLowerCase() === clean.toLowerCase()))
     throw new Error(`“${clean}” is not one of this library’s types.`);
-  let node = [...s.lib.nodes.values()].find((n) => n.type === facet && n.parentId == null && n.name.toLowerCase() === clean.toLowerCase());
+  let node = [...s.lib.nodes.values()].find((n) => n.type === facet && n.name.toLowerCase() === clean.toLowerCase());
   if (!node) {
-    node = { id: s.lib.nextNodeId++, type: facet, name: clean, parentId: null, status: "confirmed" };
+    node = { id: s.lib.nextNodeId++, type: facet, name: clean, status: "confirmed" };
     s.lib.nodes.set(node.id, node);
   }
   return node;
@@ -596,10 +606,11 @@ function baseList(lib: MLibrary, q: ItemQuery): MItem[] {
     case "duplicates": list = list.filter((i) => i.duplicate); break;
     case "missing": list = list.filter((i) => i.missing); break;
   }
-  if (q.nodeId != null) {
-    const node = lib.nodes.get(q.nodeId);
-    if (node && (lib.facets ?? []).some((f) => f.id === node.type)) list = list.filter((i) => applied(i).some((t) => t.id === q.nodeId));
-    else list = list.filter((i) => isUnder(lib, i.leaf, q.nodeId!));
+  // A place: items with every one of its values (folder-level values or tags).
+  for (const id of q.place ?? []) {
+    const node = lib.nodes.get(id);
+    if (node && (lib.facets ?? []).some((f) => f.id === node.type)) list = list.filter((i) => applied(i).some((t) => t.id === id));
+    else list = list.filter((i) => i.place.includes(id));
   }
   if (q.folder) list = list.filter((i) => inFolder(i, q.folder!));
   if (q.search?.trim()) {
@@ -625,22 +636,36 @@ function facetInfo(s: Session, id: string, label: string): Facet {
   return { id, label, values: values.size, items, folderLevel: s.settings.tagLevels.includes(id), derived: false };
 }
 
-function ancestors(lib: MLibrary, id: number | null): NodeRef[] {
-  const out: NodeRef[] = [];
-  let cur = id != null ? lib.nodes.get(id) : undefined;
-  while (cur) {
-    out.unshift({ id: cur.id, type: cur.type, name: cur.name });
-    cur = cur.parentId != null ? lib.nodes.get(cur.parentId) : undefined;
+/** A place's values as breadcrumbs, outermost first. */
+function ancestors(lib: MLibrary, place: number[]): NodeRef[] {
+  return place.flatMap((id) => {
+    const n = lib.nodes.get(id);
+    return n ? [{ id: n.id, type: n.type, name: n.name }] : [];
+  });
+}
+
+/** The title as lists show it, like the app's `catalog::display_title`: ", Vol. N" added when the title doesn't already name the volume ("v03", "Vol. 3", "#3", or its last number). */
+export function displayTitle(title: string, fields: Record<string, string>) {
+  const volume = fields.volume?.trim();
+  if (!volume) return title;
+  const lower = title.toLowerCase();
+  if (!/^\d+$/.test(volume)) return lower.split(/[^\p{L}\p{N}]+/u).includes(volume.toLowerCase()) ? title : `${title}, Vol. ${volume}`;
+  const wanted = Number(volume);
+  let last: number | null = null;
+  for (const m of lower.matchAll(/\d+/g)) {
+    const n = Number(m[0]);
+    if (n === wanted && /(?:^|[^\p{L}\p{N}])(?:volume|vol|v|book|tome|band|#)[. ]*$/u.test(lower.slice(0, m.index))) return title;
+    last = n;
   }
-  return out;
+  return last === wanted ? title : `${title}, Vol. ${volume}`;
 }
 
 function summary(lib: MLibrary, it: MItem): ItemSummary {
   return {
     uid: it.uid,
-    title: it.title,
+    title: displayTitle(it.title, it.fields),
     status: it.status,
-    path: ancestors(lib, it.leaf),
+    path: ancestors(lib, it.place),
     fields: it.fields,
     thumb: shownCover(it)?.url ?? null,
     thumbLarge: shownCover(it)?.url ?? null,
@@ -690,7 +715,7 @@ function openBook(it: MItem, file: FileEntry, lookup = false): ReaderBook {
   const title = file.role === "main" || file.preferred ? it.title : `${it.title} (${file.path.split("/").pop()})`;
   books.set(token, { uid: it.uid, title, kind, pages, lookup });
   if (!lookup) it.reading = forward(it.reading ?? "unmarked", "reading");
-  const series = it.leaf ?? it.uid;
+  const series = it.place[it.place.length - 1] ?? it.uid;
   return {
     token,
     uid: it.uid,
@@ -709,19 +734,10 @@ function openBook(it: MItem, file: FileEntry, lookup = false): ReaderBook {
 const rank = (r: ReadingStatus) => (r === "read" ? 2 : r === "reading" ? 1 : 0);
 const forward = (from: ReadingStatus, to: ReadingStatus) => (rank(to) > rank(from) ? to : from);
 
-function isUnder(lib: MLibrary, leaf: number | null, nodeId: number) {
-  let cur = leaf != null ? lib.nodes.get(leaf) : undefined;
-  while (cur) {
-    if (cur.id === nodeId) return true;
-    cur = cur.parentId != null ? lib.nodes.get(cur.parentId) : undefined;
-  }
-  return false;
-}
-
 const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
 
 function renderTarget(s: Session, it: MItem, file: string): string {
-  const path = ancestors(s.lib, it.leaf);
+  const path = ancestors(s.lib, it.place);
   const vals: Record<string, string> = { ...it.fields };
   for (const n of path) vals[n.type] = n.name;
   const base = file.split("/").pop()!;
@@ -752,22 +768,21 @@ function nodeRefIsNew(s: Session, id: number) {
 }
 
 /** Place an item (accepted, not yet organized on disk) and confirm its path. */
-function acceptOne(lib: MLibrary, it: MItem, leaf: number) {
-  it.leaf = leaf;
+function acceptOne(lib: MLibrary, it: MItem, place: number[]) {
+  it.place = place;
   it.status = "accepted";
   it.placed = false;
   it.proposal = null;
   it.hint = null;
-  let cur = lib.nodes.get(leaf);
-  while (cur) {
-    cur.status = "confirmed";
-    cur = cur.parentId != null ? lib.nodes.get(cur.parentId) : undefined;
+  for (const id of place) {
+    const n = lib.nodes.get(id);
+    if (n) n.status = "confirmed";
   }
   // Like the core's refresh after a placement: items of the same series follow.
-  const name = lib.nodes.get(leaf)?.name.toLowerCase();
+  const name = lib.nodes.get(place[place.length - 1])?.name.toLowerCase();
   for (const o of lib.items) {
     if (o.hint && o.status === "inbox" && o.hint.series.toLowerCase() === name) {
-      o.proposal = { id: o.hint.id, leaf, confidence: 0.82 };
+      o.proposal = { id: o.hint.id, place, confidence: 0.82 };
       o.status = "proposed";
       o.hint = null;
     }
@@ -812,7 +827,7 @@ async function runScan(confirm: boolean) {
           added = lib.items.length;
         } else {
           const r = rng(Date.now() & 0xffff);
-          const leaves = s.lib.items.filter((i) => i.leaf != null).slice(0, 400);
+          const leaves = s.lib.items.filter((i) => i.place.length).slice(0, 400);
           for (let i = 0; i < 12; i++) {
             const src = r.pick(leaves);
             s.lib.items.push({
@@ -820,14 +835,14 @@ async function runScan(confirm: boolean) {
               uid: `itm_new${Date.now().toString(36)}${i}`,
               status: "proposed",
               placed: false,
-              leaf: null,
+              place: [],
               duplicate: false,
               missing: false,
               added: s.lib.items.length + 1,
               title: `${src.title} (new scan)`,
               itags: src.itags?.filter((t) => !t.removed).map((t) => ({ ...t })),
               files: src.files.slice(0, 1).map((f) => ({ ...f, hash: fakeHash(r), path: `_Inbox/${f.path.split("/").pop()}` })),
-              proposal: { id: s.lib.nextProposalId++, leaf: src.leaf!, confidence: 0.6 + r.next() * 0.38 },
+              proposal: { id: s.lib.nextProposalId++, place: src.place, confidence: 0.6 + r.next() * 0.38 },
             });
           }
           added = r.chance(0.5) ? 12 : 0;
@@ -1163,7 +1178,7 @@ export const mockBackend: Backend = {
     const { lib } = need();
     const list = baseList(lib, q).filter((i) => matchesTags(lib, i, q.tags));
     const sorted = [...list].sort((a, b) =>
-      q.sort === "added" ? b.added - a.added : q.sort === "size" ? b.files[0].size - a.files[0].size : collator.compare(a.title, b.title),
+      q.sort === "added" ? b.added - a.added : q.sort === "size" ? b.files[0].size - a.files[0].size : collator.compare(displayTitle(a.title, a.fields), displayTitle(b.title, b.fields)),
     );
     const offset = q.cursor ? Number(q.cursor) : 0;
     const limit = q.limit ?? 500;
@@ -1193,36 +1208,52 @@ export const mockBackend: Backend = {
       cloud: itemCloud(need(), it),
       cover: coverStatus(it),
     };
-    if (it.status === "proposed" && it.proposal) item.path = ancestors(lib, it.proposal.leaf);
+    if (it.status === "proposed" && it.proposal) item.path = ancestors(lib, it.proposal.place);
     return item;
   },
 
   async ontologyTree() {
     await delay(80);
     const s = need();
-    const counts = new Map<number, number>();
+    const levels = s.info.levels.filter((id) => !s.info.tagLevels.includes(id));
+    // Like the core: the tree is the places items share, so a value sits under every parent it is used with.
+    const rows = new Map<string, OntologyNode>();
+    const add = (place: number[], pending: boolean) => {
+      place.forEach((id, i) => {
+        const n = s.lib.nodes.get(id);
+        if (!n) return;
+        const path = place.slice(0, i + 1);
+        const key = path.join("/");
+        const row = rows.get(key) ?? { id, type: n.type, name: n.name, status: n.status, path, count: 0, pending: 0 };
+        if (pending) row.pending = (row.pending ?? 0) + 1;
+        else row.count++;
+        rows.set(key, row);
+      });
+    };
+    const tagCounts = new Map<number, number>();
     for (const it of s.lib.items) {
-      for (const t of applied(it)) counts.set(t.id, (counts.get(t.id) ?? 0) + 1);
-      let cur = it.leaf != null ? s.lib.nodes.get(it.leaf) : undefined;
-      while (cur) {
-        counts.set(cur.id, (counts.get(cur.id) ?? 0) + 1);
-        cur = cur.parentId != null ? s.lib.nodes.get(cur.parentId) : undefined;
-      }
+      for (const t of applied(it)) tagCounts.set(t.id, (tagCounts.get(t.id) ?? 0) + 1);
+      if (it.place.length) add(it.place, false);
+      else if (it.status === "proposed" && it.proposal) add(it.proposal.place, true);
     }
+    for (const n of s.lib.nodes.values())
+      if (!levels.includes(n.type)) rows.set(String(n.id), { id: n.id, type: n.type, name: n.name, status: n.status, path: [n.id], count: tagCounts.get(n.id) ?? 0 });
     const types = [
-      ...s.info.levels.filter((id) => !s.info.tagLevels.includes(id)).map((id) => ({ id, label: TYPE_LABELS[id] ?? id, hierarchical: true })),
+      ...levels.map((id) => ({ id, label: TYPE_LABELS[id] ?? id, hierarchical: true })),
       ...(s.lib.facets ?? []).map((f) => ({ id: f.id, label: f.label, hierarchical: false })),
     ];
-    const nodes: OntologyNode[] = [...s.lib.nodes.values()].map((n) => ({ ...n, count: counts.get(n.id) ?? 0 }));
-    return { types, nodes };
+    return { types, nodes: [...rows.values()] };
   },
-  async nodeCreate(type, name, parentId) {
+  async nodeCreate(type, name) {
     await delay();
     const { lib } = needIdle();
+    const clean = name.trim();
+    const existing = [...lib.nodes.values()].find((n) => n.type === type && n.name.toLowerCase() === clean.toLowerCase());
+    if (existing) return { ...existing, path: [existing.id], count: 0 };
     const id = lib.nextNodeId++;
-    const node = { id, type, name, parentId, status: "confirmed" as const };
+    const node = { id, type, name: clean, status: "confirmed" as const };
     lib.nodes.set(id, node);
-    return { ...node, count: 0 };
+    return { ...node, path: [id], count: 0 };
   },
   async nodeConfirm(id) {
     await delay();
@@ -1234,11 +1265,6 @@ export const mockBackend: Backend = {
     const n = needIdle().lib.nodes.get(id);
     if (n) { n.name = name; n.status = "confirmed"; }
   },
-  async nodeMove(id, parentId) {
-    await delay();
-    const n = needIdle().lib.nodes.get(id);
-    if (n) { n.parentId = parentId; n.status = "confirmed"; }
-  },
   async nodeMerge(id, intoId) {
     await delay();
     const { lib } = needIdle();
@@ -1248,14 +1274,8 @@ export const mockBackend: Backend = {
           const had = it.itags.find((t) => t.id === into);
           it.itags = had ? it.itags.filter((t) => t.id !== from) : it.itags.map((t) => (t.id === from ? { ...t, id: into } : t));
         }
-        if (it.leaf === from) it.leaf = into;
-        if (it.proposal?.leaf === from) it.proposal.leaf = into;
-      }
-      for (const child of [...lib.nodes.values()].filter((n) => n.parentId === from)) {
-        // Children with the same name collapse into the existing child.
-        const twin = [...lib.nodes.values()].find((n) => n.parentId === into && n.type === child.type && n.name.toLowerCase() === child.name.toLowerCase());
-        if (twin) merge(child.id, twin.id);
-        else child.parentId = into;
+        it.place = it.place.map((id) => (id === from ? into : id));
+        if (it.proposal) it.proposal.place = it.proposal.place.map((id) => (id === from ? into : id));
       }
       lib.nodes.delete(from);
     };
@@ -1266,10 +1286,13 @@ export const mockBackend: Backend = {
   async nodeReject(id) {
     await delay();
     const { lib } = needIdle();
+    // Like the core: refused while a filed item uses it; accepted items and suggestions lose their place.
+    if (lib.items.some((it) => it.status === "filed" && it.place.includes(id))) throw new Error("Items filed there would lose their place. Move them first.");
     for (const it of lib.items) {
-      if (it.proposal && isUnder(lib, it.proposal.leaf, id)) { it.proposal = null; it.status = "inbox"; }
+      if (it.place.includes(id)) { it.place = []; it.status = "inbox"; }
+      if (it.proposal?.place.includes(id)) { it.proposal = null; it.status = "inbox"; }
     }
-    for (const n of [...lib.nodes.values()]) if (isUnder(lib, n.id, id)) lib.nodes.delete(n.id);
+    lib.nodes.delete(id);
   },
 
   async proposalsList() {
@@ -1280,8 +1303,8 @@ export const mockBackend: Backend = {
       .filter((i) => i.status === "proposed" && i.proposal)
       .map((i): ItemProposal => ({
         id: i.proposal!.id,
-        item: { ...summary(lib, i), path: ancestors(lib, i.proposal!.leaf) },
-        suggestion: ancestors(lib, i.proposal!.leaf).map((n) => ({ ...n, isNew: nodeRefIsNew(s, n.id) })),
+        item: { ...summary(lib, i), path: ancestors(lib, i.proposal!.place) },
+        suggestion: ancestors(lib, i.proposal!.place).map((n) => ({ ...n, isNew: nodeRefIsNew(s, n.id) })),
         confidence: i.proposal!.confidence,
         // Mock places are always complete; the core decides this for real.
         confident: i.proposal!.confidence >= HIGH_CONFIDENCE,
@@ -1289,7 +1312,7 @@ export const mockBackend: Backend = {
         signals: i.signals,
         fileName: i.files[0]?.path.split("/").pop() ?? "",
         // Like the core: an extracted name that matched nothing known may be taught.
-        teach: ancestors(lib, i.proposal!.leaf)
+        teach: ancestors(lib, i.proposal!.place)
           .filter((n) => nodeRefIsNew(s, n.id))
           .map((n) => ({ level: n.type, value: n.name })),
       }))
@@ -1313,15 +1336,16 @@ export const mockBackend: Backend = {
     const nodes: NodeProposal[] = [...lib.nodes.values()]
       .filter((n) => n.status === "proposed")
       .map((n) => {
-        const users = lib.items.filter((i) => i.proposal && isUnder(lib, i.proposal.leaf, n.id));
+        const users = lib.items.filter((i) => i.proposal?.place.includes(n.id));
+        const first = users[0]?.proposal?.place ?? [n.id];
         const norm = (x: string) => x.toLowerCase().replace(/[^a-z0-9]/g, "").replace(/^the/, "").replace("dungeonsanddragons", "dd");
         const similar = [...lib.nodes.values()]
-          .filter((o) => o.id !== n.id && o.type === n.type && o.parentId === n.parentId && o.status === "confirmed" && (norm(o.name) === norm(n.name) || norm(o.name).startsWith(norm(n.name).slice(0, 4))))
+          .filter((o) => o.id !== n.id && o.type === n.type && o.status === "confirmed" && (norm(o.name) === norm(n.name) || norm(o.name).startsWith(norm(n.name).slice(0, 4))))
           .slice(0, 3)
           .map((o) => ({ id: o.id, type: o.type, name: o.name }));
         return {
-          node: { ...n, count: 0, pending: users.length },
-          parentPath: ancestors(lib, n.parentId),
+          node: { ...n, path: first.slice(0, first.indexOf(n.id) + 1), count: 0, pending: users.length },
+          parentPath: ancestors(lib, first.slice(0, first.indexOf(n.id))),
           itemCount: users.length,
           examples: users.slice(0, 3).map((u) => u.title),
           similar,
@@ -1337,17 +1361,17 @@ export const mockBackend: Backend = {
     needIdle();
     throw new Error("This file is no longer waiting for a decision.");
   },
-  async proposalAccept(ids, nodeId) {
+  async proposalAccept(ids, place) {
     await delay(ids.length > 20 ? 400 : 120);
     const { lib } = needIdle();
     const set = new Set(ids);
     let n = 0;
     for (const it of lib.items) {
       if (it.proposal && set.has(it.proposal.id)) {
-        acceptOne(lib, it, nodeId ?? it.proposal.leaf);
+        acceptOne(lib, it, place ?? it.proposal.place);
         n++;
-      } else if (it.hint && nodeId != null && set.has(it.hint.id)) {
-        acceptOne(lib, it, nodeId);
+      } else if (it.hint && place != null && set.has(it.hint.id)) {
+        acceptOne(lib, it, place);
         n++;
       }
     }
@@ -1359,7 +1383,7 @@ export const mockBackend: Backend = {
     let n = 0;
     for (const it of lib.items) {
       if (it.proposal && it.proposal.confidence >= minConfidence) {
-        acceptOne(lib, it, it.proposal.leaf);
+        acceptOne(lib, it, it.proposal.place);
         n++;
       }
     }
@@ -1390,19 +1414,17 @@ export const mockBackend: Backend = {
     if (!it) throw new Error("This item no longer exists. Try refreshing.");
     const clean = names.map((n) => n.trim()).filter(Boolean);
     if (!clean.length) throw new Error("Please type a name.");
-    let parent: number | null = null;
-    clean.slice(0, s.info.levels.length).forEach((name, depth) => {
+    const place = clean.slice(0, s.info.levels.length).map((name, depth) => {
       const type = s.info.levels[depth];
-      let node = [...lib.nodes.values()].find((n) => n.parentId === parent && n.type === type && n.name.toLowerCase() === name.toLowerCase());
+      let node = [...lib.nodes.values()].find((n) => n.type === type && n.name.toLowerCase() === name.toLowerCase());
       if (!node) {
-        node = { id: lib.nextNodeId++, type, name, parentId: parent, status: "confirmed" };
+        node = { id: lib.nextNodeId++, type, name, status: "confirmed" };
         lib.nodes.set(node.id, node);
       }
-      parent = node.id;
+      return node.id;
     });
-    if (parent == null) return null;
-    acceptOne(lib, it, parent);
-    return parent;
+    acceptOne(lib, it, place);
+    return place;
   },
 
   async assistantStatus() {
@@ -1413,8 +1435,27 @@ export const mockBackend: Backend = {
       allowed: assistantAllowed.has(s.info.root),
       progress: { items, done: Math.floor(items * 0.3), queued: 0 },
       command: String.raw`C:\Users\you\AppData\Local\archivist\archivist-app.exe`,
-      args: ["mcp", s.info.root],
+      args: ["mcp"],
     };
+  },
+  async assistantClients() {
+    await delay(80);
+    return mcpClients.map((c) => ({ ...c }));
+  },
+  async assistantConnect(id) {
+    await delay(400);
+    const c = mcpClients.find((x) => x.id === id);
+    if (!c) throw new Error(`There is no app ${id}.`);
+    if (id === "vs-code")
+      throw new Error(String.raw`C:\Users\you\AppData\Roaming\Code\User\mcp.json isn't plain JSON (it may have comments), so Archivist left it alone. Copy the configuration under “Another app that speaks MCP” into it by hand.`);
+    c.connection = "yes";
+    const where: Record<string, string> = {
+      "claude-desktop": String.raw`C:\Users\you\AppData\Roaming\Claude\claude_desktop_config.json`,
+      codex: String.raw`C:\Users\you\.codex\config.toml`,
+      cursor: String.raw`C:\Users\you\.cursor\mcp.json`,
+    };
+    const message = id === "claude-code" ? "Added Archivist to Claude Code, for every project." : `Added Archivist to ${where[id]}.`;
+    return { message, clients: await mockBackend.assistantClients() };
   },
   async assistantAllow(allow) {
     const s = need();
@@ -1447,10 +1488,10 @@ export const mockBackend: Backend = {
     refuseWhileInterrupted(s);
     const it = s.lib.items.find((i) => i.uid === uid);
     if (!it) throw new Error("This item no longer exists. Try refreshing.");
-    if (it.status !== "accepted" || it.leaf == null) throw new Error("This item is not waiting to be organized.");
-    it.proposal = { id: s.lib.nextProposalId++, leaf: it.leaf, confidence: 0.9 };
+    if (it.status !== "accepted" || !it.place.length) throw new Error("This item is not waiting to be organized.");
+    it.proposal = { id: s.lib.nextProposalId++, place: it.place, confidence: 0.9 };
     it.status = "proposed";
-    it.leaf = null;
+    it.place = [];
   },
 
   async facetsList() {
@@ -1508,7 +1549,7 @@ export const mockBackend: Backend = {
     const counts = new Map<number, number>();
     for (const it of lib.items) for (const t of applied(it)) counts.set(t.id, (counts.get(t.id) ?? 0) + 1);
     return [...lib.nodes.values()]
-      .filter((n) => n.type === facet && n.parentId == null)
+      .filter((n) => n.type === facet)
       .filter((n) => {
         const nameWords = n.name.toLowerCase().split(/[^\p{L}\p{N}]+/u);
         return words.every((w) => nameWords.some((x) => x.startsWith(w)));
@@ -1525,9 +1566,9 @@ export const mockBackend: Backend = {
     const clean = name.trim().replace(/\s+/g, " ");
     if (!clean) throw new Error("Please type a tag.");
     if (!(s.lib.facets ?? []).some((f) => f.id === facet)) throw new Error("That tag group no longer exists. Try refreshing.");
-    let node = [...s.lib.nodes.values()].find((n) => n.type === facet && n.parentId == null && n.name.toLowerCase() === clean.toLowerCase());
+    let node = [...s.lib.nodes.values()].find((n) => n.type === facet && n.name.toLowerCase() === clean.toLowerCase());
     if (!node) {
-      node = { id: s.lib.nextNodeId++, type: facet, name: clean, parentId: null, status: "confirmed" };
+      node = { id: s.lib.nextNodeId++, type: facet, name: clean, status: "confirmed" };
       s.lib.nodes.set(node.id, node);
     }
     const tags = (it.itags ??= []);
@@ -1623,7 +1664,7 @@ export const mockBackend: Backend = {
     const all = await this.foldersList();
     const parent = folder.split("/").pop() ?? "";
     const known = (f: string, name: string) =>
-      [...s.lib.nodes.values()].find((n) => n.parentId == null && (n.type === f || (f === "game_system" && n.type === "system")) && n.name.toLowerCase() === name.toLowerCase())?.name;
+      [...s.lib.nodes.values()].find((n) => (n.type === f || (f === "game_system" && n.type === "system")) && n.name.toLowerCase() === name.toLowerCase())?.name;
     const system = parent ? known("game_system", parent) : undefined;
     return all
       .filter((f) => f.path.startsWith(prefix) && f.path.length > prefix.length && !f.path.slice(prefix.length).includes("/"))
@@ -2033,10 +2074,10 @@ export const mockBackend: Backend = {
       const it = pdfs[Math.min(4, pdfs.length - 1)];
       if (it) it.files[0] = { ...it.files[0], state: "pending" };
     }
-    const items = baseList(lib, { list: q.list, nodeId: q.nodeId })
+    const items = baseList(lib, { list: q.list, place: q.place })
       .filter((i) => matchesTags(lib, i, q.tags))
       .filter((i) => !q.reading || (i.reading ?? "unmarked") === q.reading);
-    const placeOf = (it: MItem) => (it.leaf != null ? ancestors(lib, it.leaf).map((n) => n.name) : []);
+    const placeOf = (it: MItem) => ancestors(lib, it.place).map((n) => n.name);
     // ?demo=indexing: the first pass is still reading files.
     return mockSearchInside({ items, placeOf, query: q, indexing: DEMO.has("indexing") });
   },
@@ -2079,7 +2120,7 @@ export const mockBackend: Backend = {
     const book = books.get(token);
     const it = book && need().lib.items.find((i) => i.uid === book.uid);
     if (!it) return;
-    const series = it.leaf ?? it.uid;
+    const series = it.place[it.place.length - 1] ?? it.uid;
     if (rtl) rtlSeries.add(series);
     else rtlSeries.delete(series);
   },

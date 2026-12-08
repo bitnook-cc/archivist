@@ -1170,13 +1170,13 @@ impl Library {
     /// (`["D&D", "5e", "Adventures", "Curse of Strahd"]`). Missing nodes are created
     /// (confirmed); in product libraries a name past the last node level is the product
     /// title. This is a user correction for this item only (see
-    /// [`Catalog::item_assign`]). Returns the leaf.
+    /// [`Catalog::item_assign`]). Returns the place (one value per named level).
     pub fn item_assign_path(
         &mut self,
         uid: &str,
         names: &[&str],
         fields: Map<String, Value>,
-    ) -> Result<Option<i64>> {
+    ) -> Result<Vec<i64>> {
         self.item_assign_path_with(uid, names, fields, &AssignOptions::default())
     }
 
@@ -1188,7 +1188,7 @@ impl Library {
         names: &[&str],
         mut fields: Map<String, Value>,
         options: &AssignOptions,
-    ) -> Result<Option<i64>> {
+    ) -> Result<Vec<i64>> {
         self.ensure_no_pending_organize()?;
         if self.catalog.item_get(uid)?.is_none() {
             return Err(Error::ItemNotFound(uid.to_owned()));
@@ -1197,15 +1197,15 @@ impl Library {
         // New places and the assignment in one transaction: a refused assignment (a
         // `teach` value that does not fit) leaves no places behind (review C33).
         let tx = self.catalog.conn_mut().transaction()?;
-        let (leaf, product) = analyze::resolve_user_path(&tx, &self.config.schema, &seed, names)?;
+        let (place, product) = analyze::resolve_user_path(&tx, &self.config.schema, &seed, names)?;
         if let Some(product) = product {
             fields.insert("product".into(), Value::from(product.clone()));
             fields.insert("title".into(), Value::from(product));
         }
-        crate::review::assign_with(&tx, uid, leaf, &fields, options)?;
+        crate::review::assign_with(&tx, uid, &place, &fields, options)?;
         tx.commit()?;
         self.refresh_suggestions()?;
-        Ok(leaf)
+        Ok(place)
     }
 }
 

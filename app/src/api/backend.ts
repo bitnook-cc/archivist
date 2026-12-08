@@ -11,6 +11,9 @@ import type {
   FacetCounts,
   AssistantImported,
   AssistantStatus,
+  ClientConnected,
+  McpClient,
+  McpClientId,
   FilingResult,
   ForgetReport,
   OpenOutcome,
@@ -110,25 +113,25 @@ export interface Backend {
   onThumbsReady(cb: (items: ThumbReady[]) => void): Promise<Unlisten>;
 
   ontologyTree(): Promise<OntologyTree>;
-  nodeCreate(type: string, name: string, parentId: number | null): Promise<OntologyNode>;
+  /** A value of `type` (values are unique per type: an existing name is returned). */
+  nodeCreate(type: string, name: string): Promise<OntologyNode>;
   nodeConfirm(id: number): Promise<void>;
   nodeRename(id: number, name: string): Promise<void>;
   nodeMerge(id: number, intoId: number): Promise<void>;
-  nodeMove(id: number, parentId: number | null): Promise<void>;
   nodeReject(id: number): Promise<void>;
 
   proposalsList(): Promise<Proposals>;
   /**
-   * Accept proposals, optionally placing them under a different leaf node. `teach`: extracted values the
-   * user asked to always file under that place. Resolves to the number placed.
+   * Accept proposals, optionally placing them at a different place (a tree row's `path`). `teach`: extracted
+   * values the user asked to always file under that place. Resolves to the number placed.
    */
-  proposalAccept(ids: number[], nodeId?: number, teach?: string[]): Promise<number>;
+  proposalAccept(ids: number[], place?: number[], teach?: string[]): Promise<number>;
   /** Accept every suggestion at least this confident (default: "Sure"). Resolves to the number accepted. */
   proposalAcceptAll(minConfidence?: number): Promise<number>;
   /** Leave items unsorted. Resolves to the number changed. */
   proposalReject(ids: number[]): Promise<number>;
-  /** Place an item under a path of names (outermost first), creating missing places. Resolves to the leaf id. */
-  itemAssignPath(uid: string, names: string[], teach?: string[]): Promise<number | null>;
+  /** Place an item under a path of names (outermost first), creating missing values. Resolves to the place's values. */
+  itemAssignPath(uid: string, names: string[], teach?: string[]): Promise<number[]>;
   /** Take back a placement that waits for Organize; the item gets a suggestion again. */
   itemUnplace(uid: string): Promise<void>;
   /**
@@ -141,6 +144,10 @@ export interface Backend {
   assistantStatus(): Promise<AssistantStatus>;
   /** Let the assistant read the open library's files on this computer, or not. */
   assistantAllow(allow: boolean): Promise<AssistantStatus>;
+  /** The MCP apps on this computer (Claude Desktop, Claude Code, Codex, Cursor, VS Code), and whether each starts Archivist. */
+  assistantClients(): Promise<McpClient[]>;
+  /** Set an MCP app up to start Archivist. Rejects with a sentence when it can't (and what to do instead). */
+  assistantConnect(client: McpClientId): Promise<ClientConnected>;
   /** Forget every answer of the assistant (its tags go; every item is pending again). Resolves to the tags removed. */
   assistantReset(): Promise<number>;
   /** The assistant's answers were applied. */

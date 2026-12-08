@@ -34,7 +34,7 @@ export function useViewTitle(view: View) {
   if (view.kind === "list") return LIST_TITLES[view.list];
   if (view.kind === "history") return "History";
   if (view.kind === "folder") return view.path.split("/").pop() || "Library folder";
-  return tree.data?.nodes.find((n) => n.id === view.id)?.name ?? "…";
+  return tree.data?.nodes.find((n) => n.id === view.path[view.path.length - 1])?.name ?? "…";
 }
 
 export const BrowseView = forwardRef<HTMLInputElement>(function BrowseView(_props, searchRef) {

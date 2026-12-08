@@ -5,7 +5,7 @@ members = ["crates/archivist-core", "crates/archivist-cli", "crates/archivist-re
 exclude = ["tools/index-bench"]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 rust-version = "1.88"
 repository = "https://github.com/bitnook-cc/archivist"

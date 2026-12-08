@@ -1834,9 +1834,9 @@ fn cached_answers_reach_suggestions_again_without_asking() {
     // A suggestion an older build wrote: no place, rated sure.
     let catalog = f.dir.path().join(".archivist").join("catalog.sqlite3");
     let conn = rusqlite::Connection::open(&catalog).unwrap();
-    conn.execute(
-        "UPDATE suggestions SET leaf_node = NULL, confidence = 0.99, missing = NULL",
-        [],
+    conn.execute_batch(
+        "DELETE FROM suggestion_nodes;
+         UPDATE suggestions SET confidence = 0.99, missing = NULL;",
     )
     .unwrap();
     drop(conn);

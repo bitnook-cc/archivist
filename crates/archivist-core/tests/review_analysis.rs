@@ -130,7 +130,7 @@ fn c17_values_without_letters_do_not_stop_analysis() {
     assert!(matches!(err, Error::InvalidOntology(_)), "{err}");
     assert!(lib
         .catalog()
-        .node_find("publisher", None, "Image")
+        .node_find("publisher", "Image")
         .unwrap()
         .is_none());
 }
@@ -328,25 +328,19 @@ fn c2_proposed_nodes_are_not_known_names_within_a_run() {
 }
 
 #[test]
-fn c31_rejections_follow_their_parent() {
+fn c31_rejections_follow_the_name_not_the_id() {
     archivist_core::home::isolate_for_tests();
     let (_dir, mut lib) = library("comics", &["Baz/Bar/Bar v01.cbz"]);
     scan(&mut lib);
     let foo = lib
         .catalog_mut()
-        .node_create("publisher", None, "Foo", "confirmed")
+        .node_create("publisher", "Foo", "confirmed")
         .unwrap();
-    let bar = lib
-        .catalog_mut()
-        .node_create("series", Some(foo), "Bar", "proposed")
-        .unwrap();
-    lib.catalog_mut().node_reject(bar).unwrap();
     lib.catalog_mut().node_reject(foo).unwrap();
-    // A new publisher may get Foo's id; the rejection of "Bar" under Foo must not
-    // apply to it.
+    // A new publisher may get Foo's id; the rejection of "Foo" must not apply to it.
     let baz = lib
         .catalog_mut()
-        .node_create("publisher", None, "Baz", "confirmed")
+        .node_create("publisher", "Baz", "confirmed")
         .unwrap();
     assert_eq!(baz, foo, "SQLite reuses the highest id");
     analyze(&mut lib);
@@ -412,7 +406,7 @@ fn c31_a_rejected_tag_value_stays_rejected() {
     assert!(!names.contains(&"Space Opera".to_owned()), "{names:?}");
     assert!(lib
         .catalog()
-        .node_find("genre", None, "Space Opera")
+        .node_find("genre", "Space Opera")
         .unwrap()
         .is_none());
     // The user can still add it by hand.
@@ -438,7 +432,7 @@ fn c33_a_refused_assignment_leaves_no_places() {
     assert!(matches!(err, Error::Conflict(_)), "{err}");
     assert!(lib
         .catalog()
-        .node_find("publisher", None, "Brand New")
+        .node_find("publisher", "Brand New")
         .unwrap()
         .is_none());
 }

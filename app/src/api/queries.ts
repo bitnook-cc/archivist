@@ -127,7 +127,8 @@ export function useTagRules(enabled = true) {
 }
 
 const PAGE = 400;
-const sameView = (a: ItemQuery, b: ItemQuery) => a.list === b.list && a.nodeId === b.nodeId && a.folder === b.folder;
+const samePlace = (a?: number[], b?: number[]) => (a ?? []).join("/") === (b ?? []).join("/");
+const sameView = (a: ItemQuery, b: ItemQuery) => a.list === b.list && samePlace(a.place, b.place) && a.folder === b.folder;
 
 export function useItems(q: ItemQuery) {
   return useInfiniteQuery({
@@ -151,7 +152,7 @@ function useLibMutation<A, R>(fn: (a: A) => Promise<R>) {
 }
 
 export const useAccept = () =>
-  useLibMutation(({ ids, nodeId, teach }: { ids: number[]; nodeId?: number; teach?: string[] }) => api.proposalAccept(ids, nodeId, teach));
+  useLibMutation(({ ids, place, teach }: { ids: number[]; place?: number[]; teach?: string[] }) => api.proposalAccept(ids, place, teach));
 export const useAcceptAll = () => useLibMutation((minConfidence?: number) => api.proposalAcceptAll(minConfidence));
 export const useReject = () => useLibMutation((ids: number[]) => api.proposalReject(ids));
 export const useAssignPath = () =>
@@ -163,9 +164,7 @@ export const useNodeRename = () => useLibMutation(({ id, name }: { id: number; n
 export const useNodeMerge = () => useLibMutation(({ id, intoId }: { id: number; intoId: number }) => api.nodeMerge(id, intoId));
 export const useNodeReject = () => useLibMutation((id: number) => api.nodeReject(id));
 export const useNodeCreate = () =>
-  useLibMutation(({ type, name, parentId }: { type: string; name: string; parentId: number | null }) =>
-    api.nodeCreate(type, name, parentId),
-  );
+  useLibMutation(({ type, name }: { type: string; name: string }) => api.nodeCreate(type, name));
 export const useUndo = () => useLibMutation((id: string) => api.planUndo(id));
 // A run another computer started is finished here only after the user said so (state/adopt.ts).
 export const useResume = () => useLibMutation((id: string) => adoptingIfNeeded(id, () => api.journalResume(id)));

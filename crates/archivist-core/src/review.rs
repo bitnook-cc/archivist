@@ -2,15 +2,16 @@
 //! rejecting them, user corrections, and joining/splitting items.
 //!
 //! Item statuses: `inbox` (nothing decided), `proposed` (has a suggestion),
-//! `accepted` (placed in the hierarchy, not yet filed on disk), `filed` (set by M3).
-//! `items.assigned_by` records how an item was placed: `accept` or `user`.
+//! `accepted` (placed: its level values are set, not yet filed on disk), `filed` (set
+//! by M3). `items.assigned_by` records how an item was placed: `accept`, `user` or
+//! `assistant`. An item's place is its level values (design §4.3).
 
 use crate::{
     analyze::Reason,
     catalog::{self, Catalog},
     extract::{insert_signals, Signal, SOURCE_USER},
     hash::ContentHash,
-    ontology::{self, normalize::normalize_name, PathNode},
+    ontology::{self, normalize::normalize_name, PathNode, PathOf},
     Error, Result,
 };
 use rusqlite::{params, Connection, OptionalExtension};
@@ -154,11 +155,12 @@ fn insert_placeholder_signals(conn: &Connection, item: i64, signals: &[Signal]) 
     Ok(())
 }
 
-/// Place an item: set its leaf node, merge fields (and title), mark it accepted.
-fn place(
+/// Place an item: set its level values to `place`, merge fields (and title), mark it
+/// accepted. Whether a proposed value was confirmed.
+pub(crate) fn place(
     conn: &Connection,
     item: i64,
-    leaf: Option<i64>,
+    place: &[i64],
     fields: &Map<String, Value>,
     assigned_by: &str,
 ) -> Result<bool> {
@@ -166,6 +168,16 @@ fn place(
         .prepare_cached("SELECT fields FROM items WHERE id = ?1")?
         .query_row([item], |r| r.get(0))?;
     let mut merged = parse_object(&current);
+    // The assistant's answer is more than a guess from names: its values (already on
+    // the item) stay, unless the user places the item themselves.
+    let kept: Vec<(String, Value)> = if assigned_by == "user" {
+        Vec::new()
+    } else {
+        crate::assistant::answered_keys(conn, item)?
+            .into_iter()
+            .filter_map(|k| merged.get(&k).cloned().map(|v| (k, v)))
+            .collect()
+    };
     for (key, value) in fields {
         if value.is_null() {
             merged.remove(key);
@@ -173,6 +185,7 @@ fn place(
             merged.insert(key.clone(), value.clone());
         }
     }
+    merged.extend(kept);
     let title = merged
         .get("title")
         .and_then(Value::as_str)
@@ -180,33 +193,42 @@ fn place(
         .filter(|t| !t.is_empty())
         .map(str::to_owned);
     conn.prepare_cached(
-        "UPDATE items SET leaf_node = ?2, fields = ?3, title = COALESCE(?4, title),
-           status = 'accepted', assigned_by = ?5 WHERE id = ?1",
+        "UPDATE items SET fields = ?2, title = COALESCE(?3, title),
+           status = 'accepted', assigned_by = ?4 WHERE id = ?1",
     )?
     .execute(params![
         item,
-        leaf,
         Value::Object(merged).to_string(),
         title,
         assigned_by
     ])?;
+    // Likewise the assistant's level values.
+    let answered: Vec<i64> = if assigned_by == "user" {
+        Vec::new()
+    } else {
+        conn.prepare_cached(
+            "SELECT t.node_id FROM item_tags t JOIN nodes n ON n.id = t.node_id
+             JOIN node_types ty ON ty.id = n.type_id
+             WHERE t.item_id = ?1 AND t.state = 'applied' AND ty.hierarchical AND t.source = ?2",
+        )?
+        .query_map(params![item, crate::assistant::SOURCE], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?
+    };
+    ontology::set_item_path(conn, item, place, SOURCE_USER)?;
+    ontology::set_item_levels(conn, item, &answered, crate::assistant::SOURCE)?;
     conn.prepare_cached("DELETE FROM suggestions WHERE item_id = ?1")?
         .execute([item])?;
-    let confirmed = match leaf {
-        Some(leaf) => ontology::confirm_path(conn, leaf)?,
-        None => false,
-    };
+    let confirmed = ontology::confirm_nodes(conn, place)?;
     catalog::refresh_fts(conn, [item])?;
     Ok(confirmed)
 }
 
-/// Place item `id` under `leaf` (whose node chain is `path`) as a user decision: `user`
-/// signals on its content, fields merged, status `accepted`, grouping `user`.
+/// Place item `id` at `path` as a user decision: `user` signals on its content, fields
+/// merged, status `accepted`, grouping `user`.
 pub(crate) fn assign_user(
     conn: &Connection,
     id: i64,
     path: &[PathNode],
-    leaf: Option<i64>,
     fields: &Map<String, Value>,
 ) -> Result<()> {
     // The choice itself, as strong signals on the item's content.
@@ -230,7 +252,8 @@ pub(crate) fn assign_user(
         )?;
         insert_placeholder_signals(conn, id, &signals)?;
     }
-    place(conn, id, leaf, fields, "user")?;
+    let nodes: Vec<i64> = path.iter().map(|n| n.id).collect();
+    place(conn, id, &nodes, fields, "user")?;
     conn.execute("UPDATE items SET grouping = 'user' WHERE id = ?1", [id])?;
     Ok(())
 }
@@ -238,14 +261,21 @@ pub(crate) fn assign_user(
 /// Accept the suggestion of one item inside a transaction. `Ok(false)` if the item
 /// has no usable suggestion.
 fn accept_in(conn: &Connection, item: i64) -> Result<(bool, bool)> {
-    let row: Option<(Option<i64>, String)> = conn
-        .prepare_cached("SELECT leaf_node, fields FROM suggestions WHERE item_id = ?1")?
-        .query_row([item], |r| Ok((r.get(0)?, r.get(1)?)))
+    let fields: Option<String> = conn
+        .prepare_cached("SELECT fields FROM suggestions WHERE item_id = ?1")?
+        .query_row([item], |r| r.get(0))
         .optional()?;
-    let Some((Some(leaf), fields)) = row else {
+    let Some(fields) = fields else {
         return Ok((false, false));
     };
-    let confirmed = place(conn, item, Some(leaf), &parse_object(&fields), "accept")?;
+    let nodes: Vec<i64> = ontology::suggestion_path(conn, item)?
+        .iter()
+        .map(|n| n.id)
+        .collect();
+    if nodes.is_empty() {
+        return Ok((false, false));
+    }
+    let confirmed = place(conn, item, &nodes, &parse_object(&fields), "accept")?;
     Ok((true, confirmed))
 }
 
@@ -275,7 +305,9 @@ pub(crate) fn join_items(
         // Tags follow (the user's own ones and tombstones included).
         conn.prepare_cached(
             "INSERT OR IGNORE INTO item_tags(item_id, node_id, source, state, added)
-             SELECT ?2, node_id, source, state, added FROM item_tags WHERE item_id = ?1",
+             SELECT ?2, node_id, source, state, added FROM item_tags WHERE item_id = ?1
+               AND node_id NOT IN (SELECT n.id FROM nodes n JOIN node_types ty ON ty.id = n.type_id
+                                   WHERE ty.hierarchical)",
         )?
         .execute(params![source, target])?;
         // Where the reader left off, unless the target has its own.
@@ -367,7 +399,7 @@ impl Catalog {
         let limit = limit.clamp(1, MAX_PAGE);
         let conn = self.conn();
         let mut stmt = conn.prepare_cached(
-            "SELECT s.item_id, i.uid, i.title, s.leaf_node, s.fields, s.confidence, s.reasons, s.created,
+            "SELECT s.item_id, i.uid, i.title, NULL, s.fields, s.confidence, s.reasons, s.created,
                s.missing
              FROM suggestions s JOIN items i ON i.id = s.item_id
              WHERE s.confidence >= ?1 AND s.confidence <= ?2
@@ -404,20 +436,10 @@ impl Catalog {
                 },
             )?
             .collect::<rusqlite::Result<_>>()?;
-        let mut paths: HashMap<i64, Vec<PathNode>> = HashMap::new();
+        let paths = ontology::Paths::new(conn)?;
         let mut suggestions = Vec::with_capacity(rows.len().min(limit));
-        for (leaf, mut suggestion) in rows {
-            suggestion.path = match leaf {
-                Some(leaf) => match paths.get(&leaf) {
-                    Some(path) => path.clone(),
-                    None => {
-                        let path = ontology::node_path(conn, leaf)?;
-                        paths.insert(leaf, path.clone());
-                        path
-                    }
-                },
-                None => Vec::new(),
-            };
+        for (_, mut suggestion) in rows {
+            suggestion.path = paths.get(conn, PathOf::Suggestion, suggestion.item_id)?;
             suggestions.push(suggestion);
         }
         let next = if suggestions.len() > limit {
@@ -459,8 +481,8 @@ impl Catalog {
         Ok(page.suggestions.into_iter().find(|s| s.item_id == id))
     }
 
-    /// Accept an item's suggestion: assign its leaf node and fields, set status
-    /// `accepted` and confirm the proposed nodes on the path.
+    /// Accept an item's suggestion: set its level values and fields, set status
+    /// `accepted` and confirm the proposed values.
     pub fn suggestion_accept(&mut self, uid: &str) -> Result<()> {
         let tx = self.conn_mut().transaction()?;
         let id = item_id(&tx, uid)?;
@@ -485,7 +507,8 @@ impl Catalog {
         let ids: Vec<i64> = tx
             .prepare(
                 "SELECT s.item_id FROM suggestions s
-                 WHERE s.confidence >= ?1 AND s.leaf_node IS NOT NULL AND s.missing IS NULL
+                 WHERE s.confidence >= ?1 AND s.missing IS NULL
+                   AND EXISTS (SELECT 1 FROM suggestion_nodes n WHERE n.item_id = s.item_id)
                    -- Only items with a file here or online (review C33).
                    AND (EXISTS (SELECT 1 FROM blobs b JOIN locations l ON l.hash = b.hash
                                 WHERE b.item_id = s.item_id AND l.state = 'present')
@@ -515,23 +538,21 @@ impl Catalog {
     pub fn suggestion_reject(&mut self, uid: &str) -> Result<()> {
         let tx = self.conn_mut().transaction()?;
         let id = item_id(&tx, uid)?;
-        let leaf: Option<Option<i64>> = tx
+        let exists: Option<i64> = tx
             .query_row(
-                "SELECT leaf_node FROM suggestions WHERE item_id = ?1",
+                "SELECT item_id FROM suggestions WHERE item_id = ?1",
                 [id],
                 |r| r.get(0),
             )
             .optional()?;
-        let Some(leaf) = leaf else {
+        if exists.is_none() {
             return Err(Error::Conflict(format!(
                 "item {uid} has no suggestion to reject"
             )));
-        };
-        if let Some(leaf) = leaf {
-            let names: Vec<String> = ontology::node_path(&tx, leaf)?
-                .into_iter()
-                .map(|n| n.name)
-                .collect();
+        }
+        let path = ontology::suggestion_path(&tx, id)?;
+        if !path.is_empty() {
+            let names: Vec<String> = path.into_iter().map(|n| n.name).collect();
             let signal = Signal::new(SOURCE_USER, "rejected_path", &names.join("/"), 1.0);
             let hashes = item_hashes(&tx, id)?;
             for &hash in &hashes {
@@ -558,16 +579,17 @@ impl Catalog {
         Ok(())
     }
 
-    /// Assign an item by hand (a user correction): place it under `leaf` (or nowhere)
-    /// with `fields` and record the choice as `user` signals. The correction applies to
-    /// this item only; see [`Catalog::item_assign_with`] to also teach aliases.
+    /// Assign an item by hand (a user correction): place it at `place` (one value per
+    /// level, in any order; empty: nowhere) with `fields` and record the choice as
+    /// `user` signals. The correction applies to this item only; see
+    /// [`Catalog::item_assign_with`] to also teach aliases.
     pub fn item_assign(
         &mut self,
         uid: &str,
-        leaf: Option<i64>,
+        place: &[i64],
         fields: &Map<String, Value>,
     ) -> Result<()> {
-        self.item_assign_with(uid, leaf, fields, &AssignOptions::default())
+        self.item_assign_with(uid, place, fields, &AssignOptions::default())
     }
 
     /// [`Catalog::item_assign`], and add the extracted values in `options.teach` as
@@ -578,12 +600,12 @@ impl Catalog {
     pub fn item_assign_with(
         &mut self,
         uid: &str,
-        leaf: Option<i64>,
+        place: &[i64],
         fields: &Map<String, Value>,
         options: &AssignOptions,
     ) -> Result<()> {
         let tx = self.conn_mut().transaction()?;
-        assign_with(&tx, uid, leaf, fields, options)?;
+        assign_with(&tx, uid, place, fields, options)?;
         tx.commit()?;
         Ok(())
     }
@@ -615,9 +637,10 @@ impl Catalog {
             [id],
         )?;
         tx.execute(
-            "UPDATE items SET status = 'inbox', leaf_node = NULL, assigned_by = NULL WHERE id = ?1",
+            "UPDATE items SET status = 'inbox', assigned_by = NULL WHERE id = ?1",
             [id],
         )?;
+        ontology::clear_item_path(&tx, id)?;
         catalog::refresh_fts(&tx, [id])?;
         ontology::bump_rev(&tx)?;
         tx.commit()?;
@@ -721,21 +744,38 @@ impl Catalog {
 pub(crate) fn assign_with(
     tx: &Connection,
     uid: &str,
-    leaf: Option<i64>,
+    place: &[i64],
     fields: &Map<String, Value>,
     options: &AssignOptions,
 ) -> Result<()> {
     let id = item_id(tx, uid)?;
-    let path = match leaf {
-        Some(leaf) => {
-            let path = ontology::node_path(tx, leaf)?;
-            if path.is_empty() {
-                return Err(Error::NodeNotFound(leaf));
-            }
-            path
-        }
-        None => Vec::new(),
-    };
+    let mut nodes = Vec::with_capacity(place.len());
+    for &node in place {
+        let row = tx
+            .query_row(
+                "SELECT n.type_id, n.name, n.status FROM nodes n
+                 JOIN node_types t ON t.id = n.type_id WHERE n.id = ?1 AND t.hierarchical",
+                [node],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((type_id, name, status)) = row else {
+            return Err(Error::NodeNotFound(node));
+        };
+        nodes.push(PathNode {
+            id: node,
+            type_id,
+            name,
+            status,
+        });
+    }
+    let path = ontology::Paths::new(tx)?.order(nodes);
     if !options.teach.is_empty() {
         let reasons: Vec<Reason> = tx
             .query_row(
@@ -766,13 +806,8 @@ pub(crate) fn assign_with(
             if wanted.is_empty() {
                 continue;
             }
-            let parent: Option<i64> = tx.query_row(
-                "SELECT parent_id FROM nodes WHERE id = ?1",
-                [node.id],
-                |r| r.get(0),
-            )?;
-            // Never re-route a confirmed node's name.
-            let taken = ontology::find_sibling(tx, &node.type_id, parent, value)?;
+            // Never re-route a confirmed value's name.
+            let taken = ontology::find_value(tx, &node.type_id, value)?;
             let taken_by_confirmed = match taken {
                 Some(other) if other != node.id => {
                     tx.query_row("SELECT status FROM nodes WHERE id = ?1", [other], |r| {
@@ -786,7 +821,7 @@ pub(crate) fn assign_with(
             }
         }
     }
-    assign_user(tx, id, &path, leaf, fields)?;
+    assign_user(tx, id, &path, fields)?;
     ontology::bump_rev(tx)?;
     Ok(())
 }

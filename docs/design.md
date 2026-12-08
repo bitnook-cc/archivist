@@ -696,7 +696,7 @@ CREATE TABLE node_types (
 CREATE TABLE nodes (
   id        INTEGER PRIMARY KEY,
   type_id   TEXT NOT NULL REFERENCES node_types,
-  parent_id INTEGER REFERENCES nodes,
+  parent_id INTEGER REFERENCES nodes,     -- v11: always NULL, values are flat (§4.3)
   name      TEXT NOT NULL,                -- canonical display name
   sort_name TEXT NOT NULL,
   status    TEXT NOT NULL DEFAULT 'confirmed', -- 'proposed' | 'confirmed'
@@ -713,12 +713,12 @@ CREATE TABLE items (
   id        INTEGER PRIMARY KEY,
   uid       TEXT NOT NULL UNIQUE,          -- stable id (UI state, journals)
   title     TEXT NOT NULL,
-  leaf_node INTEGER REFERENCES nodes,      -- deepest hierarchy node (series / product parent)
+  leaf_node INTEGER REFERENCES nodes,      -- v11: always NULL; the place is in item_tags (§4.3)
   fields    TEXT NOT NULL DEFAULT '{}',    -- JSON: volume, year, issue, isbn, category…
   reading   TEXT NOT NULL DEFAULT 'unmarked',
   status    TEXT NOT NULL DEFAULT 'inbox'  -- 'inbox' | 'proposed' | 'accepted' | 'filed'
 );
-CREATE TABLE item_tags (                    -- tags (§4.2): nodes of tag-group types
+CREATE TABLE item_tags (                    -- tags (§4.2) and place values (§4.3)
   item_id INTEGER NOT NULL REFERENCES items ON DELETE CASCADE,
   node_id INTEGER NOT NULL REFERENCES nodes,
   source  TEXT NOT NULL DEFAULT 'user',     -- v4: comicinfo|opf|pdfinfo|filename|provider:<id>|user
@@ -729,6 +729,12 @@ CREATE TABLE item_tags (                    -- tags (§4.2): nodes of tag-group 
 CREATE INDEX item_tags_node ON item_tags(node_id);
 CREATE INDEX item_tags_source ON item_tags(source, state);
 -- v4: node_types gains facet (1 = a tag group) and position (display order).
+-- v11: a suggestion's place values (§4.3).
+CREATE TABLE suggestion_nodes (
+  item_id INTEGER NOT NULL REFERENCES suggestions ON DELETE CASCADE,
+  node_id INTEGER NOT NULL REFERENCES nodes,
+  PRIMARY KEY(item_id, node_id)
+) WITHOUT ROWID;
 
 -- Content (primary identity) --------------------------------------------
 CREATE TABLE blobs (
@@ -904,6 +910,46 @@ the user makes it a folder level. Code: `crates/archivist-core/src/tags.rs`.
   ComicVine detail switch), unit tests for each extractor, the mapping and the v3 → v4
   migration, the app's IPC test `tags_are_shown_browsed_edited_and_used_as_folders`.
 
+### 4.3 Folder levels are fields
+
+An item's place is not a position in a tree of folders: it is the item's values for the
+library's folder levels (publisher and series; system, edition and category), and the
+folders are derived from them. With complete fields, any folder structure can be rebuilt
+by changing the template (§5).
+
+- **Values, not a tree.** Every node is a flat value of its type (`nodes.parent_id` is
+  always NULL); names are unique per type, with aliases. One "Annual" series serves
+  every publisher that has one. Shared names (publisher, series, system…) are
+  references to these values, so a rename or merge reaches every item at once;
+  item-only values (title, volume, year, isbn) stay plain `items.fields`.
+- **Where a place is stored.** An item's place values are rows of `item_tags` for
+  types with `node_types.hierarchical = 1`, at most one per level (source `user`, or
+  `provider:assistant` for the assistant's answers). A suggestion's place is
+  `suggestion_nodes`. Level order comes from the `parent_type` chain of the schema.
+  Tag sync never touches level values: active tag groups are `facet = 1 AND
+  hierarchical = 0`. A level removed from the schema keeps its values as a tag group.
+- **The tree in the sidebar** is derived: a trie of the places items (and pending
+  suggestions) share, so a value used under two parents shows under both. The app keys
+  tree rows by their path of values (`OntologyNode.path`), and a view, a filter
+  (`ItemQuery.place`) or a correction (`proposal_accept`'s `place`) names a place by
+  that path: items with every one of its values.
+- **Analysis** builds its in-memory tree (§6.2) from the same shared places; a value
+  analysis proposes reuses an existing value of that name. Rejecting a value rejects
+  the name for its type everywhere (`node_rejections` with parent 0).
+- **Everything outside the catalog sees plain fields.** The assistant (§7.5) reads and
+  sets `publisher`, `series`, `system`… like any other field: a level field sets the
+  value at once, and when every required level is set the item is accepted
+  (`assigned_by = 'assistant'`) and its suggestion dropped. A place the user chose is
+  never changed; "Forget the assistant's answers" restores the place from
+  `assistant_before.place`.
+- **Migration (v11).** Each item's and suggestion's ancestor chain is copied into
+  `item_tags` / `suggestion_nodes`; then nodes are flattened deepest first: a node whose
+  type already has a top-level value of the same name is merged into it (items,
+  suggestions, aliases, folder rules, rejections and confirmation move over), any
+  other just loses its parent.
+- **Removed:** moving a node under another parent (`node_move`, `archivist node move`)
+  — there is no parent to move under.
+
 ## 5. Schemas and presets
 
 A **preset** is a TOML file defining levels, item name, template, fallback, scan
@@ -998,7 +1044,8 @@ filename parsing.
 2. Unmatched values cluster into **proposed nodes** (fuzzy match: token-set similarity
    + edit distance, threshold per node type). "Dungeons and Dragons 5e" and "D&D 5E"
    should land in one cluster → one system node + one edition node.
-3. Parent constraints are enforced: an edition proposal must attach to a system.
+3. Level order is enforced: an edition proposal goes with a system. Values are flat
+   (§4.3); the tree analysis works on is the places items already share.
 4. Seed ontology from the preset (known systems/editions/publishers) boosts matches.
    Seeds stay invisible until used (see §6.5).
 
@@ -1035,10 +1082,10 @@ by its parent's (`Curse of Strahd Maps`). Details shows "Part of" and a product'
 What `archivist analyze` / `Library::analyze` actually does (modules `extract`,
 `ontology`, `analyze`, `review` in `archivist-core`):
 
-- **Analysis tables.** `suggestions(item_id PK, leaf_node, fields JSON, confidence,
-  reasons JSON, created)`: one pending suggestion per item; the suggested path is the
-  ancestor chain of `leaf_node` (so merging/rejecting nodes re-points or drops
-  suggestions with plain SQL). `extract_state(hash, content_ver, path_key)` records which
+- **Analysis tables.** `suggestions(item_id PK, fields JSON, confidence, reasons JSON,
+  created)`: one pending suggestion per item; its place values are `suggestion_nodes`
+  (§4.3, v11; so merging/rejecting values re-points or drops suggestions with plain
+  SQL). `extract_state(hash, content_ver, path_key)` records which
   extractors ran. `node_rejections(type_id, parent_id, alias)` remembers rejected names.
   `items.grouping` (`auto` | `user`) and `items.assigned_by` (`accept` | `user`). New item
   status `accepted` (placed in the hierarchy, not yet filed; M3 sets `filed`).
@@ -1244,10 +1291,10 @@ signals (`dir`)
   values, from `teach_candidates(&suggestion)`, as aliases of the chosen nodes at their
   levels, unless a confirmed sibling owns the name; CLI `assign --teach`),
   `item_join`, `item_split`, `item_unplace` (take back an `accepted` placement: the
-  item is undecided again; `Library::item_unplace` suggests again). Ontology: `node_create/rename/merge/move/confirm/reject`,
+  item is undecided again; `Library::item_unplace` suggests again). Ontology: `node_create/rename/merge/confirm/reject`,
   `alias_add`, `node_find`, `node_resolve_path`, `ontology_tree` (counts of assigned and
-  suggested items per subtree), `ontology_rev` (bumped on every change). Renaming,
-  moving or merging into a node confirms it; the old name stays an alias. Re-analysis
+  suggested items per subtree of the derived tree, §4.3), `ontology_rev` (bumped on every
+  change). Renaming or merging into a node confirms it; the old name stays an alias. Re-analysis
   skips accepted/user-assigned/filed items and prunes proposed nodes nothing uses.
 - **Review fixes.** One analysis runs group → resolve → write rounds in
   one transaction until nothing joins, no node is created and none is pruned (at most
@@ -1257,8 +1304,8 @@ signals (`dir`)
   the same run, not by being in the catalog; only confirmed or seeded nodes do.
   Inferred or implied candidates never become aliases. Only a suggestion with a place
   makes an item `proposed`; the others keep their pre-filled fields in the `inbox`.
-  Rejections are stored per parent (`node_rejections(type_id, parent_id, alias)`,
-  0 = top level) and only stop analysis from
+  Rejections are stored per type (`node_rejections(type_id, parent_id, alias)`, since
+  v11 always parent 0: a value is rejected everywhere, §4.3) and only stop analysis from
   *creating* that name (a new value, template instance or seed entry) there; existing
   nodes still match, and an explicit `node_create` / `item_assign_path` / rename clears
   the rejection. Node inserts that hit a uniqueness constraint are `Error::Conflict`.
@@ -1895,16 +1942,32 @@ is not covered by a fixture (only unRAR's own code decompresses it).
 
 ### 7.5 The assistant (MCP)
 
-An MCP client the user runs (Claude Code, Claude Desktop) works through the library on the
-user's own subscription: Archivist never calls a model itself, and no API key is involved.
+An MCP client the user runs (Claude Desktop, Claude Code, Codex, Cursor, VS Code, …) works
+through the libraries on the user's own subscription: Archivist never calls a model itself,
+and no API key is involved.
 
-- **Server.** `archivist mcp <library>` (CLI) or the app's executable with the same
-  arguments (`archivist-app mcp <library>`, before any window or single-instance check)
-  speaks MCP over stdio (`mcp` module: JSON-RPC 2.0, one message per line; protocol
-  2025-06-18 and older). Tools: `library_info` (types, tag groups with the values in
-  use, fields, progress, how to answer), `pending_items`, `get_item`, `read_item`,
-  `tag_item`, `skip_item`, `search`. Settings › Assistant shows the `claude mcp add` command
-  and the Claude Desktop configuration for the open library.
+- **Server.** `archivist mcp` (CLI) or the app's executable with the same arguments
+  (`archivist-app mcp`, before any window or single-instance check) speaks MCP over stdio
+  (`mcp` module: JSON-RPC 2.0, one message per line; protocol 2025-06-18 and older). One
+  server serves every library on the user's recent list, read again on every call, so a
+  library added later needs no new set-up; `mcp <folder>` serves just that library. Tools:
+  `list_libraries` (name, kind, folder, items left, whether files may be read), then, each
+  taking `library` (a name, case ignored, or a folder; optional when there is only one):
+  `library_info` (types, tag groups with the values in use, fields, progress, how to
+  answer), `pending_items`, `get_item`, `read_item`, `tag_item`, `skip_item`, `search`.
+- **Set-up** (Settings › Assistant, `mcp_clients` in the app): one row per client with
+  whether it is found on this computer and whether it starts Archivist (`yes`, `no`, or
+  `outdated`: an entry that starts something else, such as an older one-library set-up or a
+  moved app). Add / Update writes the entry `archivist` = this executable + `mcp`:
+  Claude Desktop (`claude_desktop_config.json`, the Microsoft Store package's copy when
+  there is one), Cursor (`~/.cursor/mcp.json`) and VS Code (`Code/User/mcp.json`, `servers`,
+  `type: stdio`) as JSON; Codex (`~/.codex/config.toml`, `$CODEX_HOME`) with `toml_edit`,
+  formatting kept. Every other entry and setting stays; the file as it was is kept as
+  `<name>.before-archivist.<ext>`; a file that doesn't parse (VS Code allows comments) is
+  left alone and the user is told. Claude Code rewrites `~/.claude.json` while it runs, so
+  its command line does it (`claude mcp add --scope user`, found on the PATH or where its
+  installers put it). The command and a JSON entry stay on the pane, folded, for any other
+  client.
 - **Reading** goes through `ReadOnlyLibrary`, so it works while the app has the library
   open. `read_item` gives the first pages' text of a PDF (the render helper) or EPUB, the
   pages of a comic, the pictures of a folder (at most 1280 px), and a PDF's first page as
@@ -1918,8 +1981,19 @@ user's own subscription: Archivist never calls a model itself, and no API key is
   idle (event `assistant://imported`), else the next program that opens it
   (`archivist assistant-import`). An answer becomes signals of the source
   `provider:assistant` on the item's main file, so tags follow the tag rules (the user's
-  own win; "Assistant" as their source) and feed suggestions when organizing is on. One
-  that cannot be applied moves to `inbox/failed/` with the reason.
+  own win; "Assistant" as their source) and feed suggestions when organizing is on. Its
+  fields that aren't folder levels (title, volume, issue, year, author, ISBN) also go on
+  the item right away (`items.title`, `items.fields`: the name, the Details panel's
+  About, search, and file names when organizing); a value the user chose for an item
+  they placed themselves stays, and accepting a suggestion later keeps the assistant's
+  values. Folder-level fields (publisher, series, system…) are fields to the assistant
+  too (§4.3): `get_item` shows the item's place as fields, and an answer sets those
+  values at once (source `provider:assistant`); with every required level set the item
+  is accepted. A place the user chose is not changed. The title, fields and place from
+  before the first answer are kept (`assistant_before`, schema v10; `place` v11), so
+  forgetting the answers restores them. One that
+  cannot be applied moves to `inbox/failed/` with the reason. `library_info` gives the
+  assistant the library's file-name template, so it writes clean titles.
 - **The queue.** An item is pending until an answer for it was applied (`assistant_done`,
   by the content of its files, catalog v8) or is waiting in the inbox. `Library::
   assistant_reset` (Settings › Assistant › "Forget the assistant's answers") removes its
@@ -1994,7 +2068,7 @@ journal_resume, journal_rollback, history_list, save_config}`.
   The books preset template is now `{author}/{series?}/{series_index?} - {title}.{ext}`.
 - **Tag levels** (§4.2). `[schema] tag_levels = ["universe"]` marks levels that are tag
   groups: `levels = ["universe", "publisher", "series"]` files `{universe?}/{publisher}/
-  {series}/…`. Places (analysis, review, the hierarchy tree, `item_assign_path`) use
+  {series}/…`. Places (analysis, review, the derived tree, `item_assign_path`; §4.3) use
   only the other levels (`Schema::node_levels()`; node types follow them), so adding or
   removing a tag level never changes an item's place or suggestion; only Organize
   moves its files. The folder is the item's primary tag of that group (§4.2); a tag
@@ -2144,9 +2218,11 @@ journal_resume, journal_rollback, history_list, save_config}`.
 - **Browser queries (for the app).** `items_query` returns per-row file count, size,
   `added`, `has_duplicates`, `has_missing`, the breadcrumb (assigned path, else the
   suggested one, `path_suggested`), fields and suggestion confidence, computed set-wise
-  in one statement plus one recursive query for all breadcrumbs of the page. Filter:
-  `list` = `all | inbox (inbox+proposed) | unsorted (no leaf) | duplicates | missing`,
-  combined with `text`, `status` and `node` (descendants and tags). Sorts: `title`
+  in one statement plus one query for all breadcrumbs of the page (the place values in
+  level order, §4.3). Filter:
+  `list` = `all | inbox (inbox+proposed) | unsorted (no place) | duplicates | missing`,
+  combined with `text`, `status` and `place` (items with every one of those values; a
+  tag id works too). Sorts: `title`
   (natural key in `items.sort_title`: case/accents folded, numbers zero-padded to 10
   digits), `added` (newest first), `size` (largest first); all keyset-paginated with
   `ItemCursor { key, id }`; `items_count(filter)`. `item_get` adds signals, free tags

@@ -180,7 +180,10 @@ fn downloaded_placeholder_keeps_its_item_and_decisions() {
     assert_eq!(after.item.uid, uid, "same item");
     assert!(!after.item.online_only && after.placeholders.is_empty());
     assert_eq!(after.blobs.len(), 1);
-    assert_eq!(after.item.leaf_node, leaf);
+    assert_eq!(
+        after.item.path.iter().map(|n| n.id).collect::<Vec<_>>(),
+        leaf
+    );
     assert_eq!(after.item.status, "accepted");
     // The choice moved onto the content as a user signal; content is extracted now.
     assert!(after
@@ -234,7 +237,11 @@ fn placeholder_whose_content_is_known_merges_into_that_item() {
         Some(existing.as_str())
     );
     let kept = lib.catalog().item_get(&existing).unwrap().unwrap();
-    assert_eq!(kept.item.leaf_node, leaf, "the decision carried over");
+    assert_eq!(
+        kept.item.path.iter().map(|n| n.id).collect::<Vec<_>>(),
+        leaf,
+        "the decision carried over"
+    );
     assert_eq!(kept.item.status, "accepted");
     assert!(kept.item.has_duplicates && !kept.item.online_only);
     assert_eq!(

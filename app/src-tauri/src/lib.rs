@@ -11,6 +11,7 @@ mod files;
 mod indexing;
 mod items;
 mod lookups;
+mod mcp_clients;
 mod menu;
 mod organize;
 mod reader;
@@ -1017,10 +1018,9 @@ fn node_create(
     session: Option<u64>,
     r#type: String,
     name: String,
-    parent_id: Option<i64>,
 ) -> CmdResult<OntologyNode> {
     state.with_session(session, |open| {
-        open.write(|lib| review::node_create(lib.catalog_mut(), &r#type, &name, parent_id))
+        open.write(|lib| review::node_create(lib.catalog_mut(), &r#type, &name))
     })
 }
 
@@ -1060,22 +1060,6 @@ fn node_merge(
 }
 
 #[tauri::command(async)]
-fn node_move(
-    state: State<'_, AppState>,
-    session: Option<u64>,
-    id: i64,
-    parent_id: Option<i64>,
-) -> CmdResult<()> {
-    state.with_session(session, |open| {
-        open.write(|lib| {
-            lib.catalog_mut()
-                .node_move(id, parent_id)
-                .map_err(review::write_err)
-        })
-    })
-}
-
-#[tauri::command(async)]
 fn node_reject(state: State<'_, AppState>, session: Option<u64>, id: i64) -> CmdResult<()> {
     state.with_session(session, |open| {
         open.write(|lib| {
@@ -1100,7 +1084,7 @@ fn proposals_list(state: State<'_, AppState>) -> CmdResult<Proposals> {
     })
 }
 
-/// Returns how many items were placed. `teach` (with `node_id`): extracted values the
+/// Returns how many items were placed. `teach` (with `place`): extracted values the
 /// user asked to always file under the chosen place ("Always file … under …", C6);
 /// without it a correction applies to these items only.
 #[tauri::command(async)]
@@ -1108,13 +1092,14 @@ fn proposal_accept(
     state: State<'_, AppState>,
     session: Option<u64>,
     ids: Vec<i64>,
-    node_id: Option<i64>,
+    place: Option<Vec<i64>>,
     teach: Option<Vec<String>>,
 ) -> CmdResult<usize> {
     let teach = teach.unwrap_or_default();
     state.with_session(session, |open| {
         open.write(|lib| {
-            let placed = review::proposal_accept(lib.catalog_mut(), &ids, node_id, &teach)?;
+            let placed =
+                review::proposal_accept(lib.catalog_mut(), &ids, place.as_deref(), &teach)?;
             if placed > 0 {
                 review::refresh_suggestions(lib)?;
             }
@@ -1124,7 +1109,7 @@ fn proposal_accept(
 }
 
 /// Place an item under a path of names (outermost first), creating the places that
-/// do not exist yet. Returns the leaf node id.
+/// do not exist yet. Returns the place's values.
 #[tauri::command(async)]
 fn item_assign_path(
     state: State<'_, AppState>,
@@ -1132,7 +1117,7 @@ fn item_assign_path(
     uid: String,
     names: Vec<String>,
     teach: Option<Vec<String>>,
-) -> CmdResult<Option<i64>> {
+) -> CmdResult<Vec<i64>> {
     let teach = teach.unwrap_or_default();
     state.with_session(session, |open| {
         open.write(|lib| review::item_assign_path(lib, &uid, &names, &teach))
@@ -1625,7 +1610,6 @@ fn with_commands<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
             node_confirm,
             node_rename,
             node_merge,
-            node_move,
             node_reject,
             proposals_list,
             proposal_accept,
@@ -1635,6 +1619,8 @@ fn with_commands<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
             item_unplace,
             items_forget_missing,
             assistant::assistant_status,
+            assistant::assistant_clients,
+            assistant::assistant_connect,
             assistant::assistant_allow,
             assistant::assistant_reset,
             menu::menu_set_recent_documents,
@@ -1719,18 +1705,16 @@ fn with_commands<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
         ])
 }
 
-/// `archivist-app mcp <library>`: the assistant's MCP server (design §7.5), started by
-/// an MCP client. Returns the exit code, or `None` when not started that way.
+/// `archivist-app mcp [library]`: the assistant's MCP server (design §7.5), started by
+/// an MCP client; every recent library, or just the one folder given. Returns the exit
+/// code, or `None` when not started that way.
 pub fn run_mcp_if_asked() -> Option<i32> {
     let mut args = std::env::args_os().skip(1);
     if args.next()? != "mcp" {
         return None;
     }
-    let Some(root) = args.next() else {
-        eprintln!("usage: archivist-app mcp <library folder>");
-        return Some(2);
-    };
-    Some(assistant::serve_mcp(std::path::Path::new(&root)))
+    let root = args.next().map(std::path::PathBuf::from);
+    Some(assistant::serve_mcp(root))
 }
 
 pub fn run() {

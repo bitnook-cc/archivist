@@ -261,7 +261,8 @@ export type ReaderContent =
 export interface InsideQuery {
   text: string;
   list?: SmartList;
-  nodeId?: number;
+  /** As `ItemQuery.place`. */
+  place?: number[];
   /** As `ItemQuery.tags`: `t:<tag id>`, `d:<decade>`, `f:<file type>`. */
   tags?: string[];
   /** As `ItemQuery.folder`. */
@@ -594,8 +595,8 @@ export type SmartList = "all" | "recent" | "review" | "unsorted" | "duplicates" 
 
 export interface ItemQuery {
   list?: SmartList;
-  /** Restrict to a hierarchy node (includes descendants) or a free tag. */
-  nodeId?: number;
+  /** Restrict to a place in the tree (items with every one of these values; a tree row's `path`) or a free tag. */
+  place?: number[];
   search?: string;
   /**
    * Tag filters (`FacetValue.key`s, "t:12" / "d:1990" / "f:PDF"): values of one group are ORed, groups are ANDed.
@@ -640,7 +641,11 @@ export interface OntologyNode {
   id: number;
   type: string;
   name: string;
-  parentId: number | null;
+  /**
+   * The tree row's place: its values from the root down, this node last. A value can sit under several
+   * parents (one "Annual" series under Marvel and DC), so a row is keyed by its path, not its id.
+   */
+  path: number[];
   /** Number of items placed at or below this node. */
   count: number;
   /** Items with a pending suggestion at or below this node. */
@@ -1062,9 +1067,29 @@ export interface AssistantStatus {
   /** This computer lets the assistant read the library's files. */
   allowed: boolean;
   progress: AssistantProgress;
-  /** The executable an MCP client starts, and its arguments (`mcp <library folder>`). */
+  /** The executable an MCP client starts, and its arguments (`mcp`: one server for every library). */
   command: string;
   args: string[];
+}
+
+export type McpClientId = "claude-desktop" | "claude-code" | "codex" | "cursor" | "vs-code";
+
+/** An app that can start Archivist's MCP server (Settings › Assistant). */
+export interface McpClient {
+  id: McpClientId;
+  name: string;
+  /** It looks installed on this computer. */
+  found: boolean;
+  /** `outdated`: it starts something else (an older set-up for one library, or the app moved). */
+  connection: "no" | "yes" | "outdated";
+  /** What to do after adding it. */
+  then: string;
+}
+
+/** What setting an app up did. */
+export interface ClientConnected {
+  message: string;
+  clients: McpClient[];
 }
 
 /** `assistant://imported`: the assistant's answers were applied to the open library. */

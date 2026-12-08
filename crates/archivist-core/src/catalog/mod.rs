@@ -15,7 +15,7 @@ pub use schema::MIGRATIONS;
 
 use crate::{Error, Result};
 use rusqlite::{params, Connection, OptionalExtension};
-use std::{path::Path, time::Duration};
+use std::{borrow::Cow, path::Path, time::Duration};
 
 /// File name of the catalog inside the library's meta directory.
 pub const CATALOG_FILE: &str = "catalog.sqlite3";
@@ -110,10 +110,15 @@ impl Catalog {
         for (index, sql) in MIGRATIONS.iter().enumerate().skip(current) {
             let tx = self.conn.transaction()?;
             tx.execute_batch(sql)?;
+            if index + 1 == FLAT_LEVELS {
+                flatten_levels(&tx)?;
+            }
             tx.pragma_update(None, "user_version", index + 1)?;
             tx.commit()?;
         }
         if current < latest && current > 0 {
+            // Sort keys are derived in Rust; a newer version may derive them differently.
+            resort(&self.conn)?;
             // A migrated catalog differs from the snapshot taken before migrating.
             self.bump_change_counter()?;
         }
@@ -182,6 +187,8 @@ impl Catalog {
             return Ok(());
         }
         let tx = self.conn.transaction()?;
+        // A level taken out of the folder structure keeps its values as a tag group.
+        tx.execute("UPDATE node_types SET facet = 1 WHERE hierarchical", [])?;
         tx.execute("UPDATE node_types SET hierarchical = 0", [])?;
         let mut parent: Option<&str> = None;
         for level in levels {
@@ -257,17 +264,18 @@ pub(crate) fn refresh_fts(
     conn: &Connection,
     item_ids: impl IntoIterator<Item = i64>,
 ) -> Result<()> {
-    let mut title = conn.prepare_cached("SELECT title, leaf_node FROM items WHERE id = ?1")?;
+    let mut title = conn.prepare_cached("SELECT title, fields FROM items WHERE id = ?1")?;
     let mut sort = conn.prepare_cached("UPDATE items SET sort_title = ?2 WHERE id = ?1")?;
     let mut delete = conn.prepare_cached("DELETE FROM items_fts WHERE rowid = ?1")?;
+    // The place (level values) goes to `nodes_text`, other tags to `tags_text`.
     let mut names = conn.prepare_cached(
-        "WITH RECURSIVE up(id, depth) AS (
-           SELECT ?1, 0 UNION ALL
-           SELECT n.parent_id, up.depth + 1 FROM nodes n JOIN up ON n.id = up.id
-           WHERE n.parent_id IS NOT NULL AND up.depth < 64)
-         SELECT n.name FROM up JOIN nodes n ON n.id = up.id
+        "WITH place(id) AS (
+           SELECT t.node_id FROM item_tags t JOIN nodes n ON n.id = t.node_id
+           JOIN node_types ty ON ty.id = n.type_id
+           WHERE t.item_id = ?1 AND t.state = 'applied' AND ty.hierarchical)
+         SELECT n.name FROM place JOIN nodes n ON n.id = place.id
          UNION ALL
-         SELECT a.alias FROM up JOIN node_aliases a ON a.node_id = up.id",
+         SELECT a.alias FROM place JOIN node_aliases a ON a.node_id = place.id",
     )?;
     let mut insert = conn.prepare_cached(
         "INSERT INTO items_fts(rowid, title, title_alt, path_text, tags_text, nodes_text)
@@ -279,51 +287,192 @@ pub(crate) fn refresh_fts(
                           WHERE l.item_id = i.id AND l.state != 'missing'), '')),
                 COALESCE((SELECT group_concat(x, ' ') FROM (
                             SELECT n.name AS x FROM item_tags t JOIN nodes n ON n.id = t.node_id
-                            WHERE t.item_id = i.id AND t.state = 'applied'
+                            JOIN node_types ty ON ty.id = n.type_id
+                            WHERE t.item_id = i.id AND t.state = 'applied' AND NOT ty.hierarchical
                             UNION SELECT a.alias FROM item_tags t
+                            JOIN nodes n ON n.id = t.node_id
+                            JOIN node_types ty ON ty.id = n.type_id
                             JOIN node_aliases a ON a.node_id = t.node_id
-                            WHERE t.item_id = i.id AND t.state = 'applied')), ''),
+                            WHERE t.item_id = i.id AND t.state = 'applied' AND NOT ty.hierarchical)), ''),
                 ?3
          FROM items i WHERE i.id = ?1",
     )?;
     for id in item_ids {
         delete.execute([id])?;
-        let Some((text, leaf)) = title
+        let Some((text, fields)) = title
             .query_row([id], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?))
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
             })
             .optional()?
         else {
             continue;
         };
-        let nodes = match leaf {
-            Some(leaf) => names
-                .query_map([leaf], |r| r.get::<_, String>(0))?
-                .collect::<rusqlite::Result<Vec<_>>>()?
-                .join(" "),
-            None => String::new(),
-        };
-        sort.execute(params![id, natural_sort_key(&text)])?;
+        let nodes = names
+            .query_map([id], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+            .join(" ");
+        let fields = serde_json::from_str(&fields).unwrap_or_default();
+        sort.execute(params![
+            id,
+            natural_sort_key(&display_title(&text, &fields))
+        ])?;
         insert.execute(params![id, squashed_words(&text), nodes])?;
     }
     Ok(())
 }
 
-/// Rebuild the search rows of every item placed under `node` or its descendants, or
-/// tagged with one of them.
+/// The schema version whose values are flat (`schema::V11`).
+const FLAT_LEVELS: usize = 11;
+
+/// Make every node a top-level value (design §4.3): deepest first, a node whose name
+/// its type already has at the top level is merged into that value (its items,
+/// suggestions, tags, aliases, rules and rejections move over), any other loses its
+/// parent. Part of migrating to [`FLAT_LEVELS`].
+fn flatten_levels(conn: &Connection) -> Result<()> {
+    let nested: Vec<(i64, String, String)> = conn
+        .prepare(
+            "WITH RECURSIVE d(id, depth) AS (
+               SELECT id, 0 FROM nodes WHERE parent_id IS NULL
+               UNION ALL
+               SELECT n.id, d.depth + 1 FROM nodes n JOIN d ON n.parent_id = d.id
+               WHERE d.depth < 64)
+             SELECT n.id, n.type_id, n.name FROM d JOIN nodes n ON n.id = d.id
+             WHERE d.depth > 0 ORDER BY d.depth DESC, n.id",
+        )?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    for (id, type_id, name) in nested {
+        let top: Option<i64> = conn
+            .query_row(
+                "SELECT id FROM nodes WHERE type_id = ?1 AND name = ?2 AND parent_id IS NULL",
+                params![type_id, name],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(into) = top else {
+            conn.execute("UPDATE nodes SET parent_id = NULL WHERE id = ?1", [id])?;
+            continue;
+        };
+        conn.execute(
+            "INSERT INTO item_tags(item_id, node_id, source, state, added)
+             SELECT item_id, ?2, source, state, added FROM item_tags WHERE node_id = ?1
+             ON CONFLICT(item_id, node_id) DO UPDATE SET
+               state = CASE WHEN item_tags.state = 'applied' OR excluded.state = 'applied'
+                            THEN 'applied' ELSE 'removed' END",
+            params![id, into],
+        )?;
+        conn.execute("DELETE FROM item_tags WHERE node_id = ?1", [id])?;
+        conn.execute(
+            "INSERT OR IGNORE INTO suggestion_nodes(item_id, node_id)
+             SELECT item_id, ?2 FROM suggestion_nodes WHERE node_id = ?1",
+            params![id, into],
+        )?;
+        conn.execute("DELETE FROM suggestion_nodes WHERE node_id = ?1", [id])?;
+        conn.execute(
+            "INSERT OR IGNORE INTO node_aliases(node_id, alias)
+             SELECT ?2, alias FROM node_aliases WHERE node_id = ?1",
+            params![id, into],
+        )?;
+        conn.execute(
+            "INSERT OR IGNORE INTO tag_rules(folder, node_id, created)
+             SELECT folder, ?2, created FROM tag_rules WHERE node_id = ?1",
+            params![id, into],
+        )?;
+        conn.execute(
+            "UPDATE OR IGNORE node_rejections SET parent_id = ?2 WHERE parent_id = ?1",
+            params![id, into],
+        )?;
+        conn.execute(
+            "UPDATE nodes SET status = 'confirmed' WHERE id = ?2 AND
+               (SELECT status FROM nodes WHERE id = ?1) = 'confirmed'",
+            params![id, into],
+        )?;
+        conn.execute("DELETE FROM nodes WHERE id = ?1", [id])?;
+    }
+    Ok(())
+}
+
+/// Recompute every item's sort key.
+fn resort(conn: &Connection) -> Result<()> {
+    let rows: Vec<(i64, String, String)> = conn
+        .prepare("SELECT id, title, fields FROM items")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut sort = conn.prepare_cached("UPDATE items SET sort_title = ?2 WHERE id = ?1")?;
+    for (id, title, fields) in rows {
+        let fields = serde_json::from_str(&fields).unwrap_or_default();
+        sort.execute(params![
+            id,
+            natural_sort_key(&display_title(&title, &fields))
+        ])?;
+    }
+    Ok(())
+}
+
+/// Rebuild the search rows of every item placed or tagged with `node`.
 pub(crate) fn refresh_fts_under(conn: &Connection, node: i64) -> Result<()> {
     let ids: Vec<i64> = conn
-        .prepare_cached(
-            "WITH RECURSIVE sub(id, depth) AS (
-               SELECT ?1, 0 UNION ALL
-               SELECT n.id, sub.depth + 1 FROM nodes n JOIN sub ON n.parent_id = sub.id
-               WHERE sub.depth < 64)
-             SELECT i.id FROM items i WHERE i.leaf_node IN (SELECT id FROM sub)
-             UNION SELECT t.item_id FROM item_tags t WHERE t.node_id IN (SELECT id FROM sub)",
-        )?
+        .prepare_cached("SELECT item_id FROM item_tags WHERE node_id = ?1")?
         .query_map([node], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?;
     refresh_fts(conn, ids)
+}
+
+/// The title as lists show it: with ", Vol. N" added when the item has a volume the
+/// title doesn't already name, so the volumes of a series tell apart (and sort 1, 2, 3).
+/// The title "names" the volume when the number follows a volume word ("v03",
+/// "Vol. 3", "Book 3", "#3") or is the title's last number ("Saga 003").
+pub fn display_title<'a>(title: &'a str, fields: &serde_json::Value) -> Cow<'a, str> {
+    let volume = match fields.get("volume") {
+        Some(serde_json::Value::Number(n)) => n.to_string(),
+        Some(serde_json::Value::String(s)) => s.trim().to_owned(),
+        _ => return Cow::Borrowed(title),
+    };
+    if volume.is_empty() || names_volume(title, &volume) {
+        return Cow::Borrowed(title);
+    }
+    Cow::Owned(format!("{title}, Vol. {volume}"))
+}
+
+fn names_volume(title: &str, volume: &str) -> bool {
+    let lower = title.to_lowercase();
+    let Ok(wanted) = volume.parse::<u64>() else {
+        // "3A", "II": named when it stands as a word of its own.
+        let volume = volume.to_lowercase();
+        return lower
+            .split(|c: char| !c.is_alphanumeric())
+            .any(|w| w == volume);
+    };
+    const MARKERS: [&str; 7] = ["volume", "vol", "v", "book", "tome", "band", "#"];
+    let mut last = None;
+    let bytes = lower.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if !bytes[i].is_ascii_digit() {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        let Ok(n) = lower[start..i].parse::<u64>() else {
+            continue;
+        };
+        let before = lower[..start].trim_end_matches(['.', ' ']);
+        let marked = MARKERS.iter().any(|m| {
+            before.ends_with(m)
+                && before[..before.len() - m.len()]
+                    .chars()
+                    .next_back()
+                    .is_none_or(|c| !c.is_alphanumeric())
+        });
+        if marked && n == wanted {
+            return true;
+        }
+        last = Some(n);
+    }
+    last == Some(wanted)
 }
 
 /// Digits per number in [`natural_sort_key`]; longer numbers keep all their digits.
@@ -397,6 +546,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn display_titles_name_the_volume_once() {
+        let vol = |v: serde_json::Value| serde_json::json!({ "volume": v });
+        let cases = [
+            ("Saga", vol(3.into()), "Saga, Vol. 3"),
+            ("Saga", vol("3".into()), "Saga, Vol. 3"),
+            ("Saga v03", vol(3.into()), "Saga v03"),
+            ("Saga Vol. 3", vol(3.into()), "Saga Vol. 3"),
+            (
+                "Saga, Book 3: The War",
+                vol(3.into()),
+                "Saga, Book 3: The War",
+            ),
+            ("Saga #3", vol(3.into()), "Saga #3"),
+            ("Saga 003", vol(3.into()), "Saga 003"),
+            ("Saga v2 (2013)", vol(2.into()), "Saga v2 (2013)"),
+            ("2001 Nights", vol(1.into()), "2001 Nights, Vol. 1"),
+            ("Saga v1", vol(2.into()), "Saga v1, Vol. 2"),
+            ("Saga 3A", vol("3A".into()), "Saga 3A"),
+            ("Saga", vol("".into()), "Saga"),
+            ("Saga", serde_json::json!({}), "Saga"),
+        ];
+        for (title, fields, want) in cases {
+            assert_eq!(display_title(title, &fields), want, "{title} {fields}");
+        }
+    }
+
+    #[test]
     fn natural_sort_keys() {
         let mut titles = vec![
             "Saga v10",
@@ -456,6 +632,7 @@ mod tests {
         assert_eq!(
             names("table"),
             [
+                "assistant_before",
                 "assistant_done",
                 "attachments",
                 "blobs",
@@ -475,6 +652,7 @@ mod tests {
                 "reading_prefs",
                 "reading_progress",
                 "signals",
+                "suggestion_nodes",
                 "suggestions",
                 "tag_rules",
             ]
@@ -489,7 +667,6 @@ mod tests {
                 "item_redirects_new",
                 "item_tags_node",
                 "item_tags_source",
-                "items_leaf_node",
                 "items_part_of",
                 "items_sort_title",
                 "items_status_title",
@@ -504,8 +681,8 @@ mod tests {
                 "placeholder_signals_item",
                 "signals_hash",
                 "signals_hash_source",
+                "suggestion_nodes_node",
                 "suggestions_confidence",
-                "suggestions_leaf",
                 "tag_rules_node",
             ]
         );
@@ -583,6 +760,74 @@ mod tests {
             catalog.item_tags("i1").unwrap()[0].name,
             "Horror",
             "an active tag group now"
+        );
+    }
+
+    #[test]
+    fn a_v10_catalog_flattens_its_levels_into_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(CATALOG_FILE);
+        {
+            let conn = Connection::open(&path).unwrap();
+            for sql in &MIGRATIONS[..10] {
+                conn.execute_batch(sql).unwrap();
+            }
+            conn.pragma_update(None, "user_version", 10).unwrap();
+            // Two "Annual" series, one under each publisher; a suggestion under DC.
+            conn.execute_batch(
+                "INSERT INTO node_types(id, label, parent_type, hierarchical)
+                   VALUES ('publisher', 'Publisher', NULL, 1), ('series', 'Series', 'publisher', 1);
+                 INSERT INTO nodes(id, type_id, parent_id, name, sort_name, status) VALUES
+                   (1, 'publisher', NULL, 'Marvel', 'marvel', 'confirmed'),
+                   (2, 'publisher', NULL, 'DC', 'dc', 'confirmed'),
+                   (3, 'series', 1, 'Annual', 'annual', 'proposed'),
+                   (4, 'series', 2, 'Annual', 'annual', 'confirmed');
+                 INSERT INTO node_aliases(node_id, alias) VALUES (4, 'annuals');
+                 INSERT INTO items(id, uid, title, leaf_node, status) VALUES
+                   (1, 'm', 'Marvel Annual', 3, 'accepted'),
+                   (2, 'd', 'DC Annual', 4, 'accepted'),
+                   (3, 's', 'Suggested', NULL, 'proposed');
+                 INSERT INTO suggestions(item_id, leaf_node, confidence, created) VALUES (3, 4, 0.9, 0);",
+            )
+            .unwrap();
+        }
+        let catalog = Catalog::open(&path).unwrap();
+        let rows = |sql: &str| -> Vec<(i64, i64)> {
+            catalog
+                .conn()
+                .prepare(sql)
+                .unwrap()
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        };
+        // One "Annual" value, confirmed because one of the merged nodes was.
+        assert_eq!(
+            rows("SELECT id, parent_id IS NULL FROM nodes ORDER BY id"),
+            [(1, 1), (2, 1), (3, 1)]
+        );
+        let (status, alias): (String, String) = catalog
+            .conn()
+            .query_row(
+                "SELECT status, alias FROM nodes JOIN node_aliases ON node_id = id WHERE id = 3",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((status.as_str(), alias.as_str()), ("confirmed", "annuals"));
+        // Each item's place is its values; the suggestion's too.
+        assert_eq!(
+            rows("SELECT item_id, node_id FROM item_tags ORDER BY item_id, node_id"),
+            [(1, 1), (1, 3), (2, 2), (2, 3)]
+        );
+        assert_eq!(
+            rows("SELECT item_id, node_id FROM suggestion_nodes ORDER BY node_id"),
+            [(3, 2), (3, 3)]
+        );
+        assert_eq!(
+            rows("SELECT count(*), count(leaf_node) FROM items"),
+            [(3, 0)]
         );
     }
 

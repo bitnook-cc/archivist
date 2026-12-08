@@ -14,6 +14,9 @@ import { UpdateNotice } from "../UpdateNotice";
 import { BrowseBy } from "./BrowseBy";
 import { LibraryFolders } from "./LibraryFolders";
 
+/** A tree row's key: its path of values. */
+const rowKey = (path: number[]) => path.join("/");
+
 function pluralLevel(id: string) {
   const l = levelLabel(id);
   if (l.endsWith("s")) return l;
@@ -48,17 +51,19 @@ export function LibrarySidebar() {
     const hier = new Set(levels);
     // In deep hierarchies (e.g. TTRPG) the last level is usually the item itself; keep the tree short.
     const hidden = levels.length > 2 ? levels[levels.length - 1] : null;
-    const children = new Map<number, OntologyNode[]>();
+    // Rows are keyed by their path: a value can sit under several parents.
+    const children = new Map<string, OntologyNode[]>();
     const roots: OntologyNode[] = [];
     const byName = (a: OntologyNode, b: OntologyNode) => a.name.localeCompare(b.name, undefined, { numeric: true });
     for (const n of nodes) {
       if (n.status !== "confirmed" || n.count === 0 || n.type === hidden) continue;
       // Tags are browsed below ("Browse by"), not as folders.
       if (!hier.has(n.type)) continue;
-      if (n.parentId == null) roots.push(n);
+      if (n.path.length === 1) roots.push(n);
       else {
-        if (!children.has(n.parentId)) children.set(n.parentId, []);
-        children.get(n.parentId)!.push(n);
+        const parent = rowKey(n.path.slice(0, -1));
+        if (!children.has(parent)) children.set(parent, []);
+        children.get(parent)!.push(n);
       }
     }
     roots.sort(byName);
@@ -70,18 +75,19 @@ export function LibrarySidebar() {
   const isList = (l: string) => view.kind === "list" && view.list === l;
 
   const renderNode = (n: OntologyNode, depth: number): JSX.Element => {
-    const kids = children.get(n.id);
-    const open = !!expanded[n.id];
+    const key = rowKey(n.path);
+    const kids = children.get(key);
+    const open = !!expanded[key];
     return (
-      <Fragment key={n.id}>
+      <Fragment key={key}>
         <SidebarItem
           label={n.name}
           count={n.count}
           depth={depth}
-          active={view.kind === "node" && view.id === n.id}
-          onClick={() => go({ kind: "node", id: n.id })}
+          active={view.kind === "node" && rowKey(view.path) === key}
+          onClick={() => go({ kind: "node", path: n.path })}
           expanded={kids ? open : undefined}
-          onToggle={() => toggleExpanded(n.id)}
+          onToggle={() => toggleExpanded(key)}
         />
         {kids && open && kids.map((k) => renderNode(k, depth + 1))}
       </Fragment>

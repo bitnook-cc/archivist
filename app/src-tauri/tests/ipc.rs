@@ -337,7 +337,7 @@ fn create_scan_browse_reopen() {
     assert!(by_size["nextCursor"].is_string());
     let added = h.ok(
         "items_query",
-        json!({ "query": { "sort": "added", "nodeId": null } }),
+        json!({ "query": { "sort": "added", "place": [] } }),
     );
     assert_eq!(added["total"], 24);
 
@@ -649,13 +649,13 @@ fn scan_analyze_review() {
         "unused seeds stay hidden"
     );
     let saga = node(&tree, "Saga").unwrap();
-    assert_eq!(saga["parentId"], image["id"]);
+    assert_eq!(saga["path"], json!([image["id"], saga["id"]]));
 
     // Accept one: it gets a place and its path is confirmed.
     assert_eq!(
         h.ok(
             "proposal_accept",
-            json!({ "ids": [saga7["id"]], "nodeId": null })
+            json!({ "ids": [saga7["id"]], "place": null })
         ),
         1
     );
@@ -684,7 +684,7 @@ fn scan_analyze_review() {
     assert_eq!(
         h.ok(
             "proposal_accept",
-            json!({ "ids": [saga7["id"]], "nodeId": null })
+            json!({ "ids": [saga7["id"]], "place": null })
         ),
         0
     );
@@ -695,7 +695,7 @@ fn scan_analyze_review() {
     assert_eq!(
         h.ok(
             "proposal_accept",
-            json!({ "ids": [corrected["id"]], "nodeId": saga["id"], "teach": [] })
+            json!({ "ids": [corrected["id"]], "place": saga["path"], "teach": [] })
         ),
         1
     );
@@ -736,7 +736,7 @@ fn scan_analyze_review() {
     let sprocket = node(&tree, "Sprocket Press").unwrap();
     h.ok(
         "node_create",
-        json!({ "type": "publisher", "name": "Sprocket Press Comics", "parentId": null }),
+        json!({ "type": "publisher", "name": "Sprocket Press Comics" }),
     ); // existing name: returns it, no error
     let moonward = node(&tree, "Moonward").unwrap();
     let err = h
@@ -752,15 +752,10 @@ fn scan_analyze_review() {
     assert_eq!(renamed["status"], "confirmed");
     let created = h.ok(
         "node_create",
-        json!({ "type": "series", "name": "Night Train", "parentId": renamed["id"] }),
+        json!({ "type": "series", "name": "Night Train" }),
     );
     assert_eq!(created["status"], "confirmed");
-    assert_eq!(created["parentId"], renamed["id"]);
-    let dc = node(&tree, "DC").unwrap();
-    h.ok(
-        "node_move",
-        json!({ "id": created["id"], "parentId": dc["id"] }),
-    );
+    assert_eq!(created["path"], json!([created["id"]]));
     let err = h
         .call(
             "node_merge",
@@ -779,7 +774,7 @@ fn scan_analyze_review() {
     let tree = h.ok("ontology_tree", json!({}));
     assert!(node(&tree, "Sprocket Press Inc").is_none());
     let moonward = node(&tree, "Moonward").unwrap();
-    assert_eq!(moonward["parentId"], marvel["id"]);
+    assert_eq!(moonward["path"][0], marvel["id"]);
     let marvel = node(&tree, "Marvel").unwrap();
     assert_eq!(
         marvel["count"].as_u64().unwrap() + marvel["pending"].as_u64().unwrap(),
@@ -1971,17 +1966,14 @@ fn placing_an_item_gives_its_siblings_a_suggestion() {
     // An existing place chosen for a card (proposal_accept with a node) does the same.
     let image = h.ok(
         "node_create",
-        json!({ "type": "publisher", "name": "Image", "parentId": null }),
+        json!({ "type": "publisher", "name": "Image" }),
     );
-    let saga = h.ok(
-        "node_create",
-        json!({ "type": "series", "name": "Saga", "parentId": image["id"] }),
-    );
+    let saga = h.ok("node_create", json!({ "type": "series", "name": "Saga" }));
     let saga1 = proposal("Saga v01");
     assert_eq!(
         h.ok(
             "proposal_accept",
-            json!({ "ids": [saga1["id"]], "nodeId": saga["id"] })
+            json!({ "ids": [saga1["id"]], "place": [image["id"], saga["id"]] })
         ),
         1
     );
@@ -3341,7 +3333,7 @@ fn a_large_library_answers_quickly() {
         SEARCH_BUDGET,
         "search inside, filtered",
         "search_inside",
-        json!({ "query": { "text": "text page", "nodeId": null, "tags": ["f:PDF"] } }),
+        json!({ "query": { "text": "text page", "place": [], "tags": ["f:PDF"] } }),
     );
 }
 

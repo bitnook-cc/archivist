@@ -165,13 +165,12 @@ export function fieldLabel(key: string) {
   );
 }
 
-/** "Saga · Vol. 3 · 2014" style secondary line. */
+/** "Saga · 2014" style secondary line. The volume is in the title (`display_title`). */
 export function itemSubtitle(item: ItemSummary) {
   const parts: string[] = [];
   const parent = item.path.length ? item.path[item.path.length - 1].name : item.fields.series ?? item.fields.system;
   if (parent && parent !== item.title) parts.push(parent);
-  if (item.fields.volume) parts.push(`Vol. ${item.fields.volume}`);
-  else if (item.fields.edition && !parts.length) parts.push(item.fields.edition);
+  if (item.fields.edition && !parts.length) parts.push(item.fields.edition);
   if (item.fields.year) parts.push(item.fields.year);
   return parts.join(" · ");
 }
@@ -201,6 +200,9 @@ export function dirname(p: string) {
 
 /** Plain labels for item details (one value per item). */
 export const DETAIL_LABELS: Record<string, string> = {
+  author: "Author",
+  writer: "Writer",
+  series: "Series",
   subtitle: "Subtitle",
   year: "Release year",
   series_year: "Series start year",
@@ -214,8 +216,8 @@ export const DETAIL_LABELS: Record<string, string> = {
 };
 /** Details are shown in this order; others follow alphabetically. */
 const DETAIL_ORDER = Object.keys(DETAIL_LABELS);
-/** Keys that are the item's name or place, never shown as details. */
-const NOT_DETAILS = new Set(["title", "product", "series", "publisher", "system", "edition", "category", "author", "writer"]);
+/** Keys that are the item's name or place, never shown as details (author and series show when they are neither a folder level nor a tag group). */
+const NOT_DETAILS = new Set(["title", "product", "publisher", "system", "edition", "category"]);
 
 /** The details worth showing, in order, without folder levels and tag groups. */
 export function detailRows(details: Record<string, string> | undefined, skip: Iterable<string>): { key: string; label: string; value: string }[] {

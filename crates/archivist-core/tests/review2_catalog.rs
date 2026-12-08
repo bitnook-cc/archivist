@@ -82,7 +82,7 @@ fn library_with_snapshots(sessions: usize) -> (TempDir, PathBuf) {
     for n in 0..sessions {
         let mut lib = Library::open(&root).unwrap();
         lib.catalog_mut()
-            .node_create("system", None, &format!("S{n}"), "proposed")
+            .node_create("system", &format!("S{n}"), "proposed")
             .unwrap();
     }
     (dir, root)
@@ -128,7 +128,7 @@ fn c24_a_new_catalog_never_prunes_the_old_snapshots() {
         let mut lib = Library::open(&root).unwrap();
         assert_eq!(item_count(&lib), 0);
         lib.catalog_mut()
-            .node_create("system", None, &format!("New{n}"), "proposed")
+            .node_create("system", &format!("New{n}"), "proposed")
             .unwrap();
     }
     let now: Vec<String> = backup::list(&root)
@@ -239,7 +239,7 @@ fn c26_failed_snapshot_is_a_warning() {
     let (_dir, root) = library_with_snapshots(1);
     let mut lib = Library::open(&root).unwrap();
     lib.catalog_mut()
-        .node_create("system", None, "Changed", "proposed")
+        .node_create("system", "Changed", "proposed")
         .unwrap();
     drop(lib);
     // A file where the snapshot folder should be: the snapshot cannot be written.
@@ -418,14 +418,17 @@ fn c29_excluded_local_file_keeps_its_item_hidden() {
     );
     assert_eq!(lib.catalog().stats().unwrap().items, 1);
     let kept = lib.catalog().item_get(&pdf).unwrap().expect("item kept");
-    assert!(kept.item.leaf_node.is_some(), "its place is kept");
+    assert!(kept.item.placed, "its place is kept");
 
     set_scan_rules(&mut lib, &[], &[]);
     scan(&mut lib);
     assert_eq!(item_count(&lib), 2);
     assert_eq!(uid_at(&lib, "A/two.pdf"), pdf);
     let back = lib.catalog().item_get(&pdf).unwrap().unwrap();
-    assert_eq!(back.item.leaf_node, kept.item.leaf_node);
+    assert_eq!(
+        back.item.path.iter().map(|n| n.id).collect::<Vec<_>>(),
+        kept.item.path.iter().map(|n| n.id).collect::<Vec<_>>()
+    );
 }
 
 #[test]

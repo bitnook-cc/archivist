@@ -19,11 +19,12 @@
 use crate::{
     catalog::refresh_fts,
     library::{write_atomic, LibraryConfig},
-    ontology::normalize::normalize_name,
+    ontology::{self, normalize::normalize_name},
     tags, ContentHash, Error, Library, ReadOnlyLibrary, Result,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 use std::{
     collections::{BTreeMap, HashSet},
     fs,
@@ -46,7 +47,14 @@ const MAX_NOTE_CHARS: usize = 500;
 const CONFIDENCE: f64 = 0.9;
 /// Fields an answer may set besides the library's levels.
 const FIELDS: &[&str] = &[
-    "title", "series", "volume", "issue", "year", "author", "isbn",
+    "title",
+    "series",
+    "volume",
+    "issue",
+    "year",
+    "author",
+    "publisher",
+    "isbn",
 ];
 /// Per-machine permission to read file contents (in [`crate::home::dir`]).
 pub const ALLOWED_FILE: &str = "assistant-allowed.json";
@@ -367,6 +375,8 @@ fn apply(
         }
     }
     drop(insert);
+    set_fields(conn, config, id, &answer.fields)?;
+    set_place(conn, config, id, &answer.fields)?;
     let json = serde_json::to_string(answer).map_err(|e| Error::Conflict(e.to_string()))?;
     let now = crate::journal::unix_now();
     for hash in &hashes {
@@ -379,6 +389,179 @@ fn apply(
     tags::sync(conn, seed, Some(&[id]))?;
     refresh_fts(conn, [id])?;
     Ok(())
+}
+
+/// Fields that are values of the item itself (not folder levels: those are its place,
+/// [`set_place`]).
+fn item_fields(config: &LibraryConfig, answer: &BTreeMap<String, String>) -> Map<String, Value> {
+    let levels = &config.schema.levels;
+    answer
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.trim()))
+        .filter(|(k, v)| !v.is_empty() && !levels.iter().any(|l| l == k))
+        .map(|(k, v)| {
+            let value = match v.parse::<i64>() {
+                Ok(n) if matches!(k, "volume" | "year") => Value::from(n),
+                _ => Value::from(v),
+            };
+            (k.to_owned(), value)
+        })
+        .collect()
+}
+
+/// Put the answer's fields on item `id`: its title and fields (volume, year, …) change
+/// right away, as file names are made from them when organizing. A value the user
+/// chose for an item they placed themselves stays. The item's title and fields from
+/// before the first answer are kept for [`Library::assistant_reset`].
+fn set_fields(
+    conn: &Connection,
+    config: &LibraryConfig,
+    id: i64,
+    answer: &BTreeMap<String, String>,
+) -> Result<()> {
+    let given = item_fields(config, answer);
+    if given.is_empty() {
+        return Ok(());
+    }
+    remember_before(conn, id)?;
+    let (title, current, by_user): (String, String, bool) = conn.query_row(
+        "SELECT title, fields, assigned_by IS 'user' FROM items WHERE id = ?1",
+        [id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    let mut fields: Map<String, Value> = serde_json::from_str(&current).unwrap_or_default();
+    for (key, value) in given {
+        let theirs = fields.get(&key).is_some_and(|v| !v.is_null() && v != "");
+        if by_user && theirs {
+            continue;
+        }
+        fields.insert(key, value);
+    }
+    let new_title = fields
+        .get("title")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .unwrap_or(title);
+    conn.execute(
+        "UPDATE items SET title = ?2, fields = ?3 WHERE id = ?1",
+        params![id, new_title, Value::Object(fields).to_string()],
+    )?;
+    Ok(())
+}
+
+/// An item's place, status and how it was placed, as [`remember_before`] keeps them.
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct PlaceBefore {
+    /// (value, source) of each level value.
+    values: Vec<(i64, String)>,
+    status: String,
+    assigned_by: Option<String>,
+}
+
+/// Keep item `id`'s title, fields and place from before the assistant's first answer,
+/// for [`Library::assistant_reset`] (once: later answers keep the first state).
+fn remember_before(conn: &Connection, id: i64) -> Result<()> {
+    let values: Vec<(i64, String)> = conn
+        .prepare_cached(
+            "SELECT t.node_id, t.source FROM item_tags t JOIN nodes n ON n.id = t.node_id
+             JOIN node_types ty ON ty.id = n.type_id
+             WHERE t.item_id = ?1 AND t.state = 'applied' AND ty.hierarchical",
+        )?
+        .query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let (status, assigned_by): (String, Option<String>) = conn.query_row(
+        "SELECT status, assigned_by FROM items WHERE id = ?1",
+        [id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let place = serde_json::to_string(&PlaceBefore {
+        values,
+        status,
+        assigned_by,
+    })
+    .unwrap_or_default();
+    conn.execute(
+        "INSERT OR IGNORE INTO assistant_before(item_id, title, fields, place)
+         SELECT id, title, fields, ?2 FROM items WHERE id = ?1",
+        params![id, place],
+    )?;
+    Ok(())
+}
+
+/// Put the answer's folder-level values on item `id` right away (design §4.3): each
+/// level it names gets that value (one the library has by that name or alias, else a
+/// new proposed one), the item's other levels keep theirs. An undecided item that then
+/// has every required level is placed: `accepted`, assigned by the assistant, its
+/// suggestion gone. A place the user chose stays.
+fn set_place(
+    conn: &Connection,
+    config: &LibraryConfig,
+    id: i64,
+    answer: &BTreeMap<String, String>,
+) -> Result<()> {
+    let levels = crate::analyze::LevelSpec::from_schema(&config.schema);
+    let given: Vec<(&str, &str)> = levels
+        .iter()
+        .filter_map(|l| {
+            let value = answer.get(&l.type_id)?.trim();
+            (!value.is_empty()).then_some((l.type_id.as_str(), value))
+        })
+        .collect();
+    if given.is_empty() {
+        return Ok(());
+    }
+    let by_user: bool = conn.query_row(
+        "SELECT assigned_by IS 'user' FROM items WHERE id = ?1",
+        [id],
+        |r| r.get(0),
+    )?;
+    if by_user {
+        return Ok(());
+    }
+    remember_before(conn, id)?;
+    let mut nodes = Vec::with_capacity(given.len());
+    for (type_id, value) in given {
+        nodes.push(ontology::value_of(
+            conn,
+            type_id,
+            value,
+            ontology::PROPOSED,
+        )?);
+    }
+    ontology::set_item_levels(conn, id, &nodes, SOURCE)?;
+    let place = ontology::item_path(conn, id)?;
+    let complete = levels
+        .iter()
+        .filter(|l| !l.optional)
+        .all(|l| place.iter().any(|n| n.type_id == l.type_id));
+    if complete {
+        let placed = conn.execute(
+            "UPDATE items SET status = 'accepted', assigned_by = 'assistant'
+             WHERE id = ?1 AND status IN ('inbox', 'proposed')",
+            [id],
+        )?;
+        if placed > 0 {
+            conn.execute("DELETE FROM suggestions WHERE item_id = ?1", [id])?;
+        }
+    }
+    ontology::bump_rev(conn)?;
+    Ok(())
+}
+
+/// The fields the assistant gave item `id` (keys of its answer's signals), so a
+/// placement keeps their values instead of a suggestion's.
+pub(crate) fn answered_keys(conn: &Connection, id: i64) -> Result<Vec<String>> {
+    let keys: Vec<String> = conn
+        .prepare_cached(
+            "SELECT DISTINCT s.key FROM signals s JOIN blobs b ON b.hash = s.hash
+             WHERE b.item_id = ?1 AND s.source = ?2",
+        )?
+        .query_map(params![id, SOURCE], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(keys
+        .into_iter()
+        .filter(|k| FIELDS.contains(&k.as_str()))
+        .collect())
 }
 
 impl Library {
@@ -442,15 +625,73 @@ impl Library {
         Ok(report)
     }
 
-    /// Forget every answer of the assistant: its tags and fields go (as the user's
-    /// removals, see [`crate::Catalog::tags_remove_source`]), and every item is pending
-    /// again.
+    /// Forget every answer of the assistant: its tags go (as the user's removals, see
+    /// [`crate::Catalog::tags_remove_source`]), items get back the title and fields they
+    /// had before, and every item is pending again.
     pub fn assistant_reset(&mut self) -> Result<usize> {
         self.ensure_owner()?;
         let removed = self.catalog_mut().tags_remove_source(SOURCE)?;
-        let conn = self.catalog_mut().conn_mut();
-        conn.execute("DELETE FROM signals WHERE source = ?1", [SOURCE])?;
-        conn.execute("DELETE FROM assistant_done", [])?;
+        let tx = self.catalog_mut().conn_mut().transaction()?;
+        let restored: Vec<i64> = tx
+            .prepare(
+                "UPDATE items SET title = b.title, fields = b.fields
+                 FROM assistant_before b WHERE b.item_id = items.id RETURNING items.id",
+            )?
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        let places: Vec<(i64, String)> = tx
+            .prepare("SELECT item_id, place FROM assistant_before WHERE place IS NOT NULL")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        for (item, place) in places {
+            let Ok(before) = serde_json::from_str::<PlaceBefore>(&place) else {
+                continue;
+            };
+            let placed_by_assistant: bool = tx.query_row(
+                "SELECT assigned_by IS 'assistant' FROM items WHERE id = ?1",
+                [item],
+                |r| r.get(0),
+            )?;
+            // Only the assistant's own changes go: a place the user (or an accepted
+            // suggestion) set since stays.
+            let current = ontology::item_path(&tx, item)?;
+            let theirs = tx
+                .prepare_cached(
+                    "SELECT count(*) FROM item_tags WHERE item_id = ?1 AND source = ?2",
+                )?
+                .query_row(params![item, SOURCE], |r| r.get::<_, i64>(0))?;
+            if theirs == 0 && !placed_by_assistant && !current.is_empty() {
+                continue;
+            }
+            ontology::clear_item_path(&tx, item)?;
+            for (node, source) in &before.values {
+                let exists: bool = tx
+                    .prepare_cached("SELECT 1 FROM nodes WHERE id = ?1")?
+                    .exists([node])?;
+                if exists {
+                    ontology::set_item_levels(&tx, item, &[*node], source)?;
+                }
+            }
+            if placed_by_assistant {
+                let status = match before.status.as_str() {
+                    // Its suggestion went when it was placed: the refresh below makes a
+                    // new one.
+                    "proposed" => "inbox",
+                    s => s,
+                };
+                tx.execute(
+                    "UPDATE items SET status = ?2, assigned_by = ?3 WHERE id = ?1",
+                    params![item, status, before.assigned_by],
+                )?;
+            }
+        }
+        tx.execute("DELETE FROM assistant_before", [])?;
+        tx.execute("DELETE FROM signals WHERE source = ?1", [SOURCE])?;
+        tx.execute("DELETE FROM assistant_done", [])?;
+        refresh_fts(&tx, restored)?;
+        ontology::bump_rev(&tx)?;
+        tx.commit()?;
+        self.refresh_suggestions()?;
         Ok(removed)
     }
 }

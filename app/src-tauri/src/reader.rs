@@ -359,11 +359,11 @@ pub fn fill_progress<'a>(reader: &Catalog, rows: impl IntoIterator<Item = &'a mu
 }
 
 /// The series an item belongs to, for choices kept per series: its place in the
-/// library (the deepest node), else the item itself.
+/// library (the deepest value), else the item itself.
 fn series_key(detail: &ItemDetail) -> String {
-    match detail.item.leaf_node {
-        Some(node) => format!("node:{node}"),
-        None => format!("item:{}", detail.item.uid),
+    match detail.item.path.last() {
+        Some(node) if detail.item.placed => format!("node:{}", node.id),
+        _ => format!("item:{}", detail.item.uid),
     }
 }
 
