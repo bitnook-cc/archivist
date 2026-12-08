@@ -141,7 +141,7 @@ dependencies = [
 
 [[package]]
 name = "archivist-app"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "archivist-core",
  "dirs",
@@ -164,7 +164,7 @@ dependencies = [
 
 [[package]]
 name = "archivist-cli"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "archivist-core",
@@ -176,7 +176,7 @@ dependencies = [
 
 [[package]]
 name = "archivist-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "blake3",
  "dirs",
@@ -216,7 +216,7 @@ dependencies = [
 
 [[package]]
 name = "archivist-render"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "archivist-core",
  "image",
