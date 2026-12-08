@@ -31,7 +31,6 @@ export interface MNode {
   id: number;
   type: string;
   name: string;
-  parentId: number | null;
   status: "confirmed" | "proposed";
 }
 
@@ -39,7 +38,8 @@ export interface MItem {
   uid: string;
   title: string;
   status: "inbox" | "proposed" | "accepted" | "filed";
-  leaf: number | null;
+  /** The item's place: one value per folder level, outermost first (design §4.3); empty = no place. */
+  place: number[];
   fields: Record<string, string>;
   files: FileEntry[];
   signals: Signal[];
@@ -55,7 +55,7 @@ export interface MItem {
   onlineOnly?: boolean;
   /** Files already sit where the template says. */
   placed: boolean;
-  proposal: { id: number; leaf: number; confidence: number } | null;
+  proposal: { id: number; place: number[]; confidence: number } | null;
   /** A suggestion without a place: the series is known, its publisher is not (loose issues). */
   hint?: { id: number; series: string } | null;
   added: number;
@@ -199,12 +199,13 @@ class Builder {
     this.lib = { kind, nodes: new Map(), items: [], nextNodeId: 1, nextProposalId: 1 };
     this.r = rng(seed);
   }
-  node(type: string, name: string, parentId: number | null, status: MNode["status"] = "confirmed") {
+  /** The value `name` of `type` (values are unique per type), created if new. */
+  node(type: string, name: string, status: MNode["status"] = "confirmed") {
     for (const n of this.lib.nodes.values()) {
-      if (n.type === type && n.name === name && n.parentId === parentId) return n.id;
+      if (n.type === type && n.name === name) return n.id;
     }
     const id = this.lib.nextNodeId++;
-    this.lib.nodes.set(id, { id, type, name, parentId, status });
+    this.lib.nodes.set(id, { id, type, name, status });
     return id;
   }
   /** A file; its media type follows the extension unless `sniffed` says what it really is. */
@@ -244,16 +245,16 @@ class Builder {
 }
 
 function genreTags(b: Builder, genres: string[]) {
-  return genres.map((g) => b.node("genre", g, null));
+  return genres.map((g) => b.node("genre", g));
 }
 
 export function buildComics(target: number, fresh: boolean, seed = 7): MLibrary {
   const b = new Builder("comics", seed);
   const genres = genreTags(b, COMIC_GENRES);
-  const series: [number, string, string, number][] = []; // node, publisher, series, volumes
+  const series: [number[], string, string, number][] = []; // place, publisher, series, volumes
   for (const [pub, list] of Object.entries(COMICS)) {
-    const p = b.node("publisher", pub, null);
-    for (const s of list) series.push([b.node("series", s, p), pub, s, b.r.int(3, 26)]);
+    const p = b.node("publisher", pub);
+    for (const s of list) series.push([[p, b.node("series", s)], pub, s, b.r.int(3, 26)]);
   }
   const perVolumeTotal = series.reduce((a, s) => a + s[3], 0);
   const scale = target / perVolumeTotal;
@@ -266,7 +267,7 @@ export function buildComics(target: number, fresh: boolean, seed = 7): MLibrary 
       `Old Drive/comics/${s.replace(/[^A-Za-z0-9]+/g, ".")}.v${pad(v)}.cbz`,
     ]);
 
-  for (const [leaf, pub, s, vols] of series) {
+  for (const [place, pub, s, vols] of series) {
     const n = Math.max(1, Math.round(vols * scale));
     const startYear = b.r.int(1986, 2018);
     const writer = b.r.pick(WRITERS);
@@ -286,7 +287,7 @@ export function buildComics(target: number, fresh: boolean, seed = 7): MLibrary 
       b.push({
         title: `${s} v${pad(v)}`,
         status,
-        leaf: status === "filed" ? leaf : null,
+        place: status === "filed" ? place : [],
         fields: { series: s, volume: String(v), year: String(year), publisher: pub, writer },
         files,
         signals: comicSignals(b, pub, s, v, year, placed, conf),
@@ -294,7 +295,7 @@ export function buildComics(target: number, fresh: boolean, seed = 7): MLibrary 
         duplicate: false,
         missing: false,
         placed,
-        proposal: status === "proposed" ? { id: b.lib.nextProposalId++, leaf, confidence: conf } : null,
+        proposal: status === "proposed" ? { id: b.lib.nextProposalId++, place, confidence: conf } : null,
       });
     }
   }
@@ -302,15 +303,15 @@ export function buildComics(target: number, fresh: boolean, seed = 7): MLibrary 
   // Brand-new series the analyzer would propose.
   for (const [pub, s] of NEW_COMIC_SERIES) {
     const pubExisting = [...b.lib.nodes.values()].find((n) => n.type === "publisher" && n.name === pub);
-    const p = pubExisting ? pubExisting.id : b.node("publisher", pub, null, "proposed");
-    const leaf = b.node("series", s, p, "proposed");
+    const p = pubExisting ? pubExisting.id : b.node("publisher", pub, "proposed");
+    const place = [p, b.node("series", s, "proposed")];
     for (let v = 1; v <= b.r.int(2, 6); v++) {
       const year = 2019 + v;
       const conf = 0.55 + b.r.next() * 0.35;
       b.push({
         title: `${s} v${pad(v)}`,
         status: "proposed",
-        leaf: null,
+        place: [],
         fields: { series: s, volume: String(v), year: String(year), publisher: pub },
         files: [b.file(messy(s, v, year), b.r.int(40, 200) * 1_000_000)],
         signals: comicSignals(b, pub, s, v, year, false, conf),
@@ -318,7 +319,7 @@ export function buildComics(target: number, fresh: boolean, seed = 7): MLibrary 
         duplicate: false,
         missing: false,
         placed: false,
-        proposal: { id: b.lib.nextProposalId++, leaf, confidence: conf },
+        proposal: { id: b.lib.nextProposalId++, place, confidence: conf },
       });
     }
   }
@@ -328,7 +329,7 @@ export function buildComics(target: number, fresh: boolean, seed = 7): MLibrary 
     b.push({
       title: `Black Cloak v${pad(v)}`,
       status: "inbox",
-      leaf: null,
+      place: [],
       fields: { volume: String(v) },
       files: [b.file(`Black Cloak/Black Cloak - Vol ${pad(v)}.pdf`, b.r.int(40, 200) * 1_000_000)],
       signals: [{ source: "path", key: "series", value: "Black Cloak", confidence: 0.85, text: "The folder is called “Black Cloak”" }],
@@ -364,10 +365,10 @@ export function buildTtrpg(fresh: boolean, seed = 11): MLibrary {
   const add = (sys: string, ed: string, cat: string, prod: string, isNew: boolean) => {
     const st = isNew ? "proposed" : "confirmed";
     const sysExisting = [...b.lib.nodes.values()].find((n) => n.type === "system" && n.name === sys);
-    const s = sysExisting ? sysExisting.id : b.node("system", sys, null, st);
-    const e = b.node("edition", ed, s, isNew && !hasNode(b, "edition", ed, s) ? "proposed" : "confirmed");
-    const c = b.node("category", cat, e, isNew && !hasNode(b, "category", cat, e) ? "proposed" : "confirmed");
-    const leaf = b.node("product", prod, c, st);
+    const s = sysExisting ? sysExisting.id : b.node("system", sys, st);
+    const e = b.node("edition", ed, isNew && !hasNode(b, "edition", ed) ? "proposed" : "confirmed");
+    const c = b.node("category", cat, isNew && !hasNode(b, "category", cat) ? "proposed" : "confirmed");
+    const place = [s, e, c, b.node("product", prod, st)];
     const { status, placed } = isNew ? { status: "proposed" as const, placed: false } : b.status(fresh);
     const base = placed ? `${sys}/${ed}/${cat}/${prod}` : b.r.pick(["Downloads", "_Inbox", "DriveThruRPG", "Humble Bundle"]);
     const fileBase = placed ? prod : prod.replace(/[^A-Za-z0-9]+/g, "_");
@@ -385,7 +386,7 @@ export function buildTtrpg(fresh: boolean, seed = 11): MLibrary {
     b.push({
       title: prod,
       status,
-      leaf: status === "filed" ? leaf : null,
+      place: status === "filed" ? place : [],
       fields: { system: sys, edition: ed, category: cat, product: prod, year: String(b.r.int(1989, 2024)), pages: String(b.r.int(32, 400)) },
       files,
       signals,
@@ -393,7 +394,7 @@ export function buildTtrpg(fresh: boolean, seed = 11): MLibrary {
       duplicate: false,
       missing: false,
       placed,
-      proposal: status === "proposed" ? { id: b.lib.nextProposalId++, leaf, confidence: conf } : null,
+      proposal: status === "proposed" ? { id: b.lib.nextProposalId++, place, confidence: conf } : null,
     });
   };
   for (const [sys, eds] of Object.entries(TTRPG))
@@ -404,8 +405,8 @@ export function buildTtrpg(fresh: boolean, seed = 11): MLibrary {
   return b.lib;
 }
 
-function hasNode(b: Builder, type: string, name: string, parentId: number | null) {
-  for (const n of b.lib.nodes.values()) if (n.type === type && n.name === name && n.parentId === parentId) return true;
+function hasNode(b: Builder, type: string, name: string) {
+  for (const n of b.lib.nodes.values()) if (n.type === type && n.name === name) return true;
   return false;
 }
 
@@ -416,7 +417,7 @@ function finishExtras(b: Builder) {
   b.push({
     title: "A Quiet Library",
     status: "inbox",
-    leaf: null,
+    place: [],
     fields: { author: "Demo Author" },
     files: [b.file("Books/A Quiet Library.epub", 48_000)],
     signals: [{ source: "opf", key: "title", value: "A Quiet Library", confidence: 0.95 }],
@@ -475,7 +476,7 @@ function finishExtras(b: Builder) {
   b.push({
     title: "Moebius Sketchbook",
     status: "inbox",
-    leaf: null,
+    place: [],
     fields: {},
     files: [
       b.file(`${folder}/cover.jpg`, 2_400_000),
@@ -493,13 +494,7 @@ function finishExtras(b: Builder) {
 /** On a first scan nothing is confirmed yet: nodes only used by suggestions are proposed. */
 export function markFreshNodes(lib: MLibrary) {
   const used = new Set<number>();
-  for (const it of lib.items) {
-    let cur = it.leaf != null ? lib.nodes.get(it.leaf) : undefined;
-    while (cur) {
-      used.add(cur.id);
-      cur = cur.parentId != null ? lib.nodes.get(cur.parentId) : undefined;
-    }
-  }
+  for (const it of lib.items) for (const id of it.place) used.add(id);
   for (const n of lib.nodes.values()) if (n.type !== "genre" && !used.has(n.id)) n.status = "proposed";
 }
 

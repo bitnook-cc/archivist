@@ -168,7 +168,7 @@ runs. Reads keep working. The UI disables those buttons with that text as a tool
 ```jsonc
 // ItemQuery (all optional)
 { "list": "all" | "review" | "unsorted" | "duplicates" | "missing",
-  "nodeId": 42,                // hierarchy node (includes descendants) or free tag
+  "place": [3, 42],            // a tree row's path: items with every one of these values (design §4.3), or [tag id]
   "search": "saga 2012",       // FTS over title, path, places, tag names and aliases; terms are ANDed
   "tags": ["t:12", "t:40", "d:1990", "f:PDF"],   // tag filters (FacetValue.key): values of one group ORed, groups ANDed
   "sort": "title" | "added" | "size",   // default title (natural sort)
@@ -266,7 +266,7 @@ merge them (the old name stays an alias).
 | `tag_rules_list` | – | `TagRule[]` `{ id, folder, facet, node, value, items }` | ✅ |
 | `tag_rule_remove` | `{ id, keepTags }` | `number` of items that had the rule's tag; `keepTags` makes them the user's own | ✅ |
 
-`facet_counts` ("Browse by") counts the items `query` lists (`list`, `nodeId`, `search` and its `tags`
+`facet_counts` ("Browse by") counts the items `query` lists (`list`, `place`, `search` and its `tags`
 filters; `duplicates`/`missing` as the core defines them), except that a group's own selected values
 are left out for that group's counts, so its other values show what adding them (OR) would give. Only
 groups with values are returned; `limit` (default 8, at most 500) values per group, most items first,
@@ -285,18 +285,19 @@ sentences ("'nope' is not a tag group of this library.", "Type a name for the ta
 | Command | Args | Returns | |
 |---|---|---|---|
 | `ontology_tree` | – | `OntologyTree` | ✅ |
-| `node_create` | `{ type: string, name: string, parentId: number \| null }` | `OntologyNode` (status `confirmed`; an existing node with that name/alias there is returned instead) | ✅ |
-| `node_confirm` | `{ id: number }` | `null` (also confirms its ancestors) | ✅ |
-| `node_rename` | `{ id: number, name: string }` | `null` (also confirms; old name becomes an alias; fails if a sibling has that name → merge instead) | ✅ |
-| `node_merge` | `{ id: number, intoId: number }` | `null` (items, suggestions + children move to `intoId`, same-name children merge recursively, `id`'s name becomes an alias, `intoId` is confirmed; same type only) | ✅ |
-| `node_move` | `{ id: number, parentId: number \| null }` | `null` (with its subtree; confirms it) | ✅ |
-| `node_reject` | `{ id: number }` | `null` (node + descendants removed; affected items go back to `inbox`; the name is not proposed again) | ✅ |
+| `node_create` | `{ type: string, name: string }` | `OntologyNode` (status `confirmed`; an existing value of that type with that name/alias is returned instead) | ✅ |
+| `node_confirm` | `{ id: number }` | `null` (the value is confirmed) | ✅ |
+| `node_rename` | `{ id: number, name: string }` | `null` (also confirms; old name becomes an alias; fails if another value of the type has that name → merge instead) | ✅ |
+| `node_merge` | `{ id: number, intoId: number }` | `null` (items, suggestions, tags and folder rules move to `intoId`, `id`'s name becomes an alias, `intoId` is confirmed; same type only) | ✅ |
+| `node_reject` | `{ id: number }` | `null` (the value is removed; accepted items and suggestions using it go back to `inbox`; refused while filed items use it; the name is not proposed again for its type) | ✅ |
 
 ```jsonc
-// OntologyTree — flat list, the UI builds the tree
+// OntologyTree — flat list of tree rows, the UI builds the tree. Values are flat (design §4.3); the
+// tree is the places items share, so one value can be a row under several parents.
 { "types": [ { "id": "publisher", "label": "Publisher", "hierarchical": true },
              { "id": "genre", "label": "Genre", "hierarchical": false } ],   // hierarchical types in level order
-  "nodes": [ { "id": 1, "type": "publisher", "name": "Image", "parentId": null,
+  "nodes": [ { "id": 1, "type": "publisher", "name": "Image",
+               "path": [1],                  // the row's values from the root, this one last: its key
                "count": 412,                 // items placed at or below this node (free tags: tagged items)
                "pending": 12,                // items with a pending suggestion at or below this node
                "status": "confirmed" | "proposed" } ] }
@@ -311,13 +312,15 @@ schema levels minus a last level that names the item itself (TTRPG `product` is 
 | Command | Args | Returns | |
 |---|---|---|---|
 | `proposals_list` | – | `Proposals` | ✅ |
-| `proposal_accept` | `{ ids: number[], nodeId: number \| null, teach?: string[] }` | `number` (items placed) | ✅ |
+| `proposal_accept` | `{ ids: number[], place: number[] \| null, teach?: string[] }` | `number` (items placed) | ✅ |
 | `proposal_accept_all` | `{ minConfidence: number \| null }` (default 0.8 = "Sure") | `number` (items accepted; never an incomplete one, whose `missing` is set, at any threshold) | ✅ |
 | `proposal_reject` | `{ ids: number[] }` | `number` (items go back to `inbox`; the rejected path is remembered) | ✅ |
-| `item_assign_path` | `{ uid: string, names: string[], teach?: string[] }` | `number \| null` (leaf) — place any item under a path of names, creating missing places (confirmed) | ✅ |
+| `item_assign_path` | `{ uid: string, names: string[], teach?: string[] }` | `number[]` (the place's values) — place any item under a path of names, creating missing values (confirmed) | ✅ |
 | `item_unplace` | `{ uid: string }` | `null` — take back a placement that waits for Organize (status `accepted`; the "Undo" after placing): the item is undecided again and gets a suggestion; places created for it stay | ✅ |
 | `items_forget_missing` | `{ uids?: string[] }` (omitted: every item with a missing file, "Remove all") | `ForgetReport` `{ items, files }` — "Remove from library": forget the missing files of these items and delete the items left without a file (reading progress, tags and suggestion go too); nothing on disk changes, a file that comes back is a new item. Refused while an organize was interrupted | ✅ |
-| `assistant_status` | – | `AssistantStatus` `{ allowed, progress: { items, done, queued }, command, args }` — Settings › Assistant: whether the assistant may read the files on this computer, how far it got, and the executable + arguments an MCP client starts (`mcp <library>`; design §7.5) | ✅ |
+| `assistant_status` | – | `AssistantStatus` `{ allowed, progress: { items, done, queued }, command, args }` — Settings › Assistant: whether the assistant may read the files on this computer, how far it got, and the executable + arguments an MCP client starts (`mcp`: one server for every library; design §7.5) | ✅ |
+| `assistant_clients` | – | `McpClient[]` `{ id: "claude-desktop" \| "claude-code" \| "codex" \| "cursor" \| "vs-code", name, found, connection: "no" \| "yes" \| "outdated", then }` — the MCP apps, those found on this computer first, and whether each starts Archivist | ✅ |
+| `assistant_connect` | `{ client: McpClientId }` | `ClientConnected` `{ message, clients }` — set an app up to start Archivist (its settings file, keeping a copy, or Claude Code's command line); rejects with a sentence saying why not and what to do instead | ✅ |
 | `assistant_allow` | `{ allow: boolean }` | `AssistantStatus` — let the assistant read the open library's files on this computer, or not | ✅ |
 | `assistant_reset` | – | `number` (tags removed) — forget every answer of the assistant: its tags go as the user's removals, every item is pending again | ✅ |
 | `menu_set_recent_documents` | `{ items: { uid, title }[] }` | `null` — fill File › Open Recent Document (first 10); choosing one emits `menu://open-document` with its uid | ✅ |
@@ -325,14 +328,14 @@ schema levels minus a last level that names the item itself (TTRPG `product` is 
 Event `assistant://imported` `{ session, applied, failed: string[] }`: the app applied answers the assistant queued (every 3 s while the library is open and idle); the lists and Details follow, failures are said once.
 | `attachment_decide` | `{ hash: string, keep: boolean }` (from `Proposals.attachments`) | `string` (uid of the item the file belongs to now) — `keep`: an `added` file stays in its item, an `offered` one is joined to it; otherwise the file becomes (or stays) an item of its own, grouped by hand so analysis leaves it alone | ✅ |
 
-Proposal ids are item ids (one pending suggestion per item). `proposal_accept` with `nodeId: null`
-accepts each item's suggestion (its leaf node and fields, e.g. the cleaned-up title and volume) and
-confirms the proposed nodes on the path. With `nodeId` it is a user correction: the item goes under
-that node with the suggested fields and a `user` signal is recorded. The correction applies to those
+Proposal ids are item ids (one pending suggestion per item). `proposal_accept` with `place: null`
+accepts each item's suggestion (its place values and fields, e.g. the cleaned-up title and volume) and
+confirms the proposed values. With `place` (a tree row's `path`) it is a user correction: the item gets
+those values with the suggested fields and a `user` signal is recorded. The correction applies to those
 items only, unless `teach` names extracted values (from `ItemProposal.teach`) the user ticked in
 "Always file “<value>” under <place>": those become another name of the chosen place. Either way the item's status becomes `"accepted"`; it does
 **not** move files, that is `plan_*`. Ids without a pending suggestion (already reviewed) are
-skipped; suggestions without any path are only accepted with a `nodeId`.
+skipped; suggestions without any path are only accepted with a `place`.
 
 **Late files** (`Proposals.attachments`, `AttachmentProposal` `{ hash, path, state, role, itemUid,
 itemTitle, fileItemUid }`): files that turned up next to an item already decided. `state: "added"`:
@@ -803,7 +806,7 @@ reading status; the title search is not applied. "More in this book" is the same
 
 ```jsonc
 // InsideQuery (all but text optional)
-{ "text": "grapple", "list": "all", "nodeId": 12, "tags": ["t:41", "f:PDF"],
+{ "text": "grapple", "list": "all", "place": [3, 12], "tags": ["t:41", "f:PDF"],
   "reading": "unmarked" | "reading" | "read", "itemUid": "itm_…",
   "books": 50,             // books returned (1–200)
   "pagesPerBook": 3 }      // best pages per book (1–500)

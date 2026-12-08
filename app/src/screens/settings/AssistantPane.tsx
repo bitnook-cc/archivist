@@ -1,7 +1,7 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Copy, Eye, EyeOff, Plus, X } from "lucide-react";
+import { Check, Copy, Eye, EyeOff, Plus, X } from "lucide-react";
 import { useState } from "react";
-import { api, type AssistantStatus, type LibrarySettings } from "../../api";
+import { api, type AssistantStatus, type LibrarySettings, type McpClient, type McpClientId } from "../../api";
 import { invalidateLibrary } from "../../api/queries";
 import { plural, pluralType } from "../../lib/format";
 import { useBusy, useUI } from "../../state/store";
@@ -123,7 +123,7 @@ export function AssistantPane() {
   };
 
   const s = status.data;
-  const code = s ? `claude mcp add archivist -- ${[s.command, ...s.args].map(quote).join(" ")}` : "";
+  const command = s ? [s.command, ...s.args].map(quote).join(" ") : "";
   const desktop = s ? JSON.stringify({ mcpServers: { archivist: { command: s.command, args: s.args } } }, null, 2) : "";
   const left = s ? s.progress.items - s.progress.done - s.progress.queued : 0;
   return (
@@ -131,8 +131,8 @@ export function AssistantPane() {
       <header className="pane__head">
         <h2>Assistant</h2>
         <p>
-          Let Claude (or another MCP client) work through this library and describe each item: its type, tags such as what a map shows, and details like the
-          series. Its answers apply right away and are marked as the assistant’s, so you can take them all back.
+          Let an AI app that speaks MCP, such as Claude or Codex, work through your libraries and describe each item: its type, tags such as what a map
+          shows, and details like the series. Its answers apply right away and are marked as the assistant’s, so you can take them all back.
         </p>
       </header>
       {s && (
@@ -155,22 +155,25 @@ export function AssistantPane() {
                 : `Every item is described (${s.progress.items}).`}
             {s.progress.queued > 0 && ` ${s.progress.queued} waiting to be applied.`}
           </p>
-          <div className="field">
-            <span className="field__label">Claude Code</span>
-            <p className="field__hint">Run this once in a terminal, then ask Claude Code to “work through the pending items in Archivist”.</p>
-            <div className="assistant__code">
-              <code data-selectable>{code}</code>
-              <IconButton label="Copy the command" icon={<Copy size={14} />} size="sm" onClick={() => copy(code, "the command")} />
+          <McpClients />
+          <details className="assistant__other">
+            <summary>Another app that speaks MCP</summary>
+            <p className="field__hint">Most apps take one of these. It works for all your libraries.</p>
+            <div className="field">
+              <span className="field__label">Command</span>
+              <div className="assistant__code">
+                <code data-selectable>{command}</code>
+                <IconButton label="Copy the command" icon={<Copy size={14} />} size="sm" onClick={() => copy(command, "the command")} />
+              </div>
             </div>
-          </div>
-          <div className="field">
-            <span className="field__label">Claude Desktop</span>
-            <p className="field__hint">Add this to Claude Desktop’s configuration (Settings › Developer › Edit Config), then restart Claude Desktop.</p>
-            <div className="assistant__code">
-              <pre data-selectable>{desktop}</pre>
-              <IconButton label="Copy the configuration" icon={<Copy size={14} />} size="sm" onClick={() => copy(desktop, "the configuration")} />
+            <div className="field">
+              <span className="field__label">Configuration</span>
+              <div className="assistant__code">
+                <pre data-selectable>{desktop}</pre>
+                <IconButton label="Copy the configuration" icon={<Copy size={14} />} size="sm" onClick={() => copy(desktop, "the configuration")} />
+              </div>
             </div>
-          </div>
+          </details>
           <div className="field">
             <span className="field__label">Start over</span>
             <p className="field__hint">Takes away every tag and detail the assistant gave, and puts every item back on its list.</p>
@@ -183,6 +186,56 @@ export function AssistantPane() {
         </>
       )}
       {status.isError && <p className="muted">Couldn’t read the assistant’s status: {String(status.error)}</p>}
+    </div>
+  );
+}
+
+const CONNECTION_TEXT: Record<McpClient["connection"], string> = {
+  yes: "Connected",
+  outdated: "Set up another way",
+  no: "Not set up",
+};
+
+/** The AI apps that can start Archivist's MCP server, each with a button that sets it up. */
+function McpClients() {
+  const qc = useQueryClient();
+  const key = ["assistant-clients"];
+  const clients = useQuery({ queryKey: key, queryFn: () => api.assistantClients() });
+  const [working, setWorking] = useState<McpClientId | null>(null);
+  const connect = (c: McpClient) => {
+    setWorking(c.id);
+    api
+      .assistantConnect(c.id)
+      .then((r) => {
+        qc.setQueryData(key, r.clients);
+        toast({ tone: "success", title: `Archivist is in ${c.name}`, description: `${c.then} Then ask it to describe the items in your Archivist library.`, duration: 8000 });
+      })
+      .catch((e) => toast({ tone: "error", title: `Couldn’t add Archivist to ${c.name}`, description: String(e), duration: 12000 }))
+      .finally(() => setWorking(null));
+  };
+  return (
+    <div className="field">
+      <span className="field__label">Connect an AI app</span>
+      <p className="field__hint">One set-up covers all your libraries, including ones you add later. Archivist keeps a copy of any settings file it changes.</p>
+      {clients.isError && <p className="muted">Couldn’t look for AI apps: {String(clients.error)}</p>}
+      {clients.data && (
+        <ul className="assistant__apps" role="list">
+          {clients.data.map((c) => (
+            <li key={c.id} className="assistant__app">
+              <span className="assistant__app-name">{c.name}</span>
+              <span className={`assistant__app-state${c.connection === "yes" ? " is-connected" : ""}`}>
+                {c.connection === "yes" && <Check size={14} aria-hidden />}
+                {c.connection === "no" && !c.found ? "Not found on this computer" : CONNECTION_TEXT[c.connection]}
+              </span>
+              {c.connection !== "yes" && (
+                <Button size="sm" variant={c.found ? "secondary" : "ghost"} loading={working === c.id} disabled={working != null} onClick={() => connect(c)}>
+                  {c.connection === "outdated" ? "Update" : "Add"}
+                </Button>
+              )}
+            </li>
+          ))}
+        </ul>
+      )}
     </div>
   );
 }

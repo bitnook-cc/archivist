@@ -185,3 +185,108 @@ fn reading_needs_permission_and_shows_pictures() {
     assistant::set_allowed(reader.id(), false).unwrap();
     assert!(!assistant::allowed(reader.id()));
 }
+
+#[test]
+fn an_answers_title_and_fields_go_on_the_item_and_come_back_off() {
+    archivist_core::home::isolate_for_tests();
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    write(root, "Adventures/sr_final_v3.pdf", b"%PDF-1.4 sea raid");
+    let mut library = Library::create(root, "RPGs", "ttrpg").unwrap();
+    let cancel = AtomicBool::new(false);
+    library.scan(&NoProgress, &cancel).unwrap();
+    library.analyze(&NoProgress, &cancel).unwrap();
+    let reader = ReadOnlyLibrary::open(root).unwrap();
+    let item = reader.assistant_pending(10).unwrap().remove(0);
+    let before = library.catalog().item_get(&item.uid).unwrap().unwrap();
+
+    let answer = Answer {
+        uid: item.uid.clone(),
+        fields: BTreeMap::from([
+            ("title".into(), "Sea Raid".into()),
+            ("year".into(), "2019".into()),
+            ("isbn".into(), " ".into()),
+        ]),
+        ..Answer::default()
+    };
+    assistant::queue(&reader.meta_dir(), &answer).unwrap();
+    assert_eq!(library.assistant_import().unwrap().applied, 1);
+
+    // Right away: the title, a detail, and search by the new title.
+    let detail = library.catalog().item_get(&item.uid).unwrap().unwrap();
+    assert_eq!(detail.item.title, "Sea Raid");
+    assert_eq!(detail.fields["year"], 2019);
+    assert!(
+        detail.fields.get("isbn").is_none(),
+        "empty values are no values"
+    );
+    assert_eq!(search(&library, "sea raid"), ["Sea Raid"]);
+
+    // Accepting its suggested place keeps them.
+    assert!(detail.suggestion.is_some(), "organizing suggests a place");
+    {
+        library.catalog_mut().suggestion_accept(&item.uid).unwrap();
+        let placed = library.catalog().item_get(&item.uid).unwrap().unwrap();
+        assert_eq!(placed.item.title, "Sea Raid");
+        assert_eq!(placed.fields["year"], 2019);
+    }
+
+    // Forgetting the assistant's answers puts the item back as it was.
+    library.assistant_reset().unwrap();
+    let after = library.catalog().item_get(&item.uid).unwrap().unwrap();
+    assert_eq!(after.item.title, before.item.title);
+    assert!(after.fields.get("year").is_none());
+}
+
+#[test]
+fn an_answers_publisher_and_series_place_the_item() {
+    archivist_core::home::isolate_for_tests();
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    write(root, "Downloads/scan_0042.cbz", b"a comic");
+    write(root, "Downloads/scan_0043.cbz", b"another comic");
+    let mut library = Library::create(root, "Comics", "comics").unwrap();
+    let cancel = AtomicBool::new(false);
+    library.scan(&NoProgress, &cancel).unwrap();
+    library.analyze(&NoProgress, &cancel).unwrap();
+    let reader = ReadOnlyLibrary::open(root).unwrap();
+    let pending = reader.assistant_pending(10).unwrap();
+    let (first, second) = (pending[0].uid.clone(), pending[1].uid.clone());
+    let before = library.catalog().item_get(&first).unwrap().unwrap();
+
+    // The user placed the second one; the assistant does not move it.
+    library
+        .item_assign_path(&second, &["Marvel", "X-Men"], Default::default())
+        .unwrap();
+
+    for uid in [&first, &second] {
+        let answer = Answer {
+            uid: uid.clone(),
+            fields: BTreeMap::from([
+                ("publisher".into(), "Image".into()),
+                ("series".into(), "Saga".into()),
+                ("volume".into(), "1".into()),
+            ]),
+            ..Answer::default()
+        };
+        assistant::queue(&reader.meta_dir(), &answer).unwrap();
+    }
+    library.assistant_import().unwrap();
+
+    fn names(library: &Library, uid: &str) -> Vec<String> {
+        let detail = library.catalog().item_get(uid).unwrap().unwrap();
+        detail.item.path.into_iter().map(|n| n.name).collect()
+    }
+    let placed = library.catalog().item_get(&first).unwrap().unwrap();
+    assert_eq!(placed.item.status, "accepted", "a complete place files it");
+    assert!(placed.suggestion.is_none());
+    assert_eq!(names(&library, &first), ["Image", "Saga"]);
+    assert_eq!(names(&library, &second), ["Marvel", "X-Men"]);
+
+    // Forgetting the assistant's answers takes the place off again.
+    library.assistant_reset().unwrap();
+    let after = library.catalog().item_get(&first).unwrap().unwrap();
+    assert_eq!(after.item.status, before.item.status);
+    assert!(!after.item.placed);
+    assert_eq!(names(&library, &second), ["Marvel", "X-Men"]);
+}

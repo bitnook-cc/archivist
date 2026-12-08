@@ -1,7 +1,7 @@
 //! The assistant (design §7.5) on the app's side: answers an MCP client queued in the
 //! open library's inbox are applied every few seconds (the app is the library's one
-//! writer), the app's executable serves MCP when started as `archivist-app mcp <library>`,
-//! and the commands behind Library settings › Assistant.
+//! writer), the app's executable serves MCP when started as `archivist-app mcp`, and the
+//! commands behind Library settings › Assistant (setting MCP apps up: `mcp_clients`).
 
 use crate::state::AppState;
 use archivist_core::{
@@ -67,12 +67,18 @@ pub fn start<R: Runtime>(app: &AppHandle<R>) {
     }
 }
 
-/// `archivist-app mcp <library>`: serve MCP on stdin / stdout for the library and exit.
-/// Started by an MCP client (Claude Desktop, Claude Code), never by the user.
-pub fn serve_mcp(root: &Path) -> i32 {
+/// `archivist-app mcp [library]`: serve MCP on stdin / stdout and exit: every recent
+/// library, or just the one given. Started by an MCP client (Claude Desktop, Claude
+/// Code, Codex, …), never by the user.
+pub fn serve_mcp(root: Option<std::path::PathBuf>) -> i32 {
+    use archivist_core::mcp::Libraries;
     let renderer = find_renderer();
     let stdin = std::io::stdin();
-    match archivist_core::mcp::serve(root, renderer, stdin.lock(), std::io::stdout()) {
+    let libraries = match root {
+        Some(root) => Libraries::One(root),
+        None => Libraries::Recent(archivist_core::RecentList::user()),
+    };
+    match archivist_core::mcp::serve(libraries, renderer, stdin.lock(), std::io::stdout()) {
         Ok(()) => 0,
         Err(e) => {
             eprintln!("archivist: {e}");
@@ -107,22 +113,60 @@ pub struct AssistantStatus {
     /// This computer lets the assistant read the library's files.
     pub allowed: bool,
     pub progress: Progress,
-    /// The executable an MCP client starts, and its arguments.
+    /// The executable an MCP client starts, and its arguments (one server for every
+    /// library).
     pub command: String,
     pub args: Vec<String>,
+}
+
+/// The server an MCP client starts: this executable, `mcp`.
+fn mcp_server() -> Result<crate::mcp_clients::Server, String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    Ok(crate::mcp_clients::Server {
+        command: exe.to_string_lossy().into_owned(),
+        args: vec!["mcp".into()],
+    })
+}
+
+/// Settings › Assistant: the MCP clients on this computer, and whether each starts
+/// Archivist.
+#[tauri::command(async)]
+pub fn assistant_clients() -> Result<Vec<crate::mcp_clients::McpClient>, String> {
+    let places = crate::mcp_clients::Places::user().ok_or("This computer has no home folder.")?;
+    Ok(crate::mcp_clients::clients(&places, &mcp_server()?))
+}
+
+/// What setting a client up did.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClientConnected {
+    pub message: String,
+    pub clients: Vec<crate::mcp_clients::McpClient>,
+}
+
+/// Set an MCP client up to start Archivist (Claude Desktop, Claude Code, Codex,
+/// Cursor, VS Code).
+#[tauri::command(async)]
+pub fn assistant_connect(client: crate::mcp_clients::ClientId) -> Result<ClientConnected, String> {
+    let places = crate::mcp_clients::Places::user().ok_or("This computer has no home folder.")?;
+    let server = mcp_server()?;
+    let message = crate::mcp_clients::connect(&places, &server, client)?;
+    Ok(ClientConnected {
+        message,
+        clients: crate::mcp_clients::clients(&places, &server),
+    })
 }
 
 #[tauri::command(async)]
 pub fn assistant_status(state: State<'_, AppState>) -> Result<AssistantStatus, String> {
     let (root, id) = state.with(|open| Ok((open.root.clone(), open.config.id.clone())))?;
     let reader = archivist_core::ReadOnlyLibrary::open(&root).map_err(|e| e.to_string())?;
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let root = std::path::absolute(&root).unwrap_or(root);
+    let server = mcp_server()?;
     Ok(AssistantStatus {
         allowed: assistant::allowed(&id),
         progress: reader.assistant_progress().map_err(|e| e.to_string())?,
-        command: exe.to_string_lossy().into_owned(),
-        args: vec!["mcp".into(), root.to_string_lossy().into_owned()],
+        command: server.command,
+        args: server.args,
     })
 }
 

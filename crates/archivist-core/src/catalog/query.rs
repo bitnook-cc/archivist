@@ -2,7 +2,12 @@
 //! and per-row aggregates, item details, locations, duplicates and summary statistics.
 
 use super::Catalog;
-use crate::{hash::ContentHash, ontology::PathNode, review::Suggestion, Error, Result};
+use crate::{
+    hash::ContentHash,
+    ontology::{PathNode, PathOf},
+    review::Suggestion,
+    Error, Result,
+};
 use rusqlite::{params, types::Value, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -20,8 +25,9 @@ pub struct ItemFilter {
     pub text: Option<String>,
     /// Item status: `inbox`, `proposed`, `accepted` or `filed`.
     pub status: Option<String>,
-    /// Items under this ontology node (leaf node or any descendant), or tagged with it.
-    pub node: Option<i64>,
+    /// Items placed (or tagged) with every one of these values: a place in the tree
+    /// (`[publisher, series]`), or one tag.
+    pub place: Vec<i64>,
     /// Items with these tags (node ids): values of one facet are alternatives (OR),
     /// facets must all match (AND).
     pub tags: Vec<i64>,
@@ -98,8 +104,8 @@ pub struct ItemSummary {
     pub status: String,
     /// Reading status, e.g. `unmarked`.
     pub reading: String,
-    /// Deepest hierarchy node the item is assigned to.
-    pub leaf_node: Option<i64>,
+    /// The item has a place (level values).
+    pub placed: bool,
     /// Free-form fields (volume, year, isbn, …).
     pub fields: serde_json::Value,
     /// Breadcrumb, outermost first: the assigned path, or else the suggested one.
@@ -279,7 +285,7 @@ impl ContentFilter {
         let ItemFilter {
             text,
             status,
-            node,
+            place,
             tags,
             decades,
             formats,
@@ -290,7 +296,7 @@ impl ContentFilter {
         } = &self.items;
         text.is_none()
             && status.is_none()
-            && node.is_none()
+            && place.is_empty()
             && tags.is_empty()
             && decades.is_empty()
             && formats.is_empty()
@@ -429,13 +435,18 @@ istat AS (
   FROM blobs b LEFT JOIN bstat s ON s.hash = b.hash
   WHERE b.item_id IS NOT NULL GROUP BY b.item_id),
 rows AS (
-  SELECT i.id, i.uid, i.title, i.status, i.reading, i.leaf_node, i.fields, i.sort_title,
+  SELECT i.id, i.uid, i.title, i.status, i.reading,
+         EXISTS (SELECT 1 FROM item_tags t JOIN nodes n ON n.id = t.node_id
+                 JOIN node_types ty ON ty.id = n.type_id
+                 WHERE t.item_id = i.id AND t.state = 'applied' AND ty.hierarchical) AS placed,
+         i.fields, i.sort_title,
          COALESCE(a.files, 0) + COALESCE(p.files, 0) AS files,
          CASE WHEN COALESCE(a.folder, 0) THEN a.files ELSE 0 END AS images,
          COALESCE(a.size, 0) + COALESCE(p.size, 0) AS size,
          COALESCE(a.added, p.seen / 1000000000, 0) AS added, COALESCE(a.dup, 0) AS dup,
          COALESCE(a.missing, 0) OR COALESCE(p.gone > 0 AND p.cloud = 0, 0) AS missing,
-         g.confidence AS confidence, g.leaf_node AS suggested_leaf,
+         g.confidence AS confidence,
+         EXISTS (SELECT 1 FROM suggestion_nodes sn WHERE sn.item_id = i.id) AS suggested,
          NOT COALESCE(a.here, 0) AND (COALESCE(a.cloud, 0) OR COALESCE(p.cloud, 0) > 0)
            AS online_only,
          CAST(COALESCE(CASE WHEN json_valid(i.fields) THEN json_extract(i.fields, '$.year') END,
@@ -447,20 +458,21 @@ rows AS (
   LEFT JOIN suggestions g ON g.item_id = i.id)
 ";
 
-const ROW_COLUMNS: &str = "r.id, r.uid, r.title, r.status, r.reading, r.leaf_node, r.fields, \
-     r.files, r.size, r.added, r.dup, r.missing, r.confidence, r.suggested_leaf, r.sort_title,      r.online_only, r.images";
+const ROW_COLUMNS: &str = "r.id, r.uid, r.title, r.status, r.reading, r.placed, r.fields, \
+     r.files, r.size, r.added, r.dup, r.missing, r.confidence, r.suggested, r.sort_title, \
+     r.online_only, r.images";
 
-/// A summary row plus the node to build its breadcrumb from and its title sort key.
+/// A summary row plus where its breadcrumb comes from and its title sort key.
 struct RawRow {
     summary: ItemSummary,
-    crumb: Option<i64>,
+    crumb: Option<PathOf>,
     sort_title: String,
 }
 
 fn summary_from_row(row: &Row<'_>) -> rusqlite::Result<RawRow> {
     let fields: String = row.get(6)?;
-    let leaf_node: Option<i64> = row.get(5)?;
-    let suggested: Option<i64> = row.get(13)?;
+    let placed: bool = row.get(5)?;
+    let suggested: bool = row.get(13)?;
     Ok(RawRow {
         summary: ItemSummary {
             id: row.get(0)?,
@@ -468,10 +480,10 @@ fn summary_from_row(row: &Row<'_>) -> rusqlite::Result<RawRow> {
             title: row.get(2)?,
             status: row.get(3)?,
             reading: row.get(4)?,
-            leaf_node,
+            placed,
             fields: serde_json::from_str(&fields).unwrap_or(serde_json::Value::Null),
             path: Vec::new(),
-            path_suggested: leaf_node.is_none() && suggested.is_some(),
+            path_suggested: !placed && suggested,
             confidence: row.get(12)?,
             file_count: row.get(7)?,
             size: row.get(8)?,
@@ -481,7 +493,13 @@ fn summary_from_row(row: &Row<'_>) -> rusqlite::Result<RawRow> {
             online_only: row.get(15)?,
             images: row.get(16)?,
         },
-        crumb: leaf_node.or(suggested),
+        crumb: if placed {
+            Some(PathOf::Item)
+        } else if suggested {
+            Some(PathOf::Suggestion)
+        } else {
+            None
+        },
         sort_title: row.get(14)?,
     })
 }
@@ -512,16 +530,17 @@ fn filter_sql(filter: &ItemFilter, args: &mut Vec<Value>) -> String {
         args.push(Value::Text(status.clone()));
         sql += &format!(" AND r.status = ?{}", args.len());
     }
-    if let Some(node) = filter.node {
-        args.push(Value::Integer(node));
-        let n = args.len();
+    if !filter.place.is_empty() {
+        args.push(Value::Text(
+            serde_json::to_string(&filter.place).expect("ids serialize"),
+        ));
+        let k = args.len();
         sql += &format!(
             " AND r.id IN (
-                WITH RECURSIVE sub(id) AS (
-                  SELECT ?{n} UNION SELECT c.id FROM nodes c JOIN sub ON c.parent_id = sub.id)
-                SELECT x.id FROM items x WHERE x.leaf_node IN (SELECT id FROM sub)
-                UNION SELECT t.item_id FROM item_tags t
-                WHERE t.node_id = ?{n} AND t.state = 'applied')"
+                SELECT t.item_id FROM item_tags t
+                WHERE t.state = 'applied' AND t.node_id IN (SELECT value FROM json_each(?{k}))
+                GROUP BY t.item_id
+                HAVING count(DISTINCT t.node_id) = (SELECT count(DISTINCT value) FROM json_each(?{k})))"
         );
     }
     if !filter.tags.is_empty() {
@@ -589,7 +608,7 @@ fn filter_sql(filter: &ItemFilter, args: &mut Vec<Value>) -> String {
     sql += match filter.list {
         ItemList::All => "",
         ItemList::Inbox => " AND r.status IN ('inbox', 'proposed')",
-        ItemList::Unsorted => " AND r.leaf_node IS NULL",
+        ItemList::Unsorted => " AND NOT r.placed",
         ItemList::Duplicates => " AND r.dup",
         ItemList::Missing => " AND r.missing",
     };
@@ -850,51 +869,19 @@ impl Catalog {
         Ok(u64::try_from(n).unwrap_or(0))
     }
 
-    /// Fill in the breadcrumbs of `rows` with one query for all of them.
+    /// Fill in the breadcrumbs of `rows`: the place, or else the suggested one.
     fn with_breadcrumbs(&self, rows: Vec<RawRow>) -> Result<Vec<ItemSummary>> {
-        let mut starts: Vec<i64> = rows.iter().filter_map(|r| r.crumb).collect();
-        starts.sort_unstable();
-        starts.dedup();
-        let mut paths: HashMap<i64, Vec<PathNode>> = HashMap::new();
-        if !starts.is_empty() {
-            let ids = serde_json::to_string(&starts).expect("ids serialize");
-            let mut stmt = self.conn().prepare_cached(
-                "WITH RECURSIVE anc(start, id, depth) AS (
-                   SELECT value, value, 0 FROM json_each(?1)
-                   UNION ALL
-                   SELECT anc.start, n.parent_id, anc.depth + 1
-                   FROM anc JOIN nodes n ON n.id = anc.id
-                   WHERE n.parent_id IS NOT NULL AND anc.depth < 64)
-                 SELECT anc.start, n.id, n.type_id, n.name, n.status
-                 FROM anc JOIN nodes n ON n.id = anc.id
-                 ORDER BY anc.start, anc.depth DESC",
-            )?;
-            let found = stmt.query_map([ids], |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    PathNode {
-                        id: r.get(1)?,
-                        type_id: r.get(2)?,
-                        name: r.get(3)?,
-                        status: r.get(4)?,
-                    },
-                ))
-            })?;
-            for row in found {
-                let (start, node) = row?;
-                paths.entry(start).or_default().push(node);
-            }
-        }
-        Ok(rows
-            .into_iter()
+        let conn = self.conn();
+        let paths = crate::ontology::Paths::new(conn)?;
+        rows.into_iter()
             .map(|row| {
                 let mut summary = row.summary;
-                if let Some(path) = row.crumb.and_then(|c| paths.get(&c)) {
-                    summary.path = path.clone();
+                if let Some(of) = row.crumb {
+                    summary.path = paths.get(conn, of, summary.id)?;
                 }
-                summary
+                Ok(summary)
             })
-            .collect())
+            .collect()
     }
 
     /// The summary row of one item.

@@ -13,33 +13,8 @@ use crate::{
     items::db_err,
 };
 use archivist_core::{catalog::ItemDetail, Catalog};
-use std::collections::HashMap;
 
 type Res<T> = Result<T, String>;
-
-/// Memoized node paths (many rows share a series).
-#[derive(Default)]
-pub struct PathCache(HashMap<i64, Vec<NodeRef>>);
-
-impl PathCache {
-    pub fn refs(&mut self, catalog: &Catalog, node: i64) -> Res<Vec<NodeRef>> {
-        if let Some(p) = self.0.get(&node) {
-            return Ok(p.clone());
-        }
-        let path: Vec<NodeRef> = catalog
-            .node_path(node)
-            .map_err(db_err)?
-            .into_iter()
-            .map(|n| NodeRef {
-                id: n.id,
-                kind: n.type_id,
-                name: n.name,
-            })
-            .collect();
-        self.0.insert(node, path.clone());
-        Ok(path)
-    }
-}
 
 /// Path of the item's main file: the preferred blob's first present location, else
 /// its first online-only file that was never read (a placeholder item).
@@ -84,10 +59,17 @@ pub fn enrich(catalog: &Catalog, item: &mut Item, names: &clues::Names) -> Res<(
     let Some(d) = catalog.item_get(&uid).map_err(db_err)? else {
         return Ok(());
     };
-    if item.summary.path.is_empty() {
-        if let Some(leaf) = d.item.leaf_node {
-            item.summary.path = PathCache::default().refs(catalog, leaf)?;
-        }
+    if item.summary.path.is_empty() && d.item.placed {
+        item.summary.path = d
+            .item
+            .path
+            .iter()
+            .map(|n| NodeRef {
+                id: n.id,
+                kind: n.type_id.clone(),
+                name: n.name.clone(),
+            })
+            .collect();
     }
     if let Some(path) = main_file(&d) {
         item.signals = clues::from_path(path);

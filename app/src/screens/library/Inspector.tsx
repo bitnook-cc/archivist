@@ -98,7 +98,7 @@ function InspectorBody({ item }: { item: Item }) {
             {item.path.map((n, i) => (
               <span key={n.id} className="crumbs__part">
                 {i > 0 && <ChevronRight size={12} className="crumbs__sep" aria-hidden />}
-                <button type="button" className="chip" onClick={() => go({ kind: "node", id: n.id })} title={`Show everything in ${n.name}`}>
+                <button type="button" className="chip" onClick={() => go({ kind: "node", path: item.path.slice(0, i + 1).map((p) => p.id) })} title={`Show everything in ${n.name}`}>
                   {n.name}
                 </button>
               </span>

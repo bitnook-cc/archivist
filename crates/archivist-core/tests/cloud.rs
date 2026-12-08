@@ -114,7 +114,10 @@ fn download_turns_a_placeholder_item_into_a_normal_one_with_its_decisions() {
     assert_eq!(after.item.uid, uid, "same item");
     assert!(!after.item.online_only);
     assert_eq!(after.blobs.len(), 1);
-    assert_eq!(after.item.leaf_node, leaf);
+    assert_eq!(
+        after.item.path.iter().map(|n| n.id).collect::<Vec<_>>(),
+        leaf
+    );
     assert_eq!(after.item.reading, "reading");
     assert!(after.tags.iter().any(|t| t.name == "Space opera"));
     assert!(lib.catalog().cloud_files(None).unwrap().is_empty());
@@ -162,7 +165,10 @@ fn free_up_keeps_the_item_its_place_tags_and_progress() {
     assert_eq!(after.item.uid, uid);
     assert!(after.item.online_only, "nothing of it is on this computer");
     assert_eq!(after.blobs.len(), 1, "its content is still known");
-    assert_eq!(after.item.leaf_node, leaf);
+    assert_eq!(
+        after.item.path.iter().map(|n| n.id).collect::<Vec<_>>(),
+        leaf
+    );
     assert_eq!(after.item.reading, "reading");
     assert!(after.tags.iter().any(|t| t.name == "Space opera"));
     let progress = lib.catalog().reading_progress(&uid).unwrap().unwrap();

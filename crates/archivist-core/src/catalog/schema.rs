@@ -4,7 +4,58 @@
 //! Never edit a released migration: append a new one instead.
 
 /// All migrations, oldest first. `MIGRATIONS.len()` is the current schema version.
-pub const MIGRATIONS: &[&str] = &[V1, V2, V3, V4, V5, V6, V7, V8, V9];
+pub const MIGRATIONS: &[&str] = &[V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11];
+
+/// Folder levels are fields (design §4.3): an item's publisher, series, author… are
+/// references to flat values, stored like tags (`item_tags`, one per level), instead of
+/// a place in a tree of nodes (`items.leaf_node`). A suggestion names its values in
+/// `suggestion_nodes`. `items.leaf_node` and `suggestions.leaf_node` stay, always NULL
+/// (SQLite cannot drop a referencing column). Values under a parent become top-level
+/// values afterwards, same-named ones merged (`catalog::flatten_levels`). Sort titles
+/// now include the volume (`catalog::display_title`): migrating recomputes them.
+const V11: &str = r#"
+CREATE TABLE suggestion_nodes (
+  item_id INTEGER NOT NULL REFERENCES suggestions ON DELETE CASCADE,
+  node_id INTEGER NOT NULL REFERENCES nodes,
+  PRIMARY KEY(item_id, node_id)
+) WITHOUT ROWID;
+CREATE INDEX suggestion_nodes_node ON suggestion_nodes(node_id);
+
+WITH RECURSIVE up(item_id, node_id, depth) AS (
+  SELECT id, leaf_node, 0 FROM items WHERE leaf_node IS NOT NULL
+  UNION ALL
+  SELECT up.item_id, n.parent_id, up.depth + 1 FROM up JOIN nodes n ON n.id = up.node_id
+  WHERE n.parent_id IS NOT NULL AND up.depth < 64)
+INSERT INTO item_tags(item_id, node_id, source, state, added)
+SELECT item_id, node_id, 'user', 'applied', CAST(strftime('%s', 'now') AS INTEGER) FROM up WHERE true
+ON CONFLICT(item_id, node_id) DO UPDATE SET source = 'user', state = 'applied';
+
+WITH RECURSIVE up(item_id, node_id, depth) AS (
+  SELECT item_id, leaf_node, 0 FROM suggestions WHERE leaf_node IS NOT NULL
+  UNION ALL
+  SELECT up.item_id, n.parent_id, up.depth + 1 FROM up JOIN nodes n ON n.id = up.node_id
+  WHERE n.parent_id IS NOT NULL AND up.depth < 64)
+INSERT OR IGNORE INTO suggestion_nodes(item_id, node_id) SELECT item_id, node_id FROM up;
+
+UPDATE items SET leaf_node = NULL WHERE leaf_node IS NOT NULL;
+UPDATE suggestions SET leaf_node = NULL WHERE leaf_node IS NOT NULL;
+DROP INDEX items_leaf_node;
+DROP INDEX suggestions_leaf;
+
+-- What the assistant changed about an item's place (JSON), to put back on reset.
+ALTER TABLE assistant_before ADD COLUMN place TEXT;
+"#;
+
+/// The assistant's fields go on the item right away (design §7.5): `assistant_before`
+/// keeps the item's title and fields from before its first answer, so forgetting the
+/// assistant's answers puts them back.
+const V10: &str = r#"
+CREATE TABLE assistant_before (
+  item_id INTEGER PRIMARY KEY REFERENCES items ON DELETE CASCADE,
+  title   TEXT NOT NULL,
+  fields  TEXT NOT NULL
+);
+"#;
 
 /// Folder rules (design §4.2, `crate::bulk`): everything under `folder` (a path in the
 /// library, `/`-separated, no slashes at the ends) has the tag `node_id`, also files

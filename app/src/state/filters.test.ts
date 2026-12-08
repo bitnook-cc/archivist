@@ -28,7 +28,7 @@ describe("tag filters", () => {
     s.go({ kind: "list", list: "review" });
     s.toggleFilter(horror);
     expect(useUI.getState().view).toEqual({ kind: "list", list: "review" });
-    s.go({ kind: "node", id: 4 });
+    s.go({ kind: "node", path: [4] });
     expect(useUI.getState().filters).toEqual([]);
     s.go({ kind: "history" });
     s.toggleFilter(crime);
@@ -38,6 +38,6 @@ describe("tag filters", () => {
 
   it("puts the filters into the item query", () => {
     expect(queryForView({ kind: "list", list: "unsorted" }, " saga ", [horror, nineties])).toEqual({ list: "unsorted", search: "saga", tags: ["t:1", "d:1990"] });
-    expect(queryForView({ kind: "node", id: 3 }, "", [])).toEqual({ nodeId: 3, search: undefined });
+    expect(queryForView({ kind: "node", path: [3] }, "", [])).toEqual({ place: [3], search: undefined });
   });
 });

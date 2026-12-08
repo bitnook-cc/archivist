@@ -507,8 +507,8 @@ fn accept_confirms_nodes_and_is_not_reanalyzed() {
     assert_eq!(detail.item.status, "accepted");
     assert_eq!(detail.item.title, "Saga v03");
     assert_eq!(detail.fields["volume"], 3);
-    let leaf = detail.item.leaf_node.unwrap();
-    let path = library.catalog().node_path(leaf).unwrap();
+    let path = &detail.item.path;
+    assert!(!path.is_empty());
     assert!(path.iter().all(|n| n.status == "confirmed"));
 
     // Accepted items keep their place; only the rest is suggested again.
@@ -864,13 +864,10 @@ fn user_correction_survives_reanalysis_and_teaches_aliases() {
             &["Starfinder", "1e", "Bestiaries", "Alien Archive"],
             Default::default(),
         )
-        .unwrap()
         .unwrap();
-    let path: Vec<String> = library
-        .catalog()
-        .node_path(leaf)
-        .unwrap()
-        .into_iter()
+    let path: Vec<String> = leaf
+        .iter()
+        .map(|id| library.catalog().node_get(*id).unwrap().unwrap())
         .map(|n| format!("{}:{}", n.name, n.status))
         .collect();
     assert_eq!(
@@ -888,7 +885,10 @@ fn user_correction_survives_reanalysis_and_teaches_aliases() {
     assert_eq!(report.items, TTRPG.len() + 3);
     let detail = library.catalog().item_get(&uid).unwrap().unwrap();
     assert_eq!(detail.item.status, "accepted");
-    assert_eq!(detail.item.leaf_node, Some(leaf));
+    assert_eq!(
+        detail.item.path.iter().map(|n| n.id).collect::<Vec<_>>(),
+        leaf
+    );
     assert_eq!(detail.item.title, "Alien Archive");
     assert_eq!(detail.fields["product"], "Alien Archive");
 
@@ -900,13 +900,10 @@ fn user_correction_survives_reanalysis_and_teaches_aliases() {
             &["Fate", "Core Rules", "Fate Core System"],
             Default::default(),
         )
-        .unwrap()
         .unwrap();
-    let names: Vec<String> = library
-        .catalog()
-        .node_path(leaf)
-        .unwrap()
-        .into_iter()
+    let names: Vec<String> = leaf
+        .iter()
+        .map(|id| library.catalog().node_get(*id).unwrap().unwrap())
         .map(|n| n.name)
         .collect();
     assert_eq!(names, ["Fate", "Core Rules"]);
@@ -954,7 +951,7 @@ fn correction_alias_converges_similar_items() {
             .unwrap();
         let ashen = library
             .catalog()
-            .node_find("system", None, "Ashen Realms")
+            .node_find("system", "Ashen Realms")
             .unwrap()
             .unwrap();
         let aliases = library.catalog().node_get(ashen).unwrap().unwrap().aliases;
@@ -982,7 +979,7 @@ fn correction_alias_converges_similar_items() {
             assert_eq!(
                 library
                     .catalog()
-                    .node_find("system", None, "Kingdoms of Ash")
+                    .node_find("system", "Kingdoms of Ash")
                     .unwrap(),
                 Some(ashen)
             );
@@ -1012,7 +1009,7 @@ fn rename_merge_reject() {
     let (_dir, mut library) = ttrpg_library();
     analyze(&mut library);
     let catalog = library.catalog_mut();
-    let dnd = catalog.node_find("system", None, "D&D").unwrap().unwrap();
+    let dnd = catalog.node_find("system", "D&D").unwrap().unwrap();
 
     // Rename keeps the old name as an alias; re-analysis still matches.
     catalog.node_rename(dnd, "Dungeons & Dragons").unwrap();
@@ -1028,14 +1025,8 @@ fn rename_merge_reject() {
 
     // Merge AD&D 2e into 5e (contrived): items follow, names become aliases.
     let catalog = library.catalog_mut();
-    let e5 = catalog
-        .node_find("edition", Some(dnd), "5e")
-        .unwrap()
-        .unwrap();
-    let e2 = catalog
-        .node_find("edition", Some(dnd), "AD&D 2e")
-        .unwrap()
-        .unwrap();
+    let e5 = catalog.node_find("edition", "5e").unwrap().unwrap();
+    let e2 = catalog.node_find("edition", "AD&D 2e").unwrap().unwrap();
     catalog.node_merge(&[e2], e5).unwrap();
     assert!(catalog.node_get(e2).unwrap().is_none());
     let aliases = catalog.node_get(e5).unwrap().unwrap().aliases;
@@ -1050,10 +1041,7 @@ fn rename_merge_reject() {
     // Reject a proposed system: its items fall back to the inbox and re-analysis
     // does not propose it again.
     let catalog = library.catalog_mut();
-    let lancer = catalog
-        .node_find("system", None, "Lancer")
-        .unwrap()
-        .unwrap();
+    let lancer = catalog.node_find("system", "Lancer").unwrap().unwrap();
     let affected = catalog.node_reject(lancer).unwrap();
     assert_eq!(affected, 1);
     let uid = uid_of(&library, "Downloads/Lancer - Core Book.pdf");
@@ -1072,7 +1060,7 @@ fn rename_merge_reject() {
         .unwrap();
     assert!(library
         .catalog()
-        .node_find("system", None, "Lancer")
+        .node_find("system", "Lancer")
         .unwrap()
         .is_none());
     let s = library.catalog().suggestion_get(&uid).unwrap().unwrap();
