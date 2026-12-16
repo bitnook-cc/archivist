@@ -1959,8 +1959,9 @@ and no API key is involved.
   whether it is found on this computer and whether it starts Archivist (`yes`, `no`, or
   `outdated`: an entry that starts something else, such as an older one-library set-up or a
   moved app). Add / Update writes the entry `archivist` = this executable + `mcp`:
-  Claude Desktop (`claude_desktop_config.json`, the Microsoft Store package's copy when
-  there is one), Cursor (`~/.cursor/mcp.json`) and VS Code (`Code/User/mcp.json`, `servers`,
+  Claude Desktop (`claude_desktop_config.json`: on Windows the newest in
+  `%LOCALAPPDATA%/Claude-Data/claude_*`, else the Microsoft Store package's copy, else
+  `%APPDATA%/Claude`; older copies that start Archivist another way are updated too), Cursor (`~/.cursor/mcp.json`) and VS Code (`Code/User/mcp.json`, `servers`,
   `type: stdio`) as JSON; Codex (`~/.codex/config.toml`, `$CODEX_HOME`) with `toml_edit`,
   formatting kept. Every other entry and setting stays; the file as it was is kept as
   `<name>.before-archivist.<ext>`; a file that doesn't parse (VS Code allows comments) is

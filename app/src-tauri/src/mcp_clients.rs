@@ -4,7 +4,9 @@
 //! - Claude Desktop, Cursor and VS Code keep their MCP servers in a JSON file: Archivist
 //!   adds (or updates) its own entry, keeps everything else, and leaves a copy of the
 //!   file as it was next to it. A file that isn't valid JSON (VS Code allows comments)
-//!   is left alone.
+//!   is left alone. Claude Desktop on Windows has kept its file in three places over
+//!   its versions: the one it reads gets the entry, and older copies that start
+//!   Archivist some other way are updated too.
 //! - Codex keeps them in `~/.codex/config.toml`: edited the same way, formatting kept.
 //! - Claude Code keeps them in `~/.claude.json`, which it rewrites while it runs, so
 //!   Archivist asks its command line (`claude mcp add --scope user`) instead.
@@ -98,24 +100,55 @@ impl Places {
         })
     }
 
-    /// Claude Desktop's configuration file. The Microsoft Store version keeps it in its
-    /// package folder, which wins when it is there.
-    fn claude_desktop(&self) -> PathBuf {
-        let store = self.local.as_ref().and_then(|local| {
-            fs::read_dir(local.join("Packages"))
-                .ok()?
-                .flatten()
-                .map(|e| e.path())
-                .find(|p| {
-                    p.file_name()
-                        .is_some_and(|n| n.to_string_lossy().starts_with("Claude_"))
+    /// Claude Desktop's configuration files whose folders exist, the one it reads first.
+    /// Newer versions on Windows keep their data in `%LOCALAPPDATA%\Claude-Data\claude_…`
+    /// (the newest such file first); older Microsoft Store versions in their package
+    /// folder; the rest in `Claude` in the config folder, which is where a first set-up
+    /// goes when none is there.
+    fn claude_desktop(&self) -> Vec<PathBuf> {
+        const FILE: &str = "claude_desktop_config.json";
+        let subfolders = |dir: PathBuf, prefix: &str| -> Vec<PathBuf> {
+            fs::read_dir(dir)
+                .map(|entries| {
+                    entries
+                        .flatten()
+                        .map(|e| e.path())
+                        .filter(|p| {
+                            p.is_dir()
+                                && p.file_name().is_some_and(|n| {
+                                    n.to_string_lossy().to_lowercase().starts_with(prefix)
+                                })
+                        })
+                        .collect()
                 })
-                .map(|p| p.join("LocalCache/Roaming/Claude"))
-                .filter(|p| p.is_dir())
-        });
-        store
-            .unwrap_or_else(|| self.config.join("Claude"))
-            .join("claude_desktop_config.json")
+                .unwrap_or_default()
+        };
+        let mut data: Vec<PathBuf> = self
+            .local
+            .as_ref()
+            .map(|local| subfolders(local.join("Claude-Data"), "claude"))
+            .unwrap_or_default()
+            .into_iter()
+            .map(|d| d.join(FILE))
+            .collect();
+        let modified = |f: &PathBuf| fs::metadata(f).and_then(|m| m.modified()).ok();
+        data.sort_by_key(|f| std::cmp::Reverse(modified(f)));
+        let store = self
+            .local
+            .as_ref()
+            .map(|local| subfolders(local.join("Packages"), "claude_"))
+            .unwrap_or_default()
+            .into_iter()
+            .map(|p| p.join("LocalCache/Roaming/Claude"))
+            .filter(|p| p.is_dir())
+            .map(|p| p.join(FILE));
+        let plain = Some(self.config.join("Claude").join(FILE))
+            .filter(|f| f.parent().is_some_and(Path::is_dir));
+        let mut files: Vec<PathBuf> = data.into_iter().chain(store).chain(plain).collect();
+        if files.is_empty() {
+            files.push(self.config.join("Claude").join(FILE));
+        }
+        files
     }
 
     fn cursor(&self) -> PathBuf {
@@ -157,7 +190,7 @@ fn client(places: &Places, server: &Server, id: ClientId) -> McpClient {
         ClientId::VsCode => ("VS Code", "Start it from the MCP servers list in VS Code."),
     };
     let (found, connection) = match id {
-        ClientId::ClaudeDesktop => json_state(&places.claude_desktop(), "mcpServers", server),
+        ClientId::ClaudeDesktop => json_state(&places.claude_desktop()[0], "mcpServers", server),
         ClientId::Cursor => json_state(&places.cursor(), "mcpServers", server),
         ClientId::VsCode => json_state(&places.vs_code(), "servers", server),
         ClientId::ClaudeCode => {
@@ -178,12 +211,25 @@ fn client(places: &Places, server: &Server, id: ClientId) -> McpClient {
 /// Set a client up to start the server. Returns what was done, in a sentence.
 pub fn connect(places: &Places, server: &Server, id: ClientId) -> Result<String, String> {
     match id {
-        ClientId::ClaudeDesktop => json_add(&places.claude_desktop(), "mcpServers", server, false),
+        ClientId::ClaudeDesktop => claude_desktop_add(places, server),
         ClientId::Cursor => json_add(&places.cursor(), "mcpServers", server, false),
         ClientId::VsCode => json_add(&places.vs_code(), "servers", server, true),
         ClientId::Codex => toml_add(&places.codex(), server),
         ClientId::ClaudeCode => claude_code_add(places, server),
     }
+}
+
+/// Claude Desktop: the file it reads, and every older copy of its settings that already
+/// starts Archivist, so none is left starting it the old way.
+fn claude_desktop_add(places: &Places, server: &Server) -> Result<String, String> {
+    let files = places.claude_desktop();
+    let mut said = vec![json_add(&files[0], "mcpServers", server, false)?];
+    for file in &files[1..] {
+        if json_state(file, "mcpServers", server).1 == Connection::Outdated {
+            said.push(json_add(file, "mcpServers", server, false)?);
+        }
+    }
+    Ok(said.join(" "))
 }
 
 /// Whether the client's folder is there, and what its entry says.
@@ -504,6 +550,54 @@ mod tests {
             fs::read_to_string(file.with_file_name("claude_desktop_config.before-archivist.json"))
                 .unwrap(),
             before
+        );
+        assert_eq!(
+            state(&p, ClientId::ClaudeDesktop).connection,
+            Connection::Yes
+        );
+    }
+
+    #[test]
+    fn claude_desktop_on_windows_uses_its_data_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = places(dir.path());
+        let local = p.local.clone().unwrap();
+        let data = local.join("Claude-Data/claude_abc123/claude_desktop_config.json");
+        let store = local
+            .join("Packages/Claude_abc123/LocalCache/Roaming/Claude/claude_desktop_config.json");
+        let plain = p.config.join("Claude/claude_desktop_config.json");
+        let one_library = r#"{ "mcpServers": { "archivist": { "command": "old.exe", "args": ["mcp", "D:/Comics"] } } }"#;
+        let other = r#"{ "mcpServers": { "files": { "command": "npx" } } }"#;
+        for (file, text) in [(&data, one_library), (&store, one_library), (&plain, other)] {
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, text).unwrap();
+        }
+        assert_eq!(
+            p.claude_desktop(),
+            vec![data.clone(), store.clone(), plain.clone()]
+        );
+        assert_eq!(
+            state(&p, ClientId::ClaudeDesktop).connection,
+            Connection::Outdated
+        );
+
+        connect(&p, &server(), ClientId::ClaudeDesktop).unwrap();
+        let entry = |file: &Path| {
+            serde_json::from_slice::<Value>(&fs::read(file).unwrap()).unwrap()["mcpServers"]
+                ["archivist"]
+                .clone()
+        };
+        let set_up = json!({ "command": server().command, "args": ["mcp"] });
+        assert_eq!(entry(&data), set_up, "the file Claude Desktop reads");
+        assert_eq!(
+            entry(&store),
+            set_up,
+            "an older copy that started Archivist"
+        );
+        assert_eq!(
+            fs::read_to_string(&plain).unwrap(),
+            other,
+            "a copy without Archivist stays as it was"
         );
         assert_eq!(
             state(&p, ClientId::ClaudeDesktop).connection,
