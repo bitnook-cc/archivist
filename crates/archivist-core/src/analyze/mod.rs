@@ -30,7 +30,7 @@ use crate::{
     catalog::Catalog,
     extract::{self, ExtractReport, Signal},
     hash::ContentHash,
-    library::Schema,
+    library::{OrganizeConfig, Schema},
     ontology::{self, PROPOSED},
     preset::SeedNode,
     Result,
@@ -178,7 +178,7 @@ pub fn analyze(
     schema: &Schema,
     seed: &BTreeMap<String, Vec<SeedNode>>,
     renderer: Option<&crate::thumbs::RenderConfig>,
-    suggest: bool,
+    organize: &OrganizeConfig,
     progress: &dyn AnalysisSink,
     cancel: &AtomicBool,
 ) -> Result<AnalyzeReport> {
@@ -190,7 +190,7 @@ pub fn analyze(
         report.cancelled = true;
         return Ok(report);
     }
-    resolve_rounds(catalog, schema, seed, suggest, progress, cancel, report)
+    resolve_rounds(catalog, schema, seed, organize, progress, cancel, report)
 }
 
 /// Suggest again for every undecided item, from the signals already stored (nothing is
@@ -201,13 +201,13 @@ pub fn refresh(
     catalog: &mut Catalog,
     schema: &Schema,
     seed: &BTreeMap<String, Vec<SeedNode>>,
-    suggest: bool,
+    organize: &OrganizeConfig,
 ) -> Result<AnalyzeReport> {
     resolve_rounds(
         catalog,
         schema,
         seed,
-        suggest,
+        organize,
         &crate::scan::NoProgress,
         &AtomicBool::new(false),
         AnalyzeReport::default(),
@@ -219,7 +219,7 @@ fn resolve_rounds(
     catalog: &mut Catalog,
     schema: &Schema,
     seed: &BTreeMap<String, Vec<SeedNode>>,
-    suggest: bool,
+    organize: &OrganizeConfig,
     progress: &dyn AnalysisSink,
     cancel: &AtomicBool,
     mut report: AnalyzeReport,
@@ -243,7 +243,7 @@ fn resolve_rounds(
     let mut rounds = 0;
     loop {
         rounds += 1;
-        let Some(round) = analyze_round(&tx, &levels, products, seed, suggest, progress, cancel)?
+        let Some(round) = analyze_round(&tx, &levels, products, seed, organize, progress, cancel)?
         else {
             report.cancelled = true;
             return Ok(report);
@@ -307,7 +307,7 @@ fn analyze_round(
     levels: &[LevelSpec],
     products: bool,
     seed: &BTreeMap<String, Vec<SeedNode>>,
-    suggest: bool,
+    organize: &OrganizeConfig,
     progress: &dyn AnalysisSink,
     cancel: &AtomicBool,
 ) -> Result<Option<Round>> {
@@ -342,8 +342,12 @@ fn analyze_round(
     if cancel.load(Ordering::Relaxed) {
         return Ok(None);
     }
-    if !suggest {
+    if !organize.enabled {
         // Organizing is off: no places, and none left from when it was on.
+        tx.execute(
+            "UPDATE items SET status = 'inbox' WHERE status = 'kept'",
+            [],
+        )?;
         drop_suggestions_except(tx, &HashSet::new())?;
         round.pruned = prune_proposed(tx)?;
         return Ok(Some(round));
@@ -351,7 +355,16 @@ fn analyze_round(
 
     // Evidence per item.
     let mut vocab = Vocab::load(tx, levels.to_vec(), seed)?;
-    let items = load_items(tx)?;
+    // Items in a folder left as it is get no place and wait nowhere: `kept`.
+    let (kept, items): (Vec<ItemRow>, Vec<ItemRow>) = load_items(tx)?
+        .into_iter()
+        .partition(|item| organize.keeps(&item.path));
+    for item in &kept {
+        tx.prepare_cached("DELETE FROM suggestions WHERE item_id = ?1")?
+            .execute([item.id])?;
+        tx.prepare_cached("UPDATE items SET status = 'kept' WHERE id = ?1")?
+            .execute([item.id])?;
+    }
     let signals = load_signals(tx, items.iter().filter_map(|i| i.hash).collect())?;
     let placeholder_signals = load_placeholder_signals(tx, &items)?;
     let product_dirs: Vec<Option<String>> = items
@@ -440,7 +453,7 @@ fn analyze_round(
             tx.prepare_cached("DELETE FROM suggestions WHERE item_id = ?1")?
                 .execute([outcome.item_id])?;
             tx.prepare_cached(
-                "UPDATE items SET status = 'inbox' WHERE id = ?1 AND status = 'proposed'",
+                "UPDATE items SET status = 'inbox' WHERE id = ?1 AND status IN ('proposed', 'kept')",
             )?
             .execute([outcome.item_id])?;
             continue;
@@ -456,7 +469,7 @@ fn analyze_round(
                     tx.prepare_cached("DELETE FROM suggestions WHERE item_id = ?1")?
                         .execute([outcome.item_id])?;
                     tx.prepare_cached(
-                        "UPDATE items SET status = 'inbox' WHERE id = ?1 AND status = 'proposed'",
+                        "UPDATE items SET status = 'inbox' WHERE id = ?1 AND status IN ('proposed', 'kept')",
                     )?
                     .execute([outcome.item_id])?;
                     continue;
@@ -493,7 +506,7 @@ fn analyze_round(
         // others keep their pre-filled fields but stay in the inbox.
         tx.prepare_cached(
             "UPDATE items SET status = CASE WHEN ?2 THEN 'proposed' ELSE 'inbox' END
-             WHERE id = ?1 AND status IN ('inbox', 'proposed')",
+             WHERE id = ?1 AND status IN ('inbox', 'proposed', 'kept')",
         )?
         .execute(params![outcome.item_id, has_place])?;
         round.suggestions += 1;
@@ -597,7 +610,7 @@ pub(crate) fn prune_proposed(conn: &Connection) -> Result<usize> {
 fn load_files(conn: &Connection) -> Result<Vec<group::FileRef>> {
     let mut stmt = conn.prepare(
         "SELECT b.hash, min(l.path),
-                i.grouping = 'auto' AND i.status IN ('inbox', 'proposed') AND i.assigned_by IS NULL,
+                i.grouping = 'auto' AND i.status IN ('inbox', 'proposed', 'kept') AND i.assigned_by IS NULL,
                 i.grouping = 'auto',
                 b.item_id
          FROM blobs b
@@ -869,7 +882,7 @@ fn load_items(conn: &Connection) -> Result<Vec<ItemRow>> {
          FROM items i
          JOIN blobs b ON b.item_id = i.id
          JOIN locations l ON l.hash = b.hash AND l.state = 'present'
-         WHERE i.status IN ('inbox', 'proposed') AND i.assigned_by IS NULL
+         WHERE i.status IN ('inbox', 'proposed', 'kept') AND i.assigned_by IS NULL
          GROUP BY i.id, b.hash
          ORDER BY i.id, b.preferred DESC, b.role = 'main' DESC, min(l.path)",
     )?;
@@ -901,7 +914,7 @@ fn load_items(conn: &Connection) -> Result<Vec<ItemRow>> {
         "SELECT i.id, min(l.path)
          FROM items i
          JOIN locations l ON l.item_id = i.id AND l.state = 'pending'
-         WHERE i.status IN ('inbox', 'proposed') AND i.assigned_by IS NULL
+         WHERE i.status IN ('inbox', 'proposed', 'kept') AND i.assigned_by IS NULL
          GROUP BY i.id
          ORDER BY i.id",
     )?;

@@ -290,3 +290,40 @@ fn an_answers_publisher_and_series_place_the_item() {
     assert!(!after.item.placed);
     assert_eq!(names(&library, &second), ["Marvel", "X-Men"]);
 }
+
+/// Items in a folder left as it is take the assistant's type, tags and fields, but no
+/// folder levels: they stay where they are.
+#[test]
+fn a_kept_folder_takes_no_place_from_an_answer() {
+    archivist_core::home::isolate_for_tests();
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    write(root, "Maps/scan_0042.cbz", b"a map");
+    let mut library = Library::create(root, "Comics", "comics").unwrap();
+    let mut config = library.config().clone();
+    config.organize.folders.push(archivist_core::FolderScheme {
+        path: "Maps".into(),
+        scheme: archivist_core::FolderSchemeKind::Keep,
+    });
+    library.save_config(config).unwrap();
+    let cancel = AtomicBool::new(false);
+    library.scan(&NoProgress, &cancel).unwrap();
+    library.analyze(&NoProgress, &cancel).unwrap();
+    let reader = ReadOnlyLibrary::open(root).unwrap();
+    let uid = reader.assistant_pending(10).unwrap()[0].uid.clone();
+    let answer = Answer {
+        uid: uid.clone(),
+        fields: BTreeMap::from([
+            ("title".into(), "Harbor".into()),
+            ("publisher".into(), "Image".into()),
+            ("series".into(), "Saga".into()),
+        ]),
+        ..Answer::default()
+    };
+    assistant::queue(&reader.meta_dir(), &answer).unwrap();
+    library.assistant_import().unwrap();
+    let item = library.catalog().item_get(&uid).unwrap().unwrap();
+    assert_eq!(item.item.status, "kept");
+    assert!(!item.item.placed, "{:?}", item.item.path);
+    assert_eq!(item.item.title, "Harbor");
+}

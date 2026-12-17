@@ -66,6 +66,66 @@ pub struct LibraryConfig {
 #[serde(default)]
 pub struct OrganizeConfig {
     pub enabled: bool,
+    /// Folders organized another way than the library's schema (`[[organize.folder]]`):
+    /// the deepest one around an item's file decides.
+    #[serde(rename = "folder", skip_serializing_if = "Vec::is_empty")]
+    pub folders: Vec<FolderScheme>,
+}
+
+/// A folder of the library with its own way of being organized.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FolderScheme {
+    /// The folder, relative to the library root (`Maps`, `Art/Tokens`).
+    pub path: String,
+    pub scheme: FolderSchemeKind,
+}
+
+/// How a [`FolderScheme`]'s items are organized.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum FolderSchemeKind {
+    /// Left as they are: catalogued, typed and tagged, but never given a place, never
+    /// in review or Unsorted, never moved (item status `kept`).
+    Keep,
+}
+
+impl OrganizeConfig {
+    /// The scheme of the deepest folder around `path` (a library-relative file or
+    /// folder path) that has one; `None`: the library's schema.
+    pub fn folder_scheme(&self, path: &str) -> Option<FolderSchemeKind> {
+        let path = folder_key(path);
+        self.folders
+            .iter()
+            .filter(|f| {
+                let folder = folder_key(&f.path);
+                !folder.is_empty()
+                    && (path == folder
+                        || path
+                            .strip_prefix(&folder)
+                            .is_some_and(|rest| rest.starts_with('/')))
+            })
+            .max_by_key(|f| folder_key(&f.path).len())
+            .map(|f| f.scheme)
+    }
+
+    /// Whether the item at `path` is left as it is ([`FolderSchemeKind::Keep`]).
+    pub fn keeps(&self, path: &str) -> bool {
+        self.folder_scheme(path) == Some(FolderSchemeKind::Keep)
+    }
+}
+
+/// A path compared folder by folder: `/` separators, no leading or trailing ones, NFC,
+/// case ignored (Windows and macOS folders are).
+fn folder_key(path: &str) -> String {
+    use unicode_normalization::UnicodeNormalization;
+    path.replace('\\', "/")
+        .split('/')
+        .filter(|c| !c.is_empty() && *c != ".")
+        .collect::<Vec<_>>()
+        .join("/")
+        .nfc()
+        .collect::<String>()
+        .to_lowercase()
 }
 
 /// The kinds of item this library holds (`[types]` in `library.toml`): a closed list, so
@@ -84,7 +144,10 @@ impl Default for OrganizeConfig {
     /// On for a `library.toml` without the section and for [`Library::create`]; the app
     /// creates its libraries with organizing off.
     fn default() -> Self {
-        OrganizeConfig { enabled: true }
+        OrganizeConfig {
+            enabled: true,
+            folders: Vec::new(),
+        }
     }
 }
 
@@ -728,6 +791,7 @@ impl Library {
         crate::schema::Template::parse(&config.schema.fallback)?;
         crate::scan::validate_config(&config.scan)?;
         validate_types(&mut config.types)?;
+        validate_folders(&mut config.organize)?;
 
         let path = self.meta_dir().join(CONFIG_FILE);
         let _guard = config_write_lock();
@@ -1056,7 +1120,7 @@ impl Library {
             &self.config.schema,
             &seed,
             self.renderer.as_ref(),
-            self.config.organize.enabled,
+            &self.config.organize,
             progress,
             cancel,
         )?;
@@ -1105,7 +1169,7 @@ impl Library {
             &mut self.catalog,
             &self.config.schema,
             &seed,
-            self.config.organize.enabled,
+            &self.config.organize,
         )
     }
 
@@ -1255,6 +1319,34 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
 /// Longest type name.
 const MAX_TYPE_CHARS: usize = 40;
 
+/// Folder schemes name folders inside the library, each once (written the way the
+/// library writes paths: `/` separators, no leading or trailing one).
+fn validate_folders(organize: &mut OrganizeConfig) -> Result<()> {
+    let mut seen = std::collections::HashSet::new();
+    for folder in &mut organize.folders {
+        let clean = folder
+            .path
+            .replace('\\', "/")
+            .split('/')
+            .filter(|c| !c.is_empty() && *c != ".")
+            .collect::<Vec<_>>()
+            .join("/");
+        if clean.is_empty() || clean.split('/').any(|c| c == "..") || clean.contains(':') {
+            return Err(Error::Conflict(format!(
+                "'{}' isn't a folder inside the library",
+                folder.path
+            )));
+        }
+        if !seen.insert(folder_key(&clean)) {
+            return Err(Error::Conflict(format!(
+                "the folder '{clean}' has two schemes"
+            )));
+        }
+        folder.path = clean;
+    }
+    Ok(())
+}
+
 /// Types must have names, once each (case does not count); hidden ones must be types.
 fn validate_types(types: &mut TypesConfig) -> Result<()> {
     let mut seen = std::collections::HashSet::new();
@@ -1310,7 +1402,7 @@ fn merge_toml(current: &str, config: &LibraryConfig) -> Result<String> {
                     .filter(|(sub, old)| !table.contains_key(sub) && !old.is_table_like())
                     .map(|(sub, _)| sub.to_owned())
                     .collect();
-                // Keys the config models but no longer has (none today; keeps it exact).
+                // Keys the config models but no longer has (the last `[[organize.folder]]`).
                 for sub in stale {
                     if is_modelled(key, &sub) {
                         existing.remove(&sub);
@@ -1339,6 +1431,7 @@ fn is_modelled(table: &str, key: &str) -> bool {
             "schema",
             "levels" | "tag_levels" | "item" | "template" | "fallback"
         ) | ("scan", "extensions" | "ignore")
+            | ("organize", "enabled" | "folder")
             | ("filing", "mode" | "inbox")
             | ("backups", "keep")
     )
@@ -1347,6 +1440,26 @@ fn is_modelled(table: &str, key: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_deepest_folder_scheme_decides() {
+        let keep = |path: &str| FolderScheme {
+            path: path.into(),
+            scheme: FolderSchemeKind::Keep,
+        };
+        let organize = OrganizeConfig {
+            enabled: true,
+            folders: vec![keep("Maps"), keep("D&D/5e/Maps")],
+        };
+        assert!(organize.keeps("Maps/Forest/clearing.jpg"));
+        assert!(organize.keeps("maps/harbor.png"), "case is ignored");
+        assert!(organize.keeps("Maps"));
+        assert!(organize.keeps("D&D/5e/Maps/castle.jpg"));
+        assert!(!organize.keeps("Mapsx/a.jpg"), "whole folder names only");
+        assert!(!organize.keeps("D&D/5e/Adventures/Maps/castle.jpg"));
+        assert!(!organize.keeps("Tokens/goblin.png"));
+        assert_eq!(OrganizeConfig::default().folder_scheme("Maps/a.jpg"), None);
+    }
 
     #[test]
     fn create_then_open_round_trips() {

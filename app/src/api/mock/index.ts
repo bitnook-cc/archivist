@@ -516,6 +516,7 @@ function openSession(info: LibraryInfo, lib: MLibrary) {
       hiddenTypes: [...info.hiddenTypes],
       filingMode: "move",
       ignore: ["**/Scans in progress/**", "**/*.part"],
+      keptFolders: [],
     },
     journals: seeded ? seedJournals() : [],
   };
@@ -524,6 +525,21 @@ function openSession(info: LibraryInfo, lib: MLibrary) {
   const r = recent.find((x) => x.root === info.root);
   if (r) r.openedAt = new Date().toISOString();
   else recent.unshift({ root: info.root, name: info.name, kind: info.kind, openedAt: new Date().toISOString(), available: true });
+}
+
+/** Items in a folder left as it is wait nowhere (`kept`); others come back (like the core's analysis). */
+export function keepFolders(lib: MLibrary, folders: string[]) {
+  const keys = folders.map((f) => f.replace(/^\/+|\/+$/g, "").toLowerCase()).filter(Boolean);
+  const kept = (path: string) => keys.some((k) => path.toLowerCase() === k || path.toLowerCase().startsWith(`${k}/`));
+  for (const it of lib.items) {
+    const path = it.files[0]?.path ?? "";
+    if ((it.status === "inbox" || it.status === "proposed") && kept(path)) {
+      it.status = "kept";
+      it.proposal = null;
+    } else if (it.status === "kept" && !kept(path)) {
+      it.status = "inbox";
+    }
+  }
 }
 
 /** Organizing is off: no item keeps a suggested place (like the core's analysis). */
@@ -1880,6 +1896,7 @@ export const mockBackend: Backend = {
     s.settings = JSON.parse(JSON.stringify(settings)) as LibrarySettings;
     s.info = { ...s.info, name: settings.name, levels: settings.levels, tagLevels: settings.tagLevels ?? [], template: settings.template, organize: settings.organize, types: settings.types, hiddenTypes: settings.hiddenTypes };
     if (!settings.organize) dropProposals(s.lib);
+    keepFolders(s.lib, settings.organize ? settings.keptFolders : []);
     const r = recent.find((x) => x.root === s.info.root);
     if (r) r.name = settings.name;
     return s.info;

@@ -85,6 +85,7 @@ export function formatDate(iso: string) {
 export const STATUS: Record<ItemStatus, { label: string; tone: Tone }> = {
   inbox: { label: "Unsorted", tone: "neutral" },
   proposed: { label: "Needs review", tone: "accent" },
+  kept: { label: "Left as it is", tone: "neutral" },
   accepted: { label: "Ready to organize", tone: "primary" },
   filed: { label: "Organized", tone: "success" },
 };

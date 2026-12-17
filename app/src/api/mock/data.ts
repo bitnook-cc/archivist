@@ -37,7 +37,7 @@ export interface MNode {
 export interface MItem {
   uid: string;
   title: string;
-  status: "inbox" | "proposed" | "accepted" | "filed";
+  status: "inbox" | "proposed" | "kept" | "accepted" | "filed";
   /** The item's place: one value per folder level, outermost first (design §4.3); empty = no place. */
   place: number[];
   fields: Record<string, string>;

@@ -325,6 +325,10 @@ fallback = "_Unsorted/{original_path}"      # where items with missing levels go
 [organize]
 enabled   = false         # suggest places and organize (§6); off: a searchable catalog
 
+[[organize.folder]]       # a folder with its own scheme (§6): the deepest one decides
+path      = "Maps"
+scheme    = "keep"        # left as it is: catalogued, never placed or moved
+
 [filing]
 mode      = "move"        # "move" | "catalog-only" (never touch files)
 inbox     = "_Inbox"
@@ -716,7 +720,7 @@ CREATE TABLE items (
   leaf_node INTEGER REFERENCES nodes,      -- v11: always NULL; the place is in item_tags (§4.3)
   fields    TEXT NOT NULL DEFAULT '{}',    -- JSON: volume, year, issue, isbn, category…
   reading   TEXT NOT NULL DEFAULT 'unmarked',
-  status    TEXT NOT NULL DEFAULT 'inbox'  -- 'inbox' | 'proposed' | 'accepted' | 'filed'
+  status    TEXT NOT NULL DEFAULT 'inbox'  -- 'inbox' | 'proposed' | 'kept' | 'accepted' | 'filed'
 );
 CREATE TABLE item_tags (                    -- tags (§4.2) and place values (§4.3)
   item_id INTEGER NOT NULL REFERENCES items ON DELETE CASCADE,
@@ -1016,12 +1020,26 @@ scan → extract signals → resolve to nodes → propose ontology → user revi
 searchable catalog of its files: a scan still records every file, extracts its signals,
 groups files into items (§6.5), tags them (§4.2), draws covers and indexes text (§6.6),
 but analysis suggests no places, and drops any suggestions and unused proposed places left
-from when it was on (`analyze(.., suggest: false)`). Nothing waits for review or for
+from when it was on (`analyze(.., organize)` with `enabled = false`). Nothing waits for review or for
 Organize. Turning it on suggests places right away from the stored signals
 (`Library::refresh_suggestions`, no file is read); turning it off drops them again. Items
 already placed or filed keep their place. The app creates libraries with organizing off
 (the "Suggest folders and organize" switch when creating, or Library Settings › General);
 a `library.toml` without the section, the CLI and `Library::create` keep it on.
+
+**Folders with their own scheme** (`[[organize.folder]]`, `FolderScheme`): a folder (and
+everything below it; the deepest such folder decides, folder names compared whole and
+without case) can be organized another way than the library's schema. The one scheme so
+far is `keep`: the folder is left as it is, for things that have no place in the schema
+(a TTRPG library's top-level `Maps/` or `Tokens/`, which have no system). Its undecided
+items are still grouped, tagged, typed, covered and indexed, but analysis gives them no
+suggestion and the status `kept` instead of `inbox`/`proposed`, so they are neither in
+review nor Unsorted, and Organize (which moves accepted items only) never moves them. An
+assistant's folder levels are ignored for them (its type, tags and fields are kept), and
+`library_info` lists the folders. The user can still place one by hand: that is a
+decision like any other. Removing the folder makes its items undecided again on the next
+analysis. Set in Settings › Folder structure ("Folders left as they are") or from a
+folder's right-click menu ("Leave this folder as it is").
 
 ### 6.1 Signal extraction (offline, always on)
 

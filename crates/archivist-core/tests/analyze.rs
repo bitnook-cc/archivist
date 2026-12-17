@@ -1605,3 +1605,78 @@ fn without_organizing_nothing_is_suggested() {
         "proposed places are dropped with their suggestions: {nodes:?}"
     );
 }
+
+/// A folder left as it is (`[[organize.folder]]`, `scheme = "keep"`): its items are
+/// catalogued but get no place, wait neither in review nor in the inbox, and come back
+/// when the folder is organized again.
+#[test]
+fn a_folder_left_as_it_is_gets_no_places() {
+    archivist_core::home::isolate_for_tests();
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    write(
+        root,
+        "D&D/5e/Adventures/Curse of Strahd/Curse of Strahd.pdf",
+        &pdf("Curse of Strahd", "Adventure"),
+    );
+    write(root, "Maps/Forest/Forest Clearing.zip", &junk("forest"));
+    write(root, "Maps/Harbor.pdf", &junk("harbor"));
+    write(root, "Tokens/Goblin.zip", &junk("goblin"));
+    let mut library = Library::create(root, "RPGs", "ttrpg").unwrap();
+    let mut config = library.config().clone();
+    config.organize.folders.push(archivist_core::FolderScheme {
+        path: "/maps/".into(),
+        scheme: archivist_core::FolderSchemeKind::Keep,
+    });
+    library.save_config(config).unwrap();
+    assert_eq!(
+        library.config().organize.folders[0].path,
+        "maps",
+        "written cleanly"
+    );
+    analyze(&mut library);
+
+    let status = |library: &Library, rel: &str| {
+        let item = library
+            .catalog()
+            .item_get(&uid_of(library, rel))
+            .unwrap()
+            .unwrap();
+        (item.item.status, item.suggestion.is_some())
+    };
+    for rel in ["Maps/Forest/Forest Clearing.zip", "Maps/Harbor.pdf"] {
+        assert_eq!(status(&library, rel), ("kept".into(), false), "{rel}");
+    }
+    assert_ne!(status(&library, "Tokens/Goblin.zip").0, "kept");
+    assert_eq!(
+        status(
+            &library,
+            "D&D/5e/Adventures/Curse of Strahd/Curse of Strahd.pdf"
+        )
+        .0,
+        "proposed"
+    );
+    let stats = library.catalog().stats().unwrap();
+    assert_eq!(stats.items, 4);
+    assert_eq!(
+        stats.items_inbox, 1,
+        "only the token is unsorted: {stats:?}"
+    );
+
+    // Organized again: the maps wait for a place like everything else.
+    let mut config = library.config().clone();
+    config.organize.folders.clear();
+    library.save_config(config).unwrap();
+    library.refresh_suggestions().unwrap();
+    assert_ne!(status(&library, "Maps/Harbor.pdf").0, "kept");
+
+    // Two schemes for one folder are refused.
+    let mut config = library.config().clone();
+    for path in ["Maps", "maps/"] {
+        config.organize.folders.push(archivist_core::FolderScheme {
+            path: path.into(),
+            scheme: archivist_core::FolderSchemeKind::Keep,
+        });
+    }
+    assert!(library.save_config(config).is_err());
+}

@@ -492,7 +492,8 @@ fn remember_before(conn: &Connection, id: i64) -> Result<()> {
 /// level it names gets that value (one the library has by that name or alias, else a
 /// new proposed one), the item's other levels keep theirs. An undecided item that then
 /// has every required level is placed: `accepted`, assigned by the assistant, its
-/// suggestion gone. A place the user chose stays.
+/// suggestion gone. A place the user chose stays; an item in a folder left as it is
+/// (`kept`) gets none.
 fn set_place(
     conn: &Connection,
     config: &LibraryConfig,
@@ -510,12 +511,13 @@ fn set_place(
     if given.is_empty() {
         return Ok(());
     }
-    let by_user: bool = conn.query_row(
-        "SELECT assigned_by IS 'user' FROM items WHERE id = ?1",
+    // A place the user chose stays, and an item in a folder left as it is gets none.
+    let leave: bool = conn.query_row(
+        "SELECT assigned_by IS 'user' OR status = 'kept' FROM items WHERE id = ?1",
         [id],
         |r| r.get(0),
     )?;
-    if by_user {
+    if leave {
         return Ok(());
     }
     remember_before(conn, id)?;

@@ -596,6 +596,9 @@ pub struct LibrarySettings {
     pub hidden_types: Vec<String>,
     pub filing_mode: String,
     pub ignore: Vec<String>,
+    /// Folders left as they are (`[[organize.folder]]` with `scheme = "keep"`).
+    #[serde(default)]
+    pub kept_folders: Vec<String>,
 }
 
 /// `library_stats` result: the item-list counts plus review progress.

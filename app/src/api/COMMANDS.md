@@ -179,7 +179,7 @@ runs. Reads keep working. The UI disables those buttons with that text as a tool
 { "items": ItemSummary[], "total": 2003, "nextCursor": "opaque" | null }
 
 // ItemSummary
-{ "uid": "itm_…", "title": "Saga v01", "status": "inbox" | "proposed" | "accepted" | "filed",
+{ "uid": "itm_…", "title": "Saga v01", "status": "inbox" | "proposed" | "kept" | "accepted" | "filed",
   "path": [ { "id": 1, "type": "publisher", "name": "Image" }, { "id": 7, "type": "series", "name": "Saga" } ],
   "fields": { "volume": "1", "year": "2012" },     // string values
   "thumb": "/abs/…/.archivist/thumbs/ab/<hash>-256.jpg" | null,   // file path; the webview converts it
@@ -459,7 +459,9 @@ template path (0 in catalog-only mode).
   "types": ["Core rules", "Adventure", "Map"], // the library's item types (closed list, design §4.2)
   "hiddenTypes": ["Map"],                 // left out of the lists unless shown
   "filingMode": "move" | "catalog-only",
-  "ignore": ["**/Scans in progress/**"] }
+  "ignore": ["**/Scans in progress/**"],
+  "keptFolders": ["Maps"] }               // folders left as they are ([[organize.folder]] keep):
+                                          // their items get no place (status "kept"), never move
 ```
 
 Secrets (API keys) are never part of this payload; they live in the OS keychain.

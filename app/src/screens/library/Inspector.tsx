@@ -106,7 +106,9 @@ function InspectorBody({ item }: { item: Item }) {
           </div>
         ) : (
           <>
-            <p className="insp__muted">Not sorted yet.</p>
+            <p className="insp__muted">
+              {item.status === "kept" ? "Its folder is left as it is, so Archivist doesn’t suggest a place for it." : "Not sorted yet."}
+            </p>
             {/* Items analysis couldn't place can still get a place (F3). */}
             <Button
               size="sm"

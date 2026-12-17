@@ -125,7 +125,8 @@ export interface RecentLibrary {
  * accepted = has a place in the hierarchy but its files have not been moved yet,
  * filed = organized on disk.
  */
-export type ItemStatus = "inbox" | "proposed" | "accepted" | "filed";
+/** `kept`: in a folder left as it is (Settings › Organizing): never placed, never moved. */
+export type ItemStatus = "inbox" | "proposed" | "kept" | "accepted" | "filed";
 
 export interface NodeRef {
   id: number;
@@ -851,6 +852,8 @@ export interface LibrarySettings {
   hiddenTypes: string[];
   filingMode: "move" | "catalog-only";
   ignore: string[];
+  /** Folders left as they are: their items get no place and never move (status `kept`). */
+  keptFolders: string[];
 }
 
 /** `items_forget_missing`: what "Remove from library" removed. */

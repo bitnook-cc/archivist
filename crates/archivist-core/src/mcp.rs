@@ -470,6 +470,13 @@ fn library_info(library: &ReadOnlyLibrary) -> Result<Vec<Value>> {
         .collect();
     let progress = library.assistant_progress()?;
     let reading = assistant::allowed(library.id());
+    let kept: Vec<&str> = config
+        .organize
+        .folders
+        .iter()
+        .filter(|f| f.scheme == crate::FolderSchemeKind::Keep)
+        .map(|f| f.path.as_str())
+        .collect();
     Ok(vec![text(pretty(&json!({
         "name": config.name,
         "kind": config.kind,
@@ -478,6 +485,7 @@ fn library_info(library: &ReadOnlyLibrary) -> Result<Vec<Value>> {
         "fields": ["title", "series", "volume", "issue", "year", "author", "publisher", "isbn"],
         "levels": config.schema.levels,
         "file_names": config.schema.template,
+        "folders_left_as_they_are": kept,
         "progress": progress,
         "can_read_files": reading,
         "how_to": [
@@ -485,6 +493,7 @@ fn library_info(library: &ReadOnlyLibrary) -> Result<Vec<Value>> {
             "type: exactly one of `types` (e.g. a battle map is \"Map\", a single monster's stat block \"Monster\", a subclass or class option \"Character option\").",
             "tags: per tag group id, a few short values. Reuse values_in_use where they fit; add new ones when needed. For maps, describe what is shown (\"Ship\", \"Harbor\", \"Dungeon\", \"Forest\", \"Naval combat\").",
             "fields: only what you are sure of (title, series, volume, year, publisher…). They go on the item right away. The folder `levels` (e.g. publisher and series) are where the item belongs: naming all of them places it, and the user's Organize makes its folders from them and its file name with `file_names` (e.g. {title}, {volume}, {year}). Reuse the spellings of values_in_use and of other items' fields. Give a clean, properly capitalized title (\"Curse of Strahd\", not \"cos_final_v2\"), without the volume, edition or file type in it.",
+            "Items in folders_left_as_they_are stay where they are: give them a type, tags and fields, but no folder levels (they are ignored there).",
             "read_item shows the first pages' text, or pictures for maps and comics. Titles and paths often say enough; read only when they don't.",
             if reading { "Reading files is allowed." } else { assistant::NOT_ALLOWED },
         ],
