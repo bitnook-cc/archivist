@@ -458,6 +458,38 @@ rows AS (
   LEFT JOIN suggestions g ON g.item_id = i.id)
 ";
 
+/// [`ROWS_CTE`] for the one item whose uid is `?1`: its statistics are computed from its
+/// own files only. SQLite doesn't narrow the grouped statistics by the outer `WHERE`, so
+/// the full CTE costs a pass over the whole catalog for every item it is asked for.
+static ROWS_CTE_ONE: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    const ITEM: &str = "(SELECT id FROM items WHERE uid = ?1)";
+    let mut sql = ROWS_CTE.to_owned();
+    for (from, to) in [
+        (
+            "FROM locations WHERE hash IS NOT NULL AND",
+            format!(
+                "FROM locations WHERE hash IN (SELECT hash FROM blobs WHERE item_id = {ITEM}) AND"
+            ),
+        ),
+        (
+            "FROM locations WHERE item_id IS NOT NULL AND",
+            format!("FROM locations WHERE item_id = {ITEM} AND"),
+        ),
+        (
+            "WHERE b.item_id IS NOT NULL GROUP BY b.item_id",
+            format!("WHERE b.item_id = {ITEM} GROUP BY b.item_id"),
+        ),
+        (
+            "LEFT JOIN suggestions g ON g.item_id = i.id)",
+            "LEFT JOIN suggestions g ON g.item_id = i.id WHERE i.uid = ?1)".to_owned(),
+        ),
+    ] {
+        assert_eq!(sql.matches(from).count(), 1, "ROWS_CTE changed: {from}");
+        sql = sql.replace(from, &to);
+    }
+    sql
+});
+
 const ROW_COLUMNS: &str = "r.id, r.uid, r.title, r.status, r.reading, r.placed, r.fields, \
      r.files, r.size, r.added, r.dup, r.missing, r.confidence, r.suggested, r.sort_title, \
      r.online_only, r.images";
@@ -886,7 +918,10 @@ impl Catalog {
 
     /// The summary row of one item.
     fn item_summary(&self, uid: &str) -> Result<Option<ItemSummary>> {
-        let sql = format!("{ROWS_CTE} SELECT {ROW_COLUMNS} FROM rows r WHERE r.uid = ?1");
+        let sql = format!(
+            "{} SELECT {ROW_COLUMNS} FROM rows r WHERE r.uid = ?1",
+            *ROWS_CTE_ONE
+        );
         let row = self
             .conn()
             .query_row(&sql, [uid], summary_from_row)
