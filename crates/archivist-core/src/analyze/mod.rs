@@ -280,6 +280,9 @@ fn resolve_rounds(
         ontology::bump_rev(&tx)?;
     }
     tx.commit()?;
+    // A scan and its analysis are where the catalog grows: the planner's statistics
+    // follow (see `Catalog::optimize`).
+    catalog.optimize()?;
     Ok(report)
 }
 

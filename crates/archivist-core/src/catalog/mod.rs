@@ -94,7 +94,19 @@ impl Catalog {
         crate::format::register_sql(&conn)?;
         let mut catalog = Catalog { conn };
         catalog.migrate()?;
+        catalog.optimize()?;
         Ok(catalog)
+    }
+
+    /// Keep the query planner's statistics current: analyze the tables that have none
+    /// yet or grew a lot since (quick when nothing changed). Without them SQLite takes
+    /// `state = 'present'`, which nearly every location matches, for as selective as a
+    /// file's hash, and per-item lookups scan every location: on a library of 11,000
+    /// items, the covers alone took minutes after an import.
+    pub(crate) fn optimize(&self) -> Result<()> {
+        self.conn
+            .execute_batch("PRAGMA analysis_limit = 1000; PRAGMA optimize = 0x10002;")?;
+        Ok(())
     }
 
     /// Apply all pending migrations, each in its own transaction.
@@ -544,6 +556,54 @@ pub(crate) fn squashed_words(title: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// After an import, nearly every location is present: per-item lookups must still
+    /// find a file's locations by its hash, not by their state.
+    #[test]
+    fn lookups_by_hash_survive_an_import() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("catalog.sqlite3");
+        {
+            let catalog = Catalog::open(&path).unwrap();
+            let tx = catalog.conn.unchecked_transaction().unwrap();
+            for i in 0..3000i64 {
+                let hash = blake3::hash(&i.to_le_bytes());
+                let hash = hash.as_bytes().as_slice();
+                tx.execute(
+                    "INSERT INTO items(id, uid, title) VALUES (?1, ?2, ?2)",
+                    params![i + 1, format!("item-{i}")],
+                )
+                .unwrap();
+                tx.execute(
+                    "INSERT INTO blobs(hash, size, media_type, item_id, first_seen)
+                     VALUES (?1, 1, 'image/png', ?2, 0)",
+                    params![hash, i + 1],
+                )
+                .unwrap();
+                tx.execute(
+                    "INSERT INTO locations(path, hash, size, mtime) VALUES (?1, ?2, 1, 0)",
+                    params![format!("maps/{i}.png"), hash],
+                )
+                .unwrap();
+            }
+            tx.commit().unwrap();
+            // What the analysis after an import does.
+            catalog.optimize().unwrap();
+        }
+        let catalog = Catalog::open(&path).unwrap();
+        let plan: Vec<String> = catalog
+            .conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {}", crate::thumbs::COVER_SQL))
+            .unwrap()
+            .query_map([1], |r| r.get(3))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert!(
+            plan.iter().any(|step| step.contains("locations_hash")),
+            "{plan:?}"
+        );
+    }
 
     #[test]
     fn display_titles_name_the_volume_once() {
