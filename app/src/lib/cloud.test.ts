@@ -104,6 +104,7 @@ describe("progress", () => {
     expect(progressText(progress({}))).toBe("Downloading 12 of 42 files · 1.1 of 3.8 GB");
     expect(progressText(progress({ filesTotal: 1, filesDone: 0, bytesTotal: 240 * MB, bytesDone: 120 * MB }))).toBe("Downloading 1 file · 120 of 240 MB");
     expect(progressText(progress({ action: "free-up", filesDone: 3, filesTotal: 12, bytesDone: 0.5 * GB, bytesTotal: 2.1 * GB }))).toBe("Freeing up space · 3 of 12 files · 512 MB of 2.1 GB");
+    expect(progressText(progress({ action: "free-up", filesDone: 0, filesTotal: 1, bytesDone: 0, bytesTotal: 240 * MB }))).toBe("Freeing up space · waiting for your cloud app · 1 file, 240 MB");
   });
 
   it("ends with what happened", () => {

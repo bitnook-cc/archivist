@@ -285,6 +285,12 @@ Decisions:
     "Free up space", `attrib +U -P`); the client dehydrates in its own time and the
     app waits up to two minutes for the files to turn into placeholders
     (`CfDehydratePlaceholder` is meant for the sync provider and is not used).
+    *Dropbox* is the exception (checked with version 283): it takes the unpinned mark
+    off again within seconds and keeps the content, and `CfDehydratePlaceholder` hangs.
+    In its sync root (provider name "Dropbox") freeing up calls Dropbox's own "Make
+    online-only" menu command instead (`cloud/dropbox.rs`: its `IExplorerCommand`, by
+    class id, up to 100 files per call), which works within a second or two; if that
+    can't be called, the mark is set as for the others.
   - *macOS*. iCloud Drive (`isUbiquitousItemAtURL`, or an old `.Name.icloud` stub):
     `startDownloadingUbiquitousItemAtURL:` (then read through, or wait for the stub to
     go) and `evictUbiquitousItemAtURL:` (objc2-foundation, safe bindings). File Provider
@@ -304,8 +310,8 @@ Decisions:
   file being downloaded is unpinned again (made online-only, as it was), finished files
   stay. Freeing up only stops waiting; what was asked for may still be done by the
   client. Closing the library stops a request the same way. Not verified against real
-  clients: whether OneDrive, Dropbox and iCloud for Windows honour pin/unpin promptly
-  (no safe test sync root was available); the flow is tested with a fake client.
+  clients: whether OneDrive and iCloud for Windows honour pin/unpin promptly (no safe
+  test sync root was available); the flow is tested with a fake client.
 
 ### `library.toml`
 
