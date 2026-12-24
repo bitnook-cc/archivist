@@ -15,6 +15,7 @@ mod mcp_clients;
 mod menu;
 mod organize;
 mod reader;
+mod reader_log;
 mod recent;
 mod review;
 mod search;

@@ -161,6 +161,25 @@ fn a_crash_fails_that_page_and_a_new_helper_draws_the_others() {
     assert_eq!(starts(&path), 2);
 }
 
+#[test]
+fn a_crashed_page_is_tried_once_more_when_the_reader_asks_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = pdf(dir.path(), "crash.pdf");
+    let book = PdfBook::open(&fake(dir.path()), &path, Duration::from_secs(60)).unwrap();
+    // More crashes than MAX_CRASHES: each asked-for retry gets one helper, no more.
+    let tries = archivist_core::reader::pdf::MAX_CRASHES as usize + 2;
+    for n in 1..=tries {
+        assert!(matches!(book.page(1, 800), Err(ReaderError::Crashed(_))));
+        assert_eq!(starts(&path), n);
+        assert!(matches!(book.page(1, 800), Err(ReaderError::Crashed(_))));
+        assert_eq!(starts(&path), n, "refused until asked for again");
+        book.allow_retry(1);
+    }
+    // Another page of a document that crashed that often draws once asked for again.
+    book.allow_retry(2);
+    assert!(book.page(2, 800).is_ok());
+}
+
 /// Review X6: a page that misses its time limit is stopped, but it is not a crash:
 /// asked again it gets a longer limit, and timeouts never disable the document.
 #[test]

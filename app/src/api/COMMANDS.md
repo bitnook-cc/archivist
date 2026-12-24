@@ -778,7 +778,8 @@ not an error: the reader shows the hit's snippet in a small banner instead.
 **Pages** are not commands: the webview loads them from the **`archivist-page`** URI scheme,
 `convertFileSrc("<token>/<n>", "archivist-page")` → `archivist-page://localhost/<token>%2F<n>`
 (Windows: `http://archivist-page.localhost/<token>%2F<n>`). PDFs take `?w=<device pixels>`
-(16–4096, JPEG); comics and images answer the page's own bytes and type; an EPUB is
+(16–4096, JPEG); a page asked for again after it couldn't be shown carries `retry=<n>` (a PDF page the
+helper crashed on is then tried once more); a failure answers its reason as plain text; comics and images answer the page's own bytes and type; an EPUB is
 never sent whole: `<token>/entries` lists its files (`[{ name, size }]`, JSON) and
 `<token>/entry?n=<name, encodeURIComponent>` is one of them (at most 64 MB; `422` when the book has
 no such file), for the webview's renderer (`Backend.readerEpubLoader`). Only `GET`,

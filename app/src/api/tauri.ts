@@ -242,7 +242,10 @@ export const tauriBackend: Backend = {
   readerSetRtl: (token, rtl) => invoke<void>("reader_set_rtl", { token, rtl }),
   // Pages come from the reader's own URI scheme, scoped to the open book's token:
   // archivist-page://localhost/<token>%2F<n> (Windows: http://archivist-page.localhost/…).
-  readerPageUrl: (book, page, width) => convertFileSrc(`${book.token}/${page}`, PAGE_SCHEME) + (width ? `?w=${Math.round(width)}` : ""),
+  readerPageUrl: (book, page, width, retry) => {
+    const query = [width && `w=${Math.round(width)}`, retry && `retry=${retry}`].filter(Boolean).join("&");
+    return convertFileSrc(`${book.token}/${page}`, PAGE_SCHEME) + (query ? `?${query}` : "");
+  },
   readerEpubLoader: async (book) => {
     const url = (page: string) => convertFileSrc(`${book.token}/${page}`, PAGE_SCHEME);
     const failed = async (res: Response) => new Error((await res.text()) || "The book couldn't be read.");

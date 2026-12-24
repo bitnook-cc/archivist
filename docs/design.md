@@ -2427,8 +2427,13 @@ library". Light and dark follow the app.
   kind on this computer (comics default to one page fitted, PDFs to the strip fitted to
   the width). PDF pages are asked for at the width they are shown × the device pixel
   ratio, rounded up to 128 px steps (so sizes share the cache), at most 4096; the next
-  two views and the previous one are fetched ahead. A page that can't be drawn shows
-  "This page couldn't be shown" and, for a PDF, **Open in your PDF app**. The navigation
+  two views and the previous one are fetched ahead. A page that can't be loaded is
+  asked for once more by itself; if that fails too it shows "This page couldn't be
+  shown", the reason, **Try again** and, for a PDF, **Open in your PDF app**, and turning
+  back to it later tries afresh. A retry (`retry=<n>`) also lets a PDF page the helper
+  crashed on start a helper once more (`PdfBook::allow_retry`). Pages that failed, and
+  retries that worked, are logged on this computer (`logs/reader.log` in the local
+  Archivist folder, at most 1 MB plus the file before it). The navigation
   rules are pure functions (`app/src/screens/reader/nav.ts`, unit tested).
 - **EPUB** (`EpubReader`): foliate-js 1.0.1 (MIT, `crates/archivist-core/THIRD-PARTY.md`)
   paginates the book (two columns on wide windows, at most 720 px a column), with text

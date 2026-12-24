@@ -2373,6 +2373,14 @@ fn the_reader_serves_pages_only_for_the_open_book() {
     assert_eq!(body, a0);
     assert_eq!(reader_get(&h.app, &page_url(&token_a, "1")).2, a1);
     assert_eq!(reader_get(&h.app, &page_url(&token_b, "0")).2, b0);
+    // Asked for again: the same page, and the log says that nothing failed here.
+    let again = format!("{}?retry=1", page_url(&token_a, "0"));
+    assert_eq!(reader_get(&h.app, &again).2, a0);
+    let log = archivist_core::home::local_dir()
+        .unwrap()
+        .join("logs/reader.log");
+    let logged = |what: &str| fs::read_to_string(&log).unwrap_or_default().contains(what);
+    assert!(logged("served on a retry"));
     // A token reaches only its own book: no page 2 in B, whatever A has.
     assert_eq!(reader_get(&h.app, &page_url(&token_a, "2")).0, 200);
     assert_eq!(reader_get(&h.app, &page_url(&token_b, "2")).0, 404);
@@ -2391,7 +2399,10 @@ fn the_reader_serves_pages_only_for_the_open_book() {
     }
     // Closing kills the token; the other book stays open.
     h.ok("reader_close", json!({ "token": token_a }));
-    assert_eq!(reader_get(&h.app, &page_url(&token_a, "0")).0, 404);
+    let (status, _, why) = reader_get(&h.app, &page_url(&token_a, "0"));
+    assert_eq!(status, 404);
+    assert!(String::from_utf8(why).unwrap().contains("was closed"));
+    assert!(logged("no longer open"));
     assert_eq!(reader_get(&h.app, &page_url(&token_b, "0")).0, 200);
     // Closing the library closes every book.
     h.ok("library_close", json!({}));

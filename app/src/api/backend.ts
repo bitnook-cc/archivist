@@ -295,7 +295,8 @@ export interface Backend {
   /** Read right to left (manga), remembered for the book's series. */
   readerSetRtl(token: string, rtl: boolean): Promise<void>;
   /** URL of page `page` (from 0); PDFs are drawn `width` device pixels wide. */
-  readerPageUrl(book: ReaderBook, page: number, width?: number): string;
+  /** `retry` (1, 2, …): the page couldn't be shown and is asked for again; a new number is a new request. */
+  readerPageUrl(book: ReaderBook, page: number, width?: number, retry?: number): string;
   /** The files of an open EPUB, read one at a time as the renderer asks for them. */
   readerEpubLoader(book: ReaderBook): Promise<EpubLoader>;
   /** Set an item's reading status (Details). */
