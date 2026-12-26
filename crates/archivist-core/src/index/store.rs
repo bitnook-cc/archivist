@@ -111,7 +111,8 @@ pub(crate) fn now() -> i64 {
 
 #[cfg(test)]
 thread_local! {
-    /// Simulate a crash when [`write_doc`] reaches this point: `"before_tx"` (text read,
+    /// Simulate a crash at this point: `"creating"` (some tables of a new index made), or
+    /// in [`write_doc`] `"before_tx"` (text read,
     /// nothing written), `"in_tx"` (rows written, transaction not committed) or
     /// `"after_tx"` (committed).
     pub(crate) static CRASH_AT: std::cell::Cell<Option<&'static str>> =
@@ -509,9 +510,13 @@ impl TextIndex {
         let conn = Connection::open(folder.path.join(DB_FILE))?;
         pragmas(&conn)?;
         conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;")?;
-        conn.execute_batch(SCHEMA)?;
         let engine = Fts5Engine;
-        engine.create(&conn)?;
+        // All tables at once: a reader looking meanwhile sees no index or a whole one.
+        let tx = conn.unchecked_transaction()?;
+        tx.execute_batch(SCHEMA)?;
+        crash_point("creating")?;
+        engine.create(&tx)?;
+        tx.commit()?;
         let index = TextIndex {
             conn,
             folder,

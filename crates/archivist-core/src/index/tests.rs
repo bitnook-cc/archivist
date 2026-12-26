@@ -5,7 +5,7 @@
 
 use super::{
     search,
-    store::{TextIndex, CRASH_AT},
+    store::{IndexFolder, TextIndex, CRASH_AT},
     worker::{PdfSource, Worker},
     SearchOptions,
 };
@@ -261,4 +261,21 @@ fn only_one_writer_at_a_time() {
     assert!(matches!(second, crate::Error::IndexBusy(_)), "{second:?}");
     drop(first);
     TextIndex::open_writer(&library).unwrap();
+}
+
+/// Whoever looks while a writer creates the index finds no index or a whole one, never
+/// some of its tables (the writer is stopped half-way here).
+#[test]
+fn a_reader_never_sees_a_half_created_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = IndexFolder {
+        path: dir.path().join("index"),
+        copy_of: None,
+    };
+    CRASH_AT.with(|c| c.set(Some("creating")));
+    assert!(TextIndex::open_writer_at(folder.clone(), "test").is_err());
+    assert!(TextIndex::open_reader_at(folder.clone()).unwrap().is_none());
+
+    drop(TextIndex::open_writer_at(folder.clone(), "test").unwrap());
+    assert!(TextIndex::open_reader_at(folder).unwrap().is_some());
 }
