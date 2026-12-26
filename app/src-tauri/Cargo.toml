@@ -16,6 +16,7 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 archivist-core.workspace = true
+dirs = "7.0.0"
 globset = "0.4"
 serde.workspace = true
 serde_json.workspace = true

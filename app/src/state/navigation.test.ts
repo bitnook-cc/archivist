@@ -23,7 +23,7 @@ afterEach(() => {
 describe("back and forward", () => {
   it("go through views, tag filters and document tabs", () => {
     const ui = useUI.getState();
-    ui.go({ kind: "node", id: 7 });
+    ui.go({ kind: "node", path: [7] });
     ui.select("x");
     ui.toggleFilter(horror);
     useReader.getState().open(book);
@@ -36,7 +36,7 @@ describe("back and forward", () => {
     expect(useUI.getState().selectedUid).toBe("x");
 
     goBack();
-    expect(useUI.getState().view).toEqual({ kind: "node", id: 7 });
+    expect(useUI.getState().view).toEqual({ kind: "node", path: [7] });
     expect(useUI.getState().filters).toEqual([]);
     goBack();
     expect(useUI.getState().view).toEqual({ kind: "list", list: "all" });
@@ -52,15 +52,15 @@ describe("back and forward", () => {
 
   it("going somewhere new drops what was ahead; the selection alone is no new place", () => {
     const ui = useUI.getState();
-    ui.go({ kind: "node", id: 1 });
-    ui.go({ kind: "node", id: 2 });
+    ui.go({ kind: "node", path: [1] });
+    ui.go({ kind: "node", path: [2] });
     goBack();
     useUI.getState().go({ kind: "folder", path: "D&D" });
     expect(canGoForward(useNavigation.getState())).toBe(false);
     useUI.getState().select("y");
     useUI.getState().select("z");
     goBack();
-    expect(useUI.getState().view).toEqual({ kind: "node", id: 1 });
+    expect(useUI.getState().view).toEqual({ kind: "node", path: [1] });
     goForward();
     expect(useUI.getState().view).toEqual({ kind: "folder", path: "D&D" });
     expect(useUI.getState().selectedUid).toBe("z");
@@ -91,7 +91,7 @@ describe("back and forward", () => {
   });
 
   it("stays put while files are being moved, and starts afresh with another library", async () => {
-    useUI.getState().go({ kind: "node", id: 1 });
+    useUI.getState().go({ kind: "node", path: [1] });
     useUI.setState({ sheetLocked: true });
     expect(goBack()).toBe(false);
     useUI.setState({ sheetLocked: false });

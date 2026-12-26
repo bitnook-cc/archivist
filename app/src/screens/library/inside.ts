@@ -8,7 +8,7 @@ import type { ActiveFilter, View } from "../../state/store";
 export function insideQueryFor(view: View, filters: ActiveFilter[], text: string, reading: ReadingStatus | null): InsideQuery {
   const q: InsideQuery = { text: text.trim() };
   if (view.kind === "list") q.list = view.list;
-  if (view.kind === "node") q.nodeId = view.id;
+  if (view.kind === "node") q.place = view.path;
   if (view.kind === "folder") q.folder = view.path;
   if (filters.length) q.tags = filters.map((f) => f.key);
   if (reading) q.reading = reading;

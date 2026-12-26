@@ -103,8 +103,8 @@ export function ReviewScreen() {
     if (busy) return toast({ title: BUSY_HINT });
     const call =
       pick.kind === "node"
-        ? () => accept.mutateAsync({ ids: [p.id], nodeId: pick.nodeId, teach: pick.teach })
-        : () => assignPath.mutateAsync({ uid: p.item.uid, names: pick.path, teach: pick.teach });
+        ? () => accept.mutateAsync({ ids: [p.id], place: pick.place, teach: pick.teach })
+        : () => assignPath.mutateAsync({ uid: p.item.uid, names: pick.path, teach: pick.teach }).then(() => 1);
     void run([p.id], call, failed).then((r) => {
       if (r === undefined) return;
       followPlace(pick.path, [p.id]);

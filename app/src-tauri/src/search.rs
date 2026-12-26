@@ -102,7 +102,7 @@ fn index_err(e: archivist_core::Error) -> String {
 fn content_filter(query: &InsideQuery) -> ContentFilter {
     let view = ItemQuery {
         list: query.list.clone(),
-        node_id: query.node_id,
+        place: query.place.clone(),
         search: None,
         tags: query.tags.clone(),
         hide_types: Vec::new(),

@@ -4,8 +4,7 @@
 //! write connection from the caller.
 
 use crate::{
-    clues,
-    detail::{self, PathCache},
+    clues, detail,
     dto::{
         AttachmentProposal, ItemProposal, NodeProposal, NodeRef, NodeType, OntologyNode,
         OntologyTree, Proposals, SuggestedNode,
@@ -106,18 +105,20 @@ pub fn node_levels(schema: &Schema) -> Vec<String> {
         .collect()
 }
 
-fn flatten(node: &TreeNode, parent: Option<i64>, out: &mut Vec<OntologyNode>) {
+fn flatten(node: &TreeNode, parent: &[i64], out: &mut Vec<OntologyNode>) {
+    let mut path = parent.to_vec();
+    path.push(node.id);
     out.push(OntologyNode {
         id: node.id,
         kind: node.type_id.clone(),
         name: node.name.clone(),
-        parent_id: parent,
+        path: path.clone(),
         count: node.items,
         pending: node.suggested,
         status: node.status.clone(),
     });
     for child in &node.children {
-        flatten(child, Some(node.id), out);
+        flatten(child, &path, out);
     }
 }
 
@@ -125,7 +126,7 @@ pub fn ontology_tree(catalog: &Catalog, config: &LibraryConfig) -> Res<OntologyT
     let forest = catalog.ontology_tree().map_err(db_err)?;
     let mut nodes = Vec::new();
     for root in &forest {
-        flatten(root, None, &mut nodes);
+        flatten(root, &[], &mut nodes);
     }
     let levels = node_levels(&config.schema);
     let mut types: Vec<NodeType> = levels
@@ -295,32 +296,44 @@ fn node_proposals(
     examples: &HashMap<i64, Vec<String>>,
 ) -> Res<Vec<NodeProposal>> {
     let forest = catalog.ontology_tree().map_err(db_err)?;
-    let mut flat = Vec::new();
+    let mut rows = Vec::new();
     for root in &forest {
-        flatten(root, None, &mut flat);
+        flatten(root, &[], &mut rows);
     }
-    // Siblings by (type, parent) for similarity hints.
-    let mut siblings: HashMap<(&str, Option<i64>), Vec<&OntologyNode>> = HashMap::new();
+    // A value shows once per parent in the tree; here once, with all its items.
+    let mut flat: Vec<OntologyNode> = Vec::new();
+    let mut at: HashMap<i64, usize> = HashMap::new();
+    for row in rows {
+        match at.get(&row.id) {
+            Some(&i) => {
+                flat[i].count += row.count;
+                flat[i].pending += row.pending;
+            }
+            None => {
+                at.insert(row.id, flat.len());
+                flat.push(row);
+            }
+        }
+    }
+    // Values of one type are compared for similarity hints.
+    let mut siblings: HashMap<&str, Vec<&OntologyNode>> = HashMap::new();
     for n in &flat {
-        siblings
-            .entry((n.kind.as_str(), n.parent_id))
-            .or_default()
-            .push(n);
+        siblings.entry(n.kind.as_str()).or_default().push(n);
     }
-    let mut paths = PathCache::default();
     let mut out = Vec::new();
     for n in flat.iter().filter(|n| n.status == PROPOSED) {
         let item_count = n.count + n.pending;
         if item_count == 0 {
             continue;
         }
-        let parent_path = match n.parent_id {
-            Some(p) => paths.refs(catalog, p)?,
-            None => Vec::new(),
-        };
+        let parent_path = n.path[..n.path.len() - 1]
+            .iter()
+            .filter_map(|id| at.get(id).map(|&i| &flat[i]))
+            .map(|p| node_ref(p.id, &p.kind, &p.name))
+            .collect();
         let key = normalize_name(&n.name);
         let mut similar: Vec<(bool, f64, &OntologyNode)> = siblings
-            .get(&(n.kind.as_str(), n.parent_id))
+            .get(n.kind.as_str())
             .into_iter()
             .flatten()
             .filter(|o| o.id != n.id)
@@ -393,39 +406,39 @@ fn suggestions_by_id(catalog: &Catalog, ids: &[i64]) -> Res<Vec<Suggestion>> {
         .collect())
 }
 
-/// Accept suggestions (`node_id == None`) or place the items under `node_id` (a user
-/// correction that keeps the suggested fields). Items without a pending suggestion
+/// Accept suggestions (`place == None`) or place the items at `place`, a tree row's
+/// values (a user correction that keeps the suggested fields). Items without a pending suggestion
 /// (already reviewed) are skipped. Returns the number placed.
 pub fn proposal_accept(
     catalog: &mut Catalog,
     ids: &[i64],
-    node_id: Option<i64>,
+    place: Option<&[i64]>,
     teach: &[String],
 ) -> Res<usize> {
     let options = AssignOptions {
         teach: teach.to_vec(),
     };
-    if let Some(node) = node_id {
-        if catalog.node_get(node).map_err(db_err)?.is_none() {
+    for node in place.unwrap_or_default() {
+        if catalog.node_get(*node).map_err(db_err)?.is_none() {
             return Err("That place no longer exists. Please pick another one.".into());
         }
     }
     let mut placed = 0;
     for s in suggestions_by_id(catalog, ids)? {
-        match node_id {
+        match place {
             None => {
                 if s.path.is_empty() {
                     continue; // nothing to accept; the UI offers "Change" for these
                 }
                 catalog.suggestion_accept(&s.uid).map_err(write_err)?;
             }
-            Some(node) => {
+            Some(place) => {
                 let fields: Map<String, Value> = match s.fields {
                     Value::Object(map) => map,
                     _ => Map::new(),
                 };
                 catalog
-                    .item_assign_with(&s.uid, Some(node), &fields, &options)
+                    .item_assign_with(&s.uid, place, &fields, &options)
                     .map_err(write_err)?;
             }
         }
@@ -437,13 +450,13 @@ pub fn proposal_accept(
 /// Place an item by a path of names, outermost first, creating missing places
 /// (confirmed). Used by the place picker for new places, including items that have no
 /// suggestion to start from (F3). Keeps the suggested fields when there is a
-/// suggestion. Returns the leaf node.
+/// suggestion. Returns the place's values.
 pub fn item_assign_path(
     library: &mut Library,
     uid: &str,
     names: &[String],
     teach: &[String],
-) -> Res<Option<i64>> {
+) -> Res<Vec<i64>> {
     let names: Vec<&str> = names
         .iter()
         .map(|n| n.trim())
@@ -484,17 +497,12 @@ pub fn proposal_reject(catalog: &mut Catalog, ids: &[i64]) -> Res<usize> {
     Ok(n)
 }
 
-pub fn node_create(
-    catalog: &mut Catalog,
-    kind: &str,
-    name: &str,
-    parent_id: Option<i64>,
-) -> Res<OntologyNode> {
+pub fn node_create(catalog: &mut Catalog, kind: &str, name: &str) -> Res<OntologyNode> {
     let name = name.trim();
     if name.is_empty() {
         return Err("Please type a name.".into());
     }
-    if let Some(existing) = catalog.node_find(kind, parent_id, name).map_err(db_err)? {
+    if let Some(existing) = catalog.node_find(kind, name).map_err(db_err)? {
         // Picking an existing name is what the user meant: reuse it.
         let node = catalog
             .node_get(existing)
@@ -504,20 +512,20 @@ pub fn node_create(
             id: node.id,
             kind: node.type_id,
             name: node.name,
-            parent_id: node.parent_id,
+            path: vec![node.id],
             count: 0,
             pending: 0,
             status: node.status,
         });
     }
     let id = catalog
-        .node_create(kind, parent_id, name, CONFIRMED)
+        .node_create(kind, name, CONFIRMED)
         .map_err(write_err)?;
     Ok(OntologyNode {
         id,
         kind: kind.to_owned(),
         name: name.to_owned(),
-        parent_id,
+        path: vec![id],
         count: 0,
         pending: 0,
         status: CONFIRMED.into(),
@@ -534,14 +542,14 @@ pub fn node_rename(catalog: &mut Catalog, id: i64, name: &str) -> Res<()> {
         .map_err(db_err)?
         .ok_or("That tag no longer exists. Try refreshing.")?;
     if let Some(other) = catalog
-        .node_find(&node.type_id, node.parent_id, name)
+        .node_find(&node.type_id, name)
         .map_err(db_err)?
         .filter(|other| *other != id)
     {
         let other = catalog.node_get(other).map_err(db_err)?;
         let other = other.map(|o| o.name).unwrap_or_else(|| name.to_owned());
         return Err(format!(
-            "There's already a {} called “{other}” here. Use “Merge into…” to combine them.",
+            "There's already a {} called “{other}”. Use “Merge into…” to combine them.",
             type_label(&node.type_id).to_lowercase()
         ));
     }

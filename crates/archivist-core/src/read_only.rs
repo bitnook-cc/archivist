@@ -176,13 +176,13 @@ impl ReadOnlyLibrary {
     }
 
     /// See [`Catalog::node_resolve_path`].
-    pub fn node_resolve_path(&self, names: &[&str]) -> Result<Option<i64>> {
+    pub fn node_resolve_path(&self, names: &[&str]) -> Result<Option<Vec<i64>>> {
         self.catalog.node_resolve_path(names)
     }
 
     /// See [`Catalog::node_find`].
-    pub fn node_find(&self, type_id: &str, parent: Option<i64>, name: &str) -> Result<Option<i64>> {
-        self.catalog.node_find(type_id, parent, name)
+    pub fn node_find(&self, type_id: &str, name: &str) -> Result<Option<i64>> {
+        self.catalog.node_find(type_id, name)
     }
 
     /// See [`Catalog::resolve_hash`].

@@ -1,12 +1,16 @@
-//! The tag ontology (design §4, §6.2, §6.4): typed, hierarchical nodes with aliases.
+//! The tag ontology (design §4.2, §4.3, §6.2, §6.4): typed values with aliases.
+//!
+//! Every node is a value of its type, on its own: there is no tree. The values of the
+//! library's folder levels (publisher, series, author, system…) are an item's *place*:
+//! its level fields, stored like tags in `item_tags` (at most one value per level) and
+//! set only by decisions (accepting a suggestion, the user, the assistant). A pending
+//! suggestion names its values in `suggestion_nodes`. The tree the sidebar shows, and
+//! the one analysis matches against, is derived from the values items share
+//! ([`Catalog::ontology_tree`], `analyze::vocab`).
 //!
 //! Nodes are `proposed` (created by analysis, shown with a `?` until reviewed) or
 //! `confirmed` (created, edited or accepted by the user). Every change bumps the
 //! `ontology_rev` counter in `meta`, so the UI can cheaply tell when to refetch.
-//!
-//! Parent constraints follow `node_types.parent_type`: a node's parent must be of its
-//! parent type or of a type further up the chain (optional levels may be skipped);
-//! top-level and free-tag types have no parent.
 
 pub mod normalize;
 
@@ -14,7 +18,7 @@ use crate::{catalog::Catalog, Error, Result};
 use normalize::normalize_name;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 pub const PROPOSED: &str = "proposed";
 pub const CONFIRMED: &str = "confirmed";
@@ -27,7 +31,6 @@ pub const META_ONTOLOGY_REV: &str = "ontology_rev";
 pub struct NodeInfo {
     pub id: i64,
     pub type_id: String,
-    pub parent_id: Option<i64>,
     pub name: String,
     /// `proposed` | `confirmed`.
     pub status: String,
@@ -35,7 +38,8 @@ pub struct NodeInfo {
     pub aliases: Vec<String>,
 }
 
-/// A node in [`Catalog::ontology_tree`].
+/// A node in [`Catalog::ontology_tree`]: a value under the values of the levels above
+/// it that items share with it. One value can appear under several parents.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct TreeNode {
     pub id: i64,
@@ -43,20 +47,36 @@ pub struct TreeNode {
     pub name: String,
     /// `proposed` | `confirmed`.
     pub status: String,
-    /// Items assigned to this node or a descendant.
+    /// Items placed here or below.
     pub items: u64,
-    /// Items with a pending suggestion for this node or a descendant.
+    /// Items with a pending suggestion here or below.
     pub suggested: u64,
     pub children: Vec<TreeNode>,
 }
 
-/// One step of a node path, outermost first.
+/// One step of an item's place, outermost level first.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct PathNode {
     pub id: i64,
     pub type_id: String,
     pub name: String,
     pub status: String,
+}
+
+/// An item's fields with its place as fields too (`publisher`, `series`… → the value's
+/// name), as everything outside the catalog sees them: the place wins.
+pub fn fields_with_place(fields: &serde_json::Value, place: &[PathNode]) -> serde_json::Value {
+    let mut out = match fields {
+        serde_json::Value::Object(map) => map.clone(),
+        _ => serde_json::Map::new(),
+    };
+    for node in place {
+        out.insert(
+            node.type_id.clone(),
+            serde_json::Value::from(node.name.clone()),
+        );
+    }
+    serde_json::Value::Object(out)
 }
 
 /// Increment `ontology_rev`.
@@ -69,131 +89,218 @@ pub(crate) fn bump_rev(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// The ancestor chain of `node` (outermost first, ending with `node`).
-pub(crate) fn node_path(conn: &Connection, node: i64) -> Result<Vec<PathNode>> {
-    let mut stmt = conn
-        .prepare_cached("SELECT id, type_id, name, status, parent_id FROM nodes WHERE id = ?1")?;
-    let mut path = Vec::new();
-    let mut next = Some(node);
-    while let Some(id) = next {
-        let row = stmt
-            .query_row([id], |r| {
-                Ok((
-                    PathNode {
-                        id: r.get(0)?,
-                        type_id: r.get(1)?,
-                        name: r.get(2)?,
-                        status: r.get(3)?,
-                    },
-                    r.get::<_, Option<i64>>(4)?,
-                ))
-            })
-            .optional()?;
-        let Some((step, parent)) = row else { break };
-        path.push(step);
-        next = parent;
-        if path.len() > 64 {
-            break; // a cycle would be a bug; never loop forever on user data
+/// The folder levels' node types, outermost first (`node_types.parent_type` chain of
+/// the hierarchical types).
+pub(crate) fn level_types(conn: &Connection) -> Result<Vec<String>> {
+    let rows: Vec<(String, Option<String>)> = conn
+        .prepare_cached("SELECT id, parent_type FROM node_types WHERE hierarchical")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let ids: HashSet<&str> = rows.iter().map(|r| r.0.as_str()).collect();
+    let mut order: Vec<String> = Vec::new();
+    let mut next = rows
+        .iter()
+        .find(|(_, p)| p.as_deref().is_none_or(|p| !ids.contains(p)))
+        .map(|r| r.0.clone());
+    while let Some(t) = next {
+        if order.contains(&t) || order.len() > 32 {
+            break;
         }
+        next = rows
+            .iter()
+            .find(|(_, p)| p.as_deref() == Some(t.as_str()))
+            .map(|r| r.0.clone());
+        order.push(t);
     }
-    path.reverse();
-    Ok(path)
+    Ok(order)
 }
 
-fn node_row(conn: &Connection, id: i64) -> Result<(String, Option<i64>, String, String)> {
-    conn.prepare_cached("SELECT type_id, parent_id, name, status FROM nodes WHERE id = ?1")?
-        .query_row([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+/// Where an item's level values are read from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PathOf {
+    /// The item's place (`item_tags`).
+    Item,
+    /// Its pending suggestion (`suggestion_nodes`).
+    Suggestion,
+}
+
+/// Reads places, in level order. Make one per batch: it caches the levels.
+pub(crate) struct Paths {
+    levels: Vec<String>,
+}
+
+impl Paths {
+    pub fn new(conn: &Connection) -> Result<Paths> {
+        Ok(Paths {
+            levels: level_types(conn)?,
+        })
+    }
+
+    pub fn levels(&self) -> &[String] {
+        &self.levels
+    }
+
+    /// The place of `item` (or of its suggestion): one value per level, in level order.
+    pub fn get(&self, conn: &Connection, of: PathOf, item: i64) -> Result<Vec<PathNode>> {
+        let sql = match of {
+            PathOf::Item => {
+                "SELECT n.id, n.type_id, n.name, n.status FROM item_tags t
+                 JOIN nodes n ON n.id = t.node_id JOIN node_types ty ON ty.id = n.type_id
+                 WHERE t.item_id = ?1 AND t.state = 'applied' AND ty.hierarchical
+                 ORDER BY t.rowid"
+            }
+            PathOf::Suggestion => {
+                "SELECT n.id, n.type_id, n.name, n.status FROM suggestion_nodes s
+                 JOIN nodes n ON n.id = s.node_id JOIN node_types ty ON ty.id = n.type_id
+                 WHERE s.item_id = ?1 AND ty.hierarchical"
+            }
+        };
+        let rows: Vec<PathNode> = conn
+            .prepare_cached(sql)?
+            .query_map([item], |r| {
+                Ok(PathNode {
+                    id: r.get(0)?,
+                    type_id: r.get(1)?,
+                    name: r.get(2)?,
+                    status: r.get(3)?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(self.order(rows))
+    }
+
+    /// One node per level (the first given wins), in level order.
+    pub fn order(&self, nodes: Vec<PathNode>) -> Vec<PathNode> {
+        let mut by_level: Vec<Option<PathNode>> = vec![None; self.levels.len()];
+        for node in nodes {
+            if let Some(i) = self.levels.iter().position(|l| *l == node.type_id) {
+                by_level[i].get_or_insert(node);
+            }
+        }
+        by_level.into_iter().flatten().collect()
+    }
+}
+
+/// The place of `item` (see [`Paths::get`]).
+pub(crate) fn item_path(conn: &Connection, item: i64) -> Result<Vec<PathNode>> {
+    Paths::new(conn)?.get(conn, PathOf::Item, item)
+}
+
+/// The place `item`'s pending suggestion names.
+pub(crate) fn suggestion_path(conn: &Connection, item: i64) -> Result<Vec<PathNode>> {
+    Paths::new(conn)?.get(conn, PathOf::Suggestion, item)
+}
+
+/// Clear `item`'s place (its level values).
+pub(crate) fn clear_item_path(conn: &Connection, item: i64) -> Result<()> {
+    conn.prepare_cached(
+        "DELETE FROM item_tags WHERE item_id = ?1 AND node_id IN
+           (SELECT n.id FROM nodes n JOIN node_types ty ON ty.id = n.type_id
+            WHERE ty.hierarchical)",
+    )?
+    .execute([item])?;
+    Ok(())
+}
+
+/// Set `item`'s values at the levels of `nodes` (each replaces the item's value of its
+/// level; other levels keep theirs), with `source` (`user`, `provider:assistant`).
+pub(crate) fn set_item_levels(
+    conn: &Connection,
+    item: i64,
+    nodes: &[i64],
+    source: &str,
+) -> Result<()> {
+    let now = crate::journal::unix_now();
+    for &node in nodes {
+        conn.prepare_cached(
+            "DELETE FROM item_tags WHERE item_id = ?1 AND node_id != ?2 AND node_id IN
+               (SELECT id FROM nodes WHERE type_id = (SELECT type_id FROM nodes WHERE id = ?2))",
+        )?
+        .execute(params![item, node])?;
+        conn.prepare_cached(
+            "INSERT INTO item_tags(item_id, node_id, source, state, added)
+             VALUES (?1, ?2, ?3, 'applied', ?4)
+             ON CONFLICT(item_id, node_id) DO UPDATE SET source = excluded.source,
+               state = 'applied'",
+        )?
+        .execute(params![item, node, source, now])?;
+    }
+    Ok(())
+}
+
+/// Replace `item`'s place with `nodes`.
+pub(crate) fn set_item_path(
+    conn: &Connection,
+    item: i64,
+    nodes: &[i64],
+    source: &str,
+) -> Result<()> {
+    clear_item_path(conn, item)?;
+    set_item_levels(conn, item, nodes, source)
+}
+
+/// Replace the values `item`'s suggestion names (the suggestion row must exist).
+pub(crate) fn set_suggestion_path(conn: &Connection, item: i64, nodes: &[i64]) -> Result<()> {
+    conn.prepare_cached("DELETE FROM suggestion_nodes WHERE item_id = ?1")?
+        .execute([item])?;
+    let mut insert = conn.prepare_cached(
+        "INSERT OR IGNORE INTO suggestion_nodes(item_id, node_id) VALUES (?1, ?2)",
+    )?;
+    for node in nodes {
+        insert.execute(params![item, node])?;
+    }
+    Ok(())
+}
+
+fn node_row(conn: &Connection, id: i64) -> Result<(String, String, String)> {
+    conn.prepare_cached("SELECT type_id, name, status FROM nodes WHERE id = ?1")?
+        .query_row([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
         .optional()?
         .ok_or(Error::NodeNotFound(id))
 }
 
-/// Types a node of `type_id` may hang under (its parent type and that type's
-/// ancestors), nearest first, plus whether the type is part of the hierarchy.
-fn allowed_parent_types(conn: &Connection, type_id: &str) -> Result<(Vec<String>, bool)> {
-    let mut stmt =
-        conn.prepare_cached("SELECT parent_type, hierarchical FROM node_types WHERE id = ?1")?;
-    let (mut parent, hierarchical): (Option<String>, bool) = stmt
-        .query_row([type_id], |r| Ok((r.get(0)?, r.get(1)?)))
+/// Whether `type_id` is one of the folder levels.
+fn is_level(conn: &Connection, type_id: &str) -> Result<bool> {
+    Ok(conn
+        .prepare_cached("SELECT hierarchical FROM node_types WHERE id = ?1")?
+        .query_row([type_id], |r| r.get::<_, bool>(0))
         .optional()?
-        .ok_or_else(|| Error::InvalidOntology(format!("unknown node type '{type_id}'")))?;
-    let mut chain = Vec::new();
-    while let Some(t) = parent {
-        if chain.contains(&t) || chain.len() > 32 {
-            break;
-        }
-        chain.push(t.clone());
-        parent = stmt
-            .query_row([&t], |r| r.get::<_, Option<String>>(0))
-            .optional()?
-            .flatten();
-    }
-    Ok((chain, hierarchical))
+        .unwrap_or(false))
 }
 
-/// Check that a node of `type_id` may sit under `parent`.
-pub(crate) fn check_parent(conn: &Connection, type_id: &str, parent: Option<i64>) -> Result<()> {
-    let (allowed, hierarchical) = allowed_parent_types(conn, type_id)?;
-    match parent {
-        None if allowed.is_empty() || !hierarchical => Ok(()),
-        None => Err(Error::InvalidOntology(format!(
-            "a {type_id} must be placed under a {}",
-            allowed[0]
-        ))),
-        Some(_) if !hierarchical => Err(Error::InvalidOntology(format!(
-            "{type_id} is a free tag type and cannot have a parent"
-        ))),
-        Some(p) => {
-            let (parent_type, ..) = node_row(conn, p)?;
-            if allowed.contains(&parent_type) {
-                Ok(())
-            } else {
-                Err(Error::InvalidOntology(format!(
-                    "a {type_id} cannot be placed under a {parent_type}"
-                )))
-            }
-        }
-    }
-}
-
-/// A sibling (same type and parent) whose aliases include the normalized `name`.
-pub(crate) fn find_sibling(
-    conn: &Connection,
-    type_id: &str,
-    parent: Option<i64>,
-    name: &str,
-) -> Result<Option<i64>> {
+/// A value of `type_id` whose aliases include the normalized `name` (confirmed first).
+pub(crate) fn find_value(conn: &Connection, type_id: &str, name: &str) -> Result<Option<i64>> {
     let alias = normalize_name(name);
     Ok(conn
         .prepare_cached(
             "SELECT n.id FROM nodes n JOIN node_aliases a ON a.node_id = n.id
-             WHERE n.type_id = ?1 AND n.parent_id IS ?2 AND a.alias = ?3
+             WHERE n.type_id = ?1 AND a.alias = ?2
              ORDER BY n.status = 'confirmed' DESC, n.id LIMIT 1",
         )?
-        .query_row(params![type_id, parent, alias], |r| r.get(0))
+        .query_row(params![type_id, alias], |r| r.get(0))
         .optional()?)
 }
 
-/// Insert a node (no parent checks) and its normalized name as an alias. A name that
-/// already exists there is an [`Error::Conflict`], not a raw SQLite error.
+/// Insert a value and its normalized name as an alias. A name that already exists for
+/// the type is an [`Error::Conflict`], not a raw SQLite error.
 pub(crate) fn insert_node(
     conn: &Connection,
     type_id: &str,
-    parent: Option<i64>,
     name: &str,
     status: &str,
 ) -> Result<i64> {
     let inserted = conn
         .prepare_cached(
-            "INSERT INTO nodes(type_id, parent_id, name, sort_name, status) VALUES (?1, ?2, ?3, ?4, ?5)",
+            "INSERT INTO nodes(type_id, parent_id, name, sort_name, status) VALUES (?1, NULL, ?2, ?3, ?4)",
         )?
-        .execute(params![type_id, parent, name, normalize_name(name), status]);
+        .execute(params![type_id, name, normalize_name(name), status]);
     match inserted {
         Ok(_) => {}
         Err(rusqlite::Error::SqliteFailure(e, _))
             if e.code == rusqlite::ErrorCode::ConstraintViolation =>
         {
             return Err(Error::Conflict(format!(
-                "a {type_id} named '{name}' already exists there"
+                "a {type_id} named '{name}' already exists"
             )));
         }
         Err(e) => return Err(e.into()),
@@ -203,27 +310,19 @@ pub(crate) fn insert_node(
     Ok(id)
 }
 
-/// `node_rejections.parent_id` for a parent: the node id, or 0 at the top level.
-pub(crate) fn rejection_parent(parent: Option<i64>) -> i64 {
-    parent.unwrap_or(0)
+/// The value of `type_id` named `name` (by alias), or a new one with `status`.
+pub(crate) fn value_of(conn: &Connection, type_id: &str, name: &str, status: &str) -> Result<i64> {
+    match find_value(conn, type_id, name)? {
+        Some(id) => Ok(id),
+        None => insert_node(conn, type_id, name, status),
+    }
 }
 
-/// Forget a rejected name under `parent`: an explicit user action on that name
-/// overrides the rejection.
-pub(crate) fn clear_rejection(
-    conn: &Connection,
-    type_id: &str,
-    parent: Option<i64>,
-    name: &str,
-) -> Result<()> {
-    conn.prepare_cached(
-        "DELETE FROM node_rejections WHERE type_id = ?1 AND parent_id = ?2 AND alias = ?3",
-    )?
-    .execute(params![
-        type_id,
-        rejection_parent(parent),
-        normalize_name(name)
-    ])?;
+/// Forget a rejected name of `type_id` (under any parent): an explicit user action on
+/// that name overrides the rejection.
+pub(crate) fn clear_rejection(conn: &Connection, type_id: &str, name: &str) -> Result<()> {
+    conn.prepare_cached("DELETE FROM node_rejections WHERE type_id = ?1 AND alias = ?2")?
+        .execute(params![type_id, normalize_name(name)])?;
     Ok(())
 }
 
@@ -281,59 +380,26 @@ pub(crate) fn add_alias(conn: &Connection, node: i64, alias: &str) -> Result<()>
     Ok(())
 }
 
-/// Confirm a node and all its ancestors.
-pub(crate) fn confirm_path(conn: &Connection, node: i64) -> Result<bool> {
-    let changed = conn.execute(
-        "WITH RECURSIVE up(id) AS (
-           SELECT ?1 UNION SELECT n.parent_id FROM nodes n JOIN up ON n.id = up.id
-           WHERE n.parent_id IS NOT NULL)
-         UPDATE nodes SET status = 'confirmed'
-         WHERE id IN (SELECT id FROM up) AND status != 'confirmed'",
-        [node],
+/// Confirm `nodes`. Whether any changed.
+pub(crate) fn confirm_nodes(conn: &Connection, nodes: &[i64]) -> Result<bool> {
+    let mut changed = 0;
+    let mut stmt = conn.prepare_cached(
+        "UPDATE nodes SET status = 'confirmed' WHERE id = ?1 AND status != 'confirmed'",
     )?;
+    for node in nodes {
+        changed += stmt.execute([node])?;
+    }
     Ok(changed > 0)
 }
 
-/// `node` and all its descendants, deepest first.
-fn subtree(conn: &Connection, node: i64) -> Result<Vec<i64>> {
-    let mut stmt = conn.prepare_cached(
-        "WITH RECURSIVE sub(id, depth) AS (
-           SELECT ?1, 0 UNION ALL
-           SELECT n.id, sub.depth + 1 FROM nodes n JOIN sub ON n.parent_id = sub.id
-           WHERE sub.depth < 64)
-         SELECT id FROM sub ORDER BY depth DESC",
-    )?;
-    let ids = stmt
-        .query_map([node], |r| r.get(0))?
-        .collect::<rusqlite::Result<Vec<i64>>>()?;
-    Ok(ids)
-}
-
-/// Merge `source` into `into` (same type): children move over (recursively merging
-/// same-named ones), items, suggestions and tags are re-pointed, and the source's
-/// name and aliases become aliases of `into`.
+/// Merge `source` into `into` (same type): items, suggestions, tags, folder rules and
+/// rejections under it are re-pointed, and the source's name and aliases become
+/// aliases of `into`.
 fn merge_one(conn: &Connection, source: i64, into: i64) -> Result<()> {
     if source == into {
         return Ok(());
     }
-    let children: Vec<(i64, String, String)> = conn
-        .prepare_cached("SELECT id, type_id, name FROM nodes WHERE parent_id = ?1")?
-        .query_map([source], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
-        .collect::<rusqlite::Result<_>>()?;
-    for (child, type_id, name) in children {
-        match find_sibling(conn, &type_id, Some(into), &name)? {
-            Some(existing) if existing != child => merge_one(conn, child, existing)?,
-            _ => {
-                conn.prepare_cached("UPDATE nodes SET parent_id = ?2 WHERE id = ?1")?
-                    .execute(params![child, into])?;
-            }
-        }
-    }
-    conn.prepare_cached("UPDATE items SET leaf_node = ?2 WHERE leaf_node = ?1")?
-        .execute(params![source, into])?;
-    conn.prepare_cached("UPDATE suggestions SET leaf_node = ?2 WHERE leaf_node = ?1")?
-        .execute(params![source, into])?;
-    // Tags move over; where the item has both, applied wins over removed.
+    // Tags (and places) move over; where the item has both, applied wins over removed.
     conn.prepare_cached(
         "INSERT INTO item_tags(item_id, node_id, source, state, added)
          SELECT item_id, ?2, source, state, added FROM item_tags WHERE node_id = ?1
@@ -347,6 +413,19 @@ fn merge_one(conn: &Connection, source: i64, into: i64) -> Result<()> {
     conn.prepare_cached("DELETE FROM item_tags WHERE node_id = ?1")?
         .execute([source])?;
     conn.prepare_cached(
+        "INSERT OR IGNORE INTO suggestion_nodes(item_id, node_id)
+         SELECT item_id, ?2 FROM suggestion_nodes WHERE node_id = ?1",
+    )?
+    .execute(params![source, into])?;
+    conn.prepare_cached("DELETE FROM suggestion_nodes WHERE node_id = ?1")?
+        .execute([source])?;
+    conn.prepare_cached("UPDATE OR IGNORE tag_rules SET node_id = ?2 WHERE node_id = ?1")?
+        .execute(params![source, into])?;
+    conn.prepare_cached(
+        "UPDATE OR IGNORE node_rejections SET parent_id = ?2 WHERE parent_id = ?1",
+    )?
+    .execute(params![source, into])?;
+    conn.prepare_cached(
         "INSERT OR IGNORE INTO node_aliases(node_id, alias)
          SELECT ?2, alias FROM node_aliases WHERE node_id = ?1",
     )?
@@ -356,27 +435,42 @@ fn merge_one(conn: &Connection, source: i64, into: i64) -> Result<()> {
     Ok(())
 }
 
+/// Items whose place (any status) or applied tags include `node`.
+fn items_with(conn: &Connection, node: i64) -> Result<Vec<i64>> {
+    Ok(conn
+        .prepare_cached("SELECT item_id FROM item_tags WHERE node_id = ?1 AND state = 'applied'")?
+        .query_map([node], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
 impl Catalog {
-    /// Find a node by its path of names or aliases from the top (`["D&D", "5e"]`),
-    /// whatever the node types.
-    pub fn node_resolve_path(&self, names: &[&str]) -> Result<Option<i64>> {
-        let mut stmt = self.conn().prepare_cached(
-            "SELECT n.id FROM nodes n JOIN node_aliases a ON a.node_id = n.id
-             WHERE n.parent_id IS ?1 AND a.alias = ?2
-             ORDER BY n.status = 'confirmed' DESC, n.id LIMIT 1",
-        )?;
-        let mut parent: Option<i64> = None;
+    /// The values a path of names or aliases names, one per name, at the folder levels
+    /// from the top down (`["D&D", "5e"]`; optional levels may be skipped).
+    pub fn node_resolve_path(&self, names: &[&str]) -> Result<Option<Vec<i64>>> {
+        let conn = self.conn();
+        let levels = level_types(conn)?;
+        let mut path = Vec::new();
+        let mut from = 0;
         for name in names {
-            let found: Option<i64> = stmt
-                .query_row(params![parent, normalize_name(name)], |r| r.get(0))
-                .optional()?;
-            match found {
-                Some(id) => parent = Some(id),
-                None => return Ok(None),
-            }
+            let found = levels
+                .iter()
+                .enumerate()
+                .skip(from)
+                .find_map(|(i, level)| match find_value(conn, level, name) {
+                    Ok(Some(id)) => Some(Ok((i, id))),
+                    Ok(None) => None,
+                    Err(e) => Some(Err(e)),
+                })
+                .transpose()?;
+            let Some((i, id)) = found else {
+                return Ok(None);
+            };
+            path.push(id);
+            from = i + 1;
         }
-        Ok(parent)
+        Ok(Some(path))
     }
+
     /// Revision counter of the ontology, bumped on every change.
     pub fn ontology_rev(&self) -> Result<u64> {
         Ok(self
@@ -388,7 +482,7 @@ impl Catalog {
     /// A node with its aliases.
     pub fn node_get(&self, id: i64) -> Result<Option<NodeInfo>> {
         let conn = self.conn();
-        let Ok((type_id, parent_id, name, status)) = node_row(conn, id) else {
+        let Ok((type_id, name, status)) = node_row(conn, id) else {
             return Ok(None);
         };
         let aliases = conn
@@ -398,32 +492,24 @@ impl Catalog {
         Ok(Some(NodeInfo {
             id,
             type_id,
-            parent_id,
             name,
             status,
             aliases,
         }))
     }
 
-    /// The node path from the top level down to `id`.
-    pub fn node_path(&self, id: i64) -> Result<Vec<PathNode>> {
-        node_path(self.conn(), id)
+    /// An item's place: its level values, outermost first (empty when unplaced).
+    pub fn item_path(&self, item: i64) -> Result<Vec<PathNode>> {
+        item_path(self.conn(), item)
     }
 
-    /// Find a node of `type_id` under `parent` by name or alias (normalized).
-    pub fn node_find(&self, type_id: &str, parent: Option<i64>, name: &str) -> Result<Option<i64>> {
-        find_sibling(self.conn(), type_id, parent, name)
+    /// Find a value of `type_id` by name or alias (normalized).
+    pub fn node_find(&self, type_id: &str, name: &str) -> Result<Option<i64>> {
+        find_value(self.conn(), type_id, name)
     }
 
-    /// Create a node. Fails if the parent constraint is violated or a sibling already
-    /// has that name or alias.
-    pub fn node_create(
-        &mut self,
-        type_id: &str,
-        parent: Option<i64>,
-        name: &str,
-        status: &str,
-    ) -> Result<i64> {
+    /// Create a value. Fails if the type already has one with that name or alias.
+    pub fn node_create(&mut self, type_id: &str, name: &str, status: &str) -> Result<i64> {
         let name = name.trim();
         if normalize_name(name).is_empty() {
             return Err(Error::InvalidOntology("node names cannot be empty".into()));
@@ -432,20 +518,30 @@ impl Catalog {
             return Err(Error::InvalidOntology(format!("unknown status '{status}'")));
         }
         let tx = self.conn_mut().transaction()?;
-        check_parent(&tx, type_id, parent)?;
-        if find_sibling(&tx, type_id, parent, name)?.is_some() {
-            return Err(Error::Conflict(format!(
-                "a {type_id} named '{name}' already exists there"
+        let known: bool = tx
+            .query_row("SELECT 1 FROM node_types WHERE id = ?1", [type_id], |_| {
+                Ok(())
+            })
+            .optional()?
+            .is_some();
+        if !known {
+            return Err(Error::InvalidOntology(format!(
+                "unknown node type '{type_id}'"
             )));
         }
-        let id = insert_node(&tx, type_id, parent, name, status)?;
-        clear_rejection(&tx, type_id, parent, name)?;
+        if find_value(&tx, type_id, name)?.is_some() {
+            return Err(Error::Conflict(format!(
+                "a {type_id} named '{name}' already exists"
+            )));
+        }
+        let id = insert_node(&tx, type_id, name, status)?;
+        clear_rejection(&tx, type_id, name)?;
         bump_rev(&tx)?;
         tx.commit()?;
         Ok(id)
     }
 
-    /// Rename a node. The old name stays an alias, so values that matched it still do.
+    /// Rename a value. The old name stays an alias, so values that matched it still do.
     /// Renaming confirms the node.
     pub fn node_rename(&mut self, id: i64, name: &str) -> Result<()> {
         let name = name.trim();
@@ -453,11 +549,11 @@ impl Catalog {
             return Err(Error::InvalidOntology("node names cannot be empty".into()));
         }
         let tx = self.conn_mut().transaction()?;
-        let (type_id, parent, ..) = node_row(&tx, id)?;
-        if let Some(other) = find_sibling(&tx, &type_id, parent, name)? {
+        let (type_id, ..) = node_row(&tx, id)?;
+        if let Some(other) = find_value(&tx, &type_id, name)? {
             if other != id {
                 return Err(Error::Conflict(format!(
-                    "a {type_id} named '{name}' already exists there; merge instead"
+                    "a {type_id} named '{name}' already exists; merge instead"
                 )));
             }
         }
@@ -466,7 +562,7 @@ impl Catalog {
             params![id, name, normalize_name(name)],
         )?;
         add_alias(&tx, id, name)?;
-        clear_rejection(&tx, &type_id, parent, name)?;
+        clear_rejection(&tx, &type_id, name)?;
         crate::catalog::refresh_fts_under(&tx, id)?;
         bump_rev(&tx)?;
         tx.commit()?;
@@ -484,13 +580,12 @@ impl Catalog {
         Ok(())
     }
 
-    /// Merge `sources` into `into`. All must have the same type, and `into` must not be
-    /// inside any source. Source names become aliases; items and suggestions are
-    /// re-pointed; same-named children are merged recursively. Confirms `into`.
+    /// Merge `sources` into `into`. All must have the same type. Source names become
+    /// aliases; items, suggestions and tags are re-pointed. Confirms `into`.
     pub fn node_merge(&mut self, sources: &[i64], into: i64) -> Result<()> {
         let tx = self.conn_mut().transaction()?;
         let (into_type, ..) = node_row(&tx, into)?;
-        let into_path: Vec<i64> = node_path(&tx, into)?.iter().map(|n| n.id).collect();
+        let mut touched = items_with(&tx, into)?;
         for &source in sources {
             if source == into {
                 continue;
@@ -501,197 +596,180 @@ impl Catalog {
                     "cannot merge a {source_type} into a {into_type}"
                 )));
             }
-            if into_path.contains(&source) {
-                return Err(Error::InvalidOntology(
-                    "cannot merge a node into its own descendant".into(),
-                ));
-            }
+            touched.extend(items_with(&tx, source)?);
             merge_one(&tx, source, into)?;
         }
-        confirm_path(&tx, into)?;
-        crate::catalog::refresh_fts_under(&tx, into)?;
+        confirm_nodes(&tx, &[into])?;
+        crate::catalog::refresh_fts(&tx, touched)?;
         bump_rev(&tx)?;
         tx.commit()?;
         Ok(())
     }
 
-    /// Move a node (with its subtree) under a new parent. Confirms the node.
-    pub fn node_move(&mut self, id: i64, new_parent: Option<i64>) -> Result<()> {
-        let tx = self.conn_mut().transaction()?;
-        let (type_id, _, name, _) = node_row(&tx, id)?;
-        check_parent(&tx, &type_id, new_parent)?;
-        if let Some(parent) = new_parent {
-            if node_path(&tx, parent)?.iter().any(|n| n.id == id) {
-                return Err(Error::InvalidOntology(
-                    "cannot move a node under its own descendant".into(),
-                ));
-            }
-        }
-        if let Some(other) = find_sibling(&tx, &type_id, new_parent, &name)? {
-            if other != id {
-                return Err(Error::Conflict(format!(
-                    "a {type_id} named '{name}' already exists there; merge instead"
-                )));
-            }
-        }
-        tx.execute(
-            "UPDATE nodes SET parent_id = ?2, status = 'confirmed' WHERE id = ?1",
-            params![id, new_parent],
-        )?;
-        confirm_path(&tx, id)?;
-        crate::catalog::refresh_fts_under(&tx, id)?;
-        bump_rev(&tx)?;
-        tx.commit()?;
-        Ok(())
-    }
-
-    /// Confirm a node (and its ancestors).
+    /// Confirm a node.
     pub fn node_confirm(&mut self, id: i64) -> Result<()> {
         let tx = self.conn_mut().transaction()?;
         node_row(&tx, id)?;
-        confirm_path(&tx, id)?;
+        confirm_nodes(&tx, &[id])?;
         bump_rev(&tx)?;
         tx.commit()?;
         Ok(())
     }
 
-    /// Reject a node and its subtree: the nodes are deleted, items assigned or
-    /// suggested under them fall back to unassigned (`inbox`), and the node's name is
-    /// remembered under its parent so analysis does not propose it there again (the
-    /// same name under another parent is unaffected; creating or assigning the name
-    /// explicitly clears the rejection). Fails if filed items would be affected.
-    /// Returns the number of items affected.
+    /// Reject a value: it is deleted, items placed with it (accepted, not filed) or
+    /// suggested with it fall back to unassigned (`inbox`), and its name is remembered
+    /// so analysis does not propose it again (creating or assigning the name explicitly
+    /// clears the rejection). Fails if filed items are placed with it. Returns the
+    /// number of items affected.
     pub fn node_reject(&mut self, id: i64) -> Result<usize> {
         let tx = self.conn_mut().transaction()?;
-        let (type_id, parent, name, _) = node_row(&tx, id)?;
-        let ids = subtree(&tx, id)?;
-        let list = ids.iter().map(i64::to_string).collect::<Vec<_>>().join(",");
-        let filed: i64 = tx.query_row(
-            &format!("SELECT count(*) FROM items WHERE status = 'filed' AND leaf_node IN ({list})"),
-            [],
-            |r| r.get(0),
-        )?;
-        if filed > 0 {
-            return Err(Error::InvalidOntology(format!(
-                "{filed} filed items are placed under '{name}'; move them first"
-            )));
+        let (type_id, name, _) = node_row(&tx, id)?;
+        let tagged = items_with(&tx, id)?;
+        let mut affected = 0;
+        if is_level(&tx, &type_id)? {
+            let filed: i64 = tx.query_row(
+                "SELECT count(*) FROM items i JOIN item_tags t ON t.item_id = i.id
+                 WHERE t.node_id = ?1 AND t.state = 'applied' AND i.status = 'filed'",
+                [id],
+                |r| r.get(0),
+            )?;
+            if filed > 0 {
+                return Err(Error::InvalidOntology(format!(
+                    "{filed} filed items are placed under '{name}'; move them first"
+                )));
+            }
+            for &item in &tagged {
+                clear_item_path(&tx, item)?;
+                affected += tx.execute(
+                    "UPDATE items SET status = 'inbox', assigned_by = NULL WHERE id = ?1",
+                    [item],
+                )?;
+            }
         }
-        let unplaced: Vec<i64> = tx
-            .prepare(&format!("SELECT id FROM items WHERE leaf_node IN ({list})"))?
-            .query_map([], |r| r.get(0))?
-            .collect::<rusqlite::Result<_>>()?;
-        let mut affected = tx.execute(
-            &format!(
-                "UPDATE items SET leaf_node = NULL, status = 'inbox', assigned_by = NULL
-                 WHERE leaf_node IN ({list})"
-            ),
-            [],
-        )?;
-        crate::catalog::refresh_fts(&tx, unplaced)?;
         affected += tx.execute(
-            &format!(
-                "UPDATE items SET status = 'inbox' WHERE status = 'proposed' AND id IN
-                 (SELECT item_id FROM suggestions WHERE leaf_node IN ({list}))"
-            ),
-            [],
+            "UPDATE items SET status = 'inbox' WHERE status = 'proposed' AND id IN
+             (SELECT item_id FROM suggestion_nodes WHERE node_id = ?1)",
+            [id],
         )?;
         tx.execute(
-            &format!("DELETE FROM suggestions WHERE leaf_node IN ({list})"),
-            [],
+            "DELETE FROM suggestions WHERE item_id IN
+             (SELECT item_id FROM suggestion_nodes WHERE node_id = ?1)",
+            [id],
         )?;
-        tx.execute(
-            &format!("DELETE FROM item_tags WHERE node_id IN ({list})"),
-            [],
-        )?;
+        tx.execute("DELETE FROM item_tags WHERE node_id = ?1", [id])?;
         tx.execute(
             "INSERT OR IGNORE INTO node_rejections(type_id, parent_id, alias)
-             VALUES (?1, ?2, ?3)",
-            params![type_id, rejection_parent(parent), normalize_name(&name)],
+             VALUES (?1, 0, ?2)",
+            params![type_id, normalize_name(&name)],
         )?;
-        let mut delete = tx.prepare_cached("DELETE FROM nodes WHERE id = ?1")?;
-        for node in &ids {
-            delete.execute([node])?;
-        }
-        drop(delete);
+        tx.execute("DELETE FROM nodes WHERE id = ?1", [id])?;
+        crate::catalog::refresh_fts(&tx, tagged)?;
         bump_rev(&tx)?;
         tx.commit()?;
         Ok(affected)
     }
 
-    /// The whole ontology as a forest, children sorted by name, with item counts
-    /// (assigned and suggested) summed over each subtree.
+    /// The values as a forest. Folder-level values sit under the values of the levels
+    /// above them that their items (placed or suggested) have, so one value can appear
+    /// under several parents; first-level values nobody uses and every other value
+    /// (tags) are roots. Children are sorted by name; item counts (placed and
+    /// suggested) are summed over each subtree.
     pub fn ontology_tree(&self) -> Result<Vec<TreeNode>> {
         let conn = self.conn();
-        let counts = |sql: &str| -> Result<HashMap<i64, u64>> {
-            let mut stmt = conn.prepare(sql)?;
-            let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))?;
-            let mut out = HashMap::new();
-            for row in rows {
-                let (id, n) = row?;
-                out.insert(id, u64::try_from(n).unwrap_or(0));
-            }
-            Ok(out)
-        };
-        let items = counts(
-            "SELECT leaf_node, count(*) FROM items WHERE leaf_node IS NOT NULL GROUP BY leaf_node",
-        )?;
-        let suggested = counts(
-            "SELECT leaf_node, count(*) FROM suggestions WHERE leaf_node IS NOT NULL GROUP BY leaf_node",
-        )?;
-        let mut stmt = conn.prepare(
-            "SELECT id, type_id, parent_id, name, status FROM nodes ORDER BY sort_name, id",
-        )?;
-        let rows: Vec<(i64, String, Option<i64>, String, String)> = stmt
-            .query_map([], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
-            })?
+        let paths = Paths::new(conn)?;
+        let mut stmt =
+            conn.prepare("SELECT id, type_id, name, status FROM nodes ORDER BY sort_name, id")?;
+        let rows: Vec<(i64, String, String, String)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
             .collect::<rusqlite::Result<_>>()?;
-        let mut children: HashMap<Option<i64>, Vec<usize>> = HashMap::new();
-        for (index, row) in rows.iter().enumerate() {
-            children.entry(row.2).or_default().push(index);
+        let order: HashMap<i64, usize> = rows.iter().enumerate().map(|(i, r)| (r.0, i)).collect();
+
+        #[derive(Default)]
+        struct Trie {
+            items: u64,
+            suggested: u64,
+            children: HashMap<i64, Trie>,
+        }
+        let mut root = Trie::default();
+        for (sql, suggested) in [
+            (
+                "SELECT t.item_id, t.node_id FROM item_tags t JOIN nodes n ON n.id = t.node_id
+                 JOIN node_types ty ON ty.id = n.type_id
+                 WHERE t.state = 'applied' AND ty.hierarchical ORDER BY t.item_id, t.rowid",
+                false,
+            ),
+            (
+                "SELECT s.item_id, s.node_id FROM suggestion_nodes s ORDER BY s.item_id",
+                true,
+            ),
+        ] {
+            let pairs: Vec<(i64, i64)> = conn
+                .prepare(sql)?
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()?;
+            let mut i = 0;
+            while i < pairs.len() {
+                let item = pairs[i].0;
+                let mut nodes = Vec::new();
+                while i < pairs.len() && pairs[i].0 == item {
+                    if let Some(&row) = order.get(&pairs[i].1) {
+                        let (id, type_id, name, status) = &rows[row];
+                        nodes.push(PathNode {
+                            id: *id,
+                            type_id: type_id.clone(),
+                            name: name.clone(),
+                            status: status.clone(),
+                        });
+                    }
+                    i += 1;
+                }
+                let mut at = &mut root;
+                for node in paths.order(nodes) {
+                    at = at.children.entry(node.id).or_default();
+                    if suggested {
+                        at.suggested += 1;
+                    } else {
+                        at.items += 1;
+                    }
+                }
+            }
+        }
+        let first = paths.levels().first().cloned();
+        let levels: HashSet<&String> = paths.levels().iter().collect();
+        for (id, type_id, ..) in &rows {
+            if Some(type_id) == first.as_ref() || !levels.contains(type_id) {
+                root.children.entry(*id).or_default();
+            }
         }
         fn build(
-            index: usize,
-            rows: &[(i64, String, Option<i64>, String, String)],
-            children: &HashMap<Option<i64>, Vec<usize>>,
-            items: &HashMap<i64, u64>,
-            suggested: &HashMap<i64, u64>,
-            depth: usize,
-        ) -> TreeNode {
-            let (id, type_id, _, name, status) = &rows[index];
-            let kids: Vec<TreeNode> = if depth > 64 {
-                Vec::new()
-            } else {
-                children
-                    .get(&Some(*id))
-                    .map(|list| {
-                        list.iter()
-                            .map(|&c| build(c, rows, children, items, suggested, depth + 1))
-                            .collect()
-                    })
-                    .unwrap_or_default()
-            };
-            TreeNode {
-                id: *id,
-                type_id: type_id.clone(),
-                name: name.clone(),
-                status: status.clone(),
-                items: items.get(id).copied().unwrap_or(0)
-                    + kids.iter().map(|k| k.items).sum::<u64>(),
-                suggested: suggested.get(id).copied().unwrap_or(0)
-                    + kids.iter().map(|k| k.suggested).sum::<u64>(),
-                children: kids,
-            }
+            trie: Trie,
+            rows: &[(i64, String, String, String)],
+            order: &HashMap<i64, usize>,
+        ) -> Vec<TreeNode> {
+            let mut kids: Vec<(usize, TreeNode)> = trie
+                .children
+                .into_iter()
+                .filter_map(|(id, t)| {
+                    let row = *order.get(&id)?;
+                    let (_, type_id, name, status) = &rows[row];
+                    Some((
+                        row,
+                        TreeNode {
+                            id,
+                            type_id: type_id.clone(),
+                            name: name.clone(),
+                            status: status.clone(),
+                            items: t.items,
+                            suggested: t.suggested,
+                            children: build(t, rows, order),
+                        },
+                    ))
+                })
+                .collect();
+            kids.sort_by_key(|(row, _)| *row);
+            kids.into_iter().map(|(_, n)| n).collect()
         }
-        Ok(children
-            .get(&None)
-            .map(|roots| {
-                roots
-                    .iter()
-                    .map(|&r| build(r, &rows, &children, &items, &suggested, 0))
-                    .collect()
-            })
-            .unwrap_or_default())
+        Ok(build(root, &rows, &order))
     }
 }
 
@@ -707,10 +785,23 @@ mod tests {
         catalog
     }
 
+    /// An item placed at `nodes`, with `status`.
+    fn placed(c: &Catalog, uid: &str, nodes: &[i64], status: &str) -> i64 {
+        c.conn()
+            .execute(
+                "INSERT INTO items(uid, title, status) VALUES (?1, 'x', ?2)",
+                params![uid, status],
+            )
+            .unwrap();
+        let id = c.conn().last_insert_rowid();
+        set_item_path(c.conn(), id, nodes, "user").unwrap();
+        id
+    }
+
     #[test]
     fn old_aliases_are_renormalized_once() {
         let mut c = catalog();
-        let id = c.node_create("system", None, "Йошкар", CONFIRMED).unwrap();
+        let id = c.node_create("system", "Йошкар", CONFIRMED).unwrap();
         // As version 1 stored it: `й` folded into `и`.
         let old = normalize::normalize_name_v1("Йошкар");
         c.conn()
@@ -730,28 +821,23 @@ mod tests {
             .unwrap();
         assert_eq!(aliases, [normalize_name("Йошкар")]);
         assert_ne!(aliases[0], old);
-        assert!(c.node_find("system", None, "Иошкар").unwrap().is_none());
+        assert!(c.node_find("system", "Иошкар").unwrap().is_none());
     }
 
     #[test]
-    fn create_enforces_parents_and_uniqueness() {
+    fn values_are_unique_per_type() {
         let mut c = catalog();
-        let dnd = c.node_create("system", None, "D&D", CONFIRMED).unwrap();
+        c.node_create("system", "D&D", CONFIRMED).unwrap();
+        c.node_create("edition", "5e", PROPOSED).unwrap();
+        // The same name as another type is another value.
+        c.node_create("category", "D&D", PROPOSED).unwrap();
         assert!(matches!(
-            c.node_create("edition", None, "5e", PROPOSED),
-            Err(Error::InvalidOntology(_))
-        ));
-        let e5 = c.node_create("edition", Some(dnd), "5e", PROPOSED).unwrap();
-        // Skipping the optional edition level is allowed; the reverse is not.
-        c.node_create("category", Some(dnd), "Core Rules", PROPOSED)
-            .unwrap();
-        assert!(matches!(
-            c.node_create("system", Some(e5), "X", PROPOSED),
-            Err(Error::InvalidOntology(_))
-        ));
-        assert!(matches!(
-            c.node_create("system", None, "d and d", PROPOSED),
+            c.node_create("system", "d and d", PROPOSED),
             Err(Error::Conflict(_))
+        ));
+        assert!(matches!(
+            c.node_create("nonsense", "X", PROPOSED),
+            Err(Error::InvalidOntology(_))
         ));
         assert!(c.ontology_rev().unwrap() >= 3);
     }
@@ -760,7 +846,7 @@ mod tests {
     fn rename_keeps_old_alias_and_confirms() {
         let mut c = catalog();
         let id = c
-            .node_create("system", None, "Dungeons and Dragons", PROPOSED)
+            .node_create("system", "Dungeons and Dragons", PROPOSED)
             .unwrap();
         let rev = c.ontology_rev().unwrap();
         c.node_rename(id, "D&D").unwrap();
@@ -769,84 +855,93 @@ mod tests {
         assert_eq!(node.status, CONFIRMED);
         assert!(node.aliases.contains(&"dungeons and dragons".to_owned()));
         assert_eq!(
-            c.node_find("system", None, "Dungeons & Dragons").unwrap(),
+            c.node_find("system", "Dungeons & Dragons").unwrap(),
             Some(id)
         );
         assert!(c.ontology_rev().unwrap() > rev);
     }
 
     #[test]
-    fn merge_moves_children_and_aliases() {
+    fn merge_moves_places_and_aliases() {
         let mut c = catalog();
-        let a = c.node_create("system", None, "D&D", CONFIRMED).unwrap();
-        let b = c
-            .node_create("system", None, "DnD Fifth", PROPOSED)
-            .unwrap();
-        let a5 = c.node_create("edition", Some(a), "5e", CONFIRMED).unwrap();
-        let b5 = c.node_create("edition", Some(b), "5E", PROPOSED).unwrap();
-        let b4 = c.node_create("edition", Some(b), "4e", PROPOSED).unwrap();
-        c.conn()
-            .execute(
-                "INSERT INTO items(uid, title, leaf_node) VALUES ('i1', 'x', ?1)",
-                [b5],
-            )
-            .unwrap();
+        let a = c.node_create("system", "D&D", CONFIRMED).unwrap();
+        let b = c.node_create("system", "DnD Fifth", PROPOSED).unwrap();
+        let e5 = c.node_create("edition", "5e", CONFIRMED).unwrap();
+        let item = placed(&c, "i1", &[b, e5], "accepted");
         c.node_merge(&[b], a).unwrap();
         assert!(c.node_get(b).unwrap().is_none());
-        assert!(c.node_get(b5).unwrap().is_none(), "same-named child merged");
-        assert_eq!(c.node_get(b4).unwrap().unwrap().parent_id, Some(a));
-        let leaf: i64 = c
-            .conn()
-            .query_row("SELECT leaf_node FROM items WHERE uid = 'i1'", [], |r| {
-                r.get(0)
-            })
-            .unwrap();
-        assert_eq!(leaf, a5);
-        assert_eq!(c.node_find("system", None, "dnd fifth").unwrap(), Some(a));
+        let path: Vec<i64> = c.item_path(item).unwrap().iter().map(|n| n.id).collect();
+        assert_eq!(path, [a, e5]);
+        assert_eq!(c.node_find("system", "dnd fifth").unwrap(), Some(a));
         assert!(matches!(
-            c.node_merge(&[a5], a),
+            c.node_merge(&[e5], a),
             Err(Error::InvalidOntology(_))
         ));
     }
 
     #[test]
-    fn reject_unassigns_and_remembers() {
+    fn reject_unplaces_and_remembers() {
         let mut c = catalog();
-        let s = c.node_create("system", None, "Bogus", PROPOSED).unwrap();
-        let e = c.node_create("edition", Some(s), "1e", PROPOSED).unwrap();
-        c.conn()
-            .execute(
-                "INSERT INTO items(uid, title, leaf_node, status) VALUES ('i1', 'x', ?1, 'accepted')",
-                [e],
-            )
-            .unwrap();
+        let s = c.node_create("system", "Bogus", PROPOSED).unwrap();
+        let e = c.node_create("edition", "1e", PROPOSED).unwrap();
+        let item = placed(&c, "i1", &[s, e], "accepted");
         assert_eq!(c.node_reject(s).unwrap(), 1);
         assert!(c.node_get(s).unwrap().is_none());
-        let (leaf, status): (Option<i64>, String) = c
+        assert!(
+            c.item_path(item).unwrap().is_empty(),
+            "the whole place goes"
+        );
+        let status: String = c
             .conn()
-            .query_row("SELECT leaf_node, status FROM items", [], |r| {
-                Ok((r.get(0)?, r.get(1)?))
-            })
+            .query_row("SELECT status FROM items", [], |r| r.get(0))
             .unwrap();
-        assert_eq!((leaf, status.as_str()), (None, "inbox"));
+        assert_eq!(status, "inbox");
         let rejected: String = c
             .conn()
             .query_row("SELECT alias FROM node_rejections", [], |r| r.get(0))
             .unwrap();
         assert_eq!(rejected, "bogus");
+        // Filed items keep their place: the value cannot be rejected.
+        let f = c.node_create("system", "Filed", CONFIRMED).unwrap();
+        placed(&c, "i2", &[f], "filed");
+        assert!(c.node_reject(f).is_err());
     }
 
     #[test]
-    fn move_checks_cycles_and_types() {
+    fn the_tree_follows_the_places_items_share() {
         let mut c = catalog();
-        let a = c.node_create("system", None, "A", CONFIRMED).unwrap();
-        let b = c.node_create("system", None, "B", CONFIRMED).unwrap();
-        let e = c.node_create("edition", Some(a), "1e", PROPOSED).unwrap();
-        c.node_move(e, Some(b)).unwrap();
-        assert_eq!(c.node_get(e).unwrap().unwrap().parent_id, Some(b));
-        assert!(c.node_move(a, Some(e)).is_err());
+        let dnd = c.node_create("system", "D&D", CONFIRMED).unwrap();
+        let pf = c.node_create("system", "Pathfinder", CONFIRMED).unwrap();
+        let unused = c.node_create("system", "Unused", CONFIRMED).unwrap();
+        let e1 = c.node_create("edition", "1e", CONFIRMED).unwrap();
+        let core = c.node_create("category", "Core", CONFIRMED).unwrap();
+        placed(&c, "a", &[dnd, e1, core], "accepted");
+        placed(&c, "b", &[pf, e1], "accepted");
+        // Order given does not matter: places are read in level order.
+        placed(&c, "c", &[core, dnd], "filed");
         let tree = c.ontology_tree().unwrap();
-        assert_eq!(tree.len(), 2);
-        assert_eq!(tree[1].children[0].name, "1e");
+        let names: Vec<&str> = tree.iter().map(|n| n.name.as_str()).collect();
+        assert_eq!(names, ["D&D", "Pathfinder", "Unused"]);
+        assert_eq!(tree[2].id, unused);
+        let d = &tree[0];
+        assert_eq!(d.items, 2);
+        let kids: Vec<(&str, u64)> = d
+            .children
+            .iter()
+            .map(|n| (n.name.as_str(), n.items))
+            .collect();
+        assert_eq!(kids, [("1e", 1), ("Core", 1)], "an optional level skipped");
+        assert_eq!(d.children[0].children[0].name, "Core");
+        // 1e is under both systems.
+        assert_eq!(tree[1].children[0].id, e1);
+        assert_eq!(
+            c.node_resolve_path(&["D&D", "1e", "Core"]).unwrap(),
+            Some(vec![dnd, e1, core])
+        );
+        assert_eq!(
+            c.node_resolve_path(&["D&D", "Core"]).unwrap(),
+            Some(vec![dnd, core])
+        );
+        assert_eq!(c.node_resolve_path(&["Nope"]).unwrap(), None);
     }
 }

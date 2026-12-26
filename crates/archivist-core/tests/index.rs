@@ -262,7 +262,6 @@ fn catalog_edits_change_the_filters_at_once_and_never_the_index() {
     let leaf = f
         .library
         .item_assign_path(&uid, &["D&D", "5e", "Core Rules"], Default::default())
-        .unwrap()
         .unwrap();
     let tag = f.library.item_tag_add(&uid, "genre", "Fantasy").unwrap();
     let five_e = f
@@ -276,36 +275,36 @@ fn catalog_edits_change_the_filters_at_once_and_never_the_index() {
         let reader = TextIndex::open_reader(&library).unwrap().unwrap();
         reader.doc(&f.supplement).unwrap().unwrap().written_at
     };
-    let by = |node: Option<i64>, tags: Vec<i64>| ContentFilter {
+    let by = |place: Vec<i64>, tags: Vec<i64>| ContentFilter {
         items: ItemFilter {
-            node,
+            place,
             tags,
             ..ItemFilter::default()
         },
         ..ContentFilter::default()
     };
     let hits = |f: &Fixture, filter: ContentFilter| f.find_with(PHRASE, filter).books.len();
-    assert_eq!(hits(&f, by(Some(five_e), vec![])), 1);
-    assert_eq!(hits(&f, by(Some(leaf), vec![])), 1);
-    assert_eq!(hits(&f, by(None, vec![tag.id])), 1);
+    assert_eq!(hits(&f, by(five_e.clone(), vec![])), 1);
+    assert_eq!(hits(&f, by(leaf.clone(), vec![])), 1);
+    assert_eq!(hits(&f, by(Vec::new(), vec![tag.id])), 1);
     // A hierarchy rename: the filter follows (same node), no index change.
     f.library
         .catalog_mut()
-        .node_rename(five_e, "Fifth Edition")
+        .node_rename(five_e[1], "Fifth Edition")
         .unwrap();
-    assert_eq!(hits(&f, by(Some(five_e), vec![])), 1);
+    assert_eq!(hits(&f, by(five_e.clone(), vec![])), 1);
     let other = f
         .library
         .catalog_mut()
-        .node_create("system", None, "Pathfinder", "confirmed")
+        .node_create("system", "Pathfinder", "confirmed")
         .unwrap();
-    assert_eq!(hits(&f, by(Some(other), vec![])), 0);
+    assert_eq!(hits(&f, by(vec![other], vec![])), 0);
     // The tag removed: the tag filter no longer finds it.
     f.library
         .catalog_mut()
         .item_tag_remove(&uid, tag.id)
         .unwrap();
-    assert_eq!(hits(&f, by(None, vec![tag.id])), 0);
+    assert_eq!(hits(&f, by(Vec::new(), vec![tag.id])), 0);
     // Reading status and file type.
     let reading = |status: &str| ContentFilter {
         reading: Some(status.into()),

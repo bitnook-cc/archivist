@@ -186,7 +186,6 @@ struct ItemRow {
     title: String,
     status: String,
     fields: Map<String, Value>,
-    leaf: Option<i64>,
 }
 
 /// Field values of an item for rendering.
@@ -273,7 +272,7 @@ fn load(catalog: &Catalog, scope: &PlanScope) -> Result<Vec<Loaded>> {
     };
     let mut items: Vec<ItemRow> = conn
         .prepare(&format!(
-            "SELECT i.id, i.uid, i.title, i.status, i.fields, i.leaf_node FROM items i
+            "SELECT i.id, i.uid, i.title, i.status, i.fields FROM items i
              WHERE {filter} ORDER BY i.sort_title, i.id"
         ))?
         .query_map(rusqlite::params_from_iter(args.clone()), |r| {
@@ -287,7 +286,6 @@ fn load(catalog: &Catalog, scope: &PlanScope) -> Result<Vec<Loaded>> {
                     Ok(Value::Object(map)) => map,
                     _ => Map::new(),
                 },
-                leaf: r.get(5)?,
             })
         })?
         .collect::<rusqlite::Result<_>>()?;
@@ -530,22 +528,12 @@ pub fn plan_build(
         skipped: Vec::new(),
         items: Vec::new(),
     };
-    let mut node_paths: HashMap<i64, Vec<PathNode>> = HashMap::new();
+    let paths = crate::ontology::Paths::new(catalog.conn())?;
     let mut candidates: Vec<Candidate> = Vec::new();
     let mut spelling = FolderSpelling::new(root);
 
     for (item, blobs, cloud) in load(catalog, scope)? {
-        let path = match item.leaf {
-            Some(leaf) => match node_paths.get(&leaf) {
-                Some(path) => path.clone(),
-                None => {
-                    let path = catalog.node_path(leaf)?;
-                    node_paths.insert(leaf, path.clone());
-                    path
-                }
-            },
-            None => Vec::new(),
-        };
+        let path = paths.get(catalog.conn(), crate::ontology::PathOf::Item, item.id)?;
         let values = Values {
             item: &item,
             path: &path,

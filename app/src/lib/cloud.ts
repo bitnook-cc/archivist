@@ -91,6 +91,8 @@ export function progressText(p: CloudProgress): string {
     const files = p.filesTotal === 1 ? "1 file" : `${n.toLocaleString()} of ${plural(p.filesTotal, "file")}`;
     return `Downloading ${files} · ${bytesOf(p.bytesDone, p.bytesTotal)}`;
   }
+  // Everything is asked for at once; until the first file is done there is nothing to count.
+  if (!p.filesDone) return `Freeing up space · waiting for your cloud app · ${plural(p.filesTotal, "file")}, ${formatBytes(p.bytesTotal)}`;
   return `Freeing up space · ${p.filesDone.toLocaleString()} of ${plural(p.filesTotal, "file")} · ${bytesOf(p.bytesDone, p.bytesTotal)}`;
 }
 

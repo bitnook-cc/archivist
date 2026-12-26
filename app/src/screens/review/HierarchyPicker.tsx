@@ -7,7 +7,8 @@ import { Dialog, Loading, SearchField } from "../../ui";
 
 interface Option {
   kind: "node" | "create";
-  id?: number;
+  /** An existing place: the tree row's values, root first. */
+  place?: number[];
   path: string[];
   label: string;
   /** The place Archivist suggested: listed first so it is easy to find again. */
@@ -18,7 +19,7 @@ interface Option {
 
 /** What the user picked: an existing place, or a new one by its full path (created on save). */
 export type Pick =
-  | { kind: "node"; nodeId: number; path: string[]; teach: string[] }
+  | { kind: "node"; place: number[]; path: string[]; teach: string[] }
   | { kind: "path"; path: string[]; teach: string[] };
 
 export interface TeachCandidate {
@@ -102,19 +103,11 @@ export function HierarchyPicker({
   const [all, parents] = useMemo(() => {
     const nodes = tree.data?.nodes ?? [];
     const byId = new Map(nodes.map((n) => [n.id, n]));
-    const pathOf = (n: OntologyNode) => {
-      const out: string[] = [];
-      let cur: OntologyNode | undefined = n;
-      while (cur) {
-        out.unshift(cur.name);
-        cur = cur.parentId != null ? byId.get(cur.parentId) : undefined;
-      }
-      return out;
-    };
+    const pathOf = (n: OntologyNode) => n.path.map((id) => byId.get(id)?.name ?? "");
     const of = (type: string | undefined) =>
       nodes
         .filter((n) => n.type === type)
-        .map((n) => ({ id: n.id, path: pathOf(n), hay: pathOf(n).join(" ").toLowerCase(), count: n.count }))
+        .map((n) => ({ place: n.path, path: pathOf(n), hay: pathOf(n).join(" ").toLowerCase(), count: n.count }))
         .sort((a, b) => a.path.join("/").localeCompare(b.path.join("/"), undefined, { numeric: true }));
     return [of(leafType), parentType ? of(parentType) : []];
   }, [tree.data, leafType, parentType]);
@@ -123,14 +116,14 @@ export function HierarchyPicker({
   const options: Option[] = useMemo(() => {
     const terms = q.toLowerCase().replace(/[/›>]/g, " ").split(/\s+/).filter(Boolean);
     let matches = terms.length ? all.filter((o) => terms.every((t) => o.hay.includes(t))) : all;
-    const suggestedId = last && last.type === leafType ? last.id : undefined;
-    if (!terms.length && suggestedId != null) {
-      const s = matches.find((m) => m.id === suggestedId);
+    const suggested = last && last.type === leafType ? current.map((n) => n.id).join("/") : undefined;
+    if (!terms.length && suggested != null) {
+      const s = matches.find((m) => m.place.join("/") === suggested);
       if (s) matches = [s, ...matches.filter((m) => m !== s)];
     }
     const out: Option[] = matches
       .slice(0, 80)
-      .map((m) => ({ kind: "node", id: m.id, path: m.path, label: m.path[m.path.length - 1], suggested: m.id === suggestedId }));
+      .map((m) => ({ kind: "node", place: m.place, path: m.path, label: m.path[m.path.length - 1], suggested: m.place.join("/") === suggested }));
     const typed = splitPath(q);
     if (below && parentType) {
       // "The Invisibles" needs a publisher: offer it under each one, or under a typed new one.
@@ -176,7 +169,7 @@ export function HierarchyPicker({
     // Once per opening: a double Enter must not place the item twice (F3).
     if (picked.current) return;
     picked.current = true;
-    if (o.kind === "node" && o.id != null) onPick({ kind: "node", nodeId: o.id, path: o.path, teach: chosenTeach });
+    if (o.kind === "node" && o.place) onPick({ kind: "node", place: o.place, path: o.path, teach: chosenTeach });
     else onPick({ kind: "path", path: o.path, teach: chosenTeach });
   }
 
@@ -209,7 +202,7 @@ export function HierarchyPicker({
             {options.length === 0 && <li className="picker__empty">Nothing matches. Type a name to create it.</li>}
             {options.map((o, i) => (
               <li
-                key={o.kind === "node" ? o.id : `create:${o.path.join("/")}`}
+                key={o.kind === "node" ? `node:${o.place?.join("/")}` : `create:${o.path.join("/")}`}
                 id={`picker-opt-${i}`}
                 data-index={i}
                 role="option"

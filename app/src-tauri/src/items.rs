@@ -70,7 +70,7 @@ pub fn base_filter(query: &ItemQuery) -> ItemFilter {
             .filter(|s| !s.is_empty())
             .map(str::to_owned),
         status: list_status(query.list.as_deref().unwrap_or("all")).map(str::to_owned),
-        node: query.node_id,
+        place: query.place.clone(),
         hide_types: query.hide_types.clone(),
         folder: query.folder.clone(),
         ..ItemFilter::default()
@@ -159,7 +159,7 @@ pub fn to_summary(d: &ItemDetail) -> ItemSummary {
     ItemSummary {
         id: d.item.id,
         uid: d.item.uid.clone(),
-        title: d.item.title.clone(),
+        title: archivist_core::catalog::display_title(&d.item.title, &d.fields).into_owned(),
         status: d.item.status.clone(),
         // TODO(M2): breadcrumb from the ontology (leaf node and its ancestors; for
         // proposed items, the suggested node).

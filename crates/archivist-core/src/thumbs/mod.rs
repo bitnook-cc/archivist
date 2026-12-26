@@ -660,7 +660,7 @@ impl Thumbs {
 
 /// Picks an item's cover blob: the preferred one, else a `main` one, else any, among
 /// blobs with a present location.
-const COVER_SQL: &str = "SELECT b.hash FROM blobs b
+pub(crate) const COVER_SQL: &str = "SELECT b.hash FROM blobs b
      WHERE b.item_id = ?1
        AND EXISTS (SELECT 1 FROM locations l WHERE l.hash = b.hash AND l.state = 'present')
      ORDER BY b.preferred DESC, b.role = 'main' DESC, b.hash LIMIT 1";

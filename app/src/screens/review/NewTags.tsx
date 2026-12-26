@@ -68,8 +68,10 @@ function NodeRow({ p }: { p: NodeProposal }) {
   const onErr = (e: unknown) => toast({ tone: "error", title: "Couldn't save that", description: String(e) });
 
   const similarIds = new Set(p.similar.map((s) => s.id));
+  // Merge candidates: other values of the type (a value shows once per parent in the tree; once here).
+  const seen = new Set<number>();
   const siblings = (tree.data?.nodes ?? [])
-    .filter((n) => n.type === p.node.type && n.parentId === p.node.parentId && !similarIds.has(n.id) && n.id !== p.node.id)
+    .filter((n) => n.type === p.node.type && !similarIds.has(n.id) && n.id !== p.node.id && !seen.has(n.id) && !!seen.add(n.id))
     .sort((a, b) => b.count + (b.pending ?? 0) - (a.count + (a.pending ?? 0)))
     .slice(0, 8);
   const failedLater = (e: unknown) => {

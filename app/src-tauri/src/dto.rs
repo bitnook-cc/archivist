@@ -212,7 +212,8 @@ impl ScanProgress {
 #[serde(rename_all = "camelCase", default)]
 pub struct ItemQuery {
     pub list: Option<String>,
-    pub node_id: Option<i64>,
+    /// A place in the sidebar tree: items with every one of these values.
+    pub place: Vec<i64>,
     pub search: Option<String>,
     /// Tag filters: `t:<node id>`, `d:<decade>` or `f:<file type>` (values of one group ORed, groups
     /// ANDed).
@@ -341,7 +342,8 @@ pub enum ReaderContent {
 pub struct InsideQuery {
     pub text: String,
     pub list: Option<String>,
-    pub node_id: Option<i64>,
+    /// As [`ItemQuery::place`].
+    pub place: Vec<i64>,
     /// `t:<node id>`, `d:<decade>` or `f:<file type>`, as in [`ItemQuery::tags`].
     pub tags: Vec<String>,
     /// Only items with a file under this folder, as in [`ItemQuery::folder`].
@@ -594,6 +596,9 @@ pub struct LibrarySettings {
     pub hidden_types: Vec<String>,
     pub filing_mode: String,
     pub ignore: Vec<String>,
+    /// Folders left as they are (`[[organize.folder]]` with `scheme = "keep"`).
+    #[serde(default)]
+    pub kept_folders: Vec<String>,
 }
 
 /// `library_stats` result: the item-list counts plus review progress.
@@ -621,7 +626,10 @@ pub struct OntologyNode {
     #[serde(rename = "type")]
     pub kind: String,
     pub name: String,
-    pub parent_id: Option<i64>,
+    /// The tree row's place: its values from the root down, this node last. A value
+    /// can sit under several parents (one "Annual" series under Marvel and DC), so a
+    /// row is keyed by its path, not its id.
+    pub path: Vec<i64>,
     /// Items placed at or below this node.
     pub count: u64,
     /// Items with a pending suggestion at or below this node.

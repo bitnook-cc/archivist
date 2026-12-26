@@ -8,12 +8,12 @@ function lib(): MLibrary {
     { id: "genre", label: "Genre" },
     { id: "writer", label: "Writer" },
   ];
-  const node = (id: number, type: string, name: string) => l.nodes.set(id, { id, type, name, parentId: null, status: "confirmed" });
+  const node = (id: number, type: string, name: string) => l.nodes.set(id, { id, type, name, status: "confirmed" });
   node(1, "genre", "Horror");
   node(2, "genre", "Crime");
   node(3, "writer", "Ed Brubaker");
   const item = (uid: string, tags: number[], year: string, removed: number[] = []): MItem => ({
-    uid, title: uid, status: "filed", leaf: null, fields: { year }, files: [], signals: [], tags: [],
+    uid, title: uid, status: "filed", place: [], fields: { year }, files: [], signals: [], tags: [],
     itags: [...tags.map((id) => ({ id, source: "comicinfo" })), ...removed.map((id) => ({ id, source: "comicinfo", removed: true }))],
     duplicate: false, missing: false, placed: true, proposal: null, added: 0,
   });

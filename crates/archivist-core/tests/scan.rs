@@ -433,7 +433,6 @@ fn filter_by_status_and_text() {
                 &ItemFilter {
                     text: text.map(Into::into),
                     status: status.map(Into::into),
-                    node: None,
                     ..ItemFilter::default()
                 },
                 None,

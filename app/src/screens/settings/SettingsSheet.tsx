@@ -2,7 +2,7 @@ import { Archive, Bot, ChevronRight, EyeOff, FileSearch, FolderTree, GripVertica
 import { useEffect, useState, type DragEvent, type ReactNode } from "react";
 import type { LibrarySettings } from "../../api";
 import { api } from "../../api";
-import { useBackups, useFacets, usePresets, useSaveSettings, useSettings, useVersion } from "../../api/queries";
+import { useBackups, useFacets, useFolders, usePresets, useSaveSettings, useSettings, useVersion } from "../../api/queries";
 import { formatBytes, formatDate, levelLabel, relativeTime } from "../../lib/format";
 import { handleOutcome, whileSwitching } from "../../state/openFlow";
 import { skippedText, useBusy } from "../../state/store";
@@ -352,6 +352,8 @@ function Folders({ draft, update }: PaneProps) {
         ))}
       </div>
 
+      <KeptFolders draft={draft} update={update} />
+
       <details className="settings__more">
         <summary>
           <ChevronRight size={14} className="settings__more-chev" aria-hidden />
@@ -375,6 +377,49 @@ function Folders({ draft, update }: PaneProps) {
           <TextField label="Files Archivist can’t place go to" mono value={draft.fallback} onChange={(e) => update({ fallback: e.target.value })} />
         </div>
       </details>
+    </div>
+  );
+}
+
+/** Folders left as they are: catalogued, but never given a place or moved (Maps, Tokens). */
+function KeptFolders({ draft, update }: PaneProps) {
+  const [folder, setFolder] = useState("");
+  const folders = useFolders();
+  const kept = draft.keptFolders ?? [];
+  const add = () => {
+    const f = folder.trim().replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+    if (!f || kept.some((k) => k.toLowerCase() === f.toLowerCase())) return;
+    update({ keptFolders: [...kept, f] });
+    setFolder("");
+  };
+  return (
+    <div className="field">
+      <span className="field__label">Folders left as they are</span>
+      <ul role="list" className="rules">
+        {kept.length === 0 && <li className="rules__empty">Every folder is organized.</li>}
+        {kept.map((k) => (
+          <li key={k} className="rule">
+            <code>{k}</code>
+            <IconButton label={`Organize ${k} again`} icon={<X size={14} />} size="sm" onClick={() => update({ keptFolders: kept.filter((x) => x !== k) })} />
+          </li>
+        ))}
+      </ul>
+      <form
+        className="rules__add"
+        onSubmit={(e) => {
+          e.preventDefault();
+          add();
+        }}
+      >
+        <TextField aria-label="A folder to leave as it is" mono value={folder} onChange={(e) => setFolder(e.target.value)} placeholder="Maps" list="kept-folder-options" wrapClassName="rules__field" />
+        <datalist id="kept-folder-options">
+          {(folders.data ?? []).map((f) => (
+            <option key={f.path} value={f.path} />
+          ))}
+        </datalist>
+        <Button type="submit" icon={<Plus size={15} />} disabled={!folder.trim()}>Leave as it is</Button>
+      </form>
+      <p className="field__hint">Items in these folders stay where they are: Archivist doesn’t suggest a place for them, and organizing never moves them. They are still found, browsed and tagged.</p>
     </div>
   );
 }
