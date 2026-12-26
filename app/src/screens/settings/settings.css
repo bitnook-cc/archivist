@@ -765,3 +765,43 @@
 .folder-rules__tag {
   white-space: nowrap;
 }
+.assistant__apps {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+}
+.assistant__app {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  min-height: 44px;
+  padding: var(--space-2) var(--space-3);
+}
+.assistant__app + .assistant__app {
+  border-top: 1px solid var(--border);
+}
+.assistant__app-name {
+  flex: 1;
+  min-width: 0;
+  font-weight: 500;
+}
+.assistant__app-state {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  color: var(--text-2);
+  font-size: var(--text-sm);
+}
+.assistant__app-state.is-connected {
+  color: var(--success);
+}
+.assistant__other {
+  margin-bottom: var(--space-4);
+}
+.assistant__other > summary {
+  cursor: pointer;
+  color: var(--text-2);
+  margin-bottom: var(--space-2);
+}

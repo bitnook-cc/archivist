@@ -67,9 +67,9 @@ const DESIGNERS = ["Jeremy Crawford", "Chris Perkins", "Jason Bulmahn", "Logan B
 const hashOf = (s: string) => [...s].reduce((a, c) => (a * 31 + c.charCodeAt(0)) >>> 0, 7);
 
 function nodeFor(lib: MLibrary, type: string, name: string): number {
-  for (const n of lib.nodes.values()) if (n.type === type && n.parentId == null && n.name.toLowerCase() === name.toLowerCase()) return n.id;
+  for (const n of lib.nodes.values()) if (n.type === type && n.name.toLowerCase() === name.toLowerCase()) return n.id;
   const id = lib.nextNodeId++;
-  lib.nodes.set(id, { id, type, name, parentId: null, status: "confirmed" });
+  lib.nodes.set(id, { id, type, name, status: "confirmed" });
   return id;
 }
 

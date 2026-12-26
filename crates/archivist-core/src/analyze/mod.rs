@@ -30,7 +30,7 @@ use crate::{
     catalog::Catalog,
     extract::{self, ExtractReport, Signal},
     hash::ContentHash,
-    library::Schema,
+    library::{OrganizeConfig, Schema},
     ontology::{self, PROPOSED},
     preset::SeedNode,
     Result,
@@ -178,7 +178,7 @@ pub fn analyze(
     schema: &Schema,
     seed: &BTreeMap<String, Vec<SeedNode>>,
     renderer: Option<&crate::thumbs::RenderConfig>,
-    suggest: bool,
+    organize: &OrganizeConfig,
     progress: &dyn AnalysisSink,
     cancel: &AtomicBool,
 ) -> Result<AnalyzeReport> {
@@ -190,7 +190,7 @@ pub fn analyze(
         report.cancelled = true;
         return Ok(report);
     }
-    resolve_rounds(catalog, schema, seed, suggest, progress, cancel, report)
+    resolve_rounds(catalog, schema, seed, organize, progress, cancel, report)
 }
 
 /// Suggest again for every undecided item, from the signals already stored (nothing is
@@ -201,13 +201,13 @@ pub fn refresh(
     catalog: &mut Catalog,
     schema: &Schema,
     seed: &BTreeMap<String, Vec<SeedNode>>,
-    suggest: bool,
+    organize: &OrganizeConfig,
 ) -> Result<AnalyzeReport> {
     resolve_rounds(
         catalog,
         schema,
         seed,
-        suggest,
+        organize,
         &crate::scan::NoProgress,
         &AtomicBool::new(false),
         AnalyzeReport::default(),
@@ -219,7 +219,7 @@ fn resolve_rounds(
     catalog: &mut Catalog,
     schema: &Schema,
     seed: &BTreeMap<String, Vec<SeedNode>>,
-    suggest: bool,
+    organize: &OrganizeConfig,
     progress: &dyn AnalysisSink,
     cancel: &AtomicBool,
     mut report: AnalyzeReport,
@@ -243,7 +243,7 @@ fn resolve_rounds(
     let mut rounds = 0;
     loop {
         rounds += 1;
-        let Some(round) = analyze_round(&tx, &levels, products, seed, suggest, progress, cancel)?
+        let Some(round) = analyze_round(&tx, &levels, products, seed, organize, progress, cancel)?
         else {
             report.cancelled = true;
             return Ok(report);
@@ -280,6 +280,9 @@ fn resolve_rounds(
         ontology::bump_rev(&tx)?;
     }
     tx.commit()?;
+    // A scan and its analysis are where the catalog grows: the planner's statistics
+    // follow (see `Catalog::optimize`).
+    catalog.optimize()?;
     Ok(report)
 }
 
@@ -304,7 +307,7 @@ fn analyze_round(
     levels: &[LevelSpec],
     products: bool,
     seed: &BTreeMap<String, Vec<SeedNode>>,
-    suggest: bool,
+    organize: &OrganizeConfig,
     progress: &dyn AnalysisSink,
     cancel: &AtomicBool,
 ) -> Result<Option<Round>> {
@@ -339,8 +342,12 @@ fn analyze_round(
     if cancel.load(Ordering::Relaxed) {
         return Ok(None);
     }
-    if !suggest {
+    if !organize.enabled {
         // Organizing is off: no places, and none left from when it was on.
+        tx.execute(
+            "UPDATE items SET status = 'inbox' WHERE status = 'kept'",
+            [],
+        )?;
         drop_suggestions_except(tx, &HashSet::new())?;
         round.pruned = prune_proposed(tx)?;
         return Ok(Some(round));
@@ -348,7 +355,16 @@ fn analyze_round(
 
     // Evidence per item.
     let mut vocab = Vocab::load(tx, levels.to_vec(), seed)?;
-    let items = load_items(tx)?;
+    // Items in a folder left as it is get no place and wait nowhere: `kept`.
+    let (kept, items): (Vec<ItemRow>, Vec<ItemRow>) = load_items(tx)?
+        .into_iter()
+        .partition(|item| organize.keeps(&item.path));
+    for item in &kept {
+        tx.prepare_cached("DELETE FROM suggestions WHERE item_id = ?1")?
+            .execute([item.id])?;
+        tx.prepare_cached("UPDATE items SET status = 'kept' WHERE id = ?1")?
+            .execute([item.id])?;
+    }
     let signals = load_signals(tx, items.iter().filter_map(|i| i.hash).collect())?;
     let placeholder_signals = load_placeholder_signals(tx, &items)?;
     let product_dirs: Vec<Option<String>> = items
@@ -437,12 +453,12 @@ fn analyze_round(
             tx.prepare_cached("DELETE FROM suggestions WHERE item_id = ?1")?
                 .execute([outcome.item_id])?;
             tx.prepare_cached(
-                "UPDATE items SET status = 'inbox' WHERE id = ?1 AND status = 'proposed'",
+                "UPDATE items SET status = 'inbox' WHERE id = ?1 AND status IN ('proposed', 'kept')",
             )?
             .execute([outcome.item_id])?;
             continue;
         }
-        let mut leaf = None;
+        let mut place: Vec<i64> = Vec::new();
         if let Some(&last) = outcome.path.last() {
             match write_nodes(tx, &mut vocab, last) {
                 Ok(created) => round.created += created,
@@ -453,44 +469,48 @@ fn analyze_round(
                     tx.prepare_cached("DELETE FROM suggestions WHERE item_id = ?1")?
                         .execute([outcome.item_id])?;
                     tx.prepare_cached(
-                        "UPDATE items SET status = 'inbox' WHERE id = ?1 AND status = 'proposed'",
+                        "UPDATE items SET status = 'inbox' WHERE id = ?1 AND status IN ('proposed', 'kept')",
                     )?
                     .execute([outcome.item_id])?;
                     continue;
                 }
                 Err(e) => return Err(e),
             }
-            leaf = vocab.nodes[last].db;
+            place = outcome
+                .path
+                .iter()
+                .filter_map(|&n| vocab.nodes[n].db)
+                .collect();
         }
         let reasons = serde_json::to_string(&outcome.reasons).unwrap_or_else(|_| "[]".into());
         let fields = serde_json::to_string(&outcome.fields).unwrap_or_else(|_| "{}".into());
         tx.prepare_cached(
-            "INSERT INTO suggestions(item_id, leaf_node, fields, confidence, reasons, created,
-               missing)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-             ON CONFLICT(item_id) DO UPDATE SET leaf_node = excluded.leaf_node,
+            "INSERT INTO suggestions(item_id, fields, confidence, reasons, created, missing)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(item_id) DO UPDATE SET
                fields = excluded.fields, confidence = excluded.confidence,
                reasons = excluded.reasons, created = excluded.created,
                missing = excluded.missing",
         )?
         .execute(params![
             outcome.item_id,
-            leaf,
             fields,
             outcome.confidence,
             reasons,
             now,
             outcome.missing
         ])?;
+        ontology::set_suggestion_path(tx, outcome.item_id, &place)?;
+        let has_place = !place.is_empty();
         // Only a suggestion with a place makes an item `proposed` (review C3); the
         // others keep their pre-filled fields but stay in the inbox.
         tx.prepare_cached(
-            "UPDATE items SET status = CASE WHEN ?2 IS NULL THEN 'inbox' ELSE 'proposed' END
-             WHERE id = ?1 AND status IN ('inbox', 'proposed')",
+            "UPDATE items SET status = CASE WHEN ?2 THEN 'proposed' ELSE 'inbox' END
+             WHERE id = ?1 AND status IN ('inbox', 'proposed', 'kept')",
         )?
-        .execute(params![outcome.item_id, leaf])?;
+        .execute(params![outcome.item_id, has_place])?;
         round.suggestions += 1;
-        if outcome.confidence >= HIGH_CONFIDENCE && outcome.missing.is_none() && leaf.is_some() {
+        if outcome.confidence >= HIGH_CONFIDENCE && outcome.missing.is_none() && has_place {
             round.confident += 1;
         }
     }
@@ -525,9 +545,10 @@ fn drop_suggestions_except(tx: &Connection, keep: &HashSet<i64>) -> Result<()> {
     Ok(())
 }
 
-/// Write the nodes on the way to `last` that are not in the catalog yet, as proposed
-/// nodes. All or nothing: on an error the nodes written so far are rolled back and
-/// forgotten again. Returns how many nodes were created.
+/// Write the nodes on the way to `last` that are not in the catalog yet: a value the
+/// catalog has by that name (under another parent: values are flat) is reused, others
+/// are created as proposed. All or nothing: on an error the nodes written so far are
+/// rolled back and forgotten again. Returns how many values were created.
 fn write_nodes(tx: &Connection, vocab: &mut Vocab, last: usize) -> Result<usize> {
     let chain = vocab.unsaved_in_order(last);
     if chain.is_empty() {
@@ -535,25 +556,34 @@ fn write_nodes(tx: &Connection, vocab: &mut Vocab, last: usize) -> Result<usize>
     }
     tx.execute_batch("SAVEPOINT write_nodes")?;
     let mut written = Vec::new();
+    let mut created = 0;
     let result = (|| -> Result<()> {
         for &index in &chain {
             let node = &vocab.nodes[index];
-            let parent = node.parent.and_then(|p| vocab.nodes[p].db);
             let type_id = &vocab.levels[node.level].type_id;
-            let id = ontology::insert_node(tx, type_id, parent, &node.name, PROPOSED)?;
+            let existing = ontology::find_value(tx, type_id, &node.name)?;
+            let id = match existing {
+                Some(id) => id,
+                None => {
+                    created += 1;
+                    ontology::insert_node(tx, type_id, &node.name, PROPOSED)?
+                }
+            };
             for alias in &node.new_aliases {
                 ontology::add_alias(tx, id, alias)?;
             }
             vocab.nodes[index].db = Some(id);
             written.push((index, vocab.nodes[index].status));
-            vocab.nodes[index].status = Status::Proposed;
+            if existing.is_none() {
+                vocab.nodes[index].status = Status::Proposed;
+            }
         }
         Ok(())
     })();
     match result {
         Ok(()) => {
             tx.execute_batch("RELEASE write_nodes")?;
-            Ok(chain.len())
+            Ok(created)
         }
         Err(e) => {
             tx.execute_batch("ROLLBACK TO write_nodes; RELEASE write_nodes")?;
@@ -566,29 +596,21 @@ fn write_nodes(tx: &Connection, vocab: &mut Vocab, last: usize) -> Result<usize>
     }
 }
 
-/// Delete proposed nodes that no item, suggestion, tag or child uses.
+/// Delete proposed values that no place, suggestion or tag uses.
 pub(crate) fn prune_proposed(conn: &Connection) -> Result<usize> {
-    let mut total = 0;
-    loop {
-        let deleted = conn.execute(
-            "DELETE FROM nodes WHERE status = 'proposed'
-               AND id NOT IN (SELECT leaf_node FROM items WHERE leaf_node IS NOT NULL)
-               AND id NOT IN (SELECT leaf_node FROM suggestions WHERE leaf_node IS NOT NULL)
-               AND id NOT IN (SELECT node_id FROM item_tags)
-               AND id NOT IN (SELECT parent_id FROM nodes WHERE parent_id IS NOT NULL)",
-            [],
-        )?;
-        if deleted == 0 {
-            return Ok(total);
-        }
-        total += deleted;
-    }
+    Ok(conn.execute(
+        "DELETE FROM nodes WHERE status = 'proposed'
+           AND id NOT IN (SELECT node_id FROM suggestion_nodes)
+           AND id NOT IN (SELECT node_id FROM item_tags)
+           AND id NOT IN (SELECT node_id FROM tag_rules)",
+        [],
+    )?)
 }
 
 fn load_files(conn: &Connection) -> Result<Vec<group::FileRef>> {
     let mut stmt = conn.prepare(
         "SELECT b.hash, min(l.path),
-                i.grouping = 'auto' AND i.status IN ('inbox', 'proposed') AND i.assigned_by IS NULL,
+                i.grouping = 'auto' AND i.status IN ('inbox', 'proposed', 'kept') AND i.assigned_by IS NULL,
                 i.grouping = 'auto',
                 b.item_id
          FROM blobs b
@@ -860,7 +882,7 @@ fn load_items(conn: &Connection) -> Result<Vec<ItemRow>> {
          FROM items i
          JOIN blobs b ON b.item_id = i.id
          JOIN locations l ON l.hash = b.hash AND l.state = 'present'
-         WHERE i.status IN ('inbox', 'proposed') AND i.assigned_by IS NULL
+         WHERE i.status IN ('inbox', 'proposed', 'kept') AND i.assigned_by IS NULL
          GROUP BY i.id, b.hash
          ORDER BY i.id, b.preferred DESC, b.role = 'main' DESC, min(l.path)",
     )?;
@@ -892,7 +914,7 @@ fn load_items(conn: &Connection) -> Result<Vec<ItemRow>> {
         "SELECT i.id, min(l.path)
          FROM items i
          JOIN locations l ON l.item_id = i.id AND l.state = 'pending'
-         WHERE i.status IN ('inbox', 'proposed') AND i.assigned_by IS NULL
+         WHERE i.status IN ('inbox', 'proposed', 'kept') AND i.assigned_by IS NULL
          GROUP BY i.id
          ORDER BY i.id",
     )?;
@@ -1029,11 +1051,11 @@ fn depth_map(vocab: &Vocab, items: &[ItemRow], product_dirs: &[Option<String>]) 
     map
 }
 
-/// Resolve a user-typed path of names (`D&D/5e/Adventures/Curse of Strahd`) to a leaf
-/// node, creating missing nodes as `confirmed` (seed names and aliases are used when
-/// a name is known). Optional levels are skipped when fewer names than levels are
-/// given. For product libraries a name beyond the node levels is the product title.
-/// Returns the leaf node (if any name was given) and the product title.
+/// Resolve a user-typed path of names (`D&D/5e/Adventures/Curse of Strahd`) to a place
+/// (one value per named level), creating missing values as `confirmed` (seed names and
+/// aliases are used when a name is known). Optional levels are skipped when fewer names
+/// than levels are given. For product libraries a name beyond the node levels is the
+/// product title. Returns the place (empty if no name was given) and the product title.
 ///
 /// Writes into `conn` without committing: the caller's transaction also holds the
 /// assignment, so a refused assignment leaves no nodes behind (review C33).
@@ -1042,7 +1064,7 @@ pub(crate) fn resolve_user_path(
     schema: &Schema,
     seed: &BTreeMap<String, Vec<SeedNode>>,
     names: &[&str],
-) -> Result<(Option<i64>, Option<String>)> {
+) -> Result<(Vec<i64>, Option<String>)> {
     let levels = LevelSpec::from_schema(schema);
     let products = product_items(schema);
     let mut vocab = Vocab::load(conn, levels.clone(), seed)?;
@@ -1097,23 +1119,24 @@ pub(crate) fn resolve_user_path(
         i += 1;
     }
     let Some(&leaf) = chain.last() else {
-        return Ok((None, product));
+        return Ok((Vec::new(), product));
     };
     for index in vocab.unsaved_in_order(leaf) {
         let node = &vocab.nodes[index];
-        let parent_id = node.parent.and_then(|p| vocab.nodes[p].db);
         let type_id = vocab.levels[node.level].type_id.clone();
-        ontology::check_parent(conn, &type_id, parent_id)?;
-        let id = ontology::insert_node(conn, &type_id, parent_id, &node.name, ontology::CONFIRMED)?;
+        let id = ontology::value_of(conn, &type_id, &node.name, ontology::CONFIRMED)?;
         // An explicit choice of a rejected name clears the rejection (review C1).
-        ontology::clear_rejection(conn, &type_id, parent_id, &node.name)?;
+        ontology::clear_rejection(conn, &type_id, &node.name)?;
         for alias in &node.new_aliases {
             ontology::add_alias(conn, id, alias)?;
         }
         vocab.nodes[index].db = Some(id);
     }
     ontology::bump_rev(conn)?;
-    Ok((vocab.nodes[leaf].db, product))
+    Ok((
+        chain.iter().filter_map(|&n| vocab.nodes[n].db).collect(),
+        product,
+    ))
 }
 
 /// Whether `name` is known vocabulary at `level` under `parent`: an existing child, a

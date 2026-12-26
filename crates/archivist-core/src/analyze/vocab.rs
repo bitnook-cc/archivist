@@ -134,13 +134,13 @@ impl Vocab {
             distinct: HashSet::new(),
         };
 
-        // Existing nodes, parents before children (ids grow, but moves can reorder:
-        // resolve by repeated passes over the rows).
-        let mut stmt = conn.prepare("SELECT id, type_id, parent_id, name, status FROM nodes")?;
-        let rows: Vec<(i64, String, Option<i64>, String, String)> = stmt
-            .query_map([], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
-            })?
+        // Values are flat (design §4.3): the tree to match against is made of the places
+        // items have or are suggested, a value under the values above it on the same
+        // items. A value used under several parents is one node per parent; values no
+        // place uses stand on their own at their level.
+        let rows: Vec<(i64, String, String, String)> = conn
+            .prepare("SELECT id, type_id, name, status FROM nodes ORDER BY id")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
             .collect::<rusqlite::Result<_>>()?;
         let mut alias_stmt = conn.prepare("SELECT node_id, alias FROM node_aliases")?;
         let mut aliases: HashMap<i64, Vec<String>> = HashMap::new();
@@ -150,41 +150,82 @@ impl Vocab {
             let (id, alias) = row?;
             aliases.entry(id).or_default().push(alias);
         }
-        let mut index_of: HashMap<i64, usize> = HashMap::new();
-        let mut remaining: Vec<_> = rows
-            .into_iter()
-            .filter(|r| vocab.level_of(&r.1).is_some())
-            .collect();
-        loop {
-            let before = remaining.len();
-            remaining.retain(|(id, type_id, parent, name, status)| {
-                let parent_index = match parent {
-                    None => None,
-                    Some(p) => match index_of.get(p) {
-                        Some(&i) => Some(i),
-                        None => return true, // parent not placed yet
-                    },
-                };
-                let Some(level) = vocab.level_of(type_id) else {
-                    return false;
-                };
+        let mut info: HashMap<i64, (usize, String, Status)> = HashMap::new();
+        for (id, type_id, name, status) in &rows {
+            if let Some(level) = vocab.level_of(type_id) {
                 let status = if status == crate::ontology::CONFIRMED {
                     Status::Confirmed
                 } else {
                     Status::Proposed
                 };
-                let index = vocab.add_node(level, parent_index, name, status);
-                vocab.nodes[index].db = Some(*id);
-                for alias in aliases.get(id).into_iter().flatten() {
-                    vocab.add_key(index, alias);
-                }
-                index_of.insert(*id, index);
-                false
-            });
-            if remaining.is_empty() || remaining.len() == before {
-                break; // orphans (parent of another type) are ignored
+                info.insert(*id, (level, name.clone(), status));
             }
         }
+        let mut places: Vec<Vec<i64>> = Vec::new();
+        for sql in [
+            "SELECT item_id, node_id FROM item_tags WHERE state = 'applied' ORDER BY item_id, rowid",
+            "SELECT item_id, node_id FROM suggestion_nodes ORDER BY item_id",
+        ] {
+            let pairs: Vec<(i64, i64)> = conn
+                .prepare(sql)?
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()?;
+            let mut i = 0;
+            while i < pairs.len() {
+                let item = pairs[i].0;
+                let mut by_level: Vec<Option<i64>> = vec![None; vocab.levels.len()];
+                while i < pairs.len() && pairs[i].0 == item {
+                    if let Some((level, ..)) = info.get(&pairs[i].1) {
+                        by_level[*level].get_or_insert(pairs[i].1);
+                    }
+                    i += 1;
+                }
+                let place: Vec<i64> = by_level.into_iter().flatten().collect();
+                if !place.is_empty() {
+                    places.push(place);
+                }
+            }
+        }
+        struct Built<'a> {
+            info: &'a HashMap<i64, (usize, String, Status)>,
+            aliases: &'a HashMap<i64, Vec<String>>,
+            index_of: HashMap<(Option<usize>, i64), usize>,
+            indices_of: HashMap<i64, Vec<usize>>,
+        }
+        impl Built<'_> {
+            fn node(&mut self, vocab: &mut Vocab, parent: Option<usize>, id: i64) -> usize {
+                if let Some(&index) = self.index_of.get(&(parent, id)) {
+                    return index;
+                }
+                let (level, name, status) = &self.info[&id];
+                let index = vocab.add_node(*level, parent, name, *status);
+                vocab.nodes[index].db = Some(id);
+                for alias in self.aliases.get(&id).into_iter().flatten() {
+                    vocab.add_key(index, alias);
+                }
+                self.index_of.insert((parent, id), index);
+                self.indices_of.entry(id).or_default().push(index);
+                index
+            }
+        }
+        let mut built = Built {
+            info: &info,
+            aliases: &aliases,
+            index_of: HashMap::new(),
+            indices_of: HashMap::new(),
+        };
+        for place in &places {
+            let mut parent = None;
+            for &id in place {
+                parent = Some(built.node(&mut vocab, parent, id));
+            }
+        }
+        for (id, ..) in &rows {
+            if info.contains_key(id) && !built.indices_of.contains_key(id) {
+                built.node(&mut vocab, None, *id);
+            }
+        }
+        let indices_of = built.indices_of;
 
         let mut stmt = conn.prepare("SELECT type_id, parent_id, alias FROM node_rejections")?;
         for row in stmt.query_map([], |r| {
@@ -198,15 +239,20 @@ impl Vocab {
             let Some(level) = vocab.level_of(&type_id) else {
                 continue;
             };
-            let scope = match parent {
-                0 => RejectScope::Top,
-                id => match index_of.get(&id) {
-                    Some(&index) => RejectScope::Under(index),
-                    None => continue, // the parent is gone
-                },
+            let scopes: Vec<RejectScope> = match parent {
+                0 => vec![RejectScope::Top],
+                // Under every node of the parent value (gone: nothing).
+                id => indices_of
+                    .get(&id)
+                    .into_iter()
+                    .flatten()
+                    .map(|&index| RejectScope::Under(index))
+                    .collect(),
             };
             let key = vocab.key(level, &alias);
-            vocab.rejected.insert((level, scope, key));
+            for scope in scopes {
+                vocab.rejected.insert((level, scope, key.clone()));
+            }
         }
 
         // Seed: top-level entries of the first level form the tree; top-level entries
@@ -423,13 +469,13 @@ impl Vocab {
         None
     }
 
-    /// Whether the user rejected `key` at `level` under `parent`.
+    /// Whether the user rejected `key` at `level` under `parent`, or everywhere (a
+    /// rejected value, `Catalog::node_reject`).
     pub fn is_rejected(&self, level: usize, parent: Option<usize>, key: &str) -> bool {
-        let scope = match parent {
-            None => RejectScope::Top,
-            Some(p) => RejectScope::Under(p),
-        };
-        self.rejected.contains(&(level, scope, key.to_owned()))
+        let key = key.to_owned();
+        self.rejected
+            .contains(&(level, RejectScope::Top, key.clone()))
+            || parent.is_some_and(|p| self.rejected.contains(&(level, RejectScope::Under(p), key)))
     }
 
     /// Whether node `n` is known vocabulary: confirmed by the user or from the seed.

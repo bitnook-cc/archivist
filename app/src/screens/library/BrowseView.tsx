@@ -1,7 +1,7 @@
 import { CheckCircle2, Clock, Copy, EyeOff, FileQuestion, FolderOpen, FolderSearch, LayoutGrid, List, RefreshCw, SearchX, Sparkles, Tags, Trash2, TriangleAlert, Wand2, X } from "lucide-react";
 import { forwardRef, useCallback, useMemo } from "react";
 import { api, type ItemSummary } from "../../api";
-import { useFolders, useStats, useTree } from "../../api/queries";
+import { useFolders, useSettings, useStats, useTree } from "../../api/queries";
 import { listWords, plural, pluralType } from "../../lib/format";
 import { mod, useBusy, useUI, type SearchScope, type View } from "../../state/store";
 import { Button, DropdownMenu, EmptyState, IconButton, Loading, SearchField, Segmented, toast, Tooltip, Truncate, Toolbar } from "../../ui";
@@ -34,7 +34,7 @@ export function useViewTitle(view: View) {
   if (view.kind === "list") return LIST_TITLES[view.list];
   if (view.kind === "history") return "History";
   if (view.kind === "folder") return view.path.split("/").pop() || "Library folder";
-  return tree.data?.nodes.find((n) => n.id === view.id)?.name ?? "…";
+  return tree.data?.nodes.find((n) => n.id === view.path[view.path.length - 1])?.name ?? "…";
 }
 
 export const BrowseView = forwardRef<HTMLInputElement>(function BrowseView(_props, searchRef) {
@@ -256,6 +256,7 @@ export const BrowseView = forwardRef<HTMLInputElement>(function BrowseView(_prop
 /** A folder's "Tag…": tag everything in it, or each subfolder by its name. */
 function FolderTagMenu({ path }: { path: string }) {
   const folders = useFolders();
+  const settings = useSettings();
   const hasChildren = (folders.data ?? []).some((f) => f.path.startsWith(`${path}/`));
   return (
     <DropdownMenu
@@ -265,7 +266,7 @@ function FolderTagMenu({ path }: { path: string }) {
           Tag…
         </Button>
       }
-      items={folderEntries(path, hasChildren)}
+      items={folderEntries(path, hasChildren, settings.data)}
     />
   );
 }

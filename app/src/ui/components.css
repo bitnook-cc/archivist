@@ -978,7 +978,7 @@
   text-underline-offset: 2px;
   cursor: help;
 }
-/* Online-only cloud file never read: the generated cover, greyed out, with a cloud badge. */
+/* Online-only cloud file: the cover, greyed out, with a cloud badge. */
 .cover--online-only::before {
   content: "";
   position: absolute;
@@ -1052,13 +1052,27 @@
   height: 3px;
 }
 
-.cover--sm .cover__cloud {
-  top: auto;
-  left: auto;
-  bottom: 1px;
-  right: 1px;
-  width: 14px;
-  height: 14px;
+/* Too small for a corner badge: a white cloud on a dark disc over the middle, which reads
+   on any cover and in both themes. The cover itself keeps more of its colour. */
+.cover--sm.cover--online-only::before {
+  opacity: 0.3;
+}
+.cover--sm .cover__cloud,
+.cover--sm .cover__cloud.is-downloading {
+  top: 50%;
+  left: 50%;
+  width: 18px;
+  height: 18px;
+  transform: translate(-50%, -50%);
+  color: #fff;
+  background: rgba(17, 24, 39, 0.78);
+  box-shadow: none;
+}
+.cover--sm .cover__ring-track {
+  stroke: rgba(255, 255, 255, 0.3);
+}
+.cover--sm .cover__ring-fill {
+  stroke: #fff;
 }
 .cover--sm {
   width: 32px;

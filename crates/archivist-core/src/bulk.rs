@@ -285,7 +285,7 @@ fn known_value(
     facet: &str,
     name: &str,
 ) -> Result<Option<String>> {
-    if let Some(id) = ontology::find_sibling(conn, facet, None, name)? {
+    if let Some(id) = ontology::find_value(conn, facet, name)? {
         let value: String =
             conn.query_row("SELECT name FROM nodes WHERE id = ?1", [id], |r| r.get(0))?;
         return Ok(Some(value));

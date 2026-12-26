@@ -15,7 +15,8 @@
 //!   are read once, which materializes them.
 //! - **Free up space** makes a downloaded file online-only again: on Windows it is
 //!   *unpinned* (`FILE_ATTRIBUTE_UNPINNED`, Explorer's "Free up space", `attrib +U -P`),
-//!   after which the cloud app removes the local copy; on macOS iCloud Drive files are
+//!   after which the cloud app removes the local copy. Dropbox ignores that mark, so it is
+//!   asked through its own "Make online-only" command instead (`dropbox`). On macOS iCloud Drive files are
 //!   evicted (`evictUbiquitousItemAtURL:`). File Provider clients (Dropbox, OneDrive on
 //!   macOS) offer no way for other apps to do this: the app says to use "Remove Download"
 //!   in Finder.
@@ -26,6 +27,9 @@
 //! Nothing here touches the catalog: the app rescans afterwards, which turns downloaded
 //! placeholders into normal items (`ScanReport::hydrated`) and freed files into
 //! online-only ones that keep their item.
+
+#[cfg(windows)]
+mod dropbox;
 
 use serde::{Deserialize, Serialize};
 use std::{
@@ -112,6 +116,11 @@ pub trait CloudBackend: Send + Sync {
     }
     /// Ask the cloud app to make the file online-only (unpin it, evict it).
     fn free_up(&self, path: &Path) -> io::Result<()>;
+    /// [`free_up`](Self::free_up) for several files, one result per file in order. A
+    /// cloud app that takes them all in one request gets one.
+    fn free_up_all(&self, paths: &[&Path]) -> Vec<io::Result<()>> {
+        paths.iter().map(|p| self.free_up(p)).collect()
+    }
 }
 
 /// The iCloud stub that stands for `path` (`a/b.pdf` → `a/.b.pdf.icloud`), as the scan
@@ -329,7 +338,10 @@ mod win {
     use super::wide;
     use std::{io, path::Path};
     use windows_sys::Win32::Storage::{
-        CloudFilters::{CfGetSyncRootInfoByPath, CF_SYNC_ROOT_BASIC_INFO, CF_SYNC_ROOT_INFO_BASIC},
+        CloudFilters::{
+            CfGetSyncRootInfoByPath, CF_SYNC_ROOT_BASIC_INFO, CF_SYNC_ROOT_INFO_BASIC,
+            CF_SYNC_ROOT_INFO_STANDARD, CF_SYNC_ROOT_STANDARD_INFO,
+        },
         FileSystem::{GetFileAttributesW, SetFileAttributesW, INVALID_FILE_ATTRIBUTES},
     };
 
@@ -374,6 +386,34 @@ mod win {
             )
         };
         hr >= 0
+    }
+
+    /// Whether `path` lies in Dropbox's sync root.
+    pub fn in_dropbox(path: &Path) -> bool {
+        let p = wide(path);
+        // The identity Dropbox stores follows the fixed part, so leave room for it (at
+        // most 64 KB); in `u64`s for the alignment.
+        let mut buf = vec![0u64; (size_of::<CF_SYNC_ROOT_STANDARD_INFO>() + 0x1_0000) / 8];
+        let mut returned = 0u32;
+        // SAFETY: `buf` is a writable buffer of the size passed; `p` is NUL-terminated.
+        let hr = unsafe {
+            CfGetSyncRootInfoByPath(
+                p.as_ptr(),
+                CF_SYNC_ROOT_INFO_STANDARD,
+                buf.as_mut_ptr().cast(),
+                (buf.len() * 8) as u32,
+                &mut returned,
+            )
+        };
+        if hr < 0 {
+            return false;
+        }
+        // SAFETY: the call filled the structure at the start of `buf`, which is large
+        // enough and aligned for it; every bit pattern is valid for its integer fields.
+        let info = unsafe { &*buf.as_ptr().cast::<CF_SYNC_ROOT_STANDARD_INFO>() };
+        let name = &info.ProviderName;
+        let end = name.iter().position(|c| *c == 0).unwrap_or(name.len());
+        String::from_utf16_lossy(&name[..end]).eq_ignore_ascii_case("dropbox")
     }
 }
 
@@ -498,6 +538,12 @@ impl CloudBackend for SystemCloud {
     fn free_up(&self, path: &Path) -> io::Result<()> {
         #[cfg(windows)]
         {
+            if win::in_dropbox(path) {
+                match dropbox::make_online_only(&[path]) {
+                    Ok(()) => return Ok(()),
+                    Err(e) => tracing::warn!("Dropbox didn't take {}: {e}", path.display()),
+                }
+            }
             if win::in_sync_root(path) {
                 let attrs = win::attributes(path).ok_or_else(io::Error::last_os_error)?;
                 return win::set_attributes(path, unpinned_attributes(attrs));
@@ -515,7 +561,25 @@ impl CloudBackend for SystemCloud {
             "this folder's cloud app doesn't let other apps free up space",
         ))
     }
+
+    #[cfg(windows)]
+    fn free_up_all(&self, paths: &[&Path]) -> Vec<io::Result<()>> {
+        let mut results = Vec::with_capacity(paths.len());
+        for chunk in paths.chunks(FREE_UP_CHUNK) {
+            if chunk.iter().all(|p| win::in_dropbox(p)) && dropbox::make_online_only(chunk).is_ok()
+            {
+                results.extend(chunk.iter().map(|_| Ok(())));
+            } else {
+                results.extend(chunk.iter().map(|p| self.free_up(p)));
+            }
+        }
+        results
+    }
 }
+
+/// How many files go into one request to Dropbox.
+#[cfg(windows)]
+const FREE_UP_CHUNK: usize = 100;
 
 /// [`CloudBackend::support`] per folder: everything in one folder belongs to the same
 /// cloud client, so a long list asks the system once per folder.
@@ -762,7 +826,7 @@ pub fn free_up(
     let mut report = CloudReport::default();
     let mut p = start(files);
     sink(&p);
-    let mut waiting = Vec::new();
+    let mut local = Vec::new();
     for (i, file) in files.iter().enumerate() {
         match backend.state(&file.path) {
             LocalState::OnlineOnly => {
@@ -772,10 +836,15 @@ pub fn free_up(
             LocalState::Missing => report
                 .failed
                 .push((file.rel.clone(), "The file can't be found.".into())),
-            LocalState::Local => match backend.free_up(&file.path) {
-                Ok(()) => waiting.push(i),
-                Err(e) => report.failed.push((file.rel.clone(), describe(&e))),
-            },
+            LocalState::Local => local.push(i),
+        }
+    }
+    let paths: Vec<&Path> = local.iter().map(|&i| files[i].path.as_path()).collect();
+    let mut waiting = Vec::new();
+    for (i, asked) in local.into_iter().zip(backend.free_up_all(&paths)) {
+        match asked {
+            Ok(()) => waiting.push(i),
+            Err(e) => report.failed.push((files[i].rel.clone(), describe(&e))),
         }
     }
     sink(&p);
@@ -1146,6 +1215,33 @@ mod tests {
         let meta = std::fs::metadata(stub).unwrap();
         assert_eq!((meta.len(), meta.modified().unwrap()), (10, mtime));
         assert_eq!(fake.state(&list[2].path), LocalState::Local);
+    }
+
+    /// Against a real cloud app: `ARCHIVIST_FREE_UP` names downloaded files (separated by
+    /// `|`) in its folder, which become online-only.
+    /// `cargo test -p archivist-core --lib real_cloud_app -- --ignored --nocapture`
+    #[test]
+    #[ignore = "makes real files online-only"]
+    fn free_up_with_the_real_cloud_app() {
+        let list: Vec<CloudFile> = std::env::var("ARCHIVIST_FREE_UP")
+            .unwrap()
+            .split('|')
+            .map(|p| CloudFile {
+                item_uid: p.into(),
+                rel: p.into(),
+                path: p.into(),
+                size: 1,
+            })
+            .collect();
+        let start = Instant::now();
+        let cancel = AtomicBool::new(false);
+        let options = CloudOptions {
+            free_up_wait: Duration::from_secs(40),
+            ..CloudOptions::default()
+        };
+        let report = free_up(&SystemCloud, &list, &|_| {}, &cancel, options);
+        println!("{:?} {report:?}", start.elapsed());
+        assert_eq!(report.done.len(), list.len());
     }
 
     #[test]

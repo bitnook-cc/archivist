@@ -81,10 +81,10 @@ describe("Inside books", () => {
 
   it("shows pages grouped by book, with page numbers, matches, bold words and notes", async () => {
     const searchInside = vi.fn(async () => results);
-    act(() => useUI.setState({ insideQuery: "grappel", view: { kind: "node", id: 4 } }));
+    act(() => useUI.setState({ insideQuery: "grappel", view: { kind: "node", path: [4] } }));
     show(searchInside);
     await waitFor(() => expect(screen.getByText("Player's Handbook")).toBeTruthy());
-    expect(searchInside).toHaveBeenCalledWith({ text: "grappel", nodeId: 4 });
+    expect(searchInside).toHaveBeenCalledWith({ text: "grappel", place: [4] });
     expect(screen.getByText("D&D › 5e › Core Rules")).toBeTruthy();
     expect(screen.getByText("p. 195")).toBeTruthy();
     expect(screen.getByText("page 2")).toBeTruthy();

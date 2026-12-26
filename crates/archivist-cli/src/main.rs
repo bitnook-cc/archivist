@@ -48,12 +48,12 @@ enum Command {
         #[arg(long = "type", default_value = "custom")]
         kind: String,
     },
-    /// Serve the library to an MCP client (Claude Desktop, Claude Code) on stdin and
-    /// stdout: the assistant's tools (design §7.5). Its answers are queued for the
-    /// app (or `archivist assistant-import`) to apply.
+    /// Serve your libraries to an MCP client (Claude Desktop, Claude Code, Codex, …) on
+    /// stdin and stdout: the assistant's tools (design §7.5). Its answers are queued for
+    /// the app (or `archivist assistant-import`) to apply.
     Mcp {
-        /// The library folder.
-        dir: PathBuf,
+        /// Serve only this library folder (default: every recent library).
+        dir: Option<PathBuf>,
     },
     /// Apply the assistant's queued answers to the library now.
     AssistantImport {
@@ -220,7 +220,7 @@ enum Command {
         latest: bool,
     },
     /// Edit the ontology: `node [dir] rename <node> <name>`, `merge <into> <node>…`,
-    /// `confirm <node>`, `reject <node>`, `move <node> <parent|->`, `alias <node> <alias>`.
+    /// `confirm <node>`, `reject <node>`, `alias <node> <alias>`.
     /// A node is its id (see `tree --ids`) or its path of names (`D&D/5e`).
     Node {
         /// Optional library folder, the action and its arguments.
@@ -732,7 +732,6 @@ fn run() -> Result<()> {
             let filter = ItemFilter {
                 text: search,
                 status,
-                node: None,
                 ..ItemFilter::default()
             };
             let mut items = Vec::new();
@@ -773,7 +772,11 @@ fn run() -> Result<()> {
         Command::Mcp { dir } => {
             let renderer = RenderConfig::from_env().filter(RenderConfig::is_available);
             let stdin = std::io::stdin();
-            archivist_core::mcp::serve(&dir, renderer, stdin.lock(), std::io::stdout())?;
+            let libraries = match dir {
+                Some(dir) => archivist_core::mcp::Libraries::One(dir),
+                None => archivist_core::mcp::Libraries::Recent(archivist_core::RecentList::user()),
+            };
+            archivist_core::mcp::serve(libraries, renderer, stdin.lock(), std::io::stdout())?;
         }
         Command::AssistantImport { dir } => {
             let mut library = open_library(Some(dir))?;
@@ -913,16 +916,17 @@ fn run() -> Result<()> {
                         .collect();
                 }
             }
-            let leaf = library.item_assign_path_with(&uid, &names, map, &options)?;
-            let shown = match leaf {
-                Some(leaf) => library
-                    .catalog()
-                    .node_path(leaf)?
-                    .iter()
-                    .map(|n| n.name.as_str())
-                    .collect::<Vec<_>>()
-                    .join(" › "),
-                None => "(nowhere)".to_owned(),
+            let place = library.item_assign_path_with(&uid, &names, map, &options)?;
+            let mut shown = Vec::new();
+            for id in &place {
+                if let Some(node) = library.catalog().node_get(*id)? {
+                    shown.push(node.name);
+                }
+            }
+            let shown = if shown.is_empty() {
+                "(nowhere)".to_owned()
+            } else {
+                shown.join(" › ")
             };
             println!("Assigned {} to {shown}", short(&uid));
             for value in &options.teach {
@@ -1330,12 +1334,13 @@ fn node_ref(library: &Library, text: &str) -> Result<i64> {
     library
         .catalog()
         .node_resolve_path(&names)?
+        .and_then(|place| place.last().copied())
         .with_context(|| format!("no node {text}"))
 }
 
 fn node_command(library: &mut Library, args: &[String]) -> Result<()> {
     let usage = "usage: archivist node [dir] rename <node> <name> | merge <into> <node>… | \
-                 confirm <node> | reject <node> | move <node> <parent|-> | alias <node> <alias>";
+                 confirm <node> | reject <node> | alias <node> <alias>";
     let Some((action, rest)) = args.split_first() else {
         anyhow::bail!(usage);
     };
@@ -1367,15 +1372,6 @@ fn node_command(library: &mut Library, args: &[String]) -> Result<()> {
                 let affected = library.catalog_mut().node_reject(id)?;
                 println!("Rejected {node} ({affected} items back in the inbox)");
             }
-        }
-        ("move", [node, parent]) => {
-            let id = node_ref(library, node)?;
-            let parent_id = match parent.as_str() {
-                "-" | "" => None,
-                p => Some(node_ref(library, p)?),
-            };
-            library.catalog_mut().node_move(id, parent_id)?;
-            println!("Moved {node} under {parent}");
         }
         ("alias", [node, alias]) => {
             let id = node_ref(library, node)?;

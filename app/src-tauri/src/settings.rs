@@ -3,7 +3,7 @@
 //! atomically and re-syncs node types on the open library (no reopen needed).
 
 use crate::dto::LibrarySettings;
-use archivist_core::{FilingMode, Library, LibraryConfig};
+use archivist_core::{FilingMode, FolderScheme, FolderSchemeKind, Library, LibraryConfig};
 
 type Res<T> = Result<T, String>;
 
@@ -27,6 +27,13 @@ pub fn get(config: &LibraryConfig) -> LibrarySettings {
         hidden_types: config.types.hidden.clone(),
         filing_mode: mode_id(config.filing.mode).to_owned(),
         ignore: config.scan.ignore.clone(),
+        kept_folders: config
+            .organize
+            .folders
+            .iter()
+            .filter(|f| f.scheme == FolderSchemeKind::Keep)
+            .map(|f| f.path.clone())
+            .collect(),
     }
 }
 
@@ -95,9 +102,25 @@ fn save_err(e: archivist_core::Error) -> String {
 /// is read), or drops the suggestions.
 pub fn save(library: &mut Library, settings: &LibrarySettings) -> Res<()> {
     let mode = validate(settings)?;
-    let organize_was = library.config().organize.enabled;
+    let organize_was = library.config().organize.clone();
     let mut config = library.config().clone();
     config.organize.enabled = settings.organize;
+    // Folders with another scheme than keep (none yet) stay as they are.
+    config
+        .organize
+        .folders
+        .retain(|f| f.scheme != FolderSchemeKind::Keep);
+    config.organize.folders.extend(
+        settings
+            .kept_folders
+            .iter()
+            .map(|p| p.trim())
+            .filter(|p| !p.is_empty())
+            .map(|p| FolderScheme {
+                path: p.to_owned(),
+                scheme: FolderSchemeKind::Keep,
+            }),
+    );
     config.types.list.clone_from(&settings.types);
     config.types.hidden.clone_from(&settings.hidden_types);
     config.name = settings.name.trim().to_owned();
@@ -112,7 +135,7 @@ pub fn save(library: &mut Library, settings: &LibrarySettings) -> Res<()> {
         .map(|p| p.trim().to_owned())
         .collect();
     library.save_config(config).map_err(save_err)?;
-    if settings.organize != organize_was {
+    if library.config().organize != organize_was {
         library.refresh_suggestions().map_err(|e| {
             format!("The settings were saved, but suggestions couldn't be updated ({e}).")
         })?;
@@ -172,6 +195,24 @@ mod tests {
     }
 
     #[test]
+    fn kept_folders_round_trip() {
+        archivist_core::home::isolate_for_tests();
+        let dir = tempfile::tempdir().unwrap();
+        let mut lib = Library::create(dir.path(), "RPGs", "ttrpg").unwrap();
+        let mut settings = get(lib.config());
+        assert!(settings.kept_folders.is_empty());
+        settings.kept_folders = vec!["Maps/".into(), " Tokens ".into()];
+        save(&mut lib, &settings).unwrap();
+        assert_eq!(get(lib.config()).kept_folders, ["Maps", "Tokens"]);
+        let text = fs::read_to_string(dir.path().join(META_DIR).join(CONFIG_FILE)).unwrap();
+        assert!(text.contains("[[organize.folder]]"), "{text}");
+        settings.kept_folders.clear();
+        save(&mut lib, &settings).unwrap();
+        let text = fs::read_to_string(dir.path().join(META_DIR).join(CONFIG_FILE)).unwrap();
+        assert!(!text.contains("organize.folder"), "{text}");
+    }
+
+    #[test]
     fn rejects_bad_input() {
         archivist_core::home::isolate_for_tests();
         let dir = tempfile::tempdir().unwrap();
@@ -196,6 +237,10 @@ mod tests {
             },
             LibrarySettings {
                 template: "{publisher".into(),
+                ..good.clone()
+            },
+            LibrarySettings {
+                kept_folders: vec!["../Elsewhere".into()],
                 ..good.clone()
             },
         ] {

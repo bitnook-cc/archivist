@@ -695,19 +695,11 @@ pub(crate) fn flush_placeholder_signals(
 /// undecided and the user already decided about `from` (placed it, marked it read),
 /// those decisions carry over; `from`'s uid redirects to `into`.
 fn merge_placeholder(conn: &Connection, from: i64, into: i64, hash: ContentHash) -> Result<()> {
-    type Decision = (
-        Option<i64>,
-        String,
-        String,
-        String,
-        String,
-        Option<String>,
-        String,
-    );
+    type Decision = (String, String, String, String, Option<String>, String);
     let row = |id: i64| -> Result<Decision> {
         Ok(conn
             .prepare_cached(
-                "SELECT leaf_node, title, fields, reading, status, assigned_by, grouping
+                "SELECT title, fields, reading, status, assigned_by, grouping
                  FROM items WHERE id = ?1",
             )?
             .query_row([id], |r| {
@@ -718,12 +710,11 @@ fn merge_placeholder(conn: &Connection, from: i64, into: i64, hash: ContentHash)
                     r.get(3)?,
                     r.get(4)?,
                     r.get(5)?,
-                    r.get(6)?,
                 ))
             })?)
     };
-    let (leaf, title, fields, reading, status, assigned_by, grouping) = row(from)?;
-    let (_, _, _, into_reading, into_status, into_assigned, _) = row(into)?;
+    let (title, fields, reading, status, assigned_by, grouping) = row(from)?;
+    let (_, _, into_reading, into_status, into_assigned, _) = row(into)?;
     let decided = |status: &str, assigned: &Option<String>| {
         assigned.is_some() || matches!(status, "accepted" | "filed")
     };
@@ -735,20 +726,17 @@ fn merge_placeholder(conn: &Connection, from: i64, into: i64, hash: ContentHash)
             status.as_str()
         };
         conn.prepare_cached(
-            "UPDATE items SET leaf_node = ?2, title = ?3, fields = ?4, status = ?5,
-               assigned_by = ?6, grouping = ?7 WHERE id = ?1",
+            "UPDATE items SET title = ?2, fields = ?3, status = ?4,
+               assigned_by = ?5, grouping = ?6 WHERE id = ?1",
         )?
-        .execute(params![
-            into,
-            leaf,
-            title,
-            fields,
-            status,
-            assigned_by,
-            grouping
-        ])?;
+        .execute(params![into, title, fields, status, assigned_by, grouping])?;
         conn.prepare_cached("DELETE FROM suggestions WHERE item_id = ?1")?
             .execute([into])?;
+        let place: Vec<i64> = crate::ontology::item_path(conn, from)?
+            .iter()
+            .map(|n| n.id)
+            .collect();
+        crate::ontology::set_item_path(conn, into, &place, crate::extract::SOURCE_USER)?;
         flush_placeholder_signals(conn, from, hash)?;
     }
     if into_reading == "unmarked" && reading != "unmarked" {
@@ -757,7 +745,9 @@ fn merge_placeholder(conn: &Connection, from: i64, into: i64, hash: ContentHash)
     }
     conn.prepare_cached(
         "INSERT OR IGNORE INTO item_tags(item_id, node_id, source, state, added)
-         SELECT ?2, node_id, source, state, added FROM item_tags WHERE item_id = ?1",
+         SELECT ?2, node_id, source, state, added FROM item_tags WHERE item_id = ?1
+           AND node_id NOT IN (SELECT n.id FROM nodes n JOIN node_types ty ON ty.id = n.type_id
+                               WHERE ty.hierarchical)",
     )?
     .execute(params![from, into])?;
     crate::review::join_items(conn, into, &[from], &HashMap::new(), None)

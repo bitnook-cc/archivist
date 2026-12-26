@@ -56,7 +56,7 @@ describe("Inside books results", () => {
 
   it("searches within the browser's view, tag filters and reading status", () => {
     const filters = [{ key: "f:PDF", label: "PDF", facet: "format", facetLabel: "File type" }];
-    expect(insideQueryFor({ kind: "node", id: 7 }, filters, "  grapple ", "reading")).toEqual({ text: "grapple", nodeId: 7, tags: ["f:PDF"], reading: "reading" });
+    expect(insideQueryFor({ kind: "node", path: [3, 7] }, filters, "  grapple ", "reading")).toEqual({ text: "grapple", place: [3, 7], tags: ["f:PDF"], reading: "reading" });
     expect(insideQueryFor({ kind: "list", list: "all" }, [], "x", null)).toEqual({ text: "x", list: "all" });
   });
 

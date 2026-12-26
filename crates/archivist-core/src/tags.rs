@@ -224,9 +224,9 @@ pub(crate) fn fold_product_type(conn: &Connection, types: &[SeedNode]) -> Result
         let Some((name, _)) = index.get(TYPE, &normalize_name(&value)).cloned() else {
             continue;
         };
-        let node = match ontology::find_sibling(conn, TYPE, None, &name)? {
+        let node = match ontology::find_value(conn, TYPE, &name)? {
             Some(id) => id,
-            None => ontology::insert_node(conn, TYPE, None, &name, CONFIRMED)?,
+            None => ontology::insert_node(conn, TYPE, &name, CONFIRMED)?,
         };
         conn.execute(
             "INSERT OR IGNORE INTO item_tags(item_id, node_id, source, state, added)
@@ -591,16 +591,16 @@ impl Resolver<'_> {
         if let Some(&id) = self.cache.get(&key) {
             return Ok(Some(id));
         }
-        let id = match ontology::find_sibling(conn, facet, None, &value)? {
+        let id = match ontology::find_value(conn, facet, &value)? {
             Some(id) => id,
             None if !self.user && self.rejected(conn, facet, &norm)? => return Ok(None),
             None => match self.seeds.get(facet, &norm) {
                 Some((name, aliases)) => {
-                    let id = match ontology::find_sibling(conn, facet, None, name)? {
+                    let id = match ontology::find_value(conn, facet, name)? {
                         Some(id) => id,
                         None => {
                             self.created += 1;
-                            ontology::insert_node(conn, facet, None, name, CONFIRMED)?
+                            ontology::insert_node(conn, facet, name, CONFIRMED)?
                         }
                     };
                     for alias in aliases {
@@ -611,12 +611,12 @@ impl Resolver<'_> {
                 None => {
                     self.created += 1;
                     let status = if provider { PROPOSED } else { CONFIRMED };
-                    ontology::insert_node(conn, facet, None, &value, status)?
+                    ontology::insert_node(conn, facet, &value, status)?
                 }
             },
         };
         if self.user {
-            ontology::clear_rejection(conn, facet, None, &value)?;
+            ontology::clear_rejection(conn, facet, &value)?;
         }
         self.cache.insert(key, id);
         Ok(Some(id))
@@ -1174,7 +1174,7 @@ impl Catalog {
         let mut stmt = conn.prepare_cached(
             "SELECT n.id, n.name, count(t.item_id) AS c FROM nodes n
              LEFT JOIN item_tags t ON t.node_id = n.id AND t.state = 'applied'
-             WHERE n.type_id = ?1 AND n.parent_id IS NULL
+             WHERE n.type_id = ?1
                AND (?2 = '' OR n.id IN (SELECT node_id FROM node_aliases
                     WHERE alias LIKE ?2 ESCAPE '\\' OR alias LIKE ?3 ESCAPE '\\'))
              GROUP BY n.id ORDER BY c DESC, n.sort_name, n.id LIMIT ?4",
@@ -1240,17 +1240,22 @@ impl Catalog {
     }
 
     /// Remove every applied tag that came from `source` (`provider:comicvine`), as the
-    /// user: they stay removed. Returns the number of tags removed.
+    /// user: they stay removed. Places (folder-level values) are not tags and stay.
+    /// Returns the number of tags removed.
     pub fn tags_remove_source(&mut self, source: &str) -> Result<usize> {
         let tx = self.conn_mut().transaction()?;
         let items: Vec<i64> = tx
             .prepare(
-                "SELECT DISTINCT item_id FROM item_tags WHERE source = ?1 AND state = 'applied'",
+                "SELECT DISTINCT item_id FROM item_tags WHERE source = ?1 AND state = 'applied'
+                   AND node_id NOT IN (SELECT n.id FROM nodes n JOIN node_types ty
+                                       ON ty.id = n.type_id WHERE ty.hierarchical)",
             )?
             .query_map([source], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?;
         let removed = tx.execute(
-            "UPDATE item_tags SET state = 'removed' WHERE source = ?1 AND state = 'applied'",
+            "UPDATE item_tags SET state = 'removed' WHERE source = ?1 AND state = 'applied'
+               AND node_id NOT IN (SELECT n.id FROM nodes n JOIN node_types ty
+                                   ON ty.id = n.type_id WHERE ty.hierarchical)",
             [source],
         )?;
         refresh_fts(&tx, items)?;
@@ -1362,12 +1367,10 @@ impl Catalog {
             "DELETE FROM item_tags WHERE node_id IN (SELECT id FROM nodes WHERE type_id = ?1)",
             [id],
         )?;
-        // Nodes a place or suggestion still uses (a former folder level) stay.
+        // Values a suggestion still names stay.
         tx.execute(
             "DELETE FROM nodes WHERE type_id = ?1
-               AND id NOT IN (SELECT leaf_node FROM items WHERE leaf_node IS NOT NULL)
-               AND id NOT IN (SELECT leaf_node FROM suggestions WHERE leaf_node IS NOT NULL)
-               AND id NOT IN (SELECT parent_id FROM nodes WHERE parent_id IS NOT NULL)",
+               AND id NOT IN (SELECT node_id FROM suggestion_nodes)",
             [id],
         )?;
         let still_used: bool = tx

@@ -18,7 +18,7 @@ export function queryForView(view: View, search: string, filters: ActiveFilter[]
   // Hidden types (maps, tokens) stay out unless asked for by a Type filter.
   if (hideTypes.length && !filters.some((f) => f.facet === "type")) q.hideTypes = hideTypes;
   if (view.kind === "list") q.list = view.list;
-  if (view.kind === "node") q.nodeId = view.id;
+  if (view.kind === "node") q.place = view.path;
   if (view.kind === "folder") q.folder = view.path;
   if (view.kind === "history") q.list = "all";
   if (filters.length) q.tags = filters.map((f) => f.key);

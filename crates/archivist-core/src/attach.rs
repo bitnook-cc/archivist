@@ -85,7 +85,7 @@ pub(crate) fn record_offered(
 const STALE: &str = "b.item_id IS NULL
     OR (a.state = 'added' AND b.item_id <> a.item_id)
     OR (a.state = 'offered' AND (b.item_id = a.item_id
-          OR i.grouping <> 'auto' OR i.status NOT IN ('inbox', 'proposed')
+          OR i.grouping <> 'auto' OR i.status NOT IN ('inbox', 'proposed', 'kept')
           OR i.assigned_by IS NOT NULL))";
 
 /// Drop the rows that no longer apply (see [`STALE`]).

@@ -1,8 +1,8 @@
-import { ChevronLeft, ChevronRight, GalleryHorizontal, List, Minus, Plus } from "lucide-react";
+import { ChevronLeft, ChevronRight, GalleryHorizontal, List, Minus, Plus, RotateCw } from "lucide-react";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { api, type OutlineItem, type PageMatch, type ReaderBook, type ReaderPosition } from "../../api";
 
-import { IconButton, Segmented } from "../../ui";
+import { Button, IconButton, Segmented } from "../../ui";
 import { BottomBar, keyForControl, OptionRow, OptionsPanel, TopBar, useChrome } from "./Chrome";
 import { clickZone, displayOrder, keyMove, pageFromPosition, progressAt, renderWidth, step, viewOf, views, zoomStep, type Fit, type Layout, type Move } from "./nav";
 import { pagedPrefs, savePagedPrefs } from "./prefs";
@@ -19,6 +19,9 @@ const DEFAULT_ASPECT = 2 / 3;
 const GAP = 4;
 /** A wheel turn of a page this soon after the last one is ignored (a trackpad sends many). */
 const WHEEL_COOLDOWN = 350;
+
+const NO_ANSWER = "The page didn’t arrive.";
+const NOT_A_PICTURE = "The page arrived, but it isn’t a picture that can be shown.";
 
 function useSize(ref: React.RefObject<HTMLElement | null>) {
   const [size, setSize] = useState({ w: 0, h: 0 });
@@ -119,7 +122,19 @@ export function PagedReader({
   const [aspects, setAspects] = useState<Record<number, number>>(() =>
     Object.fromEntries(book.sizes.map(([w, h], i) => [i, w > 0 && h > 0 ? w / h : DEFAULT_ASPECT])),
   );
-  const [failed, setFailed] = useState<Record<number, true>>({});
+  // Pages that couldn't be shown, and why (after the reader's own second try).
+  const [failed, setFailed] = useState<Record<number, string>>({});
+  // How often a page was asked for again (part of its URL), and the pages being asked for now.
+  const [retries, setRetries] = useState<Record<number, number>>({});
+  const [asking, setAsking] = useState<Record<number, boolean>>({});
+  const secondTry = useRef(new Set<number>());
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
   const [optionsOpen, setOptionsOpen] = useState(false);
   const [stripOpen, setStripOpen] = useState(false);
   // A PDF's bookmarks, from the PDF helper: the contents panel (no button when there are none).
@@ -162,8 +177,8 @@ export function PagedReader({
   }, []);
 
   const url = useCallback(
-    (p: number, cssWidth: number) => api.readerPageUrl(book, p, kind === "pdf" ? renderWidth(cssWidth, dpr) : undefined),
-    [book, kind, dpr],
+    (p: number, cssWidth: number) => api.readerPageUrl(book, p, kind === "pdf" ? renderWidth(cssWidth, dpr) : undefined, retries[p]),
+    [book, kind, dpr, retries],
   );
 
   // ---- Moving ------------------------------------------------------------------------------
@@ -204,6 +219,13 @@ export function PagedReader({
     const el = scrollRef.current;
     if (el) el.scrollTo({ top: 0, left: rtl ? el.scrollWidth : 0 });
   }, [at, layout, rtl]);
+
+  // Turning back to a page that failed tries it afresh.
+  useEffect(() => {
+    if (layout === "vertical") return;
+    secondTry.current.clear();
+    setFailed((f) => (Object.keys(f).length ? {} : f));
+  }, [at, layout]);
 
   // Where the strip starts: the page the reader left off at.
   const restored = useRef(false);
@@ -514,22 +536,49 @@ export function PagedReader({
 
   const where = layout === "vertical" || view.length === 1 ? `${page + 1} / ${book.pages}` : `${view[0] + 1}–${view[view.length - 1] + 1} / ${book.pages}`;
   const pageLabel = (p: number) => `Page ${p + 1} of ${book.pages}`;
-  const fail = (p: number) => setFailed((f) => ({ ...f, [p]: true }));
+  /** Ask for page `p` again: shown when it arrives now, else the reason it gives. */
+  const askAgain = async (p: number, cssWidth: number) => {
+    const n = (retries[p] ?? 0) + 1;
+    setAsking((a) => ({ ...a, [p]: true }));
+    const why = await fetchPage(api.readerPageUrl(book, p, kind === "pdf" ? renderWidth(cssWidth, dpr) : undefined, n));
+    if (!mounted.current) return;
+    setRetries((r) => ({ ...r, [p]: n }));
+    setAsking((a) => ({ ...a, [p]: false }));
+    setFailed(({ [p]: _, ...rest }) => (why == null ? rest : { ...rest, [p]: why }));
+  };
+  // An `<img>` doesn't say why it failed. One failure may be a passing one, so the page is asked
+  // for once more, which also tells the reason if it fails again.
+  const fail = (p: number, cssWidth: number) => {
+    if (asking[p]) return;
+    if (secondTry.current.has(p)) return setFailed((f) => ({ ...f, [p]: NOT_A_PICTURE }));
+    secondTry.current.add(p);
+    void askAgain(p, cssWidth);
+  };
+  const shown = (p: number, ratio: number) => {
+    secondTry.current.delete(p);
+    learn(p, ratio);
+  };
 
   const pageEl = (p: number, w: number, h: number, lazy: boolean) =>
-    failed[p] ? (
+    failed[p] != null ? (
       <div key={p} className="reader__page reader__page--failed" style={{ width: w, height: layout === "vertical" ? h : undefined, minHeight: Math.min(h, 360) }} data-page={layout === "vertical" ? p : undefined}>
         <p>This page couldn’t be shown.</p>
-        {kind === "pdf" && <OpenElsewhere kind="pdf" onClick={onOpenElsewhere} />}
+        <p className="reader__page-why">{failed[p]}</p>
+        <div className="reader__page-actions">
+          <Button size="sm" icon={<RotateCw size={14} />} disabled={asking[p]} onClick={() => void askAgain(p, w)}>
+            {asking[p] ? "Trying…" : "Try again"}
+          </Button>
+          {kind === "pdf" && <OpenElsewhere kind="pdf" onClick={onOpenElsewhere} />}
+        </div>
       </div>
     ) : showMatches && p === hitPage ? (
       // The hit's page carries its matches, positioned as fractions of the page.
       <div key={p} className="reader__page-wrap" style={{ width: w, height: h }} data-page={layout === "vertical" ? p : undefined}>
-        <PageImage src={url(p, w)} w={w} h={h} label={pageLabel(p)} lazy={lazy} onRatio={(r) => learn(p, r)} onFail={() => fail(p)} />
+        <PageImage key={retries[p] ?? 0} src={url(p, w)} w={w} h={h} label={pageLabel(p)} lazy={lazy} onRatio={(r) => shown(p, r)} onFail={() => fail(p, w)} />
         <PageHits matches={find.matches} current={find.current} />
       </div>
     ) : (
-      <PageImage key={p} src={url(p, w)} w={w} h={h} label={pageLabel(p)} lazy={lazy} page={layout === "vertical" ? p : undefined} onRatio={(r) => learn(p, r)} onFail={() => fail(p)} />
+      <PageImage key={`${p}-${retries[p] ?? 0}`} src={url(p, w)} w={w} h={h} label={pageLabel(p)} lazy={lazy} page={layout === "vertical" ? p : undefined} onRatio={(r) => shown(p, r)} onFail={() => fail(p, w)} />
     );
 
   let content;
@@ -733,6 +782,18 @@ export function PagedReader({
       )}
     </div>
   );
+}
+
+/** Fetch a page that an `<img>` couldn't show: null when it arrives, else the reason in words. */
+async function fetchPage(src: string): Promise<string | null> {
+  try {
+    const answer = await fetch(src);
+    if (!answer.ok) return (await answer.text()) || NO_ANSWER;
+    await answer.arrayBuffer();
+    return null;
+  } catch {
+    return NO_ANSWER;
+  }
 }
 
 function PageImage({

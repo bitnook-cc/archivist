@@ -98,7 +98,7 @@ function InspectorBody({ item }: { item: Item }) {
             {item.path.map((n, i) => (
               <span key={n.id} className="crumbs__part">
                 {i > 0 && <ChevronRight size={12} className="crumbs__sep" aria-hidden />}
-                <button type="button" className="chip" onClick={() => go({ kind: "node", id: n.id })} title={`Show everything in ${n.name}`}>
+                <button type="button" className="chip" onClick={() => go({ kind: "node", path: item.path.slice(0, i + 1).map((p) => p.id) })} title={`Show everything in ${n.name}`}>
                   {n.name}
                 </button>
               </span>
@@ -106,7 +106,9 @@ function InspectorBody({ item }: { item: Item }) {
           </div>
         ) : (
           <>
-            <p className="insp__muted">Not sorted yet.</p>
+            <p className="insp__muted">
+              {item.status === "kept" ? "Its folder is left as it is, so Archivist doesn’t suggest a place for it." : "Not sorted yet."}
+            </p>
             {/* Items analysis couldn't place can still get a place (F3). */}
             <Button
               size="sm"

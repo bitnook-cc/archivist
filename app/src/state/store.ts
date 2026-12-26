@@ -9,7 +9,8 @@ export type OpenProblem = { root: string; outcome: Exclude<OpenOutcome, { kind: 
 
 export type View =
   | { kind: "list"; list: SmartList }
-  | { kind: "node"; id: number }
+  /** A place in the tree: a row's `path` (its values, root first). */
+  | { kind: "node"; path: number[] }
   /** A folder of the library on disk ("D&D/5e"): everything with a file under it. */
   | { kind: "folder"; path: string }
   | { kind: "history" };
@@ -74,7 +75,7 @@ interface UIState {
   /** "Inside books": only books with this reading status. */
   insideReading: ReadingStatus | null;
   sheet: Sheet;
-  expanded: Record<number, boolean>;
+  expanded: Record<string, boolean>;
   scan: ScanProgress | null;
   /** Cancel was pressed on the running scan: it is winding down (its terminal event clears this). */
   scanCancelling: boolean;
@@ -129,7 +130,7 @@ interface UIState {
   openSheet: (s: Sheet) => void;
   /** Open the settings sheet at `section` (e.g. "lookups"), optionally at one look-up's login or key. */
   openSettings: (section: string, lookup?: string) => void;
-  toggleExpanded: (id: number, value?: boolean) => void;
+  toggleExpanded: (key: string, value?: boolean) => void;
   setScan: (p: ScanProgress | null) => void;
   setScanCancelling: (cancelling: boolean) => void;
   setFirstRun: (v: boolean) => void;
@@ -383,7 +384,7 @@ export const useUI = create<UIState>((set, get) => ({
     if (get().sheetLocked) return;
     set({ sheet: "settings", settingsSection, settingsLookup: settingsLookup ?? null });
   },
-  toggleExpanded: (id, value) => set({ expanded: { ...get().expanded, [id]: value ?? !get().expanded[id] } }),
+  toggleExpanded: (key, value) => set({ expanded: { ...get().expanded, [key]: value ?? !get().expanded[key] } }),
   // A scan that ended (scan = null) is no longer being cancelled.
   setScan: (scan) => set(scan ? { scan } : { scan: null, scanCancelling: false }),
   setScanCancelling: (scanCancelling) => set({ scanCancelling }),

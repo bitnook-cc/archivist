@@ -339,11 +339,9 @@ pub fn search_command(library: &ReadOnlyLibrary, args: SearchArgs) -> Result<()>
     };
     if let Some(place) = &args.place {
         let names: Vec<&str> = place.split('/').filter(|n| !n.trim().is_empty()).collect();
-        filter.items.node = Some(
-            library
-                .node_resolve_path(&names)?
-                .with_context(|| format!("no place {place} in this library"))?,
-        );
+        filter.items.place = library
+            .node_resolve_path(&names)?
+            .with_context(|| format!("no place {place} in this library"))?;
     }
     for tag in &args.tags {
         let (group, name) = tag
@@ -351,7 +349,7 @@ pub fn search_command(library: &ReadOnlyLibrary, args: SearchArgs) -> Result<()>
             .or_else(|| tag.split_once(':'))
             .with_context(|| format!("give tags as group=name (e.g. genre=Horror), not {tag}"))?;
         let id = library
-            .node_find(group.trim(), None, name.trim())?
+            .node_find(group.trim(), name.trim())?
             .with_context(|| format!("no tag {name} in group {group}"))?;
         filter.items.tags.push(id);
     }

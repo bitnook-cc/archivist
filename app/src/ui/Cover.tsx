@@ -33,7 +33,7 @@ export interface CoverSource {
   uid: string;
   thumb: string | null;
   thumbLarge: string | null;
-  /** Online-only cloud file never read: shown greyed out with a cloud badge. */
+  /** Online-only cloud file: shown greyed out with a cloud badge. */
   onlineOnly?: boolean;
 }
 
@@ -89,7 +89,7 @@ export const Cover = memo(function Cover({
       {cloud && (
         <span className={["cover__cloud", downloading != null && "is-downloading"].filter(Boolean).join(" ")} title={downloading != null ? "Downloading" : "Online only"}>
           {downloading != null && <Ring fraction={downloading} />}
-          <Cloud size={size === "sm" ? 10 : 13} strokeWidth={2.25} />
+          <Cloud size={size === "sm" ? 12 : 13} strokeWidth={size === "sm" ? 2.5 : 2.25} />
         </span>
       )}
     </div>

@@ -465,7 +465,8 @@ fn read_frames(stdout: impl Read, tx: &mpsc::SyncSender<Frame>) {
 struct State {
     helper: Option<Helper>,
     crashes: u32,
-    /// Pages the helper crashed on: not tried again.
+    /// Pages the helper crashed on: not tried again unless the reader asks to
+    /// ([`PdfBook::allow_retry`]).
     bad: HashSet<usize>,
     /// Pages that ran out of time: asked again with [`SLOW_FACTOR`] times the limit.
     slow: HashSet<usize>,
@@ -542,6 +543,15 @@ impl PdfBook {
     /// there.
     pub fn relocate(&self, path: &Path) {
         *self.path.lock().unwrap_or_else(|e| e.into_inner()) = path.to_owned();
+    }
+
+    /// The reader asks for page `n` again (its own second try, or "Try again"): a page
+    /// the helper crashed on, or a document it crashed on too often, may start a helper
+    /// once more. Another crash refuses it again, so there is never a crash loop.
+    pub fn allow_retry(&self, n: usize) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.bad.remove(&n);
+        state.crashes = state.crashes.min(MAX_CRASHES - 1);
     }
 
     /// Whether a helper is running for this document right now.

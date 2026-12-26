@@ -244,6 +244,19 @@
   margin: 0;
 }
 
+.reader__page--failed .reader__page-why {
+  max-width: 48ch;
+  color: var(--text-3);
+  overflow-wrap: anywhere;
+}
+
+.reader__page-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: var(--space-2);
+}
+
 /* ---- Page strip ------------------------------------------------------------------------ */
 
 .reader__thumbs {

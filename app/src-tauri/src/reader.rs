@@ -6,7 +6,8 @@
 //! its own `archivist-render --serve` helper, an EPUB only its path)
 //! under a fresh token: 128 random bits, known only to the webview that asked. Pages
 //! are then served as `archivist-page://localhost/<token>/<n>` (Windows:
-//! `http://archivist-page.localhost/<token>/<n>`; PDFs take `?w=<pixels>`; an EPUB is
+//! `http://archivist-page.localhost/<token>/<n>`; PDFs take `?w=<pixels>`; a page
+//! asked for again after it couldn't be shown carries `retry=<n>`; an EPUB is
 //! never sent whole: `<token>/entries` lists its files, `<token>/entry?n=<name>` is one
 //! of them, at most `MAX_EPUB_ENTRY_BYTES`). A request can only reach the book its token names, and the token
 //! dies with `reader_close`, when another book pushes the oldest out
@@ -19,7 +20,7 @@
 
 use crate::{
     dto::{ContentAt, ItemSummary, ReaderBook, ReaderContent, ReaderState},
-    files, items,
+    files, items, reader_log,
     state::{lock, AppState},
 };
 use archivist_core::{
@@ -56,6 +57,8 @@ pub const NO_RENDERER: &str =
 pub const CLOSED: &str = "This book was closed. Please open it again.";
 /// A PDF over the page renderer's size cap (4 GiB).
 pub const TOO_LARGE: &str = "This PDF is too large to show here. Open it in your PDF app.";
+/// The helper that draws or unpacks pages crashed (the details go to the log).
+pub const STOPPED: &str = "The program that draws the pages stopped on this page.";
 pub const GONE: &str = "That file can't be found. It may have been moved or deleted.";
 /// `reader_open_content`: no file of the content (nor of a newer version) is here.
 pub const MISSING: &str =
@@ -359,11 +362,11 @@ pub fn fill_progress<'a>(reader: &Catalog, rows: impl IntoIterator<Item = &'a mu
 }
 
 /// The series an item belongs to, for choices kept per series: its place in the
-/// library (the deepest node), else the item itself.
+/// library (the deepest value), else the item itself.
 fn series_key(detail: &ItemDetail) -> String {
-    match detail.item.leaf_node {
-        Some(node) => format!("node:{node}"),
-        None => format!("item:{}", detail.item.uid),
+    match detail.item.path.last() {
+        Some(node) if detail.item.placed => format!("node:{}", node.id),
+        _ => format!("item:{}", detail.item.uid),
     }
 }
 
@@ -852,6 +855,11 @@ fn parse(path: &str, query: Option<&str>) -> Option<(String, String, Option<u32>
     Some((token, page, width))
 }
 
+/// Whether the reader asks for a page again that it couldn't show (`retry=<n>`).
+fn is_retry(query: Option<&str>) -> bool {
+    query.is_some_and(|q| q.split('&').any(|kv| kv.starts_with("retry=")))
+}
+
 /// The file of `session` (every page's file, for a folder of images), found again after
 /// it moved (Organize ran meanwhile).
 fn relocate<R: Runtime>(app: &AppHandle<R>, session: &Session) -> bool {
@@ -967,6 +975,28 @@ fn serve_once(
     }
 }
 
+/// Log what happened to a page of a comic or PDF (an EPUB's renderer also asks for files
+/// the book may not have: not a failure worth keeping).
+fn log_page(
+    session: &Session,
+    page: &str,
+    width: Option<u32>,
+    started: Instant,
+    what: &str,
+    why: Option<String>,
+) {
+    if matches!(session.book, Book::Epub(_)) {
+        return;
+    }
+    let width = width.map(|w| format!(" at {w} px")).unwrap_or_default();
+    let why = why.map(|w| format!(": {w}")).unwrap_or_default();
+    reader_log::write(&format!(
+        "page {page} (from 0){width} of {} {what} after {} ms{why}",
+        lock(&session.path).display(),
+        started.elapsed().as_millis(),
+    ));
+}
+
 /// Answer one request on the [`SCHEME`]. Only the book a token names can be reached.
 pub fn respond<R: Runtime>(app: &AppHandle<R>, request: &Request<Vec<u8>>) -> Response<Vec<u8>> {
     if request.method() != tauri::http::Method::GET {
@@ -979,23 +1009,45 @@ pub fn respond<R: Runtime>(app: &AppHandle<R>, request: &Request<Vec<u8>>) -> Re
     let session = app
         .state::<AppState>()
         .with(|open| open.books.get(&token).ok_or_else(|| CLOSED.to_owned()));
+    let retry = is_retry(uri.query());
     let Ok(session) = session else {
+        reader_log::write(&format!(
+            "page {page} (from 0) not shown: its book is no longer open (retry: {retry})"
+        ));
         return plain(StatusCode::NOT_FOUND, CLOSED);
     };
+    if let (true, Book::Pdf(book), Ok(n)) = (retry, &session.book, page.parse()) {
+        book.allow_retry(n);
+    }
+    let started = Instant::now();
     let mut outcome = serve_once(&session, &page, width, uri.query());
-    if may_have_moved(&outcome, &session) && relocate(app, &session) {
-        outcome = serve_once(&session, &page, width, uri.query());
+    if may_have_moved(&outcome, &session) {
+        let first = outcome.as_ref().err().map(ToString::to_string);
+        if relocate(app, &session) {
+            log_page(
+                &session,
+                &page,
+                width,
+                started,
+                "looked for the file again",
+                first,
+            );
+            outcome = serve_once(&session, &page, width, uri.query());
+        }
+    }
+    match &outcome {
+        Err(e) => {
+            let what = if retry { "failed again" } else { "failed" };
+            log_page(&session, &page, width, started, what, Some(e.to_string()));
+        }
+        // With no failure logged before it, the page was lost in the window, not here.
+        Ok(_) if retry => log_page(&session, &page, width, started, "served on a retry", None),
+        Ok(_) => {}
     }
     match outcome {
         Ok(response) => response,
         Err(ReaderError::OutOfRange(_)) => plain(StatusCode::NOT_FOUND, "No such page."),
-        Err(ReaderError::Crashed(why)) => {
-            eprintln!("archivist: reader page {page} not drawn: {why}");
-            plain(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "This page couldn't be shown.",
-            )
-        }
+        Err(ReaderError::Crashed(_)) => plain(StatusCode::INTERNAL_SERVER_ERROR, STOPPED),
         Err(ReaderError::Unavailable(_)) => plain(StatusCode::SERVICE_UNAVAILABLE, NO_RENDERER),
         Err(ReaderError::Io(e)) => plain(
             StatusCode::NOT_FOUND,
@@ -1047,6 +1099,14 @@ mod tests {
         assert_eq!(parse(&format!("/{token}"), None), None);
         assert_eq!(parse("/../../etc/passwd", None), None);
         assert_eq!(decode("a%2Fb%zz%2"), "a/b%zz%2");
+    }
+
+    #[test]
+    fn a_retry_is_told_apart_from_a_first_request() {
+        assert!(is_retry(Some("w=1600&retry=2")));
+        assert!(is_retry(Some("retry=1")));
+        assert!(!is_retry(Some("w=1600")));
+        assert!(!is_retry(None));
     }
 
     #[test]

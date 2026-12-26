@@ -121,7 +121,7 @@ Archivist can ask other sources about items it couldn't place on its own:
 [MCP](https://modelcontextprotocol.io) server, so any AI tool that speaks MCP can work
 through your library: what each item is, what a map shows, its series and more. That
 includes Claude (Claude Desktop and Claude Code), ChatGPT through OpenAI's Codex, and other
-MCP clients. Settings › Assistant has the command and the configuration to copy.
+MCP clients. Settings › Assistant sets them up with one click, once for all your libraries.
 
 - Suggestions from sources and assistants go through the same review as everything else,
   and an assistant's answers are marked as its own, so you can take them all back.

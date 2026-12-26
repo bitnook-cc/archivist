@@ -73,8 +73,8 @@ pub use forget::ForgetReport;
 pub use hash::ContentHash;
 pub use journal::{history_at, iso_utc, HistoryEntry, Journal, JournalState};
 pub use library::{
-    BackupConfig, FilingConfig, FilingMode, Library, LibraryConfig, LibraryWarning,
-    LocationWarning, OpenOptions, OrganizeConfig, ScanConfig, Schema, META_DIR,
+    BackupConfig, FilingConfig, FilingMode, FolderScheme, FolderSchemeKind, Library, LibraryConfig,
+    LibraryWarning, LocationWarning, OpenOptions, OrganizeConfig, ScanConfig, Schema, META_DIR,
 };
 pub use ontology::{NodeInfo, PathNode, TreeNode};
 pub use plan::{Collision, Move, Plan, PlanScope};

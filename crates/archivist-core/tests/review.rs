@@ -105,35 +105,35 @@ fn c1_rejected_name_can_be_used_again() {
     let (a, b) = (uid_of(&lib, "a.pdf"), uid_of(&lib, "b.pdf"));
     let id = lib
         .catalog_mut()
-        .node_create("system", None, "Foo", "proposed")
+        .node_create("system", "Foo", "proposed")
         .unwrap();
     lib.catalog_mut().node_reject(id).unwrap();
     lib.item_assign_path(&a, &["Foo", "Core Rules", "A"], Map::new())
         .unwrap();
     lib.item_assign_path(&b, &["Foo", "Core Rules", "B"], Map::new())
         .unwrap();
-    let foo = lib.catalog().node_find("system", None, "Foo").unwrap();
+    let foo = lib.catalog().node_find("system", "Foo").unwrap();
     assert!(foo.is_some());
     // The explicit choice cleared the rejection: a direct create conflicts plainly.
     let err = lib
         .catalog_mut()
-        .node_create("system", None, "Foo", "proposed")
+        .node_create("system", "Foo", "proposed")
         .unwrap_err();
     assert!(matches!(err, Error::Conflict(_)), "{err}");
 
     // A user can re-create a rejected name.
     let bar = lib
         .catalog_mut()
-        .node_create("system", None, "Bar", "proposed")
+        .node_create("system", "Bar", "proposed")
         .unwrap();
     lib.catalog_mut().node_reject(bar).unwrap();
     lib.catalog_mut()
-        .node_create("system", None, "Bar", "confirmed")
+        .node_create("system", "Bar", "confirmed")
         .unwrap();
 }
 
 #[test]
-fn c1_rejection_is_scoped_by_parent() {
+fn c1_a_rejected_value_is_rejected_under_every_parent() {
     archivist_core::home::isolate_for_tests();
     let dir = tempfile::tempdir().unwrap();
     write(dir.path(), "Marvel/Annual/Annual v01.cbz", b"marvel annual");
@@ -143,26 +143,21 @@ fn c1_rejection_is_scoped_by_parent() {
     analyze(&mut lib);
     let dc_before = suggestion(&lib, "DC/Annual/Annual v01.cbz");
     assert_eq!(path_names(&dc_before), "DC/Annual");
-    let marvel = lib
-        .catalog()
-        .node_find("publisher", None, "Marvel")
-        .unwrap()
-        .unwrap();
+    // One "Annual" value, shared by both publishers' places.
     let annual = lib
         .catalog()
-        .node_find("series", Some(marvel), "Annual")
+        .node_find("series", "Annual")
         .unwrap()
         .unwrap();
     lib.catalog_mut().node_reject(annual).unwrap();
     analyze(&mut lib);
-    let dc_after = suggestion(&lib, "DC/Annual/Annual v01.cbz");
-    assert_eq!(path_names(&dc_after), "DC/Annual");
-    assert_eq!(dc_after.confidence, dc_before.confidence);
-    let marvel_now = lib
-        .catalog()
-        .suggestion_get(&uid_of(&lib, "Marvel/Annual/Annual v01.cbz"))
-        .unwrap();
-    assert!(marvel_now.is_none_or(|s| path_names(&s) != "Marvel/Annual"));
+    for path in ["DC/Annual/Annual v01.cbz", "Marvel/Annual/Annual v01.cbz"] {
+        let now = lib.catalog().suggestion_get(&uid_of(&lib, path)).unwrap();
+        assert!(
+            now.is_none_or(|s| !path_names(&s).ends_with("/Annual")),
+            "{path}"
+        );
+    }
 }
 
 #[test]
@@ -250,13 +245,10 @@ fn c4_edition_is_recognized_in_a_short_path() {
     let a = uid_of(&lib, "a.pdf");
     let leaf = lib
         .item_assign_path(&a, &["D&D", "5e", "Adventures"], Map::new())
-        .unwrap()
         .unwrap();
-    let path: Vec<(String, String)> = lib
-        .catalog()
-        .node_path(leaf)
-        .unwrap()
-        .into_iter()
+    let path: Vec<(String, String)> = leaf
+        .iter()
+        .map(|id| lib.catalog().node_get(*id).unwrap().unwrap())
         .map(|n| (n.type_id, n.name))
         .collect();
     assert_eq!(
@@ -273,13 +265,10 @@ fn c4_edition_is_recognized_in_a_short_path() {
     let b = uid_of(&lib, "b.pdf");
     let leaf = lib
         .item_assign_path(&b, &["D&D", "Adventures", "Curse of Strahd"], Map::new())
-        .unwrap()
         .unwrap();
-    let names: Vec<String> = lib
-        .catalog()
-        .node_path(leaf)
-        .unwrap()
-        .into_iter()
+    let names: Vec<String> = leaf
+        .iter()
+        .map(|id| lib.catalog().node_get(*id).unwrap().unwrap())
         .map(|n| n.name)
         .collect();
     assert_eq!(names, ["D&D", "Adventures"]);
@@ -384,7 +373,7 @@ fn c8_search_covers_the_hierarchy() {
         .catalog()
         .node_resolve_path(&["Marvel", "Daredevil"])
         .unwrap()
-        .unwrap();
+        .unwrap()[1];
     lib.catalog_mut()
         .node_rename(node, "Man Without Fear")
         .unwrap();
@@ -579,17 +568,13 @@ fn d3_snapshots_restore_a_damaged_catalog() {
     let (a, b) = (uid_of(&lib, "a.pdf"), uid_of(&lib, "b.pdf"));
     lib.item_assign_path(&a, &["D&D", "5e", "Adventures", "A"], Map::new())
         .unwrap();
-    let dnd = lib
-        .catalog()
-        .node_find("system", None, "D&D")
-        .unwrap()
-        .unwrap();
+    let dnd = lib.catalog().node_find("system", "D&D").unwrap().unwrap();
     lib.catalog_mut()
         .alias_add(dnd, "Dungeons and Dragons")
         .unwrap();
     let junk = lib
         .catalog_mut()
-        .node_create("system", None, "Junk", "proposed")
+        .node_create("system", "Junk", "proposed")
         .unwrap();
     lib.catalog_mut().node_reject(junk).unwrap();
     drop(lib);
@@ -622,11 +607,7 @@ fn d3_snapshots_restore_a_damaged_catalog() {
     assert_eq!(item.item.status, "accepted");
     let aliases = lib.catalog().node_get(dnd).unwrap().unwrap().aliases;
     assert!(aliases.contains(&"dungeons and dragons".to_owned()));
-    let rejected = lib
-        .catalog()
-        .node_find("system", None, "Junk")
-        .unwrap()
-        .is_none();
+    let rejected = lib.catalog().node_find("system", "Junk").unwrap().is_none();
     assert!(rejected);
     assert!(lib.catalog().item_get(&b).unwrap().is_some());
     scan(&mut lib);
@@ -637,7 +618,7 @@ fn d3_snapshots_restore_a_damaged_catalog() {
     lib.save_config(config).unwrap();
     for n in 0..4 {
         lib.catalog_mut()
-            .node_create("system", None, &format!("S{n}"), "proposed")
+            .node_create("system", &format!("S{n}"), "proposed")
             .unwrap();
         drop(lib);
         lib = Library::open(&root).unwrap();
@@ -761,15 +742,15 @@ fn accepting_through_the_catalog_then_refreshing_suggests_siblings() {
     analyze(&mut lib);
     let leaf = lib
         .catalog_mut()
-        .node_create("publisher", None, "Image", "confirmed")
+        .node_create("publisher", "Image", "confirmed")
         .unwrap();
     let series = lib
         .catalog_mut()
-        .node_create("series", Some(leaf), "Saga", "confirmed")
+        .node_create("series", "Saga", "confirmed")
         .unwrap();
     let v01 = uid_of(&lib, "Saga v01.cbz");
     lib.catalog_mut()
-        .item_assign(&v01, Some(series), &Map::new())
+        .item_assign(&v01, &[leaf, series], &Map::new())
         .unwrap();
     lib.refresh_suggestions().unwrap();
     assert_eq!(path_names(&suggestion(&lib, "Saga v02.cbz")), "Image/Saga");

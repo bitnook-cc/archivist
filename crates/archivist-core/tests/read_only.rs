@@ -3,8 +3,8 @@
 //! refuses what only a writing open may fix, and sees the writer's commits.
 
 use archivist_core::{
-    backup, catalog::MIGRATIONS, stamp, ContentHash, Error, ItemFilter, Library, LocationWarning,
-    NoProgress, ReadOnlyLibrary, META_DIR,
+    backup, catalog::MIGRATIONS, stamp, ContentHash, Error, ItemFilter, Library, NoProgress,
+    ReadOnlyLibrary, META_DIR,
 };
 use std::{
     collections::BTreeSet,
@@ -275,6 +275,7 @@ fn a_catalog_of_another_library_is_refused() {
 #[cfg(windows)]
 #[test]
 fn reads_on_a_network_share_with_the_rollback_journal() {
+    use archivist_core::LocationWarning;
     archivist_core::home::isolate_for_tests();
     let dir = tempfile::tempdir().unwrap();
     let local = dir.path().canonicalize().unwrap();
