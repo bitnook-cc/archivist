@@ -217,6 +217,9 @@ class Builder {
       : ext === "epub" ? "application/epub+zip"
       : ext === "zip" ? "application/zip"
       : ext === "cbr" ? "application/vnd.comicbook-rar"
+      : ext === "mkv" ? "video/x-matroska"
+      : ext === "mp4" ? "video/mp4"
+      : ext === "srt" || ext === "nfo" ? "text/plain"
       : ext === "png" || ext === "jpg" ? `image/${ext === "jpg" ? "jpeg" : "png"}`
       : "application/vnd.comicbook+zip");
     return withFormat({ hash: fakeHash(this.r), path, size, role, preferred, mediaType, state: "present", format: null, namedAs: null });
@@ -489,6 +492,96 @@ function finishExtras(b: Builder) {
     placed: false,
     proposal: null,
   });
+}
+
+// ---------------------------------------------------------------- movies and TV
+
+/** Title, year, genre, director, collection. */
+const MOVIES: [string, number, string, string, string?][] = [
+  ["Alien", 1979, "Horror", "Ridley Scott", "Alien Collection"],
+  ["Aliens", 1986, "Action", "James Cameron", "Alien Collection"],
+  ["Arrival", 2016, "Science Fiction", "Denis Villeneuve"],
+  ["Blade Runner", 1982, "Science Fiction", "Ridley Scott", "Blade Runner Collection"],
+  ["Blade Runner 2049", 2017, "Science Fiction", "Denis Villeneuve", "Blade Runner Collection"],
+  ["Casablanca", 1942, "Romance", "Michael Curtiz"],
+  ["Dune", 2021, "Science Fiction", "Denis Villeneuve", "Dune Collection"],
+  ["Dune: Part Two", 2024, "Science Fiction", "Denis Villeneuve", "Dune Collection"],
+  ["Fargo", 1996, "Crime", "Joel Coen"],
+  ["Heat", 1995, "Crime", "Michael Mann"],
+  ["Inception", 2010, "Science Fiction", "Christopher Nolan"],
+  ["Mad Max: Fury Road", 2015, "Action", "George Miller"],
+  ["Metropolis", 1927, "Science Fiction", "Fritz Lang"],
+  ["Parasite", 2019, "Thriller", "Bong Joon Ho"],
+  ["Seven Samurai", 1954, "Drama", "Akira Kurosawa"],
+  ["Spirited Away", 2001, "Animation", "Hayao Miyazaki"],
+  ["The Grand Budapest Hotel", 2014, "Comedy", "Wes Anderson"],
+  ["The Thing", 1982, "Horror", "John Carpenter"],
+];
+/** Show, network, genre, episode titles per season. */
+const SHOWS: [string, string, string, string[][]][] = [
+  ["The Wire", "HBO", "Crime", [["The Target", "The Detail", "The Buys", "Old Cases", "The Pager"], ["Ebb Tide", "Collateral Damage", "Hot Shots"]]],
+  ["Dark", "Netflix", "Mystery", [["Secrets", "Lies", "Past and Present", "Double Lives"], ["Beginnings and Endings", "Dark Matter"]]],
+  ["Firefly", "FOX", "Science Fiction", [["Serenity", "The Train Job", "Bushwhacked", "Shindig", "Safe"]]],
+  ["Fawlty Towers", "BBC", "Comedy", [["A Touch of Class", "The Builders", "The Wedding Party"], ["Communication Problems", "The Psychiatrist"]]],
+];
+
+export function buildMovies(fresh: boolean, seed = 5): MLibrary {
+  const b = new Builder("movies", seed);
+  MOVIES.forEach(([title, year, genre, director, collection], i) => {
+    const place = [b.node("movie", `${title} (${year})`)];
+    const { status, placed } = b.status(fresh);
+    const quality = b.r.pick(["1080p", "1080p", "2160p", "720p"]);
+    const dir = placed ? `${title} (${year})` : `Downloads/${title.replace(/[^A-Za-z0-9]+/g, ".")}.${year}.${quality}.BluRay.x264`;
+    const base = placed ? `${dir}/${title.replace(/:/g, "")} (${year}) - ${quality}` : `${dir}/${dir.split("/").pop()}`;
+    const files = [b.file(`${base}.mkv`, b.r.int(2_000, 42_000) * 1_000_000)];
+    if (i % 2 === 0) files.push(b.file(`${base}.en.srt`, 92_000, "extra", false));
+    if (i % 3 === 0) files.push(b.file(`${dir}/poster.jpg`, 410_000, "extra", false));
+    const conf = b.confidence();
+    b.push({
+      title,
+      status,
+      place: status === "filed" ? place : [],
+      fields: { movie: `${title} (${year})`, year: String(year), runtime: String(b.r.int(88, 190)), quality, director, ...(collection ? { collection } : {}) },
+      files,
+      signals: [{ source: "filename", key: "movie", value: `${title} (${year})`, confidence: 0.9 }],
+      tags: [b.node("genre", genre)],
+      duplicate: false,
+      missing: false,
+      placed,
+      proposal: status === "proposed" ? { id: b.lib.nextProposalId++, place, confidence: conf } : null,
+      reading: i % 4 === 1 ? "read" : i === 2 ? "reading" : undefined,
+    });
+  });
+  return b.lib;
+}
+
+export function buildTv(fresh: boolean, seed = 9): MLibrary {
+  const b = new Builder("tv", seed);
+  for (const [show, network, genre, seasons] of SHOWS)
+    seasons.forEach((titles, s) =>
+      titles.forEach((name, e) => {
+        const season = `Season ${pad(s + 1)}`;
+        const place = [b.node("show", show), b.node("season", season)];
+        const code = `S${pad(s + 1)}E${pad(e + 1)}`;
+        const { status, placed } = b.status(fresh);
+        const path = placed ? `${show}/${season}/${show} - ${code} - ${name}.mkv` : `Downloads/${show.replace(/ /g, ".")}.${code}.720p.WEB.mkv`;
+        b.push({
+          title: `${show} ${code} - ${name}`,
+          status,
+          place: status === "filed" ? place : [],
+          fields: { show, code, episode_title: name, runtime: String(b.r.int(24, 62)), quality: "720p", network },
+          files: [b.file(path, b.r.int(300, 2_400) * 1_000_000)],
+          signals: [{ source: "filename", key: "show", value: show, confidence: 0.9 }],
+          tags: [b.node("genre", genre)],
+          duplicate: false,
+          missing: false,
+          placed,
+          proposal: status === "proposed" ? { id: b.lib.nextProposalId++, place, confidence: b.confidence() } : null,
+          reading: s === 0 && e < 2 ? "read" : undefined,
+        });
+      }),
+    );
+  return b.lib;
 }
 
 /** On a first scan nothing is confirmed yet: nodes only used by suggestions are proposed. */

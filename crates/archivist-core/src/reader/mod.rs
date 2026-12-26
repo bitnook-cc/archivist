@@ -37,7 +37,7 @@ impl BookKind {
             Kind::Image => Some(BookKind::Image),
             Kind::Pdf => Some(BookKind::Pdf),
             Kind::Epub => Some(BookKind::Epub),
-            Kind::Unsupported => None,
+            Kind::Video | Kind::Unsupported => None,
         }
     }
 }

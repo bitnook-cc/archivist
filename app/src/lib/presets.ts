@@ -1,4 +1,4 @@
-import { BookOpen, Dices, Library, Shapes, type LucideIcon } from "lucide-react";
+import { BookOpen, Clapperboard, Dices, Library, Shapes, Tv, type LucideIcon } from "lucide-react";
 
 /** Frontend-only presentation for presets (icon, friendlier blurb, example path). */
 export const PRESET_META: Record<string, { icon: LucideIcon; blurb: string; example: string[]; sample: Record<string, string> }> = {
@@ -19,6 +19,18 @@ export const PRESET_META: Record<string, { icon: LucideIcon; blurb: string; exam
     blurb: "Novels and non-fiction, sorted by author and series.",
     example: ["Ursula K. Le Guin", "Earthsea", "A Wizard of Earthsea.epub"],
     sample: { author: "Ursula K. Le Guin", series: "Earthsea", series_index: "1", title: "A Wizard of Earthsea", ext: "epub", file: "A Wizard of Earthsea.epub" },
+  },
+  movies: {
+    icon: Clapperboard,
+    blurb: "Films, each in a folder of its own with its subtitles and poster.",
+    example: ["Inception (2010)", "Inception (2010) - 1080p.mkv"],
+    sample: { movie: "Inception (2010)", title: "Inception", year: "2010", quality: "1080p", ext: "mkv", file: "Inception.2010.1080p.mkv" },
+  },
+  tv: {
+    icon: Tv,
+    blurb: "Series, sorted by show and season, one item per episode.",
+    example: ["The Wire", "Season 01", "S01E02 - The Detail.mkv"],
+    sample: { show: "The Wire", season: "Season 01", code: "S01E02", episode_title: "The Detail", title: "The Detail", quality: "720p", ext: "mkv", file: "the.wire.s01e02.mkv" },
   },
   custom: {
     icon: Shapes,
@@ -78,6 +90,12 @@ export const PART_LABELS: Record<string, string> = {
   issue: "Issue",
   subtitle: "Subtitle",
   year: "Year",
+  movie: "Movie",
+  code: "Season and episode number",
+  episode_title: "Episode title",
+  quality: "Quality",
+  cut: "Version",
+  part: "Part",
   file: "Original file name",
   ext: "File type",
 };

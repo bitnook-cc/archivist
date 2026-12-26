@@ -6,7 +6,7 @@ import { keys, useRecent, useStats, useTree } from "../../api/queries";
 import { presetMeta } from "../../lib/presets";
 import { openLibraryAt } from "../../state/openFlow";
 import { handleMenu } from "../../state/useMenuEvents";
-import { levelLabel } from "../../lib/format";
+import { isVideoLibrary, levelLabel } from "../../lib/format";
 import { mod, useUI } from "../../state/store";
 import logo from "../../../app-icon.svg";
 import { DropdownMenu, IconButton, Sidebar, SidebarItem, SidebarSection, Truncate, type MenuEntry } from "../../ui";
@@ -50,7 +50,8 @@ export function LibrarySidebar() {
     const levels = types.filter((t) => t.hierarchical).map((t) => t.id);
     const hier = new Set(levels);
     // In deep hierarchies (e.g. TTRPG) the last level is usually the item itself; keep the tree short.
-    const hidden = levels.length > 2 ? levels[levels.length - 1] : null;
+    // So it is in a movie library, where every movie has its own folder.
+    const hidden = levels.length > 2 || levels[levels.length - 1] === "movie" ? levels[levels.length - 1] : null;
     // Rows are keyed by their path: a value can sit under several parents.
     const children = new Map<string, OntologyNode[]>();
     const roots: OntologyNode[] = [];
@@ -150,7 +151,10 @@ export function LibrarySidebar() {
     >
       <SidebarSection>
         <SidebarItem label="All items" icon={<Layers size={16} />} count={s?.all} active={isList("all")} onClick={() => go({ kind: "list", list: "all" })} />
-        <SidebarItem label="Recent" icon={<Clock size={16} />} active={isList("recent")} onClick={() => go({ kind: "list", list: "recent" })} />
+        {/* What the reader opened: videos play in another app. */}
+        {!isVideoLibrary(library.kind) && (
+          <SidebarItem label="Recent" icon={<Clock size={16} />} active={isList("recent")} onClick={() => go({ kind: "list", list: "recent" })} />
+        )}
         {library.organize && (
           <>
             <SidebarItem
@@ -188,7 +192,9 @@ export function LibrarySidebar() {
           </p>
         </div>
       ) : (
-        tree.isSuccess && (
+        // A folder per movie would only repeat the list of items: none are shown.
+        tree.isSuccess &&
+        hierTypes[hierTypes.length - 1]?.id !== "movie" && (
           <div className="sidebar-hint">
             <FolderX size={16} />
             <p>Folders appear here once items are organized.</p>

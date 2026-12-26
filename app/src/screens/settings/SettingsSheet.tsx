@@ -222,6 +222,12 @@ function General({ draft, update }: PaneProps) {
   );
 }
 
+/** The parts offered for file names, where they differ from a title, volume and year. */
+const PART_TOKENS: Record<string, string[]> = {
+  movies: ["title", "year", "cut", "quality", "part"],
+  tv: ["code", "episode_title", "quality"],
+};
+
 function Folders({ draft, update }: PaneProps) {
   const [newLevel, setNewLevel] = useState("");
   const [dragIdx, setDragIdx] = useState<number | null>(null);
@@ -368,7 +374,7 @@ function Folders({ draft, update }: PaneProps) {
             hint="Words in curly brackets are filled in for each file. Click a part below to add it."
           />
           <div className="tokens" aria-label="Add a part">
-            {[...draft.levels, "title", "volume", "year", "file", "ext"].filter((v, i, a) => a.indexOf(v) === i).map((t) => (
+            {[...draft.levels, ...(PART_TOKENS[draft.kind] ?? ["title", "volume", "year"]), "file", "ext"].filter((v, i, a) => a.indexOf(v) === i).map((t) => (
               <button key={t} type="button" className="chip chip--soft" onClick={() => insert(`{${t}}`)}>
                 + {partLabel(t)}
               </button>

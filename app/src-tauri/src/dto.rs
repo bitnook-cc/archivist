@@ -868,7 +868,7 @@ pub struct ThumbsProgress {
 #[serde(rename_all = "camelCase")]
 pub struct Lookup {
     pub id: String,
-    /// `openlibrary` | `metron` | `comicvine` | `llm` | `command` | `invalid`
+    /// `openlibrary` | `metron` | `comicvine` | `tmdb` | `llm` | `command` | `invalid`
     pub kind: String,
     /// In sentences: "Open Library", "Metron", "Your AI model", "Your script “tag”"
     pub name: String,
@@ -899,7 +899,7 @@ pub struct Lookup {
     /// What it uses from the keychain: `none` | `api-key` | `login` (Metron; an API
     /// token works too).
     pub credential: &'static str,
-    /// It runs only once that credential is saved (Metron, ComicVine).
+    /// It runs only once that credential is saved (Metron, ComicVine, TMDB).
     pub credential_required: bool,
     /// Metron: the user name saved (never the password).
     pub account: Option<String>,
@@ -950,6 +950,7 @@ pub enum LookupDraft {
     Openlibrary,
     Metron,
     Comicvine,
+    Tmdb,
 }
 
 /// A look-up skipped by a run because its login or key isn't saved.

@@ -40,7 +40,9 @@ const OPENABLE: &[&str] = &[
     "jpg", "jpeg", "png", "gif", "webp", "avif", "heic", "heif", "bmp", "tif", "tiff", "jxl", "psd",
     // Audio and video
     "mp3", "m4a", "m4b", "aac", "ogg", "oga", "opus", "flac", "wav", "mp4", "m4v", "mkv", "avi",
-    "mov", "webm",
+    "mov", "webm", "wmv", "mpg", "mpeg", "ts", "m2ts", "mts", "vob", "flv", "ogv", "divx", "3gp",
+    // What belongs to a video
+    "srt", "ass", "ssa", "vtt", "sub", "nfo",
 ];
 
 /// Whether "Open" may hand `rel` to its default app.

@@ -42,11 +42,12 @@ import type {
   ScanProgress,
   ThumbReady,
 } from "../types";
+import { isVideo } from "../../lib/format";
 import { coverArt } from "./covers";
 import { createIndexMock } from "./indexing";
 import { demoComicPage, demoEpubFiles, demoPdfFind, demoPdfFindPages, demoPdfOutline, demoPdfPage, kindOf } from "./reader";
 import { epubLoader } from "../epub";
-import { buildComics, buildTtrpg, emptyLibrary, fakeHash, markFreshNodes, rng, type MItem, type MLibrary, type MNode } from "./data";
+import { buildComics, buildMovies, buildTtrpg, buildTv, emptyLibrary, fakeHash, markFreshNodes, rng, type MItem, type MLibrary, type MNode } from "./data";
 import { applied, decorate, DECADE, facetCounts, itemDecade, matchesTags } from "./tags";
 import { mockSearchInside } from "./search";
 
@@ -61,12 +62,16 @@ const PRESETS: PresetInfo[] = [
   { id: "comics", label: "Comics", description: "Publisher › Series › Volume" },
   { id: "ttrpg", label: "Tabletop RPGs", description: "Game system › Edition › Category › Product › Files" },
   { id: "books", label: "Books", description: "Author › Series › Book" },
+  { id: "movies", label: "Movies", description: "Movie › Files" },
+  { id: "tv", label: "TV shows", description: "Show › Season › Episode" },
   { id: "custom", label: "Custom", description: "Define your own hierarchy" },
 ];
 const PRESET_SCHEMA: Record<string, { levels: string[]; template: string }> = {
   comics: { levels: ["publisher", "series"], template: "{publisher}/{series}/{series} v{volume:02}{ #issue:03?}{ - subtitle?}.{ext}" },
   ttrpg: { levels: ["system", "edition", "category", "product"], template: "{system}/{edition}/{category}/{product}/{file}" },
   books: { levels: ["author", "series"], template: "{author}/{series?}/{title}.{ext}" },
+  movies: { levels: ["movie"], template: "{movie}/{movie}{ - cut?}{ - quality?}{ - part?}.{ext}" },
+  tv: { levels: ["show", "season"], template: "{show}/{season}/{show} - {code}{ - episode_title?}{ - quality?}.{ext}" },
   custom: { levels: ["category"], template: "{category}/{file}" },
 };
 /** The item types of each preset (`[types]`), like the presets in the repo. */
@@ -79,6 +84,7 @@ const typesOf = (kind: string) => ({ types: [...(PRESET_TYPES[kind] ?? [])], hid
 const TYPE_LABELS: Record<string, string> = {
   publisher: "Publisher", series: "Series", system: "Game system", edition: "Edition",
   category: "Category", product: "Product", author: "Author", genre: "Genre",
+  movie: "Movie", show: "Show", season: "Season",
 };
 
 /**
@@ -133,6 +139,8 @@ const assistantAllowed = new Set<string>();
 const recent: RecentLibrary[] = [
   { root: "D:\\Libraries\\Comics", name: "My Comics", kind: "comics", openedAt: new Date(Date.now() - 36e5 * 3).toISOString(), itemCount: 2003, available: true },
   { root: "D:\\Libraries\\Tabletop RPGs", name: "Tabletop RPGs", kind: "ttrpg", openedAt: new Date(Date.now() - 864e5 * 2).toISOString(), itemCount: 112, available: true },
+  { root: "D:\\Libraries\\Movies", name: "Movies", kind: "movies", openedAt: new Date(Date.now() - 864e5 * 3).toISOString(), itemCount: 18, available: true },
+  { root: "D:\\Libraries\\TV", name: "TV shows", kind: "tv", openedAt: new Date(Date.now() - 864e5 * 4).toISOString(), itemCount: 21, available: true },
   { root: "E:\\Old drive\\Manga", name: "Manga", kind: "comics", openedAt: new Date(Date.now() - 864e5 * 20).toISOString(), itemCount: 640, available: false },
 ];
 
@@ -281,15 +289,17 @@ const isLocal = (origin: string) => {
 };
 const thousands = (n: number) => n.toLocaleString("en-US");
 
-const COMIC_ADDRESS = { metron: "https://metron.cloud", comicvine: "https://comicvine.gamespot.com" } as const;
+const COMIC_ADDRESS = { metron: "https://metron.cloud", comicvine: "https://comicvine.gamespot.com", tmdb: "https://api.themoviedb.org" } as const;
+
+const TMDB_SENDS = "The title and year of a movie, or the show, season and episode number (for videos without a poster of their own, the poster is downloaded from TMDB)";
 
 function makeLookup(id: string, kind: Lookup["kind"], opts: { address?: string; model?: string; textChars?: number; runs?: string; status?: Lookup["status"] }): Lookup {
   const status = opts.status ?? "not-allowed";
-  const comic = kind === "metron" || kind === "comicvine";
+  const comic = kind === "metron" || kind === "comicvine" || kind === "tmdb";
   const address = comic ? COMIC_ADDRESS[kind] : opts.address;
   const origin = address ? new URL(address).origin : null;
   const local = !!origin && isLocal(origin);
-  const credential: Lookup["credential"] = kind === "metron" ? "login" : kind === "comicvine" || kind === "llm" ? "api-key" : "none";
+  const credential: Lookup["credential"] = kind === "metron" ? "login" : kind === "comicvine" || kind === "tmdb" || kind === "llm" ? "api-key" : "none";
   // The whole address a key is bound to (origin and path), like the app.
   const keyFor = address && credential !== "none" ? `${origin}${new URL(address).pathname.replace(/\/+$/, "")}` : null;
   const shown = keyFor ?? address ?? origin;
@@ -318,7 +328,7 @@ function makeLookup(id: string, kind: Lookup["kind"], opts: { address?: string; 
       : kind === "openlibrary"
         ? ["The ISBN of books that have one"]
         : comic
-          ? ["The series name and the issue (or volume) number"]
+          ? [kind === "tmdb" ? TMDB_SENDS : "The series name and the issue (or volume) number"]
           : ["The file's full path on this computer (the command can read the whole file)", ...common];
   return {
     id, kind, name: id, title: id, status, problem: null, summary, sends,
@@ -340,21 +350,24 @@ function named(list: Lookup[]): Lookup[] {
           ? "Metron"
           : l.kind === "comicvine"
             ? "ComicVine"
+            : l.kind === "tmdb"
+            ? "TMDB"
             : l.kind === "llm"
               ? models <= 1
                 ? "Your AI model"
                 : `AI model “${l.model ?? l.id}”`
               : `Your script “${l.id}”`;
     const hasCredential = !!l.keyFor && savedKeys.has(l.keyFor);
-    const comic = l.kind === "metron" || l.kind === "comicvine";
-    const what = l.kind === "metron" ? "Metron login" : "ComicVine API key";
+    const comic = l.kind === "metron" || l.kind === "comicvine" || l.kind === "tmdb";
+    const what = l.kind === "metron" ? "Metron login" : `${name} API key`;
+    const sent = l.kind === "tmdb" ? TMDB_SENDS.replace(/^T/, "t") : "the series name and the issue (or volume) number";
     return {
       ...l,
       name,
-      title: l.kind === "openlibrary" ? `Book details from ${name}` : comic ? `Comic details from ${name}` : name,
+      title: l.kind === "openlibrary" ? `Book details from ${name}` : l.kind === "tmdb" ? `Movie and TV details from ${name}` : comic ? `Comic details from ${name}` : name,
       hasCredential,
       account: l.kind === "metron" && l.keyFor ? (savedKeys.get(l.keyFor) ?? null) : null,
-      summary: comic ? `Sends the series name and the issue (or volume) number to ${l.origin?.replace(/^https?:\/\//, "")} (${hasCredential ? "with" : "needs"} your ${what}).` : l.summary,
+      summary: comic ? `Sends ${sent} to ${l.origin?.replace(/^https?:\/\//, "")} (${hasCredential ? "with" : "needs"} your ${what}).` : l.summary,
       ready: l.status === "allowed" && l.enabled && (!l.credentialRequired || hasCredential),
     };
   });
@@ -368,6 +381,11 @@ function seedLookups(kind: string) {
     savedKeys.clear();
     if (demo) savedKeys.set(COMIC_ADDRESS.comicvine, null);
     lookups = named([makeLookup("metron", "metron", { status: demo ? "allowed" : undefined }), makeLookup("comicvine", "comicvine", { status: demo ? "allowed" : undefined })]);
+    return;
+  }
+  if (kind === "movies" || kind === "tv") {
+    savedKeys.clear();
+    lookups = named([makeLookup("tmdb", "tmdb", {})]);
     return;
   }
   lookups = DEMO.has("lookups")
@@ -464,7 +482,7 @@ function startLookups(scope: LookupScope, automatic: boolean) {
         const text =
           lookup.kind === "openlibrary"
             ? `Open Library says the ${leafNode.type} is “${leafNode.name}”`
-            : lookup.kind === "metron" || lookup.kind === "comicvine"
+            : lookup.kind === "metron" || lookup.kind === "comicvine" || lookup.kind === "tmdb"
               ? `${lookup.name} says the ${leafNode.type} is “${leafNode.name}”${crumbs.length > 1 ? ` (${crumbs[0].name})` : ""}`
               : `${lookup.name} suggested “${value}”`;
         it.signals = [...it.signals.filter((x) => x.source !== `provider:${lookup.id}`), { source: `provider:${lookup.id}`, key: crumbs[crumbs.length - 1].type, value, confidence: 0.7, text }];
@@ -692,7 +710,7 @@ function summary(lib: MLibrary, it: MItem): ItemSummary {
     onlineOnly: !!it.onlineOnly,
     reading: it.reading ?? "unmarked",
     progress: it.progress ?? null,
-    readKind: isImageFolder(it) ? "comic" : readFile(it) ? kindOf(readFile(it)!.path) : null,
+    readKind: isVideo({ formats: itemFormats(it.files) }) ? null : isImageFolder(it) ? "comic" : readFile(it) ? kindOf(readFile(it)!.path) : null,
     formats: itemFormats(it.files),
   };
 }
@@ -836,7 +854,7 @@ async function runScan(confirm: boolean) {
         scanTimer = null;
         let added = 0;
         if (fresh) {
-          const lib = s.info.kind === "ttrpg" ? buildTtrpg(true, 23) : s.info.kind === "comics" ? buildComics(1200, true, 31) : buildComics(400, true, 31);
+          const lib = s.info.kind === "ttrpg" ? buildTtrpg(true, 23) : s.info.kind === "movies" ? buildMovies(true) : s.info.kind === "tv" ? buildTv(true) : s.info.kind === "comics" ? buildComics(1200, true, 31) : buildComics(400, true, 31);
           markFreshNodes(lib);
           decorate(lib);
           s.lib = lib;
@@ -1087,7 +1105,7 @@ export const mockBackend: Backend = {
     if (known && !known.available) throw new Error("That folder can't be found. If it's on an external drive, check that the drive is connected.");
     if (filing) throw new Error("Archivist is organizing your files right now. Please wait until it's finished.");
     const info: LibraryInfo = { root, name: known?.name ?? root.split(/[\\/]/).pop() ?? "Library", kind, ...schema, tagLevels: [], organize: !DEMO.has("catalog"), ...typesOf(kind), warnings: warningsFor(root), session: nextSession++ };
-    DEMO.delete("took-over");    openSession(info, kind === "ttrpg" ? buildTtrpg(false) : buildComics(1950, false));
+    DEMO.delete("took-over");    openSession(info, kind === "ttrpg" ? buildTtrpg(false) : kind === "movies" ? buildMovies(false) : kind === "tv" ? buildTv(false) : buildComics(1950, false));
     // Like the app: opening a library checks for changes and sorts anything new, unless
     // an organize was interrupted (the user decides first).
     if (!session!.journals.some((j) => j.entry.status === "interrupted")) setTimeout(() => mockBackend.scanStart().catch(() => undefined), 300);
@@ -1957,7 +1975,7 @@ export const mockBackend: Backend = {
   async providerAdd(draft) {
     await delay(250);
     needNoLookupRun();
-    if (draft.kind === "openlibrary" || draft.kind === "metron" || draft.kind === "comicvine") {
+    if (draft.kind === "openlibrary" || draft.kind === "metron" || draft.kind === "comicvine" || draft.kind === "tmdb") {
       const id = draft.kind;
       if (!lookups.some((l) => l.id === id)) lookups.push(makeLookup(id, id, { address: id === "openlibrary" ? "https://openlibrary.org" : undefined }));
       return { id, list: lookupList() };

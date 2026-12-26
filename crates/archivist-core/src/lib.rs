@@ -56,6 +56,7 @@ pub mod schema;
 pub mod stamp;
 pub mod tags;
 pub mod thumbs;
+pub mod video;
 
 pub use analyze::{
     AnalysisPhase, AnalysisProgress, AnalysisSink, AnalyzeReport, Reason, HIGH_CONFIDENCE,

@@ -1,0 +1,126 @@
+id = "movies"
+label = "Movies"
+description = "A folder per movie"
+extensions = [
+  "mkv", "mp4", "m4v", "avi", "mov", "webm", "wmv", "mpg", "mpeg", "ts", "m2ts", "flv", "ogv", "divx",
+  "srt", "ass", "ssa", "sub", "idx", "vtt", "sup",
+  "nfo", "jpg", "jpeg", "png", "webp",
+]
+# Folders other programs keep their own pictures in.
+ignore = [".actors", "extrafanart", "extrathumbs", "*.trickplay"]
+
+# "Inception (2010)/Inception (2010) - 1080p BluRay.mkv": the names Plex, Jellyfin and
+# Kodi read too. "cut" is a Director's Cut or the like, "part" cd1/cd2 of a split movie.
+[schema]
+levels = ["movie"]
+item = "movie"
+template = "{movie}/{movie}{ - cut?}{ - quality?}{ - part?}.{ext}"
+fallback = "_Unsorted/{original_path}"
+
+# The online look-up listed for new movie libraries. Listing is not permission: it does
+# nothing until this computer allows it (Settings › Look-ups) and its API key is saved.
+[providers]
+enabled = ["tmdb"]
+
+[providers.tmdb]
+kind = "tmdb"
+
+# Seed vocabulary: known genres and their other spellings.
+
+[[seed.genre]]
+name = "Action"
+
+[[seed.genre]]
+name = "Adventure"
+
+[[seed.genre]]
+name = "Animation"
+aliases = ["Animated", "Anime"]
+
+[[seed.genre]]
+name = "Comedy"
+aliases = ["Comedies", "Sitcom"]
+
+[[seed.genre]]
+name = "Crime"
+
+[[seed.genre]]
+name = "Documentary"
+aliases = ["Documentaries"]
+
+[[seed.genre]]
+name = "Drama"
+
+[[seed.genre]]
+name = "Family"
+aliases = ["Kids", "Children"]
+
+[[seed.genre]]
+name = "Fantasy"
+
+[[seed.genre]]
+name = "History"
+aliases = ["Historical"]
+
+[[seed.genre]]
+name = "Horror"
+
+[[seed.genre]]
+name = "Music"
+aliases = ["Musical", "Concert"]
+
+[[seed.genre]]
+name = "Mystery"
+
+[[seed.genre]]
+name = "Romance"
+aliases = ["Romantic"]
+
+[[seed.genre]]
+name = "Science Fiction"
+aliases = ["Sci-Fi", "SciFi", "SF"]
+
+[[seed.genre]]
+name = "Thriller"
+aliases = ["Suspense"]
+
+[[seed.genre]]
+name = "War"
+
+[[seed.genre]]
+name = "Western"
+aliases = ["Westerns"]
+
+# Tag groups in display order.
+
+[[facets]]
+id = "genre"
+label = "Genre"
+
+[[facets]]
+id = "director"
+label = "Director"
+
+[[facets]]
+id = "cast"
+label = "Cast"
+
+[[facets]]
+id = "collection"
+label = "Collection"
+
+[[facets]]
+id = "studio"
+label = "Studio"
+
+[[facets]]
+id = "quality"
+label = "Quality"
+
+[[facets]]
+id = "age_rating"
+label = "Age rating"
+
+[[facets]]
+id = "language"
+label = "Language"

@@ -176,6 +176,8 @@ fn default_prompt(kind: &str) -> &'static str {
         "comics" => concat_prompt::COMICS,
         "ttrpg" => concat_prompt::TTRPG,
         "books" => concat_prompt::BOOKS,
+        "movies" => concat_prompt::MOVIES,
+        "tv" => concat_prompt::TV,
         _ => concat_prompt::GENERIC,
     }
 }
@@ -212,6 +214,15 @@ Supplement, Setting). Fields: product (the book's title without system and editi
     pub const BOOKS: &str = with_common!(
         "Books: author as \"First Last\"; series only when the book belongs to one. Fields: \
 title, series_index, year, isbn (only if it appears in the input)."
+    );
+    pub const MOVIES: &str = with_common!(
+        "Movies: movie is the title with its release year in brackets, \"Inception (2010)\", \
+without resolution, source or release group. Fields: title (without the year), year. Other tag \
+types: genre, director, cast."
+    );
+    pub const TV: &str = with_common!(
+        "TV shows: show is the show's name without season or episode; season is \"Season 01\", or \
+\"Specials\". Fields: episode_title. Other tag types: genre, network."
     );
 }
 

@@ -230,12 +230,26 @@ fn pick<'a>(root: &Path, blobs: impl IntoIterator<Item = &'a BlobInfo>) -> Resul
     })
 }
 
+/// The item's files, the one it stands for first. What belongs to a video (its poster, a
+/// booklet) is left out: opening the item must play the video, not show the poster.
+fn by_preference(detail: &ItemDetail) -> Vec<&BlobInfo> {
+    let mut blobs: Vec<_> = detail.blobs.iter().collect();
+    blobs.sort_by_key(|b| (!b.preferred, b.role != "main"));
+    let video = blobs
+        .first()
+        .and_then(|b| b.locations.first())
+        .is_some_and(|l| archivist_core::video::is_video(&l.path));
+    if video {
+        blobs.retain(|b| b.role == "main" || b.role == "alt-format");
+    }
+    blobs
+}
+
 /// The item's file the reader opens: the preferred one if it can be read, else a main
 /// one, else any readable one; for a folder of images, all its images that are here.
 /// `Err` says why there is none.
 fn choose(root: &Path, detail: &ItemDetail) -> Result<Chosen, String> {
-    let mut blobs: Vec<_> = detail.blobs.iter().collect();
-    blobs.sort_by_key(|b| (!b.preferred, b.role != "main"));
+    let blobs = by_preference(detail);
     let picked = if detail.is_image_folder() {
         pick_images(root, blobs)
     } else {
@@ -308,8 +322,7 @@ impl NoFile {
 /// its files (present or online-only) can be read in the app. A folder of images
 /// reads like a comic.
 pub fn read_kind(detail: &ItemDetail) -> Option<String> {
-    let mut blobs: Vec<_> = detail.blobs.iter().collect();
-    blobs.sort_by_key(|b| (!b.preferred, b.role != "main"));
+    let blobs = by_preference(detail);
     let from_blobs = blobs.into_iter().find_map(|b| {
         b.locations
             .iter()
@@ -1107,6 +1120,33 @@ mod tests {
         assert!(is_retry(Some("retry=1")));
         assert!(!is_retry(Some("w=1600")));
         assert!(!is_retry(None));
+    }
+
+    #[test]
+    fn a_movie_never_opens_its_poster_in_the_reader() {
+        use archivist_core::{Library, NoProgress};
+        use std::sync::atomic::AtomicBool;
+        archivist_core::home::isolate_for_tests();
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("Heat (1995)");
+        std::fs::create_dir_all(&folder).unwrap();
+        for name in ["Heat (1995).mkv", "poster.jpg"] {
+            std::fs::write(folder.join(name), name).unwrap();
+        }
+        let mut lib = Library::create(dir.path(), "Test", "movies").unwrap();
+        let cancel = AtomicBool::new(false);
+        lib.scan(&NoProgress, &cancel).unwrap();
+        lib.analyze(&NoProgress, &cancel).unwrap();
+        let items = lib
+            .catalog()
+            .items_query(&Default::default(), None, 10)
+            .unwrap()
+            .items;
+        assert_eq!(items.len(), 1);
+        let detail = lib.catalog().item_get(&items[0].uid).unwrap().unwrap();
+        assert_eq!(detail.blobs.len(), 2);
+        assert_eq!(read_kind(&detail), None);
+        assert!(choose(dir.path(), &detail).is_err());
     }
 
     #[test]

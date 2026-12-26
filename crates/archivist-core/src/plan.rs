@@ -10,6 +10,8 @@
 //! be rendered (a missing field) go into their place's folders keeping their file
 //! names (`{level}/…/{file}`); items without a place use the fallback template. A
 //! folder of images moves as one folder named after the item, keeping its file names.
+//! The template names the videos of a movie or episode; what belongs to one (subtitles,
+//! posters, trailers) goes with it ([`companion_target`]).
 
 use crate::{
     catalog::{Catalog, PAGE_ROLE},
@@ -18,7 +20,7 @@ use crate::{
     library::{FilingMode, LibraryConfig},
     ontology::PathNode,
     schema::{path_key, sanitize_component, Template},
-    Result,
+    video, Result,
 };
 use rusqlite::types::Value as SqlValue;
 use serde::{Deserialize, Serialize};
@@ -439,6 +441,55 @@ fn image_folder(
     })
 }
 
+/// Whether the file at `path` is a movie or episode itself, not a trailer or sample.
+fn is_main_video(path: &str) -> bool {
+    video::is_video(path) && !video::is_extra(path)
+}
+
+/// What the template of a video library says about one file rather than the whole item:
+/// two versions of a movie differ in these.
+fn video_value(name: &str, path: &str) -> Option<String> {
+    match name {
+        "quality" => video::quality(path).label(),
+        "part" => Some(format!("cd{}", video::movie(path)?.part?)),
+        "cut" => video::movie(path)?.cut,
+        _ => None,
+    }
+}
+
+/// Where a file that belongs to a video goes, given the item's videos as `(path,
+/// target)`: with the video's new name when it has its old one (`Heat.en.srt`), else
+/// under its own name in the movie's folder (`own_folder`), else behind the video's name
+/// (an episode shares its folder with others).
+fn companion_target(path: &str, videos: &[(&str, String)], own_folder: bool) -> Option<String> {
+    let name = file_name(path);
+    let named = videos
+        .iter()
+        .filter_map(|(video, target)| {
+            let stem = video::stem(file_name(video));
+            Some((stem.len(), video::companion_suffix(stem, name)?, target))
+        })
+        .max_by_key(|(len, ..)| *len);
+    if let Some((_, suffix, target)) = named {
+        return Some(format!("{}{suffix}", target_stem(target)));
+    }
+    let (video, target) = videos.first()?;
+    Some(if own_folder {
+        let rel = relative_to(parent_of(video), path);
+        match parent_of(target) {
+            "" => rel.to_owned(),
+            dir => format!("{dir}/{rel}"),
+        }
+    } else {
+        format!("{}.{name}", target_stem(target))
+    })
+}
+
+/// A path without its extension.
+fn target_stem(path: &str) -> &str {
+    &path[..path.len() - (file_name(path).len() - video::stem(file_name(path)).len())]
+}
+
 /// `{level}/…/{file}`: the folders of an item's place with its original file names,
 /// for placed items the template cannot render (a comic without a volume number).
 /// Levels the template marks optional stay optional.
@@ -515,6 +566,7 @@ pub fn plan_build(
         .filter(|l| **l == config.schema.item)
         .map(String::as_str);
     let primary = crate::tags::primary_tags(catalog.conn(), tag_levels)?;
+    let shelf = video::Shelf::of_schema(&config.schema);
 
     let mut plan = Plan {
         id: new_plan_id(),
@@ -607,7 +659,12 @@ pub fn plan_build(
                 Some(rest) if !fallback_prefix.is_empty() => rest.to_owned(),
                 _ => loc.path.clone(),
             };
-            template.render(&|name| values.get(name, &file, &original))
+            template.render(&|name| {
+                shelf
+                    .filter(|_| is_main_video(&loc.path))
+                    .and_then(|_| video_value(name, &loc.path))
+                    .or_else(|| values.get(name, &file, &original))
+            })
         };
         // Template first. An item with a place whose template lacks a field goes into
         // its place's folders keeping its file names; only items without a place (or
@@ -636,7 +693,25 @@ pub fn plan_build(
         } else {
             None
         };
+        // Subtitles, posters and trailers follow the videos the template names.
+        let keeps_names = active
+            .file_fields()
+            .any(|f| f == "file" || f == "original_path");
+        let videos: Vec<(&str, String)> = if shelf.is_some() && !keeps_names {
+            chosen
+                .iter()
+                .map(|(_, locs)| locs[0])
+                .filter(|loc| is_main_video(&loc.path))
+                .filter_map(|loc| Some((loc.path.as_str(), render(active, loc).ok()?)))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let own_folder = active.parent_field() == Some(video::MOVIE);
         let target_of = |loc: &Loc| match &folder {
+            None if !videos.is_empty() && !is_main_video(&loc.path) => {
+                companion_target(&loc.path, &videos, own_folder).ok_or_else(Vec::new)
+            }
             Some(dir) => {
                 let file = if chosen.len() == 1 {
                     file_name(&loc.path)

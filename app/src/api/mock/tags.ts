@@ -43,6 +43,24 @@ export const PRESET_FACETS: Record<string, MFacet[]> = {
     { id: "language", label: "Language" },
     { id: "subjects", label: "Subjects" },
   ],
+  movies: [
+    { id: "genre", label: "Genre" },
+    { id: "director", label: "Director" },
+    { id: "cast", label: "Cast" },
+    { id: "collection", label: "Collection" },
+    { id: "studio", label: "Studio" },
+    { id: "quality", label: "Quality" },
+    { id: "age_rating", label: "Age rating" },
+    { id: "language", label: "Language" },
+  ],
+  tv: [
+    { id: "genre", label: "Genre" },
+    { id: "cast", label: "Cast" },
+    { id: "network", label: "Network" },
+    { id: "quality", label: "Quality" },
+    { id: "age_rating", label: "Age rating" },
+    { id: "language", label: "Language" },
+  ],
   custom: [{ id: "genre", label: "Genre" }],
 };
 
@@ -84,13 +102,14 @@ export function decorate(lib: MLibrary) {
       const id = nodeFor(lib, facet, name);
       if (!tags.some((t) => t.id === id)) tags.push({ id, source });
     };
+    const video = lib.kind === "movies" || lib.kind === "tv";
     // The existing genre nodes become genre tags.
     for (const g of it.tags) {
       const n = lib.nodes.get(g);
-      if (n) tags.push({ id: g, source: r.chance(0.75) ? (lib.kind === "ttrpg" ? "pdfinfo" : "comicinfo") : "provider:comicvine" });
+      if (n) tags.push({ id: g, source: r.chance(0.75) ? (video ? "nfo" : lib.kind === "ttrpg" ? "pdfinfo" : "comicinfo") : video ? "provider:tmdb" : "provider:comicvine" });
     }
     const details: Record<string, string> = {};
-    for (const k of ["year", "volume", "issue", "pages", "isbn", "subtitle"]) if (it.fields[k]) details[k] = it.fields[k];
+    for (const k of ["year", "volume", "issue", "pages", "isbn", "subtitle", "runtime"]) if (it.fields[k]) details[k] = it.fields[k];
     if (lib.kind === "comics") {
       const series = it.fields.series ?? "";
       const pub = it.fields.publisher ?? "";
@@ -120,6 +139,9 @@ export function decorate(lib: MLibrary) {
         add("level_range", `Levels ${lo}–${lo + r.int(3, 8)}`, "filename");
       }
       if (r.chance(0.5)) add("edition_era", it.fields.edition === "AD&D 2e" || it.fields.edition === "1e" ? "Classic" : "Modern", "user");
+    } else if (video) {
+      for (const f of ["director", "collection", "network"]) if (it.fields[f]) add(f, it.fields[f], "provider:tmdb");
+      if (it.fields.quality) add("quality", it.fields.quality, "filename");
     } else {
       if (r.chance(0.6)) add("language", "English", "opf");
     }

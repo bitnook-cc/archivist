@@ -2,7 +2,7 @@ import { CheckCircle2, Clock, Copy, EyeOff, FileQuestion, FolderOpen, FolderSear
 import { forwardRef, useCallback, useMemo } from "react";
 import { api, type ItemSummary } from "../../api";
 import { useFolders, useSettings, useStats, useTree } from "../../api/queries";
-import { listWords, plural, pluralType } from "../../lib/format";
+import { isVideoLibrary, listWords, plural, pluralType } from "../../lib/format";
 import { mod, useBusy, useUI, type SearchScope, type View } from "../../state/store";
 import { Button, DropdownMenu, EmptyState, IconButton, Loading, SearchField, Segmented, toast, Tooltip, Truncate, Toolbar } from "../../ui";
 import { folderEntries } from "./LibraryFolders";
@@ -59,7 +59,7 @@ export const BrowseView = forwardRef<HTMLInputElement>(function BrowseView(_prop
   const clearFilters = useUI((s) => s.clearFilters);
 
   const activate = useCallback((it: ItemSummary) => {
-    // Books, comics, PDFs and pictures open in the reader; anything else in its own app.
+    // Books, comics, PDFs and pictures open in the reader; anything else (videos) in its own app.
     if (canRead(it)) {
       useReader.getState().open(it);
       return;
@@ -78,6 +78,8 @@ export const BrowseView = forwardRef<HTMLInputElement>(function BrowseView(_prop
   const lookupDone = useUI((s) => s.lookupDone);
   // Off, the library is a searchable catalog: nothing asks to be reviewed or organized.
   const organize = useUI((s) => s.library?.organize ?? false);
+  // Movies and episodes have no text to search.
+  const videos = isVideoLibrary(useUI((s) => s.library?.kind));
   const hiddenTypes = useUI((s) => s.library?.hiddenTypes ?? EMPTY);
   const showHidden = useUI((s) => s.showHiddenTypes);
   const setShowHidden = useUI((s) => s.setShowHiddenTypes);
@@ -148,16 +150,18 @@ export const BrowseView = forwardRef<HTMLInputElement>(function BrowseView(_prop
           placeholder={inside ? "Search inside books" : view.kind === "list" && view.list === "all" ? "Search library" : `Search ${title}`}
           shortcut={`${mod}F`}
         />
-        <Segmented<SearchScope>
-          label="Search in"
-          size="sm"
-          value={scope}
-          onChange={setScope}
-          options={[
-            { value: "titles", label: "Titles" },
-            { value: "inside", label: "Inside books" },
-          ]}
-        />
+        {(!videos || inside) && (
+          <Segmented<SearchScope>
+            label="Search in"
+            size="sm"
+            value={scope}
+            onChange={setScope}
+            options={[
+              { value: "titles", label: "Titles" },
+              { value: "inside", label: "Inside books" },
+            ]}
+          />
+        )}
         {!inside && (
           <Segmented
             label="View as"
@@ -276,7 +280,7 @@ function ViewEmpty({ view, scanning, organize }: { view: View; scanning: boolean
     return (
       <EmptyState icon={<FolderSearch size={26} />} title="Archivist is looking through your files">
         Items appear here as they’re found. A big folder can take a few minutes.{" "}
-        {organize ? "When it’s done, you’ll check where everything goes." : "When it’s done, you can search them by title, or inside books."}
+        {organize ? "When it’s done, you’ll check where everything goes." : "When it’s done, you can search them."}
       </EmptyState>
     );
   if (view.kind === "list") {

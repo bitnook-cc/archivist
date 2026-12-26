@@ -501,7 +501,7 @@ with the count from `tag_source_counts`.
 | `provider_set_key` | `{ id: string, keyFor: string, key: string }` | `Lookups` — an API key (AI models, ComicVine) or a Metron API token, trimmed, saved in the system keychain for that whole address (`Lookup.keyFor`: origin and path, review P5); refused when `keyFor` is no longer the look-up's, for plain `http://` to another computer, for look-ups without a credential, and for a Metron token containing `:` | ✅ |
 | `provider_set_login` | `{ id: string, keyFor: string, user: string, password: string }` | `Lookups` — Metron's user name and password (one keychain secret for that address, sent only there as HTTP Basic auth); `user` is trimmed and may not be empty or contain `:`, an empty password is refused (a trailing line break from pasting is dropped, spaces are kept) | ✅ |
 | `provider_clear_key` | `{ id: string, keyFor: string }` | `Lookups` — removes the saved key, token or login | ✅ |
-| `open_service_page` | `{ page: "metron-signup" \| "comicvine-api" }` | `null` — opens https://metron.cloud/accounts/signup/ or https://comicvine.gamespot.com/api/ in the system browser (by name; the webview never passes a URL) | ✅ |
+| `open_service_page` | `{ page: "metron-signup" \| "comicvine-api" \| "tmdb-api" }` | `null` — opens https://metron.cloud/accounts/signup/, https://comicvine.gamespot.com/api/ or https://www.themoviedb.org/settings/api in the system browser (by name; the webview never passes a URL) | ✅ |
 | `provider_add` | `{ draft: LookupDraft }` | `{ id: string, list: Lookups }` — written to `library.toml` (enabled, **not** allowed) | ✅ |
 | `provider_remove` | `{ id: string }` | `Lookups` — removed from `library.toml`, permission withdrawn | ✅ |
 | `providers_set_auto` | `{ auto: boolean }` | `Lookups` — "Ask automatically after each scan": sets `[providers] auto` and this computer's consent together (review P8: a synced `library.toml` alone never turns it on; `Lookups.auto` is true only with both) | ✅ |
@@ -515,7 +515,7 @@ with the count from `tag_source_counts`.
   "busy": false }   // true while a look-up run is going on: changes are refused until it's done
 
 // Lookup
-{ "id": "ai-model", "kind": "llm" | "openlibrary" | "metron" | "comicvine" | "command" | "invalid",
+{ "id": "ai-model", "kind": "llm" | "openlibrary" | "metron" | "comicvine" | "tmdb" | "command" | "invalid",
   "name": "Your AI model",            // in sentences: "Open Library", "Metron", "ComicVine", "AI model “x”" when there are several, "Your script “id”"
   "title": "Your AI model",           // the row's heading: "Comic details from Metron", "Book details from Open Library", else the name
   "status": "not-allowed" | "allowed" | "changed" | "problem", "problem": null | "…",
@@ -533,7 +533,7 @@ with the count from `tag_source_counts`.
 
 // LookupDraft (command look-ups are added by editing library.toml)
 { "kind": "llm", "address": "http://localhost:11434/v1", "model": "qwen2.5:14b", "textChars": 0 | 4000 | 12000 }
-{ "kind": "openlibrary" } | { "kind": "metron" } | { "kind": "comicvine" }
+{ "kind": "openlibrary" } | { "kind": "metron" } | { "kind": "comicvine" } | { "kind": "tmdb" }
 ```
 
 Comics libraries list Metron and ComicVine from the start (enabled, not allowed, no
@@ -554,7 +554,7 @@ Event **`providers://progress`**, payload `LookupProgress` (at most ~10/s, one t
   "automatic": false,                   // started by itself after a scan ([providers] auto)
   "result": { "items": 34, "answered": 21 /* items a look-up had an answer for, cached ones included */,
               "touched": 21 /* items with new suggestions */, "failed": 3, "reused": 0, "asked": 34,
-              "covers": 2 /* online covers downloaded for books without one of their own */,
+              "covers": 2 /* online covers downloaded for items without one of their own */,
               "askedLookups": ["Open Library"], "notAllowed": ["Your script “tagger”"],
               "missingCredential": [ { "id": "metron", "lookup": "Metron", "credential": "login" | "api-key" } ],  // allowed, but skipped: no login / key
               "failures": [ { "lookup": "…", "path": "…", "message": "…" } ] },   // on done / cancelled (first 20 failures)

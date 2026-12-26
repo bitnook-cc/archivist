@@ -6,7 +6,7 @@
 export interface LibraryInfo {
   root: string;
   name: string;
-  /** Preset id: "comics" | "ttrpg" | "books" | "custom" | … */
+  /** Preset id: "comics" | "ttrpg" | "books" | "movies" | "tv" | "custom" | … */
   kind: string;
   /** Folder levels, outermost first, e.g. ["publisher", "series"]. Includes tag groups used as folder levels. */
   levels: string[];
@@ -869,7 +869,7 @@ export interface ForgetReport {
 /** A look-up defined in the library (`[providers.<id>]` in library.toml), with this computer's permission. */
 export interface Lookup {
   id: string;
-  kind: "openlibrary" | "metron" | "comicvine" | "llm" | "command" | "invalid";
+  kind: "openlibrary" | "metron" | "comicvine" | "tmdb" | "llm" | "command" | "invalid";
   /** In sentences: "Open Library", "Metron", "Your AI model", "Your script “tag”". */
   name: string;
   /** The row's heading: "Comic details from Metron", "Book details from Open Library" (else the name). */
@@ -892,9 +892,9 @@ export interface Lookup {
   /** The address is on this computer (localhost or a loopback IP address). */
   local: boolean;
   model: string | null;
-  /** What it uses from the keychain: an API key (AI models, ComicVine) or a login (Metron; an API token works too). */
+  /** What it uses from the keychain: an API key (AI models, ComicVine, TMDB) or a login (Metron; an API token works too). */
   credential: "none" | "api-key" | "login";
-  /** It only runs once that credential is saved (Metron, ComicVine). */
+  /** It only runs once that credential is saved (Metron, ComicVine, TMDB). */
   credentialRequired: boolean;
   /** Metron: the user name saved (never the password). */
   account: string | null;
@@ -915,10 +915,10 @@ export interface Lookups {
   busy: boolean;
 }
 
-export type LookupDraft = { kind: "llm"; address: string; model: string; textChars: number } | { kind: "openlibrary" } | { kind: "metron" } | { kind: "comicvine" };
+export type LookupDraft = { kind: "llm"; address: string; model: string; textChars: number } | { kind: "openlibrary" } | { kind: "metron" } | { kind: "comicvine" } | { kind: "tmdb" };
 
 /** Sign-up pages the app can open in the system browser (by name; the shell knows the URLs). */
-export type ServicePage = "metron-signup" | "comicvine-api";
+export type ServicePage = "metron-signup" | "comicvine-api" | "tmdb-api";
 
 export type LookupScope = { kind: "inbox" } | { kind: "items"; uids: string[] } | { kind: "all" };
 

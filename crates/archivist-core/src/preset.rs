@@ -10,6 +10,8 @@ const BUILT_IN: &[(&str, &str)] = &[
     ("comics", include_str!("../../../presets/comics.toml")),
     ("ttrpg", include_str!("../../../presets/ttrpg.toml")),
     ("books", include_str!("../../../presets/books.toml")),
+    ("movies", include_str!("../../../presets/movies.toml")),
+    ("tv", include_str!("../../../presets/tv.toml")),
     ("custom", include_str!("../../../presets/custom.toml")),
 ];
 
@@ -21,6 +23,10 @@ pub struct Preset {
     pub schema: Schema,
     #[serde(default)]
     pub extensions: Vec<String>,
+    /// Name patterns a new library's scan skips (`[scan] ignore`): the art and details of
+    /// a whole TV show, which belong to no episode.
+    #[serde(default)]
+    pub ignore: Vec<String>,
     /// Known vocabulary per node type (`system`, `publisher`, `category`, …), used to
     /// recognize names during analysis. Seed entries never appear in the ontology until
     /// an item is actually suggested under them (see `analyze`).
@@ -155,6 +161,30 @@ mod tests {
         );
         assert_eq!(ids("books"), ["genre", "author", "language", "subjects"]);
         assert_eq!(ids("custom"), ["genre"]);
+        assert_eq!(
+            ids("movies"),
+            [
+                "genre",
+                "director",
+                "cast",
+                "collection",
+                "studio",
+                "quality",
+                "age_rating",
+                "language"
+            ]
+        );
+        assert_eq!(
+            ids("tv"),
+            [
+                "genre",
+                "cast",
+                "network",
+                "quality",
+                "age_rating",
+                "language"
+            ]
+        );
         let ttrpg = Preset::get("ttrpg").unwrap();
         assert!(ttrpg.types.iter().any(|t| t == "Map"));
         assert!(ttrpg.seed["type"]
@@ -167,6 +197,21 @@ mod tests {
             .unwrap();
         assert!(sf.aliases.iter().any(|a| a == "Sci-Fi"));
         assert!(comics.seed["format"].iter().any(|f| f.name == "TPB"));
+    }
+
+    #[test]
+    fn video_presets_take_every_video_and_subtitle() {
+        use crate::video::{Shelf, SUBTITLE_EXTENSIONS, VIDEO_EXTENSIONS};
+        for (id, shelf) in [("movies", Shelf::Movies), ("tv", Shelf::Shows)] {
+            let preset = Preset::get(id).unwrap();
+            assert_eq!(Shelf::of_schema(&preset.schema), Some(shelf));
+            for ext in VIDEO_EXTENSIONS.iter().chain(SUBTITLE_EXTENSIONS) {
+                assert!(preset.extensions.iter().any(|e| e == ext), "{id}: {ext}");
+            }
+        }
+        for id in ["comics", "ttrpg", "books", "custom"] {
+            assert_eq!(Shelf::of_schema(&Preset::get(id).unwrap().schema), None);
+        }
     }
 
     #[test]

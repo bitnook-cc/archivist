@@ -346,7 +346,7 @@ pub fn decade_name(decade: i64) -> String {
 pub fn source_rank(source: &str) -> u8 {
     match source {
         SOURCE_USER | crate::bulk::SOURCE_FOLDER => 0,
-        "comicinfo" | "opf" => 1,
+        "comicinfo" | "opf" | "nfo" => 1,
         "pdfinfo" => 2,
         "filename" => 3,
         s if s.starts_with(crate::analyze::PROVIDER_PREFIX) => 4,
@@ -435,7 +435,11 @@ fn is_junk(norm: &str) -> bool {
 }
 
 /// Tag groups of people and companies credited with an item.
-const CREATOR_FACETS: &[&str] = &["writer", "author", "designer", "artist"];
+const CREATOR_FACETS: &[&str] = &["writer", "author", "designer", "artist", "director", "cast"];
+
+/// Tag groups whose values may contain a comma ("Robert Downey, Jr.", "The Good, the Bad
+/// and the Ugly Collection"): one value per signal, never a list.
+const WHOLE_FACETS: &[&str] = &["director", "cast", "collection", "studio", "network"];
 
 /// What file metadata puts where a name belongs but is not one ("Owner").
 const NOT_NAMES: &[&str] = &[
@@ -760,7 +764,10 @@ fn candidates(
                 return Vec::new();
             };
             // Look-ups and PDF info may send a list in one value.
-            let split = facet == "genre" || (source != "comicinfo" && source != "opf");
+            let split = facet == "genre"
+                || (source != "comicinfo"
+                    && source != "opf"
+                    && !WHOLE_FACETS.contains(&facet.as_str()));
             if split && value.contains([',', ';']) && facet != "level_range" {
                 crate::extract::split_list(value)
                     .into_iter()

@@ -44,10 +44,11 @@ mod openlibrary;
 mod run;
 pub mod secrets;
 mod text;
+mod tmdb;
 
 pub use config::{
     printable, Kind as ProviderKind, SendOptions, COMICVINE_ENDPOINT, MAX_TEXT_CHARS,
-    MAX_TIMEOUT_SECS, METRON_ENDPOINT, OPENLIBRARY_ENDPOINT,
+    MAX_TIMEOUT_SECS, METRON_ENDPOINT, OPENLIBRARY_ENDPOINT, TMDB_ENDPOINT,
 };
 pub use consent::{root_key, Approval, Approvals};
 pub use edit::{add, remove, set_auto, set_enabled, ProviderDraft};
@@ -91,7 +92,7 @@ pub struct TagRequest {
 /// The library a request comes from.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct LibraryHint {
-    /// Library type (`comics`, `ttrpg`, `books`, `custom`).
+    /// Library type (`comics`, `ttrpg`, `books`, `movies`, `tv`, `custom`).
     #[serde(rename = "type")]
     pub kind: String,
     /// Hierarchy levels, outermost first.
@@ -563,6 +564,7 @@ fn describe(
         }
         ProviderKind::OpenLibrary => vec![openlibrary::SENDS.to_owned()],
         ProviderKind::Metron | ProviderKind::ComicVine => vec![comics::SENDS.to_owned()],
+        ProviderKind::Tmdb => vec![tmdb::SENDS.to_owned()],
     };
     if parsed.def.send.page_image {
         sends.push("(page_image is not supported yet and is ignored)".to_owned());
@@ -595,7 +597,8 @@ fn describe(
         ProviderKind::Llm
         | ProviderKind::OpenLibrary
         | ProviderKind::Metron
-        | ProviderKind::ComicVine => {
+        | ProviderKind::ComicVine
+        | ProviderKind::Tmdb => {
             let endpoint = parsed.endpoint().unwrap_or_default();
             let origin = secrets::origin(&endpoint)?;
             let scope = secrets::key_scope(&endpoint)?;
@@ -610,7 +613,7 @@ fn describe(
             };
             let place = config::printable(&scope);
             let summary = match parsed.kind {
-                ProviderKind::Metron | ProviderKind::ComicVine => {
+                ProviderKind::Metron | ProviderKind::ComicVine | ProviderKind::Tmdb => {
                     let metron = parsed.kind == ProviderKind::Metron;
                     if metron {
                         info.account = secret
@@ -620,6 +623,8 @@ fn describe(
                     }
                     let (needs, with) = if metron {
                         ("needs your Metron login", "with your Metron login")
+                    } else if parsed.kind == ProviderKind::Tmdb {
+                        ("needs your TMDB API key", "with your TMDB API key")
                     } else {
                         (
                             "needs your ComicVine API key",
@@ -889,6 +894,11 @@ pub(crate) fn build(
         ProviderKind::OpenLibrary => {
             Box::new(openlibrary::OpenLibrary::new(&entry.id, version, parsed)?)
         }
+        ProviderKind::Tmdb => {
+            let endpoint = parsed.endpoint().unwrap_or_default();
+            let secret = secrets::key_for(env.secrets.as_ref(), &endpoint)?;
+            Box::new(tmdb::Tmdb::new(&entry.id, version, parsed, secret)?)
+        }
         ProviderKind::Metron | ProviderKind::ComicVine => {
             let endpoint = parsed.endpoint().unwrap_or_default();
             let secret = secrets::key_for(env.secrets.as_ref(), &endpoint)?;
@@ -920,6 +930,7 @@ pub(crate) fn missing_credential(
     let service = match parsed.kind {
         ProviderKind::Metron => "Metron",
         ProviderKind::ComicVine => "ComicVine",
+        ProviderKind::Tmdb => "TMDB",
         other => other.as_str(),
     };
     Ok(Some(match credential {

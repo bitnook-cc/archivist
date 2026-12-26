@@ -189,7 +189,7 @@ pub fn read_defs(root: &Path) -> Defs {
 }
 
 /// The built-in look-ups, whose id is also their kind when no table names one.
-const BUILT_INS: [&str; 3] = ["openlibrary", "metron", "comicvine"];
+const BUILT_INS: [&str; 4] = ["openlibrary", "metron", "comicvine", "tmdb"];
 
 /// Look-up id → (kind, plain name).
 pub type Names = HashMap<String, (String, String)>;
@@ -206,6 +206,7 @@ pub fn names(defs: &Defs) -> Names {
                 "openlibrary" => "Open Library".to_owned(),
                 "metron" => "Metron".to_owned(),
                 "comicvine" => "ComicVine".to_owned(),
+                "tmdb" => "TMDB".to_owned(),
                 "llm" if models <= 1 => "Your AI model".to_owned(),
                 "llm" => {
                     let model = defs.tables.get(id).and_then(|d| d.model.clone());
@@ -237,6 +238,7 @@ fn title_of(kind: &str, name: &str) -> String {
     match kind {
         "openlibrary" => format!("Book details from {name}"),
         "metron" | "comicvine" => format!("Comic details from {name}"),
+        "tmdb" => format!("Movie and TV details from {name}"),
         _ => name.to_owned(),
     }
 }
@@ -594,7 +596,7 @@ fn key_err(e: archivist_core::Error) -> String {
     format!("The key couldn't be saved in this computer's keychain ({e}).")
 }
 
-/// Save an API key (AI models, ComicVine) or a Metron API token.
+/// Save an API key (AI models, ComicVine, TMDB) or a Metron API token.
 pub fn set_key<R: Runtime>(
     app: &AppHandle<R>,
     lib: Lib,
@@ -659,6 +661,7 @@ pub fn service_page(page: &str) -> Res<&'static str> {
     match page {
         "metron-signup" => Ok("https://metron.cloud/accounts/signup/"),
         "comicvine-api" => Ok("https://comicvine.gamespot.com/api/"),
+        "tmdb-api" => Ok("https://www.themoviedb.org/settings/api"),
         _ => Err("That page can't be opened from here.".into()),
     }
 }
@@ -669,6 +672,7 @@ pub fn add(lib: Lib, draft: &LookupDraft) -> Res<String> {
         LookupDraft::Openlibrary => ProviderDraft::OpenLibrary,
         LookupDraft::Metron => ProviderDraft::Metron,
         LookupDraft::Comicvine => ProviderDraft::ComicVine,
+        LookupDraft::Tmdb => ProviderDraft::Tmdb,
         LookupDraft::Llm {
             address,
             model,

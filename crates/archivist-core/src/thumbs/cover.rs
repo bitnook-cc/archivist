@@ -38,6 +38,9 @@ pub(crate) enum Kind {
     Pdf,
     /// A plain image file (TTRPG maps, scans).
     Image,
+    /// A video: a picture beside it ([`crate::video::pictures`]). The video itself is
+    /// never opened.
+    Video,
     /// Everything else: no cover.
     Unsupported,
 }
@@ -55,6 +58,7 @@ pub(crate) fn kind(path: &Path, media_type: &str) -> Kind {
         }
         ("application/pdf", _) => Kind::Pdf,
         ("image/jpeg" | "image/png" | "image/gif" | "image/webp", _) => Kind::Image,
+        _ if path.to_str().is_some_and(crate::video::is_video) => Kind::Video,
         _ => Kind::Unsupported,
     }
 }
@@ -72,17 +76,41 @@ pub(crate) fn cover(
         Kind::Epub => epub_cover(path, budget),
         // Drawn by the PDF helper process (`thumbs::render`); never parsed here.
         Kind::Pdf => Ok(None),
-        Kind::Image => {
-            let size = std::fs::metadata(path)?.len();
-            if size > MAX_ENTRY_BYTES {
-                return Err(format!("image larger than {MAX_ENTRY_BYTES} bytes").into());
-            }
-            let _permit = budget.map(|b| b.acquire(size));
-            let bytes = std::fs::read(path)?;
-            Ok(Some(decode(&bytes, None)?))
-        }
+        Kind::Image => Ok(Some(image_file(path, budget)?)),
+        Kind::Video => Ok(video_picture(path, budget)),
         Kind::Unsupported => Ok(None),
     }
+}
+
+fn image_file(path: &Path, budget: Option<&ByteBudget>) -> Result<DynamicImage, ReadError> {
+    let size = std::fs::metadata(path)?.len();
+    if size > MAX_ENTRY_BYTES {
+        return Err(format!("image larger than {MAX_ENTRY_BYTES} bytes").into());
+    }
+    let _permit = budget.map(|b| b.acquire(size));
+    let bytes = std::fs::read(path)?;
+    Ok(decode(&bytes, None)?)
+}
+
+/// The best picture beside the video at `path` that can be read. An online-only one is
+/// passed over, never downloaded.
+fn video_picture(path: &Path, budget: Option<&ByteBudget>) -> Option<DynamicImage> {
+    let dir = path.parent()?;
+    let name = path.file_name()?.to_str()?;
+    let folder = dir.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+    let list = |rel: &str| -> Vec<String> {
+        std::fs::read_dir(dir.join(rel))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| e.file_name().into_string().ok())
+            .collect()
+    };
+    crate::video::pictures(name, folder, &list)
+        .into_iter()
+        .map(|rel| dir.join(rel))
+        .filter(|p| crate::cloud::open_local(p).is_ok())
+        .find_map(|p| image_file(&p, budget).ok())
 }
 
 /// Decode an encoded image (format guessed from its bytes unless given), within the

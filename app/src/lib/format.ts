@@ -1,6 +1,15 @@
 import type { FileFormat, ItemStatus, ItemSummary, Signal } from "../api";
 import type { Tone } from "../ui";
 
+/** The file types (`FileFormat.format`) that are videos: they play in the user's own player. */
+const VIDEO_FORMATS = new Set(["MKV", "MP4", "M4V", "WEBM", "MOV", "AVI", "WMV", "MPG", "TS", "FLV", "OGV", "DIVX", "M2TS", "MTS", "VOB", "3GP"]);
+
+/** A movie or an episode: it is watched, not read. */
+export const isVideo = (it: Pick<ItemSummary, "formats">) => !!it.formats?.length && VIDEO_FORMATS.has(it.formats[0].format);
+
+/** Libraries of videos: nothing in them has text to search or pages to read. */
+export const isVideoLibrary = (kind: string | undefined) => kind === "movies" || kind === "tv";
+
 /** The reading bar on a cover: how far it was read, unless it was marked "Not started". */
 export function shownProgress(it: Pick<ItemSummary, "reading" | "progress">): number | null {
   if (it.reading === "unmarked") return null;
@@ -8,8 +17,9 @@ export function shownProgress(it: Pick<ItemSummary, "reading" | "progress">): nu
   return it.progress ?? null;
 }
 
-/** "Read", "40% read", or null, for screen readers. */
-export function readingText(it: Pick<ItemSummary, "reading" | "progress">): string | null {
+/** "Read", "40% read", "Watched", or null, for screen readers. */
+export function readingText(it: Pick<ItemSummary, "reading" | "progress" | "formats">): string | null {
+  if (isVideo(it)) return it.reading === "read" ? "Watched" : it.reading === "reading" ? "Watching" : null;
   if (it.reading === "read") return "Read";
   if (it.reading === "reading") return it.progress ? `${Math.round(it.progress * 100)}% read` : "Reading";
   return null;
@@ -105,6 +115,7 @@ export function sourceLabel(source: string) {
       comicinfo: "Details inside the comic",
       opf: "Details inside the eBook",
       pdfinfo: "Details inside the PDF",
+      nfo: "The .nfo file next to it",
       user: "Your choice",
       "filename tag": "Tag in the file name",
       inferred: "Similar items",
@@ -142,6 +153,8 @@ export function clueText(s: Signal): string {
       return `The eBook’s details say ${what} is “${s.value}”`;
     case "pdfinfo":
       return `The PDF’s details say ${what} is “${s.value}”`;
+    case "nfo":
+      return `The .nfo file next to it says ${what} is “${s.value}”`;
     case "user":
       return `You chose “${s.value}” for this before`;
     case "inferred":
@@ -162,6 +175,7 @@ export function fieldLabel(key: string) {
       series: "Series", volume: "Volume", year: "Year", publisher: "Publisher", writer: "Writer",
       system: "Game system", edition: "Edition", category: "Category", product: "Product", pages: "Pages",
       author: "Author", isbn: "ISBN", issue: "Issue", title: "Title",
+      code: "Episode", episode_title: "Episode title",
     }[key] ?? key.charAt(0).toUpperCase() + key.slice(1)
   );
 }
@@ -170,6 +184,8 @@ export function fieldLabel(key: string) {
 export function itemSubtitle(item: ItemSummary) {
   const parts: string[] = [];
   const parent = item.path.length ? item.path[item.path.length - 1].name : item.fields.series ?? item.fields.system;
+  // A movie's folder is its title and year: said once.
+  if (parent && parent === `${item.title} (${item.fields.year})`) return item.fields.year;
   if (parent && parent !== item.title) parts.push(parent);
   if (item.fields.edition && !parts.length) parts.push(item.fields.edition);
   if (item.fields.year) parts.push(item.fields.year);
@@ -214,11 +230,14 @@ export const DETAIL_LABELS: Record<string, string> = {
   pages: "Pages",
   isbn: "ISBN",
   product_code: "Product code",
+  cut: "Version",
+  aired: "First aired",
+  runtime: "Running time",
 };
 /** Details are shown in this order; others follow alphabetically. */
 const DETAIL_ORDER = Object.keys(DETAIL_LABELS);
 /** Keys that are the item's name or place, never shown as details (author and series show when they are neither a folder level nor a tag group). */
-const NOT_DETAILS = new Set(["title", "product", "publisher", "system", "edition", "category"]);
+const NOT_DETAILS = new Set(["title", "product", "publisher", "system", "edition", "category", "episode_title", "code", "season_number", "episode"]);
 
 /** The details worth showing, in order, without folder levels and tag groups. */
 export function detailRows(details: Record<string, string> | undefined, skip: Iterable<string>): { key: string; label: string; value: string }[] {
@@ -227,10 +246,10 @@ export function detailRows(details: Record<string, string> | undefined, skip: It
   return Object.entries(details ?? {})
     .filter(([k, v]) => v && !hidden.has(k))
     .sort(([a], [b]) => rank(a) - rank(b) || a.localeCompare(b))
-    .map(([key, value]) => ({ key, label: DETAIL_LABELS[key] ?? fieldLabel(key), value }));
+    .map(([key, value]) => ({ key, label: DETAIL_LABELS[key] ?? fieldLabel(key), value: key === "runtime" && /^\d+$/.test(value) ? `${value} min` : value }));
 }
 
-const LOOKUP_NAMES: Record<string, string> = { comicvine: "ComicVine", metron: "Metron", openlibrary: "Open Library" };
+const LOOKUP_NAMES: Record<string, string> = { comicvine: "ComicVine", metron: "Metron", openlibrary: "Open Library", tmdb: "TMDB" };
 
 /** The look-up's name for a tag source "provider:<id>" ("ComicVine"), else null. */
 export function lookupName(source: string, names?: Record<string, string>): string | null {
@@ -250,6 +269,7 @@ export function tagSourceLabel(source: string, names?: Record<string, string>): 
       comicinfo: "Read from the comic’s details",
       opf: "Read from the eBook’s details",
       pdfinfo: "Read from the PDF’s details",
+      nfo: "Read from the .nfo file next to it",
       filename: "From the file name",
       folder: "From a folder rule (Settings › Tags)",
       user: "Added by you",

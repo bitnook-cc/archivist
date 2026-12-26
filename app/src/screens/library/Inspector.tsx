@@ -1,9 +1,9 @@
-import { BookOpen, ChevronRight, Cloud, CloudDownload, FileQuestion, FileText, HelpCircle, PanelRightClose, PanelRightOpen, Pencil, Trash2, TriangleAlert } from "lucide-react";
+import { BookOpen, ChevronRight, Cloud, CloudDownload, FileQuestion, FileText, HelpCircle, PanelRightClose, PanelRightOpen, Pencil, Play, Trash2, TriangleAlert } from "lucide-react";
 import { useState } from "react";
 import { api, type CoverChoice, type Item, type ItemLink, type ReadingStatus } from "../../api";
 import { applyReading, useReader } from "../../state/reader";
 import { invalidateLibrary, useAssignPath, useItem } from "../../api/queries";
-import { clueStrength, clueText, coverSeed, fieldLabel, itemSubtitle, sourceLabel, statusOf } from "../../lib/format";
+import { clueStrength, clueText, coverSeed, fieldLabel, isVideo, itemSubtitle, sourceLabel, statusOf } from "../../lib/format";
 import { BUSY_HINT, mod, useBusy, useUI } from "../../state/store";
 import { Badge, Button, Cover, EmptyState, IconButton, Loading, Segmented, toast } from "../../ui";
 import { HierarchyPicker } from "../review/HierarchyPicker";
@@ -81,6 +81,7 @@ function InspectorBody({ item }: { item: Item }) {
       {item.onlineOnly && !item.missing && <OnlineOnly item={item} />}
       {item.missing && <MissingNote item={item} />}
       {item.readKind && !item.missing && <ReadButton item={item} />}
+      {isVideo(item) && !item.missing && <PlayButton item={item} />}
 
       {/* Off, organizing shows only where an item was already put; it offers nothing to change. */}
       {(organize || item.path.length > 0) && (
@@ -181,7 +182,7 @@ function CoverSource({ item }: { item: Item }) {
       .catch((e) => toast({ tone: "error", title: "Couldn't change the cover", description: String(e) }))
       .finally(() => setSaving(false));
   };
-  const note = usingOnline ? "Cover from Open Library" : c.file ? "The file's own cover" : "The file has no cover";
+  const note = usingOnline ? (isVideo(item) ? "Poster from TMDB" : "Cover from Open Library") : c.file ? "The file's own cover" : "The file has no cover";
   return (
     <p className="insp__cover-source">
       <span>{note}</span>
@@ -316,15 +317,50 @@ function ReadButton({ item }: { item: Item }) {
   );
 }
 
+/** "Play" opens the video in the user's own player. */
+function PlayButton({ item }: { item: Item }) {
+  const file = item.files.find((f) => f.preferred) ?? item.files[0];
+  if (item.onlineOnly)
+    return (
+      <div className="insp__read">
+        <Button icon={<Play size={15} />} disabled>
+          Play
+        </Button>
+        <span className="insp__muted">Download it to play it.</span>
+      </div>
+    );
+  if (!file) return null;
+  return (
+    <div className="insp__read">
+      <Button
+        variant="primary"
+        icon={<Play size={15} />}
+        title="Opens in your video player"
+        onClick={() => api.openPath(file.path).catch((e) => toast({ tone: "error", title: "Couldn't open the file", description: String(e) }))}
+        shortcut="↵"
+      >
+        Play
+      </Button>
+    </div>
+  );
+}
+
+const WATCHING_OPTIONS: { value: ReadingStatus; label: string }[] = [
+  { value: "unmarked", label: "Not watched" },
+  { value: "reading", label: "Watching" },
+  { value: "read", label: "Watched" },
+];
+
 const READING_OPTIONS: { value: ReadingStatus; label: string }[] = [
   { value: "unmarked", label: "Not started" },
   { value: "reading", label: "Reading" },
   { value: "read", label: "Read" },
 ];
 
-/** The reading status; the reader moves it on by itself, and it can be changed here. */
+/** The reading status; the reader moves it on by itself, and it can be changed here. Videos play elsewhere: theirs is only set here. */
 function ReadingSection({ item }: { item: Item }) {
   const [saving, setSaving] = useState(false);
+  const video = isVideo(item);
   const change = (reading: ReadingStatus) => {
     if (reading === item.reading) return;
     setSaving(true);
@@ -340,8 +376,14 @@ function ReadingSection({ item }: { item: Item }) {
   };
   return (
     <section className="insp__section" aria-busy={saving || undefined}>
-      <h3>Reading</h3>
-      <Segmented label="Reading status" size="sm" value={item.reading} onChange={change} options={READING_OPTIONS} />
+      <h3>{video ? "Watching" : "Reading"}</h3>
+      <Segmented
+        label={video ? "Watched or not" : "Reading status"}
+        size="sm"
+        value={item.reading}
+        onChange={change}
+        options={video ? WATCHING_OPTIONS : READING_OPTIONS}
+      />
     </section>
   );
 }

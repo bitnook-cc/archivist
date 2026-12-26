@@ -331,6 +331,9 @@ pub(crate) fn copy_to_part(from: &Path, part: &Path, expected: ContentHash) -> R
         .create_new(true)
         .open(long_path(part))
         .map_err(|e| describe(&e))?;
+    // All of what was read is compared with all of the copy: a large video's `expected`
+    // is only a fingerprint of it (`hasher::hash_file`).
+    let mut whole = blake3::Hasher::new();
     let result = (|| -> Result<(), String> {
         let mut buffer = vec![0u8; 1 << 20];
         loop {
@@ -340,6 +343,7 @@ pub(crate) fn copy_to_part(from: &Path, part: &Path, expected: ContentHash) -> R
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e) => return Err(describe(&e)),
             };
+            whole.update(&buffer[..n]);
             target.write_all(&buffer[..n]).map_err(|e| describe(&e))?;
         }
         if let Some(modified) = modified {
@@ -351,8 +355,12 @@ pub(crate) fn copy_to_part(from: &Path, part: &Path, expected: ContentHash) -> R
     drop(target);
     drop(source);
     let result = result.and_then(|()| {
-        let copied = hasher::hash_file(&long_path(part)).map_err(|e| describe(&e))?;
-        if copied.hash == expected {
+        let part = long_path(part);
+        let copied = hasher::hash_whole(&part).map_err(|e| describe(&e))?;
+        let same = copied == whole.finalize().into()
+            && (copied == expected
+                || hasher::hash_file(&part).map_err(|e| describe(&e))?.hash == expected);
+        if same {
             Ok(())
         } else {
             Err("the copy on the other drive did not verify; nothing was moved".into())

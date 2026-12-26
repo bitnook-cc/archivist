@@ -191,7 +191,8 @@ pub fn record_speed(index: &TextIndex, pages: u64, elapsed: Duration) -> Result<
 /// the switch is still there).
 pub fn prompt_eligible(kind: &str, estimate: &Estimate) -> bool {
     match kind {
-        "comics" => false,
+        // Little or nothing to read in comics and videos.
+        "comics" | "movies" | "tv" => false,
         "ttrpg" | "books" => estimate.files > 0,
         _ => estimate.files >= PROMPT_MIN_FILES || estimate.pages >= PROMPT_MIN_PAGES,
     }

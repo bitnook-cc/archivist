@@ -10,7 +10,7 @@ import { useUI } from "../../state/store";
 import { Button, Dialog, ExamplePath, Switch, TextField, toast, Truncate } from "../../ui";
 import logo from "../../../app-icon.svg";
 
-const ORDER = ["comics", "ttrpg", "books", "custom"];
+const ORDER = ["comics", "ttrpg", "books", "movies", "tv", "custom"];
 
 /**
  * Create a library. "Create a library" goes straight to the system folder picker; the sheet

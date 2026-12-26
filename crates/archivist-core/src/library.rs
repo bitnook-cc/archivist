@@ -490,7 +490,7 @@ impl Library {
             schema: preset.schema,
             scan: ScanConfig {
                 extensions: preset.extensions,
-                ignore: Vec::new(),
+                ignore: preset.ignore,
             },
             organize: OrganizeConfig::default(),
             types: TypesConfig {

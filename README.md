@@ -3,7 +3,7 @@
 <h1 align="center">Archivist</h1>
 
 <p align="center">
-  <strong>A library manager for your comics, game books and documents.</strong><br>
+  <strong>A library manager for your comics, game books, movies and documents.</strong><br>
   Archivist turns any folder of PDFs, EPUBs and comics into a library you can browse, tag, read and search, on macOS and Windows.
 </p>
 
@@ -39,6 +39,8 @@ next to them, in a small `.archivist` folder.
   folders as they are on disk.
 - **Read in the app.** PDFs, EPUBs, comics and images open in tabs, and the app remembers
   your place.
+- **Keep your movies and shows too.** Archivist recognizes them by their file names, reads
+  `.nfo` files and posters, and remembers what you watched. They play in your own video player.
 - **Find anything.** Search titles, search inside every book, or press Ctrl+F in an open
   document.
 - **Tag in bulk.** Tag a selection, a whole folder, or each subfolder by its name, after a
@@ -48,8 +50,8 @@ next to them, in a small `.archivist` folder.
   Organizing is optional: a library works just as well with your own folders.
 
 Built-in library types: **Comics** (Publisher › Series › Volume), **Tabletop RPGs** (Game
-system › Edition › Category › Product), **Books** (Author › Series › Book), or a **Custom**
-hierarchy of your own.
+system › Edition › Category › Product), **Books** (Author › Series › Book), **Movies**, **TV shows**
+(Show › Season › Episode), or a **Custom** hierarchy of your own.
 
 ## Features
 
@@ -114,6 +116,8 @@ Archivist can ask other sources about items it couldn't place on its own:
 - **[Open Library](https://openlibrary.org)** for books: titles, authors, series and covers.
 - **[Comic Vine](https://comicvine.gamespot.com)** and **[Metron](https://metron.cloud)**
   for comics: publishers, series and issues.
+- **[TMDB](https://www.themoviedb.org)** for movies and TV shows: years, genres, cast, episode
+  titles and posters. (This product uses the TMDB API but is not endorsed or certified by TMDB.)
 - **Any OpenAI-compatible model**, local or online: Ollama, LM Studio, OpenAI and others.
 - **Your own script**, for any other source.
 

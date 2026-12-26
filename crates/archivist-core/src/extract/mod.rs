@@ -11,6 +11,7 @@ pub(crate) mod archive;
 mod comicinfo;
 mod epub;
 pub mod filename;
+mod nfo;
 mod pdf;
 pub mod unpack;
 pub(crate) mod xml;
@@ -50,10 +51,12 @@ pub const SOURCE_FILENAME: &str = "filename";
 pub const SOURCE_COMICINFO: &str = "comicinfo";
 pub const SOURCE_OPF: &str = "opf";
 pub const SOURCE_PDFINFO: &str = "pdfinfo";
+/// Details in an `.nfo` file beside a video.
+pub const SOURCE_NFO: &str = "nfo";
 pub const SOURCE_USER: &str = "user";
 
 /// Sources derived from file content (cached by hash).
-const CONTENT_SOURCES: &str = "'comicinfo', 'opf', 'pdfinfo'";
+const CONTENT_SOURCES: &str = "'comicinfo', 'opf', 'pdfinfo', 'nfo'";
 /// Blobs whose content is extracted per committed batch.
 const BATCH: usize = 64;
 /// Size of [`BUDGET`].
@@ -70,7 +73,7 @@ const MAX_ENTRY_BYTES: u64 = 4 * 1024 * 1024;
 /// One piece of evidence about a blob.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Signal {
-    /// `path` | `filename` | `comicinfo` | `opf` | `pdfinfo` | `user` | `provider:<id>`.
+    /// `path` | `filename` | `comicinfo` | `opf` | `pdfinfo` | `nfo` | `user` | `provider:<id>`.
     pub source: String,
     /// `series`, `publisher`, `volume`, `edition`, …
     pub key: String,
@@ -121,6 +124,12 @@ pub fn path_signals(rel: &str) -> Vec<Signal> {
     push("level_range", p.level_range, 0.7);
     for tag in p.tags {
         push("tag", Some(tag), 0.5);
+    }
+    if crate::video::is_video(rel) {
+        let quality = crate::video::quality(rel);
+        push("quality", quality.resolution, 0.9);
+        push("quality", quality.hdr.then(|| "HDR".to_owned()), 0.9);
+        push("quality", quality.source, 0.9);
     }
     push("type", type_hint(rel).map(str::to_owned), 0.7);
     signals
@@ -273,6 +282,8 @@ fn extractor_for(path: &Path, media_type: &str) -> Option<Extractor> {
         .unwrap_or_default()
         .to_ascii_lowercase();
     match (media_type, ext.as_str()) {
+        // XML or plain text, whichever program wrote it.
+        (_, "nfo") => Some(nfo::extract),
         // Comic archives of any container (sniffed when read), also as recorded by
         // an older scan that only knew the generic container.
         (COMIC_ZIP | COMIC_RAR | COMIC_7Z, _)

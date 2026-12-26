@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { formatBadge, formatNote } from "./format";
+import type { ItemSummary } from "../api";
+import { detailRows, formatBadge, formatNote, isVideo, itemSubtitle, readingText } from "./format";
 
 describe("file type badge", () => {
   it("shows the type, or several joined", () => {
@@ -32,5 +33,27 @@ describe("file type badge", () => {
   it("has nothing to show without a known type", () => {
     expect(formatBadge([])).toBeNull();
     expect(formatBadge(undefined)).toBeNull();
+  });
+});
+
+describe("movies and episodes", () => {
+  const mkv = [{ format: "MKV", namedAs: null }];
+  const item = (over: Partial<ItemSummary>) => ({ title: "Heat", path: [], fields: {}, formats: mkv, reading: "unmarked", progress: null, ...over }) as unknown as ItemSummary;
+
+  it("are watched, not read", () => {
+    expect(isVideo(item({}))).toBe(true);
+    // A rulebook with a bonus video is still a book.
+    expect(isVideo(item({ formats: [{ format: "PDF", namedAs: null }, ...mkv] }))).toBe(false);
+    expect(readingText(item({ reading: "read" }))).toBe("Watched");
+    expect(readingText(item({ reading: "unmarked" }))).toBeNull();
+  });
+
+  it("say the title and year once", () => {
+    const movie = item({ path: [{ id: 1, type: "movie", name: "Heat (1995)" }] as ItemSummary["path"], fields: { year: "1995" } });
+    expect(itemSubtitle(movie)).toBe("1995");
+  });
+
+  it("show the running time in minutes and leave out what the title says", () => {
+    expect(detailRows({ runtime: "170", code: "S01E02", episode_title: "The Detail" }, [])).toEqual([{ key: "runtime", label: "Running time", value: "170 min" }]);
   });
 });

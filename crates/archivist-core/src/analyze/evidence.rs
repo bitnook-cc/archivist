@@ -119,6 +119,9 @@ pub(crate) struct Evidence {
     /// value for the level above, or, at the top level, its `publisher` when that is
     /// no level of the library (a series-only comics library).
     pub parents: BTreeMap<(String, String), String>,
+    /// The name spells the whole place out in a fixed form (`Inception (2010)`, `The
+    /// Wire S01E02`), so it is sure without a known value in it ([`super::video`]).
+    pub clear: bool,
 }
 
 /// What the evidence builder needs to know about an item.
@@ -551,6 +554,7 @@ pub(crate) fn build(vocab: &Vocab, depth: &DepthMap, input: &ItemInput<'_>) -> E
         texts: b.texts,
         strength,
         parents,
+        clear: false,
     }
 }
 
