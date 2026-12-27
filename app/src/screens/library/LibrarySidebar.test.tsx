@@ -99,24 +99,25 @@ describe("collapsed details", () => {
   });
 });
 
-describe("organizing", () => {
-  it("is offered, not expected: Review and Unsorted appear only once it is on", async () => {
-    const stats = { all: 12, review: 3, unsorted: 9, duplicates: 0, missing: 0, toOrganize: 0, accepted: 0 };
+describe("sorting", () => {
+  const stats = { all: 12, review: 3, unsorted: 4, duplicates: 0, matched: 5, missing: 0, toOrganize: 0, accepted: 5 };
+  const lists = async () => {
+    for (const name of ["Needs review", "Unsorted", "Matched automatically"]) expect(await screen.findByText(name)).toBeTruthy();
+  };
+
+  it("lists what to review whether files move or not, and only then offers to move them", async () => {
     setBackend(backend({ libraryStats: vi.fn(async () => stats), ontologyTree: vi.fn(async () => ({ types: [], nodes: [] })) } as unknown as Partial<Backend>));
     useUI.setState({ library: { ...library, organize: false } });
     show();
-    expect(await screen.findByRole("button", { name: "Organize this library…" })).toBeTruthy();
-    expect(screen.queryByText("Needs review")).toBeNull();
-    expect(screen.queryByText("Unsorted")).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "Organize this library…" }));
+    await lists();
+    fireEvent.click(screen.getByRole("button", { name: "Move them into folders…" }));
     expect(useUI.getState().sheet).toBe("settings");
     expect(useUI.getState().settingsSection).toBe("general");
 
     cleanup();
     useUI.setState({ library: { ...library, organize: true }, sheet: null });
     show();
-    expect(await screen.findByText("Needs review")).toBeTruthy();
-    expect(screen.getByText("Unsorted")).toBeTruthy();
-    expect(screen.queryByRole("button", { name: "Organize this library…" })).toBeNull();
+    await lists();
+    expect(screen.queryByRole("button", { name: "Move them into folders…" })).toBeNull();
   });
 });

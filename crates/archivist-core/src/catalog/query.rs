@@ -64,6 +64,8 @@ pub enum ItemList {
     Unsorted,
     /// Some content is present at more than one path.
     Duplicates,
+    /// Placed by analysis itself ([`crate::review::AUTOMATIC`]).
+    Matched,
     /// Some content vanished: only missing locations, no present or pending one.
     Missing,
 }
@@ -686,6 +688,9 @@ fn filter_sql(conn: &Connection, filter: &ItemFilter, args: &mut Vec<Value>) -> 
         ItemList::Inbox => " AND r.status IN ('inbox', 'proposed')",
         ItemList::Unsorted => " AND NOT r.placed",
         ItemList::Duplicates => " AND r.dup",
+        ItemList::Matched => {
+            " AND EXISTS (SELECT 1 FROM items a WHERE a.id = r.id AND a.assigned_by = 'auto')"
+        }
         ItemList::Missing => " AND r.missing",
     };
     Ok(sql)

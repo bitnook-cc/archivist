@@ -2564,7 +2564,12 @@ fn filed_items_get_tags_and_covers_but_keep_their_place() {
     let mut f = fixture("movies", &[("Heat.1995.1080p.mkv", b"heat".to_vec())]);
     let cancel = AtomicBool::new(false);
     f.library.analyze(&NoProgress, &cancel).unwrap();
-    f.library.catalog_mut().accept_all(HIGH_CONFIDENCE).unwrap();
+    // Named by its file alone: not sure, until the user says so.
+    assert_eq!(
+        f.library.catalog_mut().accept_all(HIGH_CONFIDENCE).unwrap(),
+        0
+    );
+    assert_eq!(f.library.catalog_mut().accept_all(0.79).unwrap(), 1);
     let plan = f.library.plan(&PlanScope::All).unwrap();
     assert_eq!(plan.moves.len(), 1, "{plan:?}");
     let filed = f.dir.path().join(&plan.moves[0].to);
@@ -2591,14 +2596,14 @@ fn filed_items_get_tags_and_covers_but_keep_their_place() {
     assert!(filed.is_file());
 }
 
-/// With organizing off nothing gets a place, but look-ups still give tags and posters.
+/// Look-ups do the same where files stay where they are.
 #[test]
-fn look_ups_work_with_organizing_off() {
+fn look_ups_work_where_files_stay() {
     archivist_core::home::isolate_for_tests();
     let server = tmdb_server();
     let mut f = fixture("movies", &[("Heat.1995.1080p.mkv", b"heat".to_vec())]);
     let mut config = f.library.config().clone();
-    config.organize.enabled = false;
+    config.filing.mode = archivist_core::FilingMode::CatalogOnly;
     f.library.save_config(config).unwrap();
     tmdb_provider(&f, &server.origin);
     providers::set_key_in(f.secrets.as_ref(), &server.origin, TMDB_KEY).unwrap();
@@ -2897,10 +2902,15 @@ fn a_model_names_the_movies_tmdb_does_not_know() {
     assert_eq!(said(&f, "provider:llm", "movie"), ["Our Holidays (2001)"]);
     assert!(said(&f, "provider:llm", "genre").is_empty());
 
+    // The movie TMDB knows by the name of its file needs no review; the one a model had to
+    // name first does.
+    let analysis = report.analysis.as_ref().unwrap();
+    assert_eq!((analysis.matched, analysis.suggestions), (1, 2));
+
     // Saved as TMDB's answer: neither is asked again.
     let before = (tmdb.requests().len(), model.requests().len());
     let again = f.run();
-    assert_eq!((again.answered, again.touched), (3, 0), "{again:?}");
+    assert_eq!((again.answered, again.touched), (2, 0), "{again:?}");
     assert_eq!((tmdb.requests().len(), model.requests().len()), before);
     assert_eq!(said(&f, "provider:tmdb", "director").len(), 2);
 }

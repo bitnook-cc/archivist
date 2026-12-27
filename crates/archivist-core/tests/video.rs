@@ -2,11 +2,14 @@
 //! everything that belongs to them, and settled afterwards.
 
 use archivist_core::{
-    analyze::HIGH_CONFIDENCE, catalog::ItemDetail, ItemFilter, Library, NoProgress, PlanScope,
-    ThumbSize,
+    catalog::ItemDetail, ItemFilter, Library, NoProgress, PlanScope, ThumbSize, HIGH_CONFIDENCE,
 };
 use std::{collections::BTreeMap, fs, sync::atomic::AtomicBool};
 use tempfile::TempDir;
+
+/// What a movie or episode clearly named in the usual form gets: sure enough for a person to
+/// accept in bulk after a look, never "sure" by itself.
+const CLEAR_NAME: f64 = 0.79;
 
 /// Write each file with its own path as content (every file a different one).
 fn library(preset: &str, files: &[(&str, &str)]) -> (TempDir, Library) {
@@ -48,7 +51,7 @@ fn titles(library: &Library) -> Vec<String> {
 /// Accept what is sure, organize, and return where every file went. Then nothing may be
 /// left to do, before and after another analysis.
 fn organize(library: &mut Library) -> BTreeMap<String, String> {
-    library.catalog_mut().accept_all(HIGH_CONFIDENCE).unwrap();
+    library.catalog_mut().accept_all(CLEAR_NAME).unwrap();
     let plan = library.plan(&PlanScope::All).unwrap();
     assert!(plan.collisions.is_empty(), "{:?}", plan.collisions);
     assert!(plan.skipped.is_empty(), "{:?}", plan.skipped);
@@ -234,14 +237,14 @@ fn episodes_are_recognized_and_filed_by_show_and_season() {
 }
 
 #[test]
-fn without_organizing_videos_still_get_their_names() {
+fn videos_get_their_names_where_files_stay() {
     let (_dir, mut library) = library("movies", &[("Heat.1995.1080p.BluRay.x264-GRP.mkv", "")]);
     let mut config = library.config().clone();
-    config.organize.enabled = false;
+    config.filing.mode = archivist_core::FilingMode::CatalogOnly;
     library.save_config(config).unwrap();
     analyze(&mut library);
     assert_eq!(titles(&library), ["Heat"]);
-    assert_eq!(items(&library)[0].item.status, "inbox");
+    assert_eq!(items(&library)[0].item.status, "proposed");
 }
 
 #[test]
@@ -271,7 +274,7 @@ fn a_picture_beside_a_video_is_its_cover() {
 
 fn catalog_only(library: &mut Library) {
     let mut config = library.config().clone();
-    config.organize.enabled = false;
+    config.filing.mode = archivist_core::FilingMode::CatalogOnly;
     library.save_config(config).unwrap();
     analyze(library);
 }
@@ -653,4 +656,52 @@ fn titles_an_earlier_version_read_are_corrected_and_chosen_ones_stay() {
     assert_eq!(sorted(&library), [good[1], "Winter"]);
     analyze(&mut library);
     assert_eq!(sorted(&library), [good[1], "Winter"]);
+}
+
+/// However clearly a file is named, that alone is no sure match; what an `.nfo` says is.
+#[test]
+fn a_name_alone_is_never_sure() {
+    let (_dir, mut library) = library(
+        "tv",
+        &[
+            ("Dark/Season 1/Dark - S01E01 - Secrets.mkv", ""),
+            ("Dark/Season 1/Dark - S01E02 - Lies.mkv", ""),
+            ("The Wire/Season 1/The Wire - S01E01 - The Target.mkv", ""),
+        ],
+    );
+    assert_eq!(
+        library.catalog_mut().accept_all(HIGH_CONFIDENCE).unwrap(),
+        0
+    );
+    // Nor once the show is in the library, or another show has a first season too.
+    let dark = items(&library).remove(0).item.uid;
+    library.catalog_mut().suggestion_accept(&dark).unwrap();
+    analyze(&mut library);
+    assert_eq!(
+        library.catalog_mut().accept_all(HIGH_CONFIDENCE).unwrap(),
+        0
+    );
+
+    let (_dir, library) = self::library(
+        "movies",
+        &[
+            ("Alien (1979).mkv", ""),
+            (
+                "Alien (1979).nfo",
+                "<movie><title>Alien</title><year>1979</year></movie>",
+            ),
+            ("Heat (1995).mkv", ""),
+        ],
+    );
+    let status: Vec<_> = items(&library)
+        .into_iter()
+        .map(|d| (d.item.title, d.item.status))
+        .collect();
+    assert_eq!(
+        status,
+        [
+            ("Alien".to_owned(), "accepted".to_owned()),
+            ("Heat".to_owned(), "proposed".to_owned())
+        ]
+    );
 }

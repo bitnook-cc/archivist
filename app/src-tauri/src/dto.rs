@@ -15,8 +15,8 @@ pub struct LibraryInfo {
     /// The levels that are tag groups (facets) rather than places.
     pub tag_levels: Vec<String>,
     pub template: String,
-    /// Archivist suggests places and organizes files (`[organize] enabled`); off, the
-    /// library is a searchable catalog and the organizing views stay hidden.
+    /// Files are moved into folders by Organize (`[filing] mode = "move"`); else they stay
+    /// where they are and the folders exist only here.
     pub organize: bool,
     /// The kinds of item this library holds (`[types] list`), and those left out of its
     /// lists unless shown.
@@ -112,6 +112,8 @@ pub struct LibraryStats {
     pub review: u64,
     pub unsorted: u64,
     pub duplicates: u64,
+    /// Placed by themselves, because the match was sure.
+    pub matched: u64,
     pub missing: u64,
     /// Items with a PDF or EPUB: "Inside files" can search them.
     pub searchable: u64,
@@ -534,6 +536,9 @@ pub struct Item {
     /// Details (one value per item): the item's fields over the suggested ones.
     pub details: BTreeMap<String, String>,
     /// The product this item is a part of (a map of an adventure), and its own parts.
+    /// Placed by itself because the match was sure, and not moved yet: "Not right" takes it
+    /// back (filled in by `item_get`).
+    pub matched: bool,
     pub part_of: Option<archivist_core::catalog::ItemLink>,
     pub parts: Vec<archivist_core::catalog::ItemLink>,
     /// Download / free up space for its files (filled in by `item_get`).
@@ -620,8 +625,6 @@ pub struct LibrarySettings {
     pub tag_levels: Vec<String>,
     pub template: String,
     pub fallback: String,
-    /// Suggest places and organize files (see [`LibraryInfo::organize`]).
-    pub organize: bool,
     /// Item types, in order, and the hidden ones (`[types]`).
     pub types: Vec<String>,
     pub hidden_types: Vec<String>,

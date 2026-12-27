@@ -14,8 +14,8 @@ export interface LibraryInfo {
   tagLevels: string[];
   template: string;
   /**
-   * Archivist suggests places and organizes files. Off (the default for new libraries), the
-   * library is a searchable catalog of its files and the organizing views stay hidden.
+   * Files are moved into folders when the user organizes. Off (the default for new libraries),
+   * they stay where they are, and places exist only in Archivist: nothing about moving is shown.
    */
   organize: boolean;
   /** The kinds of item this library holds (`[types]`, a closed list; design §4.2), in order. */
@@ -442,6 +442,8 @@ export interface Item extends ItemSummary {
    * "year" (release year), "series_year" (series start year), "pages", "issue", "volume", "isbn", "subtitle".
    */
   details: Record<string, string>;
+  /** Placed by itself because the match was sure, and not moved yet: `itemsUnplace` takes it back for good. */
+  matched: boolean;
   /** The product this item is a part of (a map of an adventure; design §6.5). */
   partOf: ItemLink | null;
   /** Its parts: the maps, tokens and handouts of a product. */
@@ -652,7 +654,7 @@ export interface FacetValue {
   count: number;
 }
 
-export type SmartList = "all" | "recent" | "review" | "unsorted" | "duplicates" | "missing";
+export type SmartList = "all" | "recent" | "review" | "unsorted" | "matched" | "duplicates" | "missing";
 
 export type ItemSort = "title" | "added" | "size" | "year" | "aired";
 
@@ -690,6 +692,8 @@ export interface LibraryStats {
   review: number;
   unsorted: number;
   duplicates: number;
+  /** Items placed by themselves, because the match was sure. */
+  matched: number;
   missing: number;
   /** Items with a PDF or EPUB: "Inside files" can search them. */
   searchable: number;
@@ -917,11 +921,10 @@ export interface LibrarySettings {
   tagLevels: string[];
   template: string;
   fallback: string;
-  /** Suggest places and organize files (see `LibraryInfo.organize`). */
-  organize: boolean;
   /** Item types, in order, and the hidden ones. */
   types: string[];
   hiddenTypes: string[];
+  /** `catalog-only`: files stay where they are (see `LibraryInfo.organize`). */
   filingMode: "move" | "catalog-only";
   ignore: string[];
   /** Folders left as they are: their items get no place and never move (status `kept`). */

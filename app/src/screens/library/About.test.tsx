@@ -42,7 +42,7 @@ const item = {
   cloud: { download: null, freeUp: null, useFinder: false },
   cover: null,
   partOf: null,
-  parts: [],
+  matched: false, parts: [],
 } as Item;
 
 function fakeBackend(overrides: Partial<Backend> = {}) {

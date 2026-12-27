@@ -25,7 +25,7 @@ export function BrowseBy() {
   const words: Record<string, string> = readingWords(isVideoLibrary(library?.kind));
   const groups = (counts.data ?? [])
     // Folders made from these tags already list them.
-    .filter((g) => !library?.organize || !library.levels.some((l) => l === g.id || SAME_AS_LEVEL[l] === g.id) || filters.some((f) => f.facet === g.id))
+    .filter((g) => !library?.levels?.some((l) => l === g.id || SAME_AS_LEVEL[l] === g.id) || filters.some((f) => f.facet === g.id))
     // The core names the reading statuses by their ids: here they get their words.
     .map((g) => (g.id === "status" ? { ...g, values: g.values.map((v) => ({ ...v, name: words[v.name] ?? v.name })) } : g));
   if (!groups.length) return null;

@@ -333,14 +333,14 @@ name      = "Movies 2"
 path      = "E:\\Films"   # where it was when added: a hint, never used on its own
 
 [organize]
-enabled   = false         # suggest places and organize (§6); off: a searchable catalog
+automatic = true          # accept a match by itself when a source that knows says so (§6)
 
 [[organize.folder]]       # a folder with its own scheme (§6): the deepest one decides
 path      = "Maps"
 scheme    = "keep"        # left as it is: catalogued, never placed or moved
 
 [filing]
-mode      = "move"        # "move" | "catalog-only" (never touch files)
+mode      = "catalog-only" # files stay where they are | "move": Organize moves them
 inbox     = "_Inbox"
 
 [backups]
@@ -1095,16 +1095,25 @@ are the item's files with roles, placed under the product folder keeping their n
 scan → extract signals → resolve to nodes → propose ontology → user review → assign items → plan
 ```
 
-**Organizing is optional** (`[organize] enabled`, `OrganizeConfig`). Off, a library is a
-searchable catalog of its files: a scan still records every file, extracts its signals,
-groups files into items (§6.5), tags them (§4.2), draws covers and indexes text (§6.6),
-but analysis suggests no places, and drops any suggestions and unused proposed places left
-from when it was on (`analyze(.., organize)` with `enabled = false`). Nothing waits for review or for
-Organize. Turning it on suggests places right away from the stored signals
-(`Library::refresh_suggestions`, no file is read); turning it off drops them again. Items
-already placed or filed keep their place. The app creates libraries with organizing off
-(the "Suggest folders and organize" switch when creating, or Library Settings › General);
-a `library.toml` without the section, the CLI and `Library::create` keep it on.
+**Items are always identified; moving files is optional.** Analysis suggests a place, a
+title and details for every item, whatever `[filing] mode` says. With `catalog-only` (what
+the app creates; "Leave them where they are" in Library Settings › General) places exist
+only in the app, and nothing about moving files is shown; with `move` Organize is there too.
+Before 0.4 organizing could be turned off (`[organize] enabled = false`): such a library is
+read as `catalog-only` (`read_config`), and the key goes with the next save.
+
+**Sure matches are made by themselves** (`[organize] automatic`, on by default, no setting in
+the app). A suggestion is accepted without asking (`items.assigned_by = 'auto'`) when it is
+complete, at or above `HIGH_CONFIDENCE`, and a source that *knows* names every level at 0.8
+or more: the file's own details (ComicInfo, OPF, `.nfo`), TMDB, Metron, ComicVine, Open
+Library or the user (`resolve::KNOWING`). A show's season may come from the name. Folder and
+file names, PDF details and AI models never make a match by themselves, however clearly they
+read; nor does a service that chose between several shows of one name (0.6) or was given the
+title by a model (0.7). The app lists these items under "Matched automatically"; "That's
+wrong" in Details takes one back (`items_unplace`) and remembers it like a rejection. Everything
+else waits under Needs review, where the list groups a show's episodes (or a series' issues)
+to accept in one go. Reviewing is never pressed on a library whose files stay in place: no
+bar, no jump after a scan.
 
 **Folders with their own scheme** (`[[organize.folder]]`, `FolderScheme`): a folder (and
 everything below it; the deepest such folder decides, folder names compared whole and
@@ -1457,7 +1466,8 @@ signals (`dir`)
   - *No inflation within a run.* Nodes analysis only proposed (this run or earlier) are
     no known names: they are not spotted in text and do not count as an exact folder
     name. A suggestion with no confirmed or seeded node in its path is capped at 0.79,
-    unless embedded metadata (ComicInfo, OPF) or the user named every level (a book
+    unless embedded metadata (ComicInfo, OPF) or the user named every level, or a look-up
+    service knows the title a video is clearly named after (never the name alone; a book
     whose OPF gives author and series stays bulk-acceptable, as in §6.1). An analysis
     that hits the round limit commits but says so (`AnalyzeReport::unsettled`).
   - *Rejections.* Checked against the node a value leads to, not the text, in every
@@ -2453,11 +2463,8 @@ Screens:
    **Show in folder** for the exact file that matched. Every file row in Details shows the
    file’s full path from the library folder (wrapping, selectable, with a copy button)
    and the same Open and Show in folder buttons.
-   With organizing off (§6), the sidebar has no Needs review and Unsorted lists (it offers
-   "Organize this library…", which opens Settings › General instead of the folder tree's
-   hint), the toolbar no Organize button or review nudge, and Details no suggested place,
-   "Choose a place…", look-up button or "Why here?" (a place an item already has stays
-   shown, read-only).
+   Where files stay where they are (§6), the toolbar has no Organize button or review nudge,
+   lists no status, and the sidebar offers "Move them into folders…" (Settings › General).
    **Look-ups for filed items.** All items (and Shows) offers
    "Ask TMDB…" for the whole library, after a confirmation that names the count and any
    model that may charge for it; selected items and a single item in Details can be asked

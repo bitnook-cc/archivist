@@ -248,6 +248,7 @@ pub fn to_item(d: &ItemDetail, shelf: Option<Shelf>) -> Item {
             })
             .collect(),
         details,
+        matched: false,
         part_of: d.part_of.clone(),
         parts: d.parts.clone(),
         cloud: Default::default(),
@@ -396,6 +397,7 @@ fn list_filter(query: &ItemQuery) -> Res<ItemFilter> {
     use archivist_core::catalog::query::{ItemList, ItemSort};
     let list = match query.list.as_deref().unwrap_or("all") {
         "duplicates" => ItemList::Duplicates,
+        "matched" => ItemList::Matched,
         "missing" => ItemList::Missing,
         _ => ItemList::All,
     };
@@ -434,6 +436,7 @@ pub fn stats(catalog: &Catalog) -> Res<LibraryStats> {
         review: of(ItemList::All, Some("proposed"))?,
         unsorted: core.items_inbox,
         duplicates: of(ItemList::Duplicates, None)?,
+        matched: of(ItemList::Matched, None)?,
         missing: of(ItemList::Missing, None)?,
         searchable: count(
             catalog,

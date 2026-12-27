@@ -102,6 +102,8 @@ pub struct AnalyzeReport {
     pub suggestions: usize,
     /// Suggestions with confidence ≥ [`HIGH_CONFIDENCE`].
     pub confident: usize,
+    /// Items placed by themselves, no longer suggestions ([`OrganizeConfig::automatic`]).
+    pub matched: usize,
     /// Proposed nodes added to the ontology.
     pub nodes_created: usize,
     /// Proposed nodes removed because nothing uses them any more.
@@ -244,7 +246,7 @@ fn resolve_rounds(
     let max_node_before: i64 =
         tx.query_row("SELECT COALESCE(max(id), 0) FROM nodes", [], |r| r.get(0))?;
     let mut rounds = 0;
-    loop {
+    let known = loop {
         rounds += 1;
         let Some(round) = analyze_round(&tx, &levels, products, seed, organize, progress, cancel)?
         else {
@@ -256,14 +258,24 @@ fn resolve_rounds(
         report.suggestions = round.suggestions;
         report.confident = round.confident;
         if round.joined == 0 && round.created == 0 && round.pruned == 0 {
-            break;
+            break round.known;
         }
         if rounds >= MAX_ROUNDS {
             // Committed as it is, but said (review C2): analyzing again may change it.
             tracing::warn!(rounds, "analysis did not settle");
             report.unsettled = true;
-            break;
+            break round.known;
         }
+    };
+    let mut confirmed = false;
+    if organize.automatic {
+        for item in known {
+            let (accepted, new) = crate::review::accept_in(&tx, item, crate::review::AUTOMATIC)?;
+            report.matched += usize::from(accepted);
+            confirmed |= new;
+        }
+        report.suggestions -= report.matched;
+        report.confident -= report.matched;
     }
     report.nodes_created = tx.query_row(
         "SELECT count(*) FROM nodes WHERE id > ?1 AND status = 'proposed'",
@@ -279,7 +291,7 @@ fn resolve_rounds(
     }
     drop(still);
     report.nodes_pruned = pruned;
-    if report.nodes_created > 0 || report.nodes_pruned > 0 {
+    if report.nodes_created > 0 || report.nodes_pruned > 0 || confirmed {
         ontology::bump_rev(&tx)?;
     }
     tx.commit()?;
@@ -309,13 +321,14 @@ struct Round {
     items: usize,
     suggestions: usize,
     confident: usize,
+    /// Items whose match needs no review.
+    known: Vec<i64>,
     created: usize,
     pruned: usize,
 }
 
 /// One round: group files into items, build evidence, resolve, write proposed nodes
-/// and suggestions, prune unused proposed nodes. Without `suggest`, only the grouping,
-/// and every suggestion left from before is dropped. `None` when cancelled.
+/// and suggestions, prune unused proposed nodes. `None` when cancelled.
 fn analyze_round(
     tx: &Connection,
     levels: &[LevelSpec],
@@ -330,6 +343,7 @@ fn analyze_round(
         items: 0,
         suggestions: 0,
         confident: 0,
+        known: Vec::new(),
         created: 0,
         pruned: 0,
     };
@@ -372,16 +386,6 @@ fn analyze_round(
     drop(vocab);
     if cancel.load(Ordering::Relaxed) {
         return Ok(None);
-    }
-    if !organize.enabled {
-        // Organizing is off: no places, and none left from when it was on.
-        tx.execute(
-            "UPDATE items SET status = 'inbox' WHERE status = 'kept'",
-            [],
-        )?;
-        drop_suggestions_except(tx, &HashSet::new())?;
-        round.pruned = prune_proposed(tx)?;
-        return Ok(Some(round));
     }
 
     // Evidence per item.
@@ -547,6 +551,9 @@ fn analyze_round(
         round.suggestions += 1;
         if outcome.confidence >= HIGH_CONFIDENCE && outcome.missing.is_none() && has_place {
             round.confident += 1;
+            if outcome.known {
+                round.known.push(outcome.item_id);
+            }
         }
     }
     round.items = outcomes.len();

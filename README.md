@@ -49,9 +49,9 @@ next to them, in a small `.archivist` folder.
   document.
 - **Tag in bulk.** Tag a selection, a whole folder, or each subfolder by its name, after a
   quick review.
-- **Organize, if you want.** Archivist can suggest a tidy folder structure such as
-  *Publisher › Series › Volume* and move files there for you, with a preview and undo.
-  Organizing is optional: a library works just as well with your own folders.
+- **Sorted without moving a file.** Archivist works out the publisher, series, show or author
+  of every item, and asks you only where it isn't sure. If you want, it can also move the
+  files into matching folders such as *Publisher › Series › Volume*, with a preview and undo.
 
 Built-in library types: **Comics** (Publisher › Series › Volume), **Tabletop RPGs** (Game
 system › Edition › Category › Product), **Books** (Author › Series › Book), **Movies**, **TV shows**
@@ -104,8 +104,8 @@ Nothing is guessed silently. Your own tags always win, and a tag you removed sta
 <img src="docs/images/review.png" alt="Needs review: Archivist sorted 11 items and 5 look right, each with its suggested place, and Accept 5 in one go" width="900">
 
 - Archivist reads ComicInfo, EPUB and PDF metadata plus file and folder names, then
-  suggests a place for every item. Accept the confident ones in one go, and check the rest
-  one by one.
+  works out a place for every item. What a look-up service or the file itself names for sure
+  is placed by itself; you check the rest, a whole show or series at a time.
 - Organizing shows every move before it happens. Files are never overwritten, an
   interrupted run can be finished or put back, and every run can be undone.
 - Files are recognized by their content: renames, moves, duplicates and cloud placeholders

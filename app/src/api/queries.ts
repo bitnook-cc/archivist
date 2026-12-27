@@ -168,7 +168,7 @@ export const useAcceptAll = () => useLibMutation((minConfidence?: number) => api
 export const useReject = () => useLibMutation((ids: number[]) => api.proposalReject(ids));
 export const useAssignPath = () =>
   useLibMutation(({ uid, names, teach }: { uid: string; names: string[]; teach?: string[] }) => api.itemAssignPath(uid, names, teach));
-export const useUnplace = () => useLibMutation((uid: string) => api.itemUnplace(uid));
+export const useUnplace = () => useLibMutation((uids: string[]) => api.itemsUnplace(uids));
 export const useAttachmentDecide = () => useLibMutation(({ hash, keep }: { hash: string; keep: boolean }) => api.attachmentDecide(hash, keep));
 export const useNodeConfirm = () => useLibMutation((id: number) => api.nodeConfirm(id));
 export const useNodeRename = () => useLibMutation(({ id, name }: { id: number; name: string }) => api.nodeRename(id, name));

@@ -39,7 +39,7 @@ Status today: ✅ = implemented in `src-tauri/src/lib.rs`.
 | `presets` | – | `PresetInfo[]` `{ id, label, description }` | ✅ |
 | `folder_pick` | `{ title: string }` | `string \| null` — native folder dialog, shown by the core | ✅ |
 | `folder_guess` | `{ root: string }` (from `folder_pick`) | `FolderGuess` `{ kind: string \| null, mostly: "videos" \| "comics" \| "ebooks" \| "pdfs" \| "images" \| "audio" \| null, count, files }`: what the folder seems to hold, by its files’ names only (nothing is read or downloaded); `kind` is the preset that fits, `null` when unclear | ✅ |
-| `library_create` | `{ root: string, name: string, kind: string, organize?: boolean }` (`root` from `folder_pick`; `organize` default `false`: a searchable catalog, design §6) | `LibraryInfo` `{ root, name, kind, levels: string[], tagLevels: string[], template, organize: boolean, extensions: string[], warnings: LibraryWarning[], session: number }` (`extensions`: what the scan looks for, `[]` = every file) | ✅ |
+| `library_create` | `{ root: string, name: string, kind: string, organize?: boolean }` (`root` from `folder_pick`; `organize` default `false`: files stay where they are, design §6) | `LibraryInfo` `{ root, name, kind, levels: string[], tagLevels: string[], template, organize: boolean, extensions: string[], warnings: LibraryWarning[], session: number }` (`extensions`: what the scan looks for, `[]` = every file) | ✅ |
 | `library_open` | `{ root: string, force?: boolean }` (any folder inside the library; picked or on the recent list) | `OpenOutcome` | ✅ |
 | `library_restore_backup` | `{ root: string, id: string, force?: boolean }` (library not open) | `OpenOutcome` — restores that snapshot, then opens. `open-elsewhere` when another computer seems to have it open: the UI offers "Restore anyway" (`force: true`) | ✅ |
 | `library_new_catalog` | `{ root: string, force?: boolean }` | `OpenOutcome` — opens a library whose records are missing (`catalog-damaged` with `missing`) with new, empty ones ("Start new, empty records") | ✅ |
@@ -178,7 +178,7 @@ runs. Reads keep working. The UI disables those buttons with that text as a tool
 
 ```jsonc
 // ItemQuery (all optional)
-{ "list": "all" | "review" | "unsorted" | "duplicates" | "missing",
+{ "list": "all" | "review" | "unsorted" | "matched" | "duplicates" | "missing",
   "place": [3, 42],            // a tree row's path: items with every one of these values (design §4.3), or [tag id]
   "search": "saga 2012",       // FTS over title, path, places, tag names and aliases; terms are ANDed
   "tags": ["t:12", "t:40", "d:1990", "f:PDF", "s:read"],   // tag filters (FacetValue.key): values of one group ORed, groups ANDed
@@ -336,7 +336,7 @@ schema levels minus a last level that names the item itself (TTRPG `product` is 
 | `proposal_accept_all` | `{ minConfidence: number \| null }` (default 0.8 = "Sure") | `number` (items accepted; never an incomplete one, whose `missing` is set, at any threshold) | ✅ |
 | `proposal_reject` | `{ ids: number[] }` | `number` (items go back to `inbox`; the rejected path is remembered) | ✅ |
 | `item_assign_path` | `{ uid: string, names: string[], teach?: string[] }` | `number[]` (the place's values) — place any item under a path of names, creating missing values (confirmed) | ✅ |
-| `item_unplace` | `{ uid: string }` | `null` — take back a placement that waits for Organize (status `accepted`; the "Undo" after placing): the item is undecided again and gets a suggestion; places created for it stay | ✅ |
+| `items_unplace` | `{ uids: string[] }` | `null` — take back placements not organized yet (status `accepted`; the "Undo" after placing): the items are undecided again and get a suggestion (one matched automatically: not the same one again); places created for it stay | ✅ |
 | `items_forget_missing` | `{ uids?: string[] }` (omitted: every item with a missing file, "Remove all") | `ForgetReport` `{ items, files }` — "Remove from library": forget the missing files of these items and delete the items left without a file (reading progress, tags and suggestion go too); nothing on disk changes, a file that comes back is a new item. Refused while an organize was interrupted | ✅ |
 | `assistant_status` | – | `AssistantStatus` `{ allowed, progress: { items, done, queued }, command, args }` — Settings › Assistant: whether the assistant may read the files on this computer, how far it got, and the executable + arguments an MCP client starts (`mcp`: one server for every library; design §7.5) | ✅ |
 | `assistant_clients` | – | `McpClient[]` `{ id: "claude-desktop" \| "claude-code" \| "codex" \| "cursor" \| "vs-code", name, found, connection: "no" \| "yes" \| "outdated", then }` — the MCP apps, those found on this computer first, and whether each starts Archivist | ✅ |
@@ -364,7 +364,7 @@ the item was grouped automatically, so analysis joined the file and review offer
 until the user adds it. Review shows them in an "Added files" tab; `attachment_decide` settles one.
 
 **Siblings follow.** After `proposal_accept`, `proposal_accept_all`, `item_assign_path` and
-`item_unplace` placed anything, the core suggests again for every undecided item from the stored
+`items_unplace` placed anything, the core suggests again for every undecided item from the stored
 signals (`Library::refresh_suggestions`, no file is read), so the next `proposals_list` already
 shows "Black Cloak v02" under the "Image › Black Cloak" the user just created for v01. The UI
 refreshes the review queue after every change anyway.
@@ -474,8 +474,6 @@ template path (0 in catalog-only mode).
   "tagLevels": [],                        // levels that are tag groups, e.g. ["universe"]
   "template": "{publisher}/{series}/{series} v{volume:02}.{ext}",
   "fallback": "_Unsorted/{original_path}",
-  "organize": false,                      // suggest places and organize; turning it on or off
-                                          // suggests again (no file read) or drops suggestions
   "types": ["Core rules", "Adventure", "Map"], // the library's item types (closed list, design §4.2)
   "hiddenTypes": ["Map"],                 // left out of the lists unless shown
   "filingMode": "move" | "catalog-only",

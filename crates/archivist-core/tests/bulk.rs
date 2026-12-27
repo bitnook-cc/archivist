@@ -91,7 +91,7 @@ fn library() -> (TempDir, Library) {
     write(root, "Adventure Design.pdf", b"%PDF-1.4 design");
     let mut library = Library::create(root, "RPGs", "ttrpg").unwrap();
     let mut config = library.config().clone();
-    config.organize.enabled = false;
+    config.filing.mode = archivist_core::FilingMode::CatalogOnly;
     library.save_config(config).unwrap();
     analyze(&mut library);
     (dir, library)

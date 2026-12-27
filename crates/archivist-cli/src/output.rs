@@ -290,6 +290,7 @@ pub fn print_analyze_report(report: &AnalyzeReport, elapsed: Duration) {
     );
     println!("  items joined    {}", report.joined);
     println!("  items analyzed  {}", report.items);
+    println!("  matched         {} (sure, accepted)", report.matched);
     println!(
         "  suggestions     {} ({} confident, ≥ {HIGH_CONFIDENCE})",
         report.suggestions, report.confident
@@ -585,8 +586,8 @@ pub fn print_provider_report(report: &archivist_core::ProviderReport) {
     }
     if let Some(analysis) = &report.analysis {
         println!(
-            "Re-analyzed: {} suggestions ({} confident). Review with `archivist suggestions`.",
-            analysis.suggestions, analysis.confident
+            "Re-analyzed: {} matched, {} suggestions ({} confident). Review with `archivist suggestions`.",
+            analysis.matched, analysis.suggestions, analysis.confident
         );
     }
 }

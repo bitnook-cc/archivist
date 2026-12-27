@@ -112,6 +112,7 @@ fn content_filter(query: &InsideQuery) -> ContentFilter {
     let mut items = items::base_filter(&view);
     items.list = match query.list.as_deref() {
         Some("duplicates") => ItemList::Duplicates,
+        Some("matched") => ItemList::Matched,
         Some("missing") => ItemList::Missing,
         _ => ItemList::All,
     };

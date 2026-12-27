@@ -125,8 +125,8 @@ const TYPE_LABELS: Record<string, string> = {
  * - searchoff: "Inside files" says search inside files is off (with the way to Settings)
  * - indexing: "Inside files" results come with "Still reading the text of your books"
  * - slowsearch: "Inside files" takes a moment to answer
- * - catalog: opened libraries have organizing off (a searchable catalog: no suggestions, no
- *   Review or Organize), like a new library; Settings › General turns it on
+ * - catalog: the files of opened libraries stay where they are, like a new library's: sure
+ *   matches are made by themselves and nothing offers to move files; Settings › General changes it
  *   Without them, every PDF has made-up rulebook text (try "grapple", "dragon lair", the typo
  *   "grappel", or "xyz" for nothing found), and one PDF went online-only after it was indexed.
  */
@@ -541,7 +541,7 @@ function openSession(info: LibraryInfo, lib: MLibrary) {
     lib.items.filter((it, i) => info.kind !== "comics" && !it.onlineOnly && !hasCover(it.uid) && i % 2 === 0).map((it) => [it.uid, onlineArtFor(lib, it)]),
   );
   coverChoices = new Map();
-  if (!info.organize) dropProposals(lib);
+  if (!info.organize) matchSure(lib);
   session = {
     info,
     lib,
@@ -553,10 +553,9 @@ function openSession(info: LibraryInfo, lib: MLibrary) {
       tagLevels: [...info.tagLevels],
       template: info.template,
       fallback: "_Unsorted/{original_path}",
-      organize: info.organize,
       types: [...info.types],
       hiddenTypes: [...info.hiddenTypes],
-      filingMode: "move",
+      filingMode: info.organize ? "move" : "catalog-only",
       ignore: ["**/Scans in progress/**", "**/*.part"],
       watch: true,
       keptFolders: [],
@@ -585,12 +584,14 @@ export function keepFolders(lib: MLibrary, folders: string[]) {
   }
 }
 
-/** Organizing is off: no item keeps a suggested place (like the core's analysis). */
-function dropProposals(lib: MLibrary) {
+/** Sure matches get their place by themselves (like the core's analysis; here only for places already in use, in libraries whose files stay). */
+function matchSure(lib: MLibrary) {
   for (const it of lib.items) {
-    if (it.status !== "proposed") continue;
-    it.status = "inbox";
+    if (it.status !== "proposed" || !it.proposal || it.proposal.confidence < HIGH_CONFIDENCE || it.proposal.place.some((id) => lib.nodes.get(id)?.status !== "confirmed")) continue;
+    it.status = "accepted";
+    it.place = it.proposal.place;
     it.proposal = null;
+    it.matched = true;
   }
 }
 
@@ -704,6 +705,7 @@ function baseList(lib: MLibrary, q: ItemQuery): MItem[] {
   switch (q.list ?? "all") {
     case "review": list = list.filter((i) => i.status === "proposed"); break;
     case "unsorted": list = list.filter((i) => i.status === "inbox"); break;
+    case "matched": list = list.filter((i) => i.matched); break;
     case "duplicates": list = list.filter((i) => i.duplicate); break;
     case "missing": list = list.filter((i) => i.missing); break;
   }
@@ -953,7 +955,7 @@ async function runScan(confirm: boolean) {
           added = r.chance(0.5) ? 12 : 0;
           if (!added) s.lib.items.splice(-12);
         }
-        if (!s.info.organize) dropProposals(s.lib);
+        if (!s.info.organize) matchSure(s.lib);
         const needsReview = s.lib.items.filter((i) => i.status === "proposed").length;
         const extra: Partial<ScanProgress> = {};
         if (confirm) {
@@ -1257,16 +1259,17 @@ export const mockBackend: Backend = {
   async libraryStats() {
     await delay(60);
     const { lib } = need();
-    let review = 0, unsorted = 0, duplicates = 0, missing = 0, toOrganize = 0, accepted = 0;
+    let review = 0, unsorted = 0, duplicates = 0, matched = 0, missing = 0, toOrganize = 0, accepted = 0;
     for (const it of lib.items) {
       if (it.status === "proposed") review++;
       if (it.status === "inbox") unsorted++;
       if (it.status === "accepted") accepted++;
       if (it.duplicate) duplicates++;
+      if (it.matched) matched++;
       if (it.missing) missing++;
       if (it.status === "filed" && !it.placed) toOrganize++;
     }
-    return { all: lib.items.length, review, unsorted, duplicates, missing, searchable: lib.items.filter((i) => itemFormats(i.files).some((f) => f.format === "PDF" || f.format === "EPUB")).length, toOrganize, accepted };
+    return { all: lib.items.length, review, unsorted, duplicates, matched, missing, searchable: lib.items.filter((i) => itemFormats(i.files).some((f) => f.format === "PDF" || f.format === "EPUB")).length, toOrganize, accepted };
   },
 
   async scanStart(auto) {
@@ -1336,6 +1339,7 @@ export const mockBackend: Backend = {
         .filter((x) => !!x.n)
         .map(({ t, n }) => ({ id: n!.id, facet: n!.type, name: n!.name, source: t.source })),
       details: { ...(it.details ?? {}) },
+      matched: !!it.matched && it.status === "accepted",
       partOf: null,
       parts: [],
       cloud: itemCloud(need(), it),
@@ -1615,16 +1619,20 @@ export const mockBackend: Backend = {
     return { items: gone.length, files: gone.reduce((n, it) => n + it.files.length, 0) };
   },
 
-  async itemUnplace(uid) {
+  async itemsUnplace(uids) {
     await delay();
     const s = needIdle();
     refuseWhileInterrupted(s);
-    const it = s.lib.items.find((i) => i.uid === uid);
-    if (!it) throw new Error("This item no longer exists. Try refreshing.");
-    if (it.status !== "accepted" || !it.place.length) throw new Error("This item is not waiting to be organized.");
-    it.proposal = { id: s.lib.nextProposalId++, place: it.place, confidence: 0.9 };
-    it.status = "proposed";
-    it.place = [];
+    for (const uid of uids) {
+      const it = s.lib.items.find((i) => i.uid === uid);
+      if (!it) throw new Error("This item no longer exists. Try refreshing.");
+      if (it.status !== "accepted" || !it.place.length) throw new Error("This item is not waiting to be organized.");
+      // A match that was wrong isn't suggested again.
+      it.proposal = it.matched ? null : { id: s.lib.nextProposalId++, place: it.place, confidence: 0.9 };
+      it.status = it.matched ? "inbox" : "proposed";
+      it.matched = false;
+      it.place = [];
+    }
   },
 
   async facetsList() {
@@ -2052,9 +2060,8 @@ export const mockBackend: Backend = {
     await delay(200);
     const s = need();
     s.settings = JSON.parse(JSON.stringify(settings)) as LibrarySettings;
-    s.info = { ...s.info, name: settings.name, levels: settings.levels, tagLevels: settings.tagLevels ?? [], template: settings.template, organize: settings.organize, types: settings.types, hiddenTypes: settings.hiddenTypes };
-    if (!settings.organize) dropProposals(s.lib);
-    keepFolders(s.lib, settings.organize ? settings.keptFolders : []);
+    s.info = { ...s.info, name: settings.name, levels: settings.levels, tagLevels: settings.tagLevels ?? [], template: settings.template, organize: settings.filingMode === "move", types: settings.types, hiddenTypes: settings.hiddenTypes };
+    keepFolders(s.lib, settings.keptFolders);
     const r = recent.find((x) => x.root === s.info.root);
     if (r) r.name = settings.name;
     return s.info;

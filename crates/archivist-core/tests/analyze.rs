@@ -3,7 +3,8 @@
 //! ontology and suggestions are checked against what a human would do.
 
 use archivist_core::{
-    catalog::ItemSummary, ItemFilter, Library, NoProgress, Suggestion, SuggestionFilter, TreeNode,
+    catalog::{query::ItemList, ItemSummary},
+    FilingMode, ItemFilter, Library, NoProgress, Suggestion, SuggestionFilter, TreeNode,
     HIGH_CONFIDENCE,
 };
 use lopdf::{dictionary, Document, Object, Stream};
@@ -480,6 +481,10 @@ fn moved_files_recompute_path_signals_only() {
 fn accept_confirms_nodes_and_is_not_reanalyzed() {
     archivist_core::home::isolate_for_tests();
     let (_dir, mut library) = comics_library();
+    // Every match waits for the user here.
+    let mut config = library.config().clone();
+    config.organize.automatic = false;
+    library.save_config(config).unwrap();
     analyze(&mut library);
     let confident = library
         .catalog()
@@ -1292,6 +1297,10 @@ fn books_use_embedded_metadata() {
         b"not a zip",
     );
     let mut library = Library::create(dir.path(), "Books", "books").unwrap();
+    // Every match waits for the user here.
+    let mut config = library.config().clone();
+    config.organize.automatic = false;
+    library.save_config(config).unwrap();
     analyze(&mut library);
     let uid = uid_of(&library, "Downloads/guards.epub");
     let s = library.catalog().suggestion_get(&uid).unwrap().unwrap();
@@ -1552,58 +1561,88 @@ fn cancel_mid_extraction_stops_stuck_pdf_helpers() {
     assert!(!detail.signals.iter().any(|s| s.source == "pdfinfo"));
 }
 
-/// Organizing off (`[organize] enabled = false`): files are still grouped into items, but
-/// no place is suggested; turning it on suggests, turning it off again drops them.
+/// A library whose organizing was turned off by an older version (`[organize] enabled =
+/// false`): its files stay where they are, but its items are identified like any other's.
 #[test]
-fn without_organizing_nothing_is_suggested() {
+fn a_library_with_organizing_off_keeps_its_files_in_place() {
     archivist_core::home::isolate_for_tests();
     let dir = TempDir::new().unwrap();
     let root = dir.path();
-    for (series, n) in [("Saga", 1), ("Saga", 2)] {
-        let xml = format!(
-            "<?xml version=\"1.0\"?><ComicInfo><Series>{series}</Series><Number>{n}</Number>\
-             <Publisher>Image</Publisher><Year>2012</Year></ComicInfo>"
-        );
-        write(
-            root,
-            &format!("Image/{series}/{series} v0{n}.cbz"),
-            &cbz(Some(&xml), &format!("{series}{n}")),
-        );
-    }
-    // Two pictures in one folder are one item.
-    write(root, "Art/Sketches/1.png", b"one");
-    write(root, "Art/Sketches/2.png", b"two");
-    let mut library = Library::create(root, "Comics", "comics").unwrap();
-    let mut config = library.config().clone();
-    config.organize.enabled = false;
-    library.save_config(config).unwrap();
+    write(root, "Downloads/Saga v01.cbz", &cbz(Some(SAGA_INFO), "one"));
+    drop(Library::create(root, "Comics", "comics").unwrap());
+    let path = root.join(".archivist/library.toml");
+    let text = std::fs::read_to_string(&path).unwrap();
+    let old = text.replace("automatic = true", "enabled = false");
+    assert_ne!(text, old);
+    std::fs::write(&path, old).unwrap();
 
-    let report = analyze(&mut library);
-    assert_eq!(report.suggestions, 0);
-    assert!(all_suggestions(&library).is_empty());
-    assert_eq!(items(&library).len(), 3, "the picture folder is one item");
-    assert!(items(&library).iter().all(|i| i.status == "inbox"));
-
-    let mut config = library.config().clone();
-    config.organize.enabled = true;
-    library.save_config(config).unwrap();
+    let mut library = Library::open(root).unwrap();
+    assert_eq!(library.config().filing.mode, FilingMode::CatalogOnly);
     analyze(&mut library);
-    assert!(all_suggestions(&library)
-        .iter()
-        .any(|s| path_of(s) == "Image/Saga"));
+    assert_eq!(items(&library)[0].status, "accepted");
+    assert!(root.join("Downloads/Saga v01.cbz").is_file());
 
+    // Moving files can be chosen later: the old switch is gone from the file then.
     let mut config = library.config().clone();
-    config.organize.enabled = false;
+    config.filing.mode = FilingMode::Move;
     library.save_config(config).unwrap();
-    library.refresh_suggestions().unwrap();
-    assert!(all_suggestions(&library).is_empty());
-    assert!(items(&library).iter().all(|i| i.status == "inbox"));
-    let mut nodes = Vec::new();
-    flatten(&library.catalog().ontology_tree().unwrap(), "", &mut nodes);
-    assert!(
-        nodes.iter().all(|(_, _, status)| status != "proposed"),
-        "proposed places are dropped with their suggestions: {nodes:?}"
+    drop(library);
+    assert!(!std::fs::read_to_string(&path)
+        .unwrap()
+        .contains("enabled = false"));
+    let library = Library::open(root).unwrap();
+    assert_eq!(library.config().filing.mode, FilingMode::Move);
+}
+
+const SAGA_INFO: &str = "<?xml version=\"1.0\"?><ComicInfo><Series>Saga</Series><Number>1</Number>\
+     <Publisher>Image</Publisher><Year>2012</Year></ComicInfo>";
+
+/// What the file itself says is accepted without asking; the same place read from folders
+/// and names waits for the user. A match that was wrong is not made again.
+#[test]
+fn only_matches_a_source_knows_are_made_by_themselves() {
+    archivist_core::home::isolate_for_tests();
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    write(
+        root,
+        "Image/Saga/Saga v01.cbz",
+        &cbz(Some(SAGA_INFO), "one"),
     );
+    write(root, "Image/Saga/Saga v02.cbz", &cbz(None, "two"));
+    let mut library = Library::create(root, "Comics", "comics").unwrap();
+    let report = analyze(&mut library);
+    assert_eq!((report.matched, report.suggestions), (1, 1), "{report:?}");
+    let matched = |library: &Library| {
+        let filter = ItemFilter {
+            list: ItemList::Matched,
+            ..ItemFilter::default()
+        };
+        library
+            .catalog()
+            .items_query(&filter, None, 10)
+            .unwrap()
+            .items
+    };
+    let one = matched(&library);
+    assert_eq!(one.len(), 1);
+    assert_eq!(one[0].status, "accepted");
+
+    library.item_unplace(&one[0].uid).unwrap();
+    analyze(&mut library);
+    assert!(matched(&library).is_empty());
+    let item = items(&library).into_iter().find(|i| i.uid == one[0].uid);
+    assert_eq!(item.unwrap().status, "inbox");
+
+    // Off, everything waits for the user.
+    let dir = TempDir::new().unwrap();
+    write(dir.path(), "Saga v01.cbz", &cbz(Some(SAGA_INFO), "one"));
+    let mut library = Library::create(dir.path(), "Comics", "comics").unwrap();
+    let mut config = library.config().clone();
+    config.organize.automatic = false;
+    library.save_config(config).unwrap();
+    let report = analyze(&mut library);
+    assert_eq!((report.matched, report.confident), (0, 1));
 }
 
 /// A folder left as it is (`[[organize.folder]]`, `scheme = "keep"`): its items are

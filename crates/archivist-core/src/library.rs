@@ -62,14 +62,15 @@ pub struct LibraryConfig {
     pub folders: Vec<FolderConfig>,
 }
 
-/// Whether Archivist organizes this library (`[organize]` in `library.toml`). Off, a
-/// library is a searchable catalog of its files: analysis still groups files into items,
-/// reads their details and tags them, but suggests no places (and drops any left from
-/// before), so nothing waits for review or for Organize.
+/// How Archivist finds out what items are (`[organize]` in `library.toml`). It always does,
+/// whether files are moved ([`FilingMode`]) or not. Libraries from before that could turn it
+/// off (`enabled = false`): they are read as [`FilingMode::CatalogOnly`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct OrganizeConfig {
-    pub enabled: bool,
+    /// Accept a match by itself when it is sure and a look-up service or the file's own
+    /// details name it (see [`crate::analyze`]); off: every suggestion waits for the user.
+    pub automatic: bool,
     /// Folders organized another way than the library's schema (`[[organize.folder]]`):
     /// the deepest one around an item's file decides.
     #[serde(rename = "folder", skip_serializing_if = "Vec::is_empty")]
@@ -145,11 +146,9 @@ pub struct TypesConfig {
 }
 
 impl Default for OrganizeConfig {
-    /// On for a `library.toml` without the section and for [`Library::create`]; the app
-    /// creates its libraries with organizing off.
     fn default() -> Self {
         OrganizeConfig {
-            enabled: true,
+            automatic: true,
             folders: Vec::new(),
         }
     }
@@ -422,10 +421,14 @@ pub(crate) fn read_config(root: &Path) -> Result<LibraryConfig> {
         Err(e) => return Err(e.into()),
     };
     let mut config: LibraryConfig = toml::from_str(&text)?;
+    let table = text.parse::<toml::Table>().unwrap_or_default();
+    // Organizing could be turned off: files stay where they are. The key goes with the next
+    // save (`is_modelled`), so a mode chosen later counts.
+    if table.get("organize").and_then(|o| o.get("enabled")) == Some(&toml::Value::Boolean(false)) {
+        config.filing.mode = FilingMode::CatalogOnly;
+    }
     // A library from before item types (no `[types]` section) has its preset's types.
-    let has_types = text
-        .parse::<toml::Table>()
-        .is_ok_and(|table| table.contains_key("types"));
+    let has_types = table.contains_key("types");
     if !has_types {
         if let Ok(preset) = Preset::get(&config.kind) {
             config.types.list = preset.types;
@@ -1159,8 +1162,8 @@ impl Library {
     }
 
     /// Analyze the library (see [`crate::analyze`]): extract signals, group files into
-    /// items, and, when organizing is on ([`OrganizeConfig`]), propose ontology nodes and
-    /// write a suggestion for every undecided item. Set `cancel` to stop early; a
+    /// items, propose ontology nodes, write a suggestion for every undecided item and
+    /// accept the sure ones ([`OrganizeConfig::automatic`]). Set `cancel` to stop early; a
     /// cancelled run writes no suggestions.
     pub fn analyze(
         &mut self,
@@ -1239,8 +1242,15 @@ impl Library {
     /// Take back a placement that was not organized yet and suggest a place for the
     /// item again (see [`Catalog::item_unplace`]).
     pub fn item_unplace(&mut self, uid: &str) -> Result<()> {
+        self.items_unplace(&[uid])
+    }
+
+    /// [`Library::item_unplace`] for many items, suggesting again once.
+    pub fn items_unplace(&mut self, uids: &[&str]) -> Result<()> {
         self.ensure_no_pending_organize()?;
-        self.catalog.item_unplace(uid)?;
+        for uid in uids {
+            self.catalog.item_unplace(uid)?;
+        }
         self.refresh_suggestions()?;
         Ok(())
     }
@@ -1493,7 +1503,7 @@ fn is_modelled(table: &str, key: &str) -> bool {
             "schema",
             "levels" | "tag_levels" | "item" | "template" | "fallback"
         ) | ("scan", "extensions" | "ignore" | "watch")
-            | ("organize", "enabled" | "folder")
+            | ("organize", "enabled" | "automatic" | "folder")
             | ("filing", "mode" | "inbox")
             | ("backups", "keep")
     )
@@ -1510,7 +1520,7 @@ mod tests {
             scheme: FolderSchemeKind::Keep,
         };
         let organize = OrganizeConfig {
-            enabled: true,
+            automatic: true,
             folders: vec![keep("Maps"), keep("D&D/5e/Maps")],
         };
         assert!(organize.keeps("Maps/Forest/clearing.jpg"));

@@ -146,7 +146,7 @@ export interface Backend {
   /** Place an item under a path of names (outermost first), creating missing values. Resolves to the place's values. */
   itemAssignPath(uid: string, names: string[], teach?: string[]): Promise<number[]>;
   /** Take back a placement that waits for Organize; the item gets a suggestion again. */
-  itemUnplace(uid: string): Promise<void>;
+  itemsUnplace(uids: string[]): Promise<void>;
   /**
    * "Remove from library": forget the missing files of these items (of every item with one when
    * omitted) and delete the items left without a file. Files on disk are never touched.

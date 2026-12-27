@@ -221,7 +221,7 @@ fn comicinfo_and_file_names_become_tags_with_their_source() {
 
     // Details: release year and series start year (ComicInfo's <Volume> as a year).
     let detail = library.catalog().item_get(&h).unwrap().unwrap();
-    let fields = &detail.suggestion.as_ref().unwrap().fields;
+    let fields = &detail.fields;
     assert_eq!(fields["year"], 1988);
     assert_eq!(fields["series_year"], 1988);
 

@@ -160,9 +160,8 @@ fn library_create<R: Runtime>(
     state.ensure_replaceable()?;
     // Open the new library first; the old one stays open if this fails (S1).
     let mut created = Library::create(&root, name, &kind).map_err(open_error)?;
-    // Organizing is opt-in: without it the library is a searchable catalog of its files.
     if !organize.unwrap_or(false) {
-        settings::start_without_organizing(&mut created)?;
+        settings::start_without_moving(&mut created)?;
     }
     let new = OpenLibrary::new(created)?;
     let info = state.install(new);
@@ -1277,12 +1276,17 @@ fn items_forget_missing(
     })
 }
 
-/// Take back a placement that waits for Organize (the toast's "Undo"); the item gets a
+/// Take back placements that were not organized yet (the toast's "Undo"); the items get a
 /// suggestion again.
 #[tauri::command(async)]
-fn item_unplace(state: State<'_, AppState>, session: Option<u64>, uid: String) -> CmdResult<()> {
+fn items_unplace(
+    state: State<'_, AppState>,
+    session: Option<u64>,
+    uids: Vec<String>,
+) -> CmdResult<()> {
+    let uids: Vec<&str> = uids.iter().map(String::as_str).collect();
     state.with_session(session, |open| {
-        open.write(|lib| lib.item_unplace(&uid).map_err(review::write_err))
+        open.write(|lib| lib.items_unplace(&uids).map_err(review::write_err))
     })
 }
 
@@ -1749,7 +1753,7 @@ fn with_commands<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
             proposal_accept_all,
             proposal_reject,
             item_assign_path,
-            item_unplace,
+            items_unplace,
             items_forget_missing,
             assistant::assistant_status,
             assistant::assistant_clients,

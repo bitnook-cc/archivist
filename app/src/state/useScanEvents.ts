@@ -60,7 +60,9 @@ export function handleScanEvent(p: ScanProgress, lastRefresh: { at: number }) {
   s.setLastSkipped(skipped);
   const { view, go } = useUI.getState();
   const onReview = view.kind === "list" && view.list === "review";
-  if (wasFirstRun && p.needsReview) {
+  // Where files stay where they are, reviewing is there when wanted: nothing leads to it.
+  const toReview = useUI.getState().library?.organize ? p.needsReview : 0;
+  if (wasFirstRun && toReview) {
     // First scan of a new library: lead straight to review.
     if (!onReview) go({ kind: "list", list: "review" });
     return;
@@ -74,10 +76,10 @@ export function handleScanEvent(p: ScanProgress, lastRefresh: { at: number }) {
     tone: "success",
     title: `Found ${plural(p.newItems, "new item")}`,
     description:
-      [p.needsReview && !onReview ? `${plural(p.needsReview, "item")} ${p.needsReview === 1 ? "is" : "are"} waiting for a quick look.` : null, skipped.excluded ? `${plural(skipped.excluded, "file")} skipped by your rules.` : null]
+      [toReview && !onReview ? `${plural(toReview, "item")} ${toReview === 1 ? "is" : "are"} waiting for a quick look.` : null, skipped.excluded ? `${plural(skipped.excluded, "file")} skipped by your rules.` : null]
         .filter(Boolean)
         .join(" ") || undefined,
-    action: p.needsReview && !onReview ? { label: "Review", onClick: () => go({ kind: "list", list: "review" }) } : undefined,
+    action: toReview && !onReview ? { label: "Review", onClick: () => go({ kind: "list", list: "review" }) } : undefined,
   });
 }
 

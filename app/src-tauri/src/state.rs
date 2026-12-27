@@ -653,7 +653,7 @@ impl OpenLibrary {
             levels: self.config.schema.levels.clone(),
             tag_levels: self.config.schema.tag_levels.clone(),
             template: self.config.schema.template.clone(),
-            organize: self.config.organize.enabled,
+            organize: self.config.filing.mode == archivist_core::FilingMode::Move,
             types: self.config.types.list.clone(),
             hidden_types: self.config.types.hidden.clone(),
             extensions: self.config.scan.extensions.clone(),

@@ -1989,10 +1989,10 @@ fn placing_an_item_gives_its_siblings_a_suggestion() {
     assert_eq!(names(&proposal("Saga v02")), ["Image", "Saga"]);
 
     // "Undo" in the toast: the card comes back with a suggestion.
-    h.ok("item_unplace", json!({ "uid": saga1["item"]["uid"] }));
+    h.ok("items_unplace", json!({ "uids": [saga1["item"]["uid"]] }));
     assert_eq!(names(&proposal("Saga v01")), ["Image", "Saga"]);
     assert!(h
-        .call("item_unplace", json!({ "uid": saga1["item"]["uid"] }))
+        .call("items_unplace", json!({ "uids": [saga1["item"]["uid"]] }))
         .is_err());
 }
 
@@ -3554,33 +3554,25 @@ fn walk(root: &std::path::Path) -> Vec<std::path::PathBuf> {
     out
 }
 
-/// A library made in the app is a searchable catalog: nothing waits for review until
-/// organizing is turned on in its settings, and turning it off drops the suggestions.
+/// A library made in the app leaves its files where they are, and identifies its items all
+/// the same; moving them is a setting.
 #[test]
-fn organizing_is_opt_in() {
+fn moving_files_is_opt_in() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("Comics");
     comics_fixture(&root);
     let h = Harness::new(&tmp.path().join("config"));
     let info = h.create_with(&root, "comics", false);
     assert_eq!(info["organize"], false);
-    let stats = h.ok("library_stats", json!({}));
-    assert!(stats["all"].as_u64().unwrap() > 0);
-    assert_eq!(stats["review"], 0, "nothing suggested: {stats}");
+    let review = h.ok("library_stats", json!({}))["review"].clone();
+    assert!(review.as_u64().unwrap() > 0);
 
     let mut settings = h.ok("settings_get", json!({}));
-    assert_eq!(settings["organize"], false);
-    settings["organize"] = json!(true);
+    assert_eq!(settings["filingMode"], "catalog-only");
+    settings["filingMode"] = json!("move");
     let info = h.ok("settings_save", json!({ "settings": settings }));
     assert_eq!(info["organize"], true);
-    assert!(
-        h.ok("library_stats", json!({}))["review"].as_u64().unwrap() > 0,
-        "suggestions right away, from what the scan already read"
-    );
-
-    settings["organize"] = json!(false);
-    h.ok("settings_save", json!({ "settings": settings }));
-    assert_eq!(h.ok("library_stats", json!({}))["review"], 0);
+    assert_eq!(h.ok("library_stats", json!({}))["review"], review);
 }
 
 /// "Remove from library" forgets missing files and deletes items left without one.
@@ -3665,7 +3657,7 @@ fn changed_files_are_noticed() {
             .is_err()
     };
     // Organize moves files itself: the catalog knows.
-    h.ok("proposal_accept_all", json!({}));
+    h.ok("proposal_accept_all", json!({ "minConfidence": 0.5 }));
     let plan = h.ok("plan_build", json!({}));
     h.ok("plan_apply", json!({ "planId": plan["id"], "exclude": [] }));
     assert!(more.join("Alien (1979)").is_dir());
