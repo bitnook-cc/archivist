@@ -805,3 +805,37 @@
   color: var(--text-2);
   margin-bottom: var(--space-2);
 }
+
+/* The library folder and its additional folders (General). */
+.lib-folders {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+}
+.lib-folder {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  padding: var(--space-2) var(--space-3);
+  font-size: var(--text-md);
+}
+.lib-folder + .lib-folder {
+  border-top: 1px solid var(--border);
+}
+.lib-folder__icon {
+  flex-shrink: 0;
+  color: var(--text-2);
+}
+.lib-folder__text {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+}
+.lib-folder__path {
+  font-family: var(--font-mono);
+  font-size: var(--text-sm);
+  overflow-wrap: anywhere;
+}

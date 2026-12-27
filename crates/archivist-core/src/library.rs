@@ -6,6 +6,7 @@ use crate::{
     backup::BackupInfo,
     catalog::{Catalog, CATALOG_FILE},
     filing::{self, FilingReport, FilingSink},
+    folders::{self, FolderConfig, Roots},
     journal::{self, HistoryEntry, Journal, JournalState},
     lock::LibraryLock,
     plan::{self, Plan, PlanScope},
@@ -56,6 +57,9 @@ pub struct LibraryConfig {
     pub filing: FilingConfig,
     #[serde(default)]
     pub backups: BackupConfig,
+    /// Additional folders (`[[folders]]`, see [`crate::folders`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub folders: Vec<FolderConfig>,
 }
 
 /// Whether Archivist organizes this library (`[organize]` in `library.toml`). Off, a
@@ -346,6 +350,8 @@ pub struct ScanConfig {
 #[derive(Debug)]
 pub struct Library {
     root: PathBuf,
+    /// `root` and the additional folders, as they are on this computer.
+    roots: Roots,
     config: LibraryConfig,
     catalog: Catalog,
     /// Dropped after `catalog` (field order): the stamp goes after the last write.
@@ -481,6 +487,12 @@ impl Library {
         if meta.join(CONFIG_FILE).exists() {
             return Err(Error::AlreadyLibrary(root.to_owned()));
         }
+        if let Some(other) = folders::owner_of(root) {
+            return Err(Error::Conflict(format!(
+                "this folder is part of the library at {}",
+                other.display()
+            )));
+        }
         let preset = Preset::get(preset)?;
         let config = LibraryConfig {
             format: FORMAT,
@@ -499,6 +511,7 @@ impl Library {
             },
             filing: FilingConfig::default(),
             backups: BackupConfig::default(),
+            folders: Vec::new(),
         };
         fs::create_dir_all(&meta)?;
         let lock = LibraryLock::acquire(&meta)?;
@@ -644,6 +657,7 @@ impl Library {
         let baseline = catalog.total_changes();
         Ok(Library {
             root: root.to_owned(),
+            roots: Roots::of(root, &config),
             config,
             catalog,
             stamp,
@@ -731,6 +745,16 @@ impl Library {
         &self.root
     }
 
+    /// The library folder and the additional ones, for turning catalog paths into real
+    /// ones (see [`crate::folders`]).
+    pub fn roots(&self) -> &Roots {
+        &self.roots
+    }
+
+    pub(crate) fn refresh_roots(&mut self) {
+        self.roots = Roots::of(&self.root, &self.config);
+    }
+
     /// The `.archivist/` folder.
     pub fn meta_dir(&self) -> PathBuf {
         self.root.join(META_DIR)
@@ -792,6 +816,17 @@ impl Library {
         crate::scan::validate_config(&config.scan)?;
         validate_types(&mut config.types)?;
         validate_folders(&mut config.organize)?;
+        let mut names = std::collections::HashSet::new();
+        if let Some(bad) = config
+            .folders
+            .iter()
+            .find(|f| !folders::valid_name(&f.name) || !names.insert(f.name.to_lowercase()))
+        {
+            return Err(Error::Conflict(format!(
+                "'{}' cannot be the name of an additional folder",
+                bad.name
+            )));
+        }
 
         let path = self.meta_dir().join(CONFIG_FILE);
         let _guard = config_write_lock();
@@ -810,6 +845,7 @@ impl Library {
         self.catalog.sync_node_types(&config.schema.node_levels())?;
         crate::tags::ensure_type_facet(self.catalog.conn(), !config.types.list.is_empty())?;
         self.config = config;
+        self.refresh_roots();
         Ok(())
     }
 
@@ -824,7 +860,7 @@ impl Library {
         self.ensure_no_pending_organize()?;
         scan::scan(
             &mut self.catalog,
-            &self.root,
+            &self.roots,
             &self.config.scan,
             progress,
             cancel,
@@ -843,7 +879,7 @@ impl Library {
         self.ensure_no_pending_organize()?;
         scan::scan(
             &mut self.catalog,
-            &self.root,
+            &self.roots,
             &self.config.scan,
             progress,
             cancel,
@@ -859,8 +895,7 @@ impl Library {
 
     /// Build a filing plan (see [`crate::plan`]).
     pub fn plan(&self, scope: &PlanScope) -> Result<Plan> {
-        let root = std::path::absolute(&self.root).unwrap_or_else(|_| self.root.clone());
-        plan::plan_build(&self.catalog, &self.config, &root, scope)
+        plan::plan_build(&self.catalog, &self.config, &self.roots, scope)
     }
 
     /// Apply a plan (see [`crate::filing`]). Set `cancel` to stop after the current
@@ -1008,7 +1043,6 @@ impl Library {
     /// Where to read each of `hashes` for a thumbnail: one present (not cloud-only)
     /// location per blob. Hashes with no present file are left out.
     pub fn thumb_sources(&self, hashes: &[ContentHash]) -> Result<Vec<ThumbSource>> {
-        let root = std::path::absolute(&self.root).unwrap_or_else(|_| self.root.clone());
         let mut stmt = self.catalog.conn().prepare_cached(
             "SELECT b.media_type, b.size, COALESCE(l.disk_path, l.path)
              FROM blobs b JOIN locations l ON l.hash = b.hash AND l.state = 'present'
@@ -1024,7 +1058,7 @@ impl Library {
                     hash: *hash,
                     media_type,
                     size: u64::try_from(size).unwrap_or(0),
-                    path: crate::filing::fsops::abs_path(&root, &rel),
+                    path: crate::filing::fsops::abs_path(&self.roots, &rel),
                 });
             }
         }
@@ -1116,7 +1150,7 @@ impl Library {
         let seed = self.seed();
         let mut report = analyze::analyze(
             &mut self.catalog,
-            &self.root,
+            &self.roots,
             &self.config.schema,
             &seed,
             self.renderer.as_ref(),
@@ -1331,7 +1365,10 @@ fn validate_folders(organize: &mut OrganizeConfig) -> Result<()> {
             .filter(|c| !c.is_empty() && *c != ".")
             .collect::<Vec<_>>()
             .join("/");
-        if clean.is_empty() || clean.split('/').any(|c| c == "..") || clean.contains(':') {
+        if clean.is_empty()
+            || clean.split('/').any(|c| c == "..")
+            || folders::inner(&clean).contains(':')
+        {
             return Err(Error::Conflict(format!(
                 "'{}' isn't a folder inside the library",
                 folder.path
@@ -1418,6 +1455,10 @@ fn merge_toml(current: &str, config: &LibraryConfig) -> Result<String> {
                 doc.insert(key, item.clone());
             }
         }
+    }
+    // The last additional folder was taken out.
+    if !fresh.contains_key("folders") {
+        doc.remove("folders");
     }
     Ok(doc.to_string())
 }

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { ItemSummary } from "../api";
-import { detailRows, formatBadge, formatNote, isVideo, itemSubtitle, readingText } from "./format";
+import { detailRows, formatBadge, formatNote, isVideo, itemSubtitle, readingText, showPath } from "./format";
 
 describe("file type badge", () => {
   it("shows the type, or several joined", () => {
@@ -53,7 +53,15 @@ describe("movies and episodes", () => {
     expect(itemSubtitle(movie)).toBe("1995");
   });
 
-  it("show the running time in minutes and leave out what the title says", () => {
-    expect(detailRows({ runtime: "170", code: "S01E02", episode_title: "The Detail" }, [])).toEqual([{ key: "runtime", label: "Running time", value: "170 min" }]);
+  it("show the running time and leave out what the title says", () => {
+    expect(detailRows({ runtime: "170", code: "S01E02", episode_title: "The Detail" }, [])).toEqual([{ key: "runtime", label: "Running time", value: "2 h 50 min" }]);
+  });
+});
+
+describe("showPath", () => {
+  it("drops only the colon of an additional folder's name", () => {
+    expect(showPath("Movies 2:/Heat (1995)/Heat.mkv")).toBe("Movies 2/Heat (1995)/Heat.mkv");
+    expect(showPath("Movies 2:")).toBe("Movies 2");
+    expect(showPath("Heat: Director/a.mkv")).toBe("Heat: Director/a.mkv");
   });
 });

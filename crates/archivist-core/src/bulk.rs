@@ -223,7 +223,8 @@ impl Catalog {
             let Some(rest) = f.path.strip_prefix(&prefix) else {
                 continue;
             };
-            if rest.is_empty() || rest.contains('/') {
+            // An additional folder of the library is a place, not a value.
+            if rest.is_empty() || rest.contains('/') || crate::folders::inner(&f.path).is_empty() {
                 continue;
             }
             let (value, known) = match known_value(conn, &seeds, facet, rest)? {

@@ -229,6 +229,8 @@ fn regex<'a>(cell: &'a OnceLock<Regex>, pattern: &str) -> &'a Regex {
 }
 
 fn split_path(path: &str) -> (&str, &str) {
+    // An additional folder of the library is not a folder around the video.
+    let path = crate::folders::inner(path);
     path.rsplit_once('/').unwrap_or(("", path))
 }
 
@@ -846,6 +848,64 @@ pub fn title(shelf: Shelf, path: &str) -> Option<String> {
             ))
         }
     }
+}
+
+/// The year in a movie's name; `None` for episodes and other files.
+pub(crate) fn release_year(path: &str) -> Option<i64> {
+    if !is_video(path) || episode(path).is_some_and(|e| e.number != Number::Extra && !e.guessed) {
+        return None;
+    }
+    movie(path)?.year
+}
+
+/// The date a daily show's episode is numbered by.
+pub(crate) fn air_date(path: &str) -> Option<String> {
+    match is_video(path).then(|| episode(path)).flatten()?.number {
+        Number::Date(date) => Some(date),
+        _ => None,
+    }
+}
+
+/// The folder of the show whose episodes are in `folder`: above a season's or its
+/// extras' folder. `None`: loose in the library folder.
+pub(crate) fn show_folder(folder: &str) -> Option<String> {
+    let (prefix, folder) = crate::folders::split(folder);
+    show_folder_in(folder).map(|inside| crate::folders::join(prefix, &inside))
+}
+
+fn show_folder_in(mut folder: &str) -> Option<String> {
+    loop {
+        let (above, name) = split_path(folder);
+        if name.is_empty() {
+            return None;
+        }
+        if season_folder(name).is_none() && !EXTRA_DIRS.contains(&normalize_name(name).as_str()) {
+            return Some(folder.to_owned());
+        }
+        if above.is_empty() {
+            // `The Wire Season 1/` right in the library.
+            return Some(folder.to_owned());
+        }
+        folder = above;
+    }
+}
+
+/// The poster of a show in its folder on disk.
+pub(crate) fn show_poster(dir: &std::path::Path) -> Option<std::path::PathBuf> {
+    let names: Vec<String> = std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|n| ["jpg", "jpeg", "png", "webp"].contains(&extension(n).as_str()))
+        .collect();
+    ["poster", "folder", "show", "cover"]
+        .iter()
+        .find_map(|want| {
+            names
+                .iter()
+                .find(|n| stem(n).eq_ignore_ascii_case(want))
+                .map(|n| dir.join(n))
+        })
 }
 
 /// What follows the video stem `stem` in the companion file name `name`: `.en.srt`,

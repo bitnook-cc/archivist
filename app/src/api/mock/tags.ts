@@ -68,6 +68,10 @@ export const DECADE = { id: "decade", label: "Decade" };
 /** Derived like Decade: the items' file types ("f:PDF"). Shown in "Browse by" only, with two types or more. */
 export const FILE_TYPE = { id: "filetype", label: "File type" };
 
+/** Derived: the reading status ("s:read"). The raw statuses are its names; the UI puts them in words. */
+export const STATUS = { id: "status", label: "Status" };
+const STATUSES = ["unmarked", "reading", "read"];
+
 const ARTISTS = ["Fiona Staples", "Cliff Chiang", "Sean Phillips", "Jamie McKelvie", "Fábio Moon", "David Aja", "Becky Cloonan", "Jock", "Dave Gibbons", "Mitch Gerads"];
 const CHARACTERS: Record<string, string[]> = {
   Batman: ["Batman", "Robin", "Alfred Pennyworth", "Joker"],
@@ -161,12 +165,14 @@ export function itemDecade(it: MItem): number | null {
 export function keyFacet(lib: MLibrary, key: string): string | null {
   if (key.startsWith("d:")) return DECADE.id;
   if (key.startsWith("f:")) return FILE_TYPE.id;
+  if (key.startsWith("s:")) return STATUS.id;
   if (key.startsWith("t:")) return lib.nodes.get(Number(key.slice(2)))?.type ?? null;
   return null;
 }
 
 function hasKey(it: MItem, key: string): boolean {
   if (key.startsWith("d:")) return itemDecade(it) === Number(key.slice(2));
+  if (key.startsWith("s:")) return (it.reading ?? "unmarked") === key.slice(2);
   if (key.startsWith("f:")) return itemFormats(it.files).some((f) => f.format === key.slice(2).toUpperCase());
   const id = Number(key.slice(2));
   return applied(it).some((t) => t.id === id);
@@ -188,13 +194,20 @@ export function matchesTags(lib: MLibrary, it: MItem, keys: string[] | undefined
 
 /** "Browse by" counts: each group counted over `items` with every filter applied except the group's own. */
 export function facetCounts(lib: MLibrary, items: MItem[], keys: string[] | undefined, only?: string, limit = 8): FacetCounts[] {
-  const groups = [...(lib.facets ?? []), DECADE, FILE_TYPE].filter((f) => !only || f.id === only);
+  const groups = [STATUS, ...(lib.facets ?? []), DECADE, FILE_TYPE].filter((f) => !only || f.id === only);
   const out: FacetCounts[] = [];
   for (const f of groups) {
     const others = (keys ?? []).filter((k) => keyFacet(lib, k) !== f.id);
     const counts = new Map<string, FacetValue>();
     for (const it of items) {
       if (!matchesTags(lib, it, others)) continue;
+      if (f.id === STATUS.id) {
+        const name = it.reading ?? "unmarked";
+        const v = counts.get(name) ?? { key: `s:${name}`, name, count: 0 };
+        v.count++;
+        counts.set(name, v);
+        continue;
+      }
       if (f.id === DECADE.id) {
         const d = itemDecade(it);
         if (d == null) continue;
@@ -224,8 +237,9 @@ export function facetCounts(lib: MLibrary, items: MItem[], keys: string[] | unde
     }
     if (!counts.size) continue;
     if (f.id === FILE_TYPE.id && counts.size < 2 && !(keys ?? []).some((k) => k.startsWith("f:"))) continue;
+    if (f.id === STATUS.id && counts.size < 2 && !(keys ?? []).some((k) => k.startsWith("s:"))) continue;
     const values = [...counts.values()].sort((a, b) =>
-      f.id === DECADE.id ? b.name.localeCompare(a.name) : b.count - a.count || a.name.localeCompare(b.name),
+      f.id === STATUS.id ? STATUSES.indexOf(a.name) - STATUSES.indexOf(b.name) : f.id === DECADE.id ? b.name.localeCompare(a.name) : b.count - a.count || a.name.localeCompare(b.name),
     );
     out.push({ id: f.id, label: f.label, total: values.length, values: values.slice(0, limit) });
   }

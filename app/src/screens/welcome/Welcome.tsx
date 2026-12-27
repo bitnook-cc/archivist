@@ -9,20 +9,18 @@ import { presetMeta } from "../../lib/presets";
 import { useUI } from "../../state/store";
 import { Button, Truncate } from "../../ui";
 import { UpdateNotice } from "../UpdateNotice";
-import { CreateLibrarySheet } from "./CreateLibrarySheet";
 import { ForgetLibraryDialog, startForget, type Forgetting } from "./ForgetLibrary";
 import logo from "../../../app-icon.svg";
 import "./welcome.css";
 
 const STEPS = [
-  { title: "Choose a folder", text: "Point Archivist at your comics, game books or documents." },
-  { title: "Find anything", text: "Archivist lists every file and makes titles and the text inside books searchable." },
+  { title: "Choose a folder", text: "Point Archivist at your comics, game books, eBooks, movies or TV shows." },
+  { title: "Find anything", text: "Archivist lists every file and makes titles, tags and the text inside books searchable." },
   { title: "Organize, if you like", text: "Let Archivist suggest tidy folders and move files there. You can always undo." },
 ];
 
 export function Welcome() {
   const openSheet = useUI((s) => s.openSheet);
-  const sheet = useUI((s) => s.sheet);
   const recent = useRecent();
   const version = useVersion();
   const qc = useQueryClient();
@@ -54,7 +52,7 @@ export function Welcome() {
         <header className="welcome__hero">
           <img src={logo} alt="" className="welcome__logo" width={88} height={88} />
           <h1>Welcome to Archivist</h1>
-          <p>A library manager for your comics, game books, movies and documents.</p>
+          <p>A library manager for your comics, books, game books, movies and TV shows.</p>
         </header>
 
         <div className="welcome__actions">
@@ -118,7 +116,6 @@ export function Welcome() {
           {api.kind === "mock" && " · Demo data"}
         </footer>
       </div>
-      <CreateLibrarySheet open={sheet === "create"} onOpenChange={(o) => openSheet(o ? "create" : null)} />
       <ForgetLibraryDialog forgetting={forgetting} onClose={() => setForgetting(null)} remove={remove} />
     </div>
   );

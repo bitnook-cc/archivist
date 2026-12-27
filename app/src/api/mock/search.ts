@@ -1,4 +1,4 @@
-// "Inside books" for the browser mock: every PDF (and the demo EPUB) gets made-up page text from a
+// "Inside files" for the browser mock: every PDF (and the demo EPUB) gets made-up page text from a
 // small pool of rulebook sentences, so `npm run dev` shows plausible results — books with printed
 // page labels, several files of one item, a typo corrected ("grappel" → "grapple"), nothing found
 // for "xyz". Deterministic: the same book always has the same pages.
@@ -101,7 +101,7 @@ export interface MockSearchOptions {
   indexing?: boolean;
 }
 
-/** What "Inside books" finds in the mock library. */
+/** What "Inside files" finds in the mock library. */
 export function mockSearchInside({ items, placeOf, query, indexing }: MockSearchOptions): InsideResults {
   let terms = words(query.text);
   const corrections: { from: string; to: string }[] = [];

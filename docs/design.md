@@ -328,6 +328,10 @@ item     = "volume"                         # what a leaf item is called in the 
 template = "{publisher}/{series}/{series} v{volume:02} ({year}).{ext}"
 fallback = "_Unsorted/{original_path}"      # where items with missing levels go
 
+[[folders]]               # additional folders (see below), absent without any
+name      = "Movies 2"
+path      = "E:\\Films"   # where it was when added: a hint, never used on its own
+
 [organize]
 enabled   = false         # suggest places and organize (§6); off: a searchable catalog
 
@@ -515,6 +519,32 @@ not synced: the folder is disposable (`Thumbs::clear`, CLI `archivist thumbs --c
   "Use the file's cover" whenever an online cover exists. CLI: `archivist cover [dir]
   <uid> [auto|file|online]` shows or sets it; `archivist providers run` fetches covers
   and reports them per provider.
+
+### Additional folders
+
+A library is one folder with the catalog (`.archivist/`), and may have more folders whose
+files belong to it (`folders.rs`; CLI `archivist folder`, app: Settings › General).
+
+- **Paths.** A file in one has a catalog path that starts with the folder's name and a
+  colon: `Movies 2:/Heat (1995)/Heat.mkv`. No real folder can be called that on Windows or
+  macOS; on Linux such a top-level folder is skipped with an error. `folders::split`,
+  `inner` and `join` take paths apart, and `Roots` turns them into real ones, for every
+  reader and writer of files.
+- **Where it is** is kept per computer (`library-folders.json` in `home::local_dir()`, by
+  library id). `library.toml` only holds the name and a hint: a library from someone else
+  must not make Archivist read (or move files in) a folder nobody chose here, and drive
+  letters differ. On another computer the user locates the folder once.
+- **Adding** is refused for a folder that contains, lies in or is a folder of this library,
+  or belongs to another one. Creating a library in such a folder is refused too.
+- **Not there** (a drive that is off, or not located here): the scan leaves its files as
+  they were and reports it (`ScanReport.unavailable_folders`), Organize skips its items
+  ("its folder is not connected"), and nothing creates the folder.
+- **Analysis** runs per folder, on the paths inside it: the folder's name is no evidence.
+  A show's episodes in two folders are still one show, since that goes by name.
+- **Filing** keeps every file in the folder it is in; the template applies inside it. The
+  folder itself is never removed, even when it is empty.
+- **Taking it out** forgets its files, the items without a file elsewhere, its tag rules
+  and its organize exceptions (`Catalog::forget_folder`). Nothing on disk changes.
 
 ## 4. Data model
 

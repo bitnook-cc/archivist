@@ -3,6 +3,7 @@ import type { AttachmentProposal } from "../../api";
 import { useAttachmentDecide } from "../../api/queries";
 import { BUSY_HINT, useBusy } from "../../state/store";
 import { Button, EmptyState, toast, Truncate } from "../../ui";
+import { showPath } from "../../lib/format";
 
 /**
  * Files that turned up later next to items you already placed (a map pack beside an adventure).
@@ -59,7 +60,7 @@ function LateFileRow({ f }: { f: AttachmentProposal }) {
         <p className="ntag__meta">
           {added ? <>Added to <strong>{f.itemTitle}</strong></> : <>Belongs with <strong>{f.itemTitle}</strong>?</>}
           {" · "}
-          <span className="mono">{f.path}</span>
+          <span className="mono">{showPath(f.path)}</span>
         </p>
       </div>
       <div className="ntag__actions">

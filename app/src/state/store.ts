@@ -1,6 +1,6 @@
 // UI state + a tiny state-based router.
 import { create } from "zustand";
-import type { LibraryInfo, LookupProgress, OpenOutcome, ReadingStatus, ScanProgress, SmartList } from "../api";
+import type { ItemSort, LibraryInfo, LookupProgress, OpenOutcome, ReadingStatus, ScanProgress, SmartList } from "../api";
 import { setSession } from "../api/session";
 
 /** Opening a library hit something the user can resolve (another computer, a damaged catalog). */
@@ -13,11 +13,15 @@ export type View =
   | { kind: "node"; path: number[] }
   /** A folder of the library on disk ("D&D/5e"): everything with a file under it. */
   | { kind: "folder"; path: string }
+  /** The start page of a TV library: its shows. */
+  | { kind: "shows" }
+  /** The episodes of a show (`Show.key`; "" for videos of no show), or of one season. */
+  | { kind: "show"; key: string; name: string; season?: string }
   | { kind: "history" };
 
 /** A tag the item list is filtered by ("Browse by" value or a chip in the Details panel). */
 export interface ActiveFilter {
-  /** `FacetValue.key`: "t:<tag id>" or "d:<decade>". */
+  /** `FacetValue.key`: "t:<tag id>", "d:<decade>", "f:<file type>" or "s:<reading status>". */
   key: string;
   /** The value, e.g. "Horror". */
   label: string;
@@ -28,6 +32,17 @@ export interface ActiveFilter {
 }
 
 export type Sheet = null | "create" | "organize" | "settings" | "preview";
+
+/** How lists are sorted; remembered per library (on this computer). */
+export interface Sort {
+  by: ItemSort;
+  /** Against the natural direction (titles A–Z, everything else newest or largest first). */
+  reverse: boolean;
+}
+const sortKey = (root: string) => `sort.${root}`;
+
+/** Where a library opens: the shows of a TV library, else all items. */
+export const homeView = (library: Pick<LibraryInfo, "kind"> | null): View => (library?.kind === "tv" ? { kind: "shows" } : { kind: "list", list: "all" });
 
 /** What the search box searches: titles (the item list) or the text inside the books. */
 export type SearchScope = "titles" | "inside";
@@ -52,6 +67,7 @@ interface UIState {
   library: LibraryInfo | null;
   view: View;
   viewMode: "grid" | "list";
+  sort: Sort;
   /** The Details panel is shown in the current view mode (see `inspectorByMode`). */
   inspectorOpen: boolean;
   /**
@@ -68,11 +84,11 @@ interface UIState {
   /** Where a Shift-click range starts. */
   anchorUid: string | null;
   search: string;
-  /** Titles (the list filters as you type) or Inside books (searched on Enter). Remembered. */
+  /** Titles (the list filters as you type) or Inside files (searched on Enter). Remembered. */
   searchScope: SearchScope;
   /** The text last searched inside the books (Enter), or "" before the first search. */
   insideQuery: string;
-  /** "Inside books": only books with this reading status. */
+  /** "Inside files": only books with this reading status. */
   insideReading: ReadingStatus | null;
   sheet: Sheet;
   expanded: Record<string, boolean>;
@@ -113,6 +129,7 @@ interface UIState {
   setLibrary: (lib: LibraryInfo) => void;
   go: (view: View) => void;
   setViewMode: (m: "grid" | "list") => void;
+  setSort: (s: Sort) => void;
   toggleInspector: (open?: boolean) => void;
   /** Select one item (or none); a multiple selection ends. */
   select: (uid: string | null) => void;
@@ -174,6 +191,8 @@ export interface ScanNotice {
   changedSinceScan: number;
   vanished: number;
   suspiciousVanish: boolean;
+  /** Additional folders that aren't there now (names). */
+  unavailableFolders: string[];
   /** Files an interrupted organize left under a temporary name. */
   parked: string[];
   /** Online-only cloud files that weren't read (0 when the user already dismissed this count). */
@@ -252,11 +271,12 @@ export function noticeFor(p: ScanProgress, root?: string): ScanNotice | null {
     changedSinceScan: p.changedSinceScan ?? 0,
     vanished: p.vanished ?? 0,
     suspiciousVanish: !!p.suspiciousVanish,
+    unavailableFolders: p.unavailableFolders ?? [],
     parked: p.parked ?? [],
     onlineOnly: cloud && dismissedOnlineOnly(root) !== cloud ? cloud : 0,
     onlineOnlyPaths: p.onlineOnlyPaths ?? [],
   };
-  return n.unreadable || n.detailsUnreadable || n.changedSinceScan || n.suspiciousVanish || n.parked.length || n.onlineOnly ? n : null;
+  return n.unreadable || n.detailsUnreadable || n.changedSinceScan || n.suspiciousVanish || n.unavailableFolders.length || n.parked.length || n.onlineOnly ? n : null;
 }
 
 const initialMode = load<"grid" | "list">("viewMode", "grid");
@@ -270,6 +290,7 @@ export const useUI = create<UIState>((set, get) => ({
   library: null,
   view: { kind: "list", list: "all" },
   viewMode: initialMode,
+  sort: { by: "title", reverse: false },
   inspectorOpen: initialInspector[initialMode],
   inspectorByMode: initialInspector,
   selectedUid: null,
@@ -304,7 +325,8 @@ export const useUI = create<UIState>((set, get) => ({
     setSession(library.session);
     set({
       library,
-      view: { kind: "list", list: "all" },
+      view: homeView(library),
+      sort: load<Sort>(sortKey(library.root), { by: "title", reverse: false }),
       selectedUid: null,
       selection: [],
       anchorUid: null,
@@ -336,6 +358,11 @@ export const useUI = create<UIState>((set, get) => ({
   setViewMode: (viewMode) => {
     save("viewMode", viewMode);
     set({ viewMode, inspectorOpen: get().inspectorByMode[viewMode] });
+  },
+  setSort: (sort) => {
+    const root = get().library?.root;
+    if (root) save(sortKey(root), sort);
+    set({ sort });
   },
   toggleInspector: (open) => {
     const v = open ?? !get().inspectorOpen;
@@ -370,7 +397,7 @@ export const useUI = create<UIState>((set, get) => ({
   setSearch: (search) => set({ search }),
   setSearchScope: (searchScope) => {
     save("searchScope", searchScope);
-    // Switching to Inside books searches what is typed (if anything) straight away.
+    // Switching to Inside files searches what is typed (if anything) straight away.
     set(searchScope === "inside" ? { searchScope, insideQuery: get().search.trim() } : { searchScope });
   },
   searchInside: (text) => set({ insideQuery: text.trim() }),

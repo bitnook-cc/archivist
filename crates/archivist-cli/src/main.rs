@@ -36,6 +36,18 @@ static FORCE_OPEN: AtomicBool = AtomicBool::new(false);
 static NEW_CATALOG: AtomicBool = AtomicBool::new(false);
 
 #[derive(Subcommand)]
+enum FolderAction {
+    /// List them, with where they are and how many items they hold.
+    List,
+    /// Make a folder part of the library.
+    Add { path: PathBuf },
+    /// Say where a folder is now (its drive has another letter, or this is another computer).
+    Locate { name: String, path: PathBuf },
+    /// Take a folder out: the library forgets its items; the files stay where they are.
+    Remove { name: String },
+}
+
+#[derive(Subcommand)]
 enum Command {
     /// Turn a folder into a library.
     Init {
@@ -398,6 +410,18 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// The library's additional folders: more places on disk (another drive, say) whose files
+    /// belong to it. Organize keeps every file in the folder it is in.
+    Folder {
+        #[command(subcommand)]
+        action: FolderAction,
+        /// Any folder inside the library (defaults to the current directory).
+        #[arg(long, global = true)]
+        dir: Option<PathBuf>,
+        /// Print JSON instead of text.
+        #[arg(long, global = true)]
+        json: bool,
+    },
     /// Delete the library: its `.archivist` folder (catalog, tags and places, reading
     /// progress, Organize history, backups, covers) and its search index on this
     /// computer. Your files and folders stay exactly where they are.
@@ -655,6 +679,52 @@ fn run() -> Result<()> {
                 }
             }
         }
+        Command::Folder { action, dir, json } => match action {
+            FolderAction::List => {
+                let library = open_read_only(dir)?;
+                let folders = library.folders()?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&folders)?);
+                } else {
+                    println!("{} (the library folder)", library.root().display());
+                    for f in &folders {
+                        let place = match &f.path {
+                            Some(path) if f.available => path.display().to_string(),
+                            Some(path) => format!("{} (not connected)", path.display()),
+                            None => format!("not set up on this computer (was {})", f.hint),
+                        };
+                        println!("{}: {place}, {} items", f.name, f.items);
+                    }
+                }
+            }
+            FolderAction::Add { path } => {
+                let name = open_library(dir)?.folder_add(&path)?;
+                if json {
+                    println!("{}", serde_json::json!({ "name": name }));
+                } else {
+                    println!("Added '{name}'. Run `archivist scan` to catalog its files.");
+                }
+            }
+            FolderAction::Locate { name, path } => {
+                open_library(dir)?.folder_locate(&name, &path)?;
+                if json {
+                    println!("{}", serde_json::json!({ "name": name }));
+                } else {
+                    println!("'{name}' is at {} now.", path.display());
+                }
+            }
+            FolderAction::Remove { name } => {
+                let report = open_library(dir)?.folder_remove(&name)?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&report)?);
+                } else {
+                    println!(
+                        "Took '{name}' out of the library ({} items). Its files are untouched.",
+                        report.items
+                    );
+                }
+            }
+        },
         Command::DeleteLibrary { dir, yes, json } => {
             let library = open_library(dir)?;
             library.check_delete()?;

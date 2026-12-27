@@ -1,8 +1,8 @@
 import { useQueryClient } from "@tanstack/react-query";
-import { Check, ChevronsUpDown, Clock, Copy, FileQuestion, FolderOpen, FolderTree, FolderX, History, Inbox, Layers, Plus, Settings, Sparkles, Unplug } from "lucide-react";
+import { Check, ChevronsUpDown, Clock, Copy, FileQuestion, FolderOpen, FolderTree, FolderX, History, Inbox, Layers, Plus, Settings, Sparkles, Tv, Unplug } from "lucide-react";
 import { Fragment, useMemo } from "react";
-import { type OntologyNode } from "../../api";
-import { keys, useRecent, useStats, useTree } from "../../api/queries";
+import { type OntologyNode, type Show } from "../../api";
+import { keys, useRecent, useShows, useStats, useTree } from "../../api/queries";
 import { presetMeta } from "../../lib/presets";
 import { openLibraryAt } from "../../state/openFlow";
 import { handleMenu } from "../../state/useMenuEvents";
@@ -13,6 +13,7 @@ import { DropdownMenu, IconButton, Sidebar, SidebarItem, SidebarSection, Truncat
 import { UpdateNotice } from "../UpdateNotice";
 import { BrowseBy } from "./BrowseBy";
 import { LibraryFolders } from "./LibraryFolders";
+import { showName } from "./ShowsView";
 
 /** A tree row's key: its path of values. */
 const rowKey = (path: number[]) => path.join("/");
@@ -43,6 +44,11 @@ export function LibrarySidebar() {
   }, [recent.data, library]);
   const stats = useStats();
   const tree = useTree();
+  const video = isVideoLibrary(library.kind);
+  // The shows of a TV library, also while organizing is off. Folders by something else first
+  // (Genre › Show) stay a tree of places.
+  const byShow = library.kind === "tv" && (!library.organize || library.levels[0] === "show");
+  const shows = useShows(byShow);
 
   const { roots, children, hierTypes } = useMemo(() => {
     const nodes = tree.data?.nodes ?? [];
@@ -91,6 +97,38 @@ export function LibrarySidebar() {
           onToggle={() => toggleExpanded(key)}
         />
         {kids && open && kids.map((k) => renderNode(k, depth + 1))}
+      </Fragment>
+    );
+  };
+
+  const renderShow = (s: Show): JSX.Element => {
+    const key = `show:${s.key}`;
+    const name = showName(s);
+    const seasons = s.key && s.seasons.length > 1 ? s.seasons : [];
+    const open = !!expanded[key];
+    const here = view.kind === "show" && view.key === s.key;
+    return (
+      <Fragment key={key}>
+        <SidebarItem
+          label={name}
+          count={s.episodes}
+          alignLeaf
+          active={here && view.season == null}
+          onClick={() => go({ kind: "show", key: s.key, name })}
+          expanded={seasons.length ? open : undefined}
+          onToggle={() => toggleExpanded(key)}
+        />
+        {open &&
+          seasons.map((x) => (
+            <SidebarItem
+              key={x.name}
+              label={x.name || "Episodes"}
+              count={x.episodes}
+              depth={1}
+              active={here && view.season === x.name}
+              onClick={() => go({ kind: "show", key: s.key, name, season: x.name })}
+            />
+          ))}
       </Fragment>
     );
   };
@@ -150,9 +188,10 @@ export function LibrarySidebar() {
       }
     >
       <SidebarSection>
-        <SidebarItem label="All items" icon={<Layers size={16} />} count={s?.all} active={isList("all")} onClick={() => go({ kind: "list", list: "all" })} />
+        {library.kind === "tv" && <SidebarItem label="Shows" icon={<Tv size={16} />} count={shows.data?.filter((x) => x.key).length} active={view.kind === "shows"} onClick={() => go({ kind: "shows" })} />}
+        <SidebarItem label={library.kind === "tv" ? "All episodes" : "All items"} icon={<Layers size={16} />} count={s?.all} active={isList("all")} onClick={() => go({ kind: "list", list: "all" })} />
         {/* What the reader opened: videos play in another app. */}
-        {!isVideoLibrary(library.kind) && (
+        {!video && (
           <SidebarItem label="Recent" icon={<Clock size={16} />} active={isList("recent")} onClick={() => go({ kind: "list", list: "recent" })} />
         )}
         {library.organize && (
@@ -176,22 +215,14 @@ export function LibrarySidebar() {
         )}
       </SidebarSection>
 
-      {roots.length > 0 ? (
+      {byShow ? (
+        !!shows.data?.length && <SidebarSection title="Shows">{shows.data.map(renderShow)}</SidebarSection>
+      ) : roots.length > 0 ? (
         <SidebarSection title={hierTypes[0] ? pluralLevel(hierTypes[0].id) : "Folders"}>
           {roots.map((n) => renderNode(n, 0))}
         </SidebarSection>
-      ) : !library.organize ? (
-        // A searchable catalog; organizing is there when wanted.
-        <div className="sidebar-hint">
-          <FolderTree size={16} />
-          <p>
-            Archivist can suggest folders for your files and tidy them up.{" "}
-            <button type="button" className="link" onClick={() => openSettings("general")}>
-              Organize this library…
-            </button>
-          </p>
-        </div>
       ) : (
+        library.organize &&
         // A folder per movie would only repeat the list of items: none are shown.
         tree.isSuccess &&
         hierTypes[hierTypes.length - 1]?.id !== "movie" && (
@@ -202,9 +233,23 @@ export function LibrarySidebar() {
         )
       )}
 
-      <LibraryFolders />
+      {/* Movies and shows are found by their tags; their folders say little more. */}
+      {video && <BrowseBy />}
+      <LibraryFolders key={library.root} />
+      {!video && <BrowseBy />}
 
-      <BrowseBy />
+      {/* A searchable catalog; organizing is there when wanted. */}
+      {!library.organize && (
+        <div className="sidebar-hint">
+          <FolderTree size={16} />
+          <p>
+            Archivist can suggest folders for your files and tidy them up.{" "}
+            <button type="button" className="link" onClick={() => openSettings("general")}>
+              Organize this library…
+            </button>
+          </p>
+        </div>
+      )}
     </Sidebar>
   );
 }

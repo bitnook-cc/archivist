@@ -316,3 +316,7 @@
 .create__organize .field__hint {
   margin: 2px 0 0;
 }
+.create__guess {
+  margin-bottom: calc(-1 * var(--space-2));
+  color: var(--text-2);
+}

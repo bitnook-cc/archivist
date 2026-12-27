@@ -215,6 +215,7 @@ class Builder {
       sniffed ??
       (ext === "pdf" ? "application/pdf"
       : ext === "epub" ? "application/epub+zip"
+      : ext === "mobi" || ext === "azw3" ? "application/x-mobipocket-ebook"
       : ext === "zip" ? "application/zip"
       : ext === "cbr" ? "application/vnd.comicbook-rar"
       : ext === "mkv" ? "video/x-matroska"
@@ -569,7 +570,7 @@ export function buildTv(fresh: boolean, seed = 9): MLibrary {
           title: `${show} ${code} - ${name}`,
           status,
           place: status === "filed" ? place : [],
-          fields: { show, code, episode_title: name, runtime: String(b.r.int(24, 62)), quality: "720p", network },
+          fields: { show, season, code, aired: `${2002 + s + (show.length % 9)}-${pad((e % 12) + 1)}-0${(e % 8) + 1}`, episode_title: name, runtime: String(b.r.int(24, 62)), quality: "720p", network },
           files: [b.file(path, b.r.int(300, 2_400) * 1_000_000)],
           signals: [{ source: "filename", key: "show", value: show, confidence: 0.9 }],
           tags: [b.node("genre", genre)],
@@ -581,6 +582,42 @@ export function buildTv(fresh: boolean, seed = 9): MLibrary {
         });
       }),
     );
+  return b.lib;
+}
+
+const BOOKS: [string, string | null, [string, number, string][]][] = [
+  ["Ursula K. Le Guin", "Earthsea", [["A Wizard of Earthsea", 1968, "epub"], ["The Tombs of Atuan", 1971, "epub"], ["The Farthest Shore", 1972, "mobi"]]],
+  ["Ursula K. Le Guin", null, [["The Dispossessed", 1974, "epub"], ["The Left Hand of Darkness", 1969, "pdf"]]],
+  ["Terry Pratchett", "Discworld", [["The Colour of Magic", 1983, "epub"], ["The Light Fantastic", 1986, "epub"], ["Equal Rites", 1987, "azw3"], ["Mort", 1987, "epub"]]],
+  ["Octavia E. Butler", "Earthseed", [["Parable of the Sower", 1993, "epub"], ["Parable of the Talents", 1998, "epub"]]],
+  ["Mary Beard", null, [["SPQR", 2015, "pdf"]]],
+  ["Oliver Sacks", null, [["The Man Who Mistook His Wife for a Hat", 1985, "epub"], ["Uncle Tungsten", 2001, "pdf"]]],
+];
+
+export function buildBooks(fresh: boolean, seed = 13): MLibrary {
+  const b = new Builder("books", seed);
+  const genre = b.node("genre", "Fiction");
+  for (const [author, series, books] of BOOKS)
+    books.forEach(([title, year, ext], i) => {
+      const place = [b.node("author", author), ...(series ? [b.node("series", series)] : [])];
+      const { status, placed } = b.status(fresh);
+      const path = placed ? `${author}/${series ? `${series}/` : ""}${title}.${ext}` : `Downloads/${author} - ${title}.${ext}`;
+      b.push({
+        title,
+        status,
+        place: status === "filed" ? place : [],
+        fields: { author, year: String(year), ...(series ? { series, series_index: String(i + 1) } : {}) },
+        files: [b.file(path, b.r.int(1, 30) * 400_000)],
+        signals: [{ source: "opf", key: "author", value: author, confidence: 0.9 }],
+        tags: [genre],
+        duplicate: false,
+        missing: false,
+        placed,
+        proposal: status === "proposed" ? { id: b.lib.nextProposalId++, place, confidence: b.confidence() } : null,
+        reading: i === 0 ? "read" : i === 1 ? "reading" : undefined,
+        progress: i === 1 ? 0.4 : undefined,
+      });
+    });
   return b.lib;
 }
 

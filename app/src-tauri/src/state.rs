@@ -39,7 +39,7 @@ use crate::{
 };
 use archivist_core::{
     catalog::CATALOG_FILE, scan::ScanPhase, AnalysisPhase, AnalysisProgress, Catalog, ItemFilter,
-    Library, LibraryConfig, LibraryWarning, Plan, ProviderScope, StampHandle, META_DIR,
+    Library, LibraryConfig, LibraryWarning, Plan, ProviderScope, Roots, StampHandle, META_DIR,
 };
 use std::{
     panic::{catch_unwind, AssertUnwindSafe},
@@ -109,6 +109,8 @@ pub struct OpenLibrary {
     /// it is not the open one any more; events carry it.
     pub session: u64,
     pub root: PathBuf,
+    /// `root` and the additional folders, as they are on this computer.
+    pub roots: Roots,
     pub config: LibraryConfig,
     library: Arc<Mutex<Library>>,
     /// Query connection, independent of the scan's write connection.
@@ -474,6 +476,7 @@ impl OpenLibrary {
         // The PDF helper: covers, and also PDF details in analysis and look-up text.
         library.set_renderer(crate::thumbs::renderer());
         let root = library.root().to_owned();
+        let roots = library.roots().clone();
         // Read-only: no migrations, and it can never take the write lock away from a scan.
         let reader =
             Catalog::open_readonly(&root.join(META_DIR).join(CATALOG_FILE)).map_err(open_error)?;
@@ -486,6 +489,7 @@ impl OpenLibrary {
             config,
             warnings,
             root,
+            roots,
             heartbeat,
             library,
             reader: Arc::new(Mutex::new(reader)),
@@ -550,6 +554,26 @@ impl OpenLibrary {
         let status = op.predict(&current);
         lock(&self.reading_pending).push(op);
         status
+    }
+
+    /// Set the status of several items at once ("Mark as watched"), now or when the
+    /// library is free.
+    pub fn reading_set_many(&mut self, uids: &[String], status: &str) -> Result<(), String> {
+        if self.idle().is_ok() {
+            if let Some(library) = try_lock(&self.library) {
+                apply_pending(&self.reading_pending, library.catalog());
+                return library
+                    .catalog()
+                    .reading_set_many(uids, status)
+                    .map(|_| ())
+                    .map_err(|e| format!("The status couldn't be saved ({e})."));
+            }
+        }
+        lock(&self.reading_pending).extend(
+            uids.iter()
+                .map(|uid| ReadingOp::Set(uid.clone(), status.to_owned())),
+        );
+        Ok(())
     }
 
     /// Write the reading changes that waited, if the library is free now.
@@ -628,6 +652,7 @@ impl OpenLibrary {
             organize: self.config.organize.enabled,
             types: self.config.types.list.clone(),
             hidden_types: self.config.types.hidden.clone(),
+            extensions: self.config.scan.extensions.clone(),
             warnings: self.warnings.clone(),
             session: self.session,
         }
@@ -917,6 +942,20 @@ impl OpenLibrary {
         f(&mut lock(&self.library))
     }
 
+    /// Add, locate or take out an additional folder (`f`), and use the new set from now on.
+    pub fn change_folders<T>(
+        &mut self,
+        f: impl FnOnce(&mut Library) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let (out, config, roots) = self.write(|lib| {
+            let out = f(lib)?;
+            Ok((out, lib.config().clone(), lib.roots().clone()))
+        })?;
+        self.config = config;
+        self.roots = roots;
+        Ok(out)
+    }
+
     /// Read through the write connection (e.g. building a plan); refused while busy.
     pub fn with_library<T>(
         &self,
@@ -1144,6 +1183,7 @@ impl<R: Runtime> ScanJob<R> {
             suspicious_vanish: report.suspicious_vanish,
             excluded: report.excluded as u64,
             skipped_empty: report.skipped_empty as u64,
+            unavailable_folders: report.unavailable_folders.clone(),
             parked: report.parked.clone(),
             online_only: report.online_only as u64,
             online_only_paths: report.online_only_paths.clone(),

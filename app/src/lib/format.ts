@@ -1,4 +1,4 @@
-import type { FileFormat, ItemStatus, ItemSummary, Signal } from "../api";
+import type { FileFormat, ItemStatus, ItemSummary, ReadingStatus, Signal } from "../api";
 import type { Tone } from "../ui";
 
 /** The file types (`FileFormat.format`) that are videos: they play in the user's own player. */
@@ -9,6 +9,17 @@ export const isVideo = (it: Pick<ItemSummary, "formats">) => !!it.formats?.lengt
 
 /** Libraries of videos: nothing in them has text to search or pages to read. */
 export const isVideoLibrary = (kind: string | undefined) => kind === "movies" || kind === "tv";
+
+/** File types that are neither read nor watched: sound, archives, 3D models, subtitles on their own. */
+const NO_READING = new Set(["MP3", "WAV", "OGG", "FLAC", "M4A", "M4B", "ZIP", "RAR", "7Z", "STL", "OBJ", "3MF", "IDX", "SUP", "SRT"]);
+
+/** Whether an item has a reading (or watching) status at all. */
+export const hasReading = (it: Pick<ItemSummary, "formats">) => !it.formats?.length || !NO_READING.has(it.formats[0].format);
+
+/** The reading statuses in words, for books or for videos. */
+export function readingWords(video: boolean): Record<ReadingStatus, string> {
+  return video ? { unmarked: "Not watched", reading: "Watching", read: "Watched" } : { unmarked: "Not started", reading: "Reading", read: "Read" };
+}
 
 /** The reading bar on a cover: how far it was read, unless it was marked "Not started". */
 export function shownProgress(it: Pick<ItemSummary, "reading" | "progress">): number | null {
@@ -180,16 +191,67 @@ export function fieldLabel(key: string) {
   );
 }
 
-/** "Saga · 2014" style secondary line. The volume is in the title (`display_title`). */
-export function itemSubtitle(item: ItemSummary) {
-  const parts: string[] = [];
-  const parent = item.path.length ? item.path[item.path.length - 1].name : item.fields.series ?? item.fields.system;
+/** What is known about an item (`facts`), falling back to its own fields. */
+export const factsOf = (item: Pick<ItemSummary, "facts" | "fields">): Record<string, string> => item.facts ?? item.fields ?? {};
+
+/** "Pathfinder 2e"; an edition that names its game already ("D&D 5e") stays as it is. */
+function gameName(f: Record<string, string>): string {
+  const { system, edition } = f;
+  if (!system || !edition) return system ?? edition ?? "";
+  return edition.toLowerCase().startsWith(system.toLowerCase()) ? edition : `${system} ${edition}`;
+}
+
+/** The second line of a card and in Details, by the kind of library: what tells its items apart. */
+export function itemSubtitle(item: ItemSummary, kind?: string): string {
+  const f = factsOf(item);
+  const join = (...parts: (string | undefined | null)[]) => parts.filter((p) => p && p !== item.title).join(" · ");
+  if (kind === "movies") return join(f.year, f.cut);
+  if (kind === "tv") return join(f.show, f.code);
+  if (kind === "books") {
+    const number = f.series_index ?? f.volume;
+    return join(f.author, f.series ? [f.series, number].filter(Boolean).join(" ") : f.year);
+  }
+  if (kind === "ttrpg") return join(gameName(f), f.year);
+  const parent = item.path.length ? item.path[item.path.length - 1].name : (f.series ?? f.system);
   // A movie's folder is its title and year: said once.
-  if (parent && parent === `${item.title} (${item.fields.year})`) return item.fields.year;
-  if (parent && parent !== item.title) parts.push(parent);
-  if (item.fields.edition && !parts.length) parts.push(item.fields.edition);
-  if (item.fields.year) parts.push(item.fields.year);
-  return parts.join(" · ");
+  if (parent && parent === `${item.title} (${f.year})`) return f.year;
+  return join(parent || f.edition, f.year);
+}
+
+/** An item's name and second line. An episode goes by its own title; inside its show, the show isn't repeated. */
+export function itemLabel(item: ItemSummary, kind?: string, inShow = false): { title: string; subtitle: string } {
+  const f = factsOf(item);
+  if (kind !== "tv" || !f.code) return { title: item.title, subtitle: inShow ? "" : itemSubtitle(item, kind) };
+  const title = f.episode_title || f.code;
+  const code = f.episode_title ? f.code : "";
+  return { title, subtitle: inShow ? code : [f.show, code].filter(Boolean).join(" · ") };
+}
+
+/** The number on a cover: "Vol. 1" for a volume, "#1" for an issue. */
+export function numberBadge(item: Pick<ItemSummary, "facts" | "fields">): string | undefined {
+  const { issue, volume } = item.fields ?? {};
+  return issue ? `#${issue}` : volume ? `Vol. ${volume}` : undefined;
+}
+
+/** What a cover says about the file: the picture quality of a video ("1080p"), else its type ("PDF"). */
+export function coverBadge(item: ItemSummary): { label: string; title: string | null } | null {
+  if (!isVideo(item)) return formatBadge(item.formats);
+  const quality = factsOf(item).quality;
+  return quality ? { label: quality, title: null } : null;
+}
+
+/** "2 h 19 min" from minutes; anything else as it is. */
+export function runtimeText(minutes: string | undefined): string {
+  const n = Number(minutes);
+  if (!minutes || !Number.isFinite(n) || n <= 0) return minutes ?? "";
+  const h = Math.floor(n / 60);
+  return h ? `${h} h${n % 60 ? ` ${n % 60} min` : ""}` : `${n} min`;
+}
+
+/** "2 Jun 2002" from "2002-06-02"; anything else as it is. */
+export function dayText(day: string | undefined): string {
+  if (!day || !/^\d{4}-\d{2}-\d{2}$/.test(day)) return day ?? "";
+  return new Date(day).toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric", timeZone: "UTC" });
 }
 
 /** Color seed so items in the same series share a hue. */
@@ -204,6 +266,11 @@ export function levelLabel(id: string) {
       category: "Category", product: "Product", author: "Author", genre: "Genre",
     }[id] ?? id.charAt(0).toUpperCase() + id.slice(1)
   );
+}
+
+/** A library path as people read it: the name of an additional folder ("Movies 2:/Heat") without its colon. */
+export function showPath(p: string) {
+  return p.replace(/^([^/]{2,}):(?=\/|$)/, "$1");
 }
 
 export function basename(p: string) {
@@ -240,13 +307,13 @@ const DETAIL_ORDER = Object.keys(DETAIL_LABELS);
 const NOT_DETAILS = new Set(["title", "product", "publisher", "system", "edition", "category", "episode_title", "code", "season_number", "episode"]);
 
 /** The details worth showing, in order, without folder levels and tag groups. */
-export function detailRows(details: Record<string, string> | undefined, skip: Iterable<string>): { key: string; label: string; value: string }[] {
+export function detailRows(details: Record<string, string> | undefined, skip: Iterable<string>, kind?: string): { key: string; label: string; value: string }[] {
   const hidden = new Set([...skip, ...NOT_DETAILS]);
   const rank = (k: string) => (DETAIL_ORDER.includes(k) ? DETAIL_ORDER.indexOf(k) : DETAIL_ORDER.length);
   return Object.entries(details ?? {})
     .filter(([k, v]) => v && !hidden.has(k))
     .sort(([a], [b]) => rank(a) - rank(b) || a.localeCompare(b))
-    .map(([key, value]) => ({ key, label: DETAIL_LABELS[key] ?? fieldLabel(key), value: key === "runtime" && /^\d+$/.test(value) ? `${value} min` : value }));
+    .map(([key, value]) => ({ key, label: key === "year" && kind === "books" ? "Published" : (DETAIL_LABELS[key] ?? fieldLabel(key)), value: key === "runtime" ? runtimeText(value) : key === "aired" ? dayText(value) : value }));
 }
 
 const LOOKUP_NAMES: Record<string, string> = { comicvine: "ComicVine", metron: "Metron", openlibrary: "Open Library", tmdb: "TMDB" };

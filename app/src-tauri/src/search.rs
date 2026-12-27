@@ -107,9 +107,7 @@ fn content_filter(query: &InsideQuery) -> ContentFilter {
         tags: query.tags.clone(),
         hide_types: Vec::new(),
         folder: query.folder.clone(),
-        sort: None,
-        cursor: None,
-        limit: None,
+        ..ItemQuery::default()
     };
     let mut items = items::base_filter(&view);
     items.list = match query.list.as_deref() {

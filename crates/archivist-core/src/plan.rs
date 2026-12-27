@@ -16,6 +16,7 @@
 use crate::{
     catalog::{Catalog, PAGE_ROLE},
     filing::fsops,
+    folders::{self, Roots},
     hash::ContentHash,
     library::{FilingMode, LibraryConfig},
     ontology::PathNode,
@@ -25,10 +26,7 @@ use crate::{
 use rusqlite::types::Value as SqlValue;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use std::{
-    collections::{BTreeSet, HashMap, HashSet},
-    path::Path,
-};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use unicode_normalization::UnicodeNormalization;
 
 /// Which items a plan covers.
@@ -174,6 +172,18 @@ struct Loc {
     state: String,
 }
 
+impl Loc {
+    /// The folder of the library it is in (its prefix, see [`crate::folders`]).
+    fn folder(&self) -> &str {
+        folders::split(&self.path).0
+    }
+
+    /// Its path in that folder.
+    fn inside(&self) -> &str {
+        folders::inner(&self.path)
+    }
+}
+
 /// A blob of an item with its locations.
 #[derive(Debug, Clone)]
 struct BlobRow {
@@ -259,6 +269,8 @@ type Loaded = (ItemRow, Vec<BlobRow>, Vec<String>);
 
 /// [`Skipped::reason`] of an online-only cloud file (not on this computer).
 pub const CLOUD_REASON: &str = "cloud file not downloaded yet";
+/// Why an item waits whose files are in a folder of the library that is not there now.
+const UNAVAILABLE_REASON: &str = "its folder is not connected";
 
 /// Load the items in scope with their blobs and locations.
 fn load(catalog: &Catalog, scope: &PlanScope) -> Result<Vec<Loaded>> {
@@ -367,13 +379,32 @@ fn relative_to<'a>(folder: &str, path: &'a str) -> &'a str {
     }
 }
 
+/// The folder of the library (its prefix) with a copy of most of an item's files; the
+/// library folder first.
+fn home_folder<'a>(blobs: &[(&BlobRow, Vec<&'a Loc>)]) -> &'a str {
+    let mut counts: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
+    for (_, locs) in blobs {
+        let mut folders: Vec<&str> = locs.iter().map(|l| l.folder()).collect();
+        folders.sort_unstable();
+        folders.dedup();
+        for folder in folders {
+            *counts.entry(folder).or_default() += 1;
+        }
+    }
+    let best = counts.values().max().copied().unwrap_or(0);
+    counts
+        .into_iter()
+        .find(|(_, n)| *n == best)
+        .map_or("", |(folder, _)| folder)
+}
+
 /// The deepest folder (`""`: the root) that holds a copy of every blob; ties go to the
 /// first in sort order.
 fn shared_folder(blobs: &[(&BlobRow, Vec<&Loc>)]) -> String {
     let mut candidates: BTreeSet<&str> = BTreeSet::new();
     for (_, locs) in blobs {
         for loc in locs {
-            let mut dir = parent_of(&loc.path);
+            let mut dir = parent_of(loc.inside());
             while !dir.is_empty() && candidates.insert(dir) {
                 dir = parent_of(dir);
             }
@@ -384,7 +415,7 @@ fn shared_folder(blobs: &[(&BlobRow, Vec<&Loc>)]) -> String {
         .filter(|dir| {
             blobs
                 .iter()
-                .all(|(_, locs)| locs.iter().any(|l| under(dir, &l.path)))
+                .all(|(_, locs)| locs.iter().any(|l| under(dir, l.inside())))
         })
         .fold(None::<&str>, |best, dir| match best {
             Some(b) if b.matches('/').count() >= dir.matches('/').count() => Some(b),
@@ -548,11 +579,12 @@ struct Candidate {
     exists_on_disk: bool,
 }
 
-/// Build a filing plan for `scope` (see the module docs). `root` is the library folder.
+/// Build a filing plan for `scope` (see the module docs). `root` holds the library's folders:
+/// every file stays in the one it is in.
 pub fn plan_build(
     catalog: &Catalog,
     config: &LibraryConfig,
-    root: &Path,
+    root: &Roots,
     scope: &PlanScope,
 ) -> Result<Plan> {
     let tag_levels = &config.schema.tag_levels;
@@ -583,6 +615,16 @@ pub fn plan_build(
     let paths = crate::ontology::Paths::new(catalog.conn())?;
     let mut candidates: Vec<Candidate> = Vec::new();
     let mut spelling = FolderSpelling::new(root);
+    // Files in an additional folder that is not there now (a drive that is off) wait.
+    let away: HashSet<&str> = root
+        .extra()
+        .map(|(prefix, _)| prefix)
+        .filter(|prefix| !root.available(prefix))
+        .collect();
+    let reachable = |path: &str| {
+        let prefix = folders::split(path).0;
+        prefix.is_empty() || (!away.contains(prefix) && root.base(prefix).is_ok())
+    };
 
     for (item, blobs, cloud) in load(catalog, scope)? {
         let path = paths.get(catalog.conn(), crate::ontology::PathOf::Item, item.id)?;
@@ -610,7 +652,7 @@ pub fn plan_build(
             let present: Vec<&Loc> = blob
                 .locations
                 .iter()
-                .filter(|l| l.state == "present")
+                .filter(|l| l.state == "present" && reachable(&l.path))
                 .collect();
             if present.is_empty() {
                 complete = false;
@@ -620,6 +662,8 @@ pub fn plan_build(
                     path: blob.locations.first().map(|l| l.path.clone()),
                     reason: if pending.is_some() {
                         CLOUD_REASON.into()
+                    } else if blob.locations.iter().any(|l| l.state == "present") {
+                        UNAVAILABLE_REASON.into()
                     } else {
                         "file is missing".into()
                     },
@@ -633,12 +677,16 @@ pub fn plan_build(
         // stray duplicate elsewhere neither moves nor flattens the item's structure.
         let common = if chosen.len() > 1 {
             let common = shared_folder(&chosen);
+            let home = home_folder(&chosen).to_owned();
             for (_, locs) in &mut chosen {
                 let best = locs
                     .iter()
                     .enumerate()
-                    .filter(|(_, l)| under(&common, &l.path))
-                    .min_by_key(|(_, l)| (l.path.matches('/').count(), l.path.as_str()))
+                    .filter(|(_, l)| under(&common, l.inside()))
+                    .min_by_key(|(_, l)| {
+                        let path = l.inside();
+                        (l.folder() != home, path.matches('/').count(), path)
+                    })
                     .map(|(i, _)| i);
                 if let Some(i) = best {
                     let loc = locs.remove(i);
@@ -653,11 +701,11 @@ pub fn plan_build(
             let file = if chosen.len() == 1 {
                 file_name(&loc.path).to_owned()
             } else {
-                relative_to(&common, &loc.path).to_owned()
+                relative_to(&common, loc.inside()).to_owned()
             };
-            let original = match loc.path.strip_prefix(&format!("{fallback_prefix}/")) {
+            let original = match loc.inside().strip_prefix(&format!("{fallback_prefix}/")) {
                 Some(rest) if !fallback_prefix.is_empty() => rest.to_owned(),
-                _ => loc.path.clone(),
+                _ => loc.inside().to_owned(),
             };
             template.render(&|name| {
                 shelf
@@ -702,7 +750,7 @@ pub fn plan_build(
                 .iter()
                 .map(|(_, locs)| locs[0])
                 .filter(|loc| is_main_video(&loc.path))
-                .filter_map(|loc| Some((loc.path.as_str(), render(active, loc).ok()?)))
+                .filter_map(|loc| Some((loc.inside(), render(active, loc).ok()?)))
                 .collect()
         } else {
             Vec::new()
@@ -710,13 +758,13 @@ pub fn plan_build(
         let own_folder = active.parent_field() == Some(video::MOVIE);
         let target_of = |loc: &Loc| match &folder {
             None if !videos.is_empty() && !is_main_video(&loc.path) => {
-                companion_target(&loc.path, &videos, own_folder).ok_or_else(Vec::new)
+                companion_target(loc.inside(), &videos, own_folder).ok_or_else(Vec::new)
             }
             Some(dir) => {
                 let file = if chosen.len() == 1 {
                     file_name(&loc.path)
                 } else {
-                    relative_to(&common, &loc.path)
+                    relative_to(&common, loc.inside())
                 };
                 Ok(if dir.is_empty() {
                     file.to_owned()
@@ -731,7 +779,12 @@ pub fn plan_build(
         for (blob, locs) in &chosen {
             let targets: Vec<(&Loc, std::result::Result<String, Vec<String>>)> = locs
                 .iter()
-                .map(|l| (*l, target_of(l).map(|to| spelling.resolve(&to))))
+                .map(|l| {
+                    // Every file stays in its folder of the library.
+                    let to =
+                        target_of(l).map(|to| spelling.resolve(&folders::join(l.folder(), &to)));
+                    (*l, to)
+                })
                 .collect();
             if let Some((loc, _)) = targets
                 .iter()
@@ -861,7 +914,7 @@ pub fn plan_build(
 /// `image/saga` would file into `image/saga` on a case-insensitive volume while the
 /// catalog says `Image/Saga`, and the next plan would never settle.
 struct FolderSpelling<'a> {
-    root: &'a Path,
+    root: &'a Roots,
     /// Listing of each resolved folder: `path_key(name)` → names (NFC) of subfolders.
     listings: HashMap<String, HashMap<String, Vec<String>>>,
     /// Folders this plan creates: `path_key(path)` → spelling.
@@ -869,7 +922,7 @@ struct FolderSpelling<'a> {
 }
 
 impl<'a> FolderSpelling<'a> {
-    fn new(root: &'a Path) -> FolderSpelling<'a> {
+    fn new(root: &'a Roots) -> FolderSpelling<'a> {
         FolderSpelling {
             root,
             listings: HashMap::new(),
@@ -903,9 +956,10 @@ impl<'a> FolderSpelling<'a> {
         let Some((dirs, file)) = rel.rsplit_once('/') else {
             return rel.to_owned();
         };
-        let mut resolved = String::new();
+        let (prefix, inside) = folders::split(dirs);
+        let mut resolved = prefix.to_owned();
         let mut on_disk = true;
-        for segment in dirs.split('/') {
+        for segment in inside.split('/').filter(|s| !s.is_empty()) {
             let wanted: String = segment.nfc().collect();
             let existing = if on_disk {
                 let names = self.subfolders(&resolved).get(&path_key(&wanted)).cloned();
@@ -942,14 +996,14 @@ impl<'a> FolderSpelling<'a> {
 /// Checks target paths against what is on disk (see [`TargetCheck::problem`]), caching
 /// per folder.
 struct TargetCheck<'a> {
-    root: &'a Path,
+    root: &'a Roots,
     filter: &'a crate::scan::walk::Filter,
     /// Relative folder → its problem, if any.
     folders: HashMap<String, Option<String>>,
 }
 
 impl<'a> TargetCheck<'a> {
-    fn new(root: &'a Path, filter: &'a crate::scan::walk::Filter) -> TargetCheck<'a> {
+    fn new(root: &'a Roots, filter: &'a crate::scan::walk::Filter) -> TargetCheck<'a> {
         TargetCheck {
             root,
             filter,
@@ -977,8 +1031,10 @@ impl<'a> TargetCheck<'a> {
 
     /// Why the file must not be moved to `to`, if it must not.
     fn problem(&mut self, to: &str) -> Option<String> {
-        let mut dir = String::new();
-        for segment in parent_of(to).split('/').filter(|s| !s.is_empty()) {
+        // The additional folder itself is where the user said it is.
+        let (prefix, inside) = folders::split(parent_of(to));
+        let mut dir = prefix.to_owned();
+        for segment in inside.split('/').filter(|s| !s.is_empty()) {
             if !dir.is_empty() {
                 dir.push('/');
             }
@@ -1003,7 +1059,7 @@ impl<'a> TargetCheck<'a> {
 
 /// Whether something already exists at `rel` on disk (case-insensitively on the usual
 /// filesystems, as the OS sees it).
-fn path_taken(root: &Path, rel: &str) -> bool {
+fn path_taken(root: &Roots, rel: &str) -> bool {
     std::fs::symlink_metadata(fsops::long_path(&fsops::abs_path(root, rel))).is_ok()
 }
 

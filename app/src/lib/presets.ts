@@ -1,39 +1,51 @@
 import { BookOpen, Clapperboard, Dices, Library, Shapes, Tv, type LucideIcon } from "lucide-react";
 
 /** Frontend-only presentation for presets (icon, friendlier blurb, example path). */
-export const PRESET_META: Record<string, { icon: LucideIcon; blurb: string; example: string[]; sample: Record<string, string> }> = {
+export const PRESET_META: Record<string, { icon: LucideIcon; noun: string; blurb: string; /** A folder one might leave as it is. */ kept: string; example: string[]; sample: Record<string, string> }> = {
   comics: {
     icon: Library,
+    noun: "comics",
+    kept: "Unsorted scans",
     blurb: "Graphic novels and trades, sorted by publisher and series.",
     example: ["Image", "Saga", "Saga v01.cbz"],
     sample: { publisher: "Image", series: "Saga", volume: "1", subtitle: "Book One", year: "2012", ext: "cbz", title: "Saga", file: "Saga v01.cbz" },
   },
   ttrpg: {
     icon: Dices,
+    noun: "tabletop RPG",
+    kept: "Maps",
     blurb: "Rulebooks, adventures and maps, grouped by game and edition.",
     example: ["D&D", "5e", "Core Rulebooks", "Player's Handbook", "PHB.pdf"],
     sample: { system: "D&D", edition: "5e", category: "Core Rulebooks", product: "Player's Handbook", ext: "pdf", file: "PHB.pdf", title: "Player's Handbook" },
   },
   books: {
     icon: BookOpen,
+    noun: "books",
+    kept: "Course notes",
     blurb: "Novels and non-fiction, sorted by author and series.",
-    example: ["Ursula K. Le Guin", "Earthsea", "A Wizard of Earthsea.epub"],
+    example: ["Ursula K. Le Guin", "Earthsea", "01 - A Wizard of Earthsea.epub"],
     sample: { author: "Ursula K. Le Guin", series: "Earthsea", series_index: "1", title: "A Wizard of Earthsea", ext: "epub", file: "A Wizard of Earthsea.epub" },
   },
   movies: {
     icon: Clapperboard,
+    noun: "movie",
+    kept: "Home videos",
     blurb: "Films, each in a folder of its own with its subtitles and poster.",
     example: ["Inception (2010)", "Inception (2010) - 1080p.mkv"],
     sample: { movie: "Inception (2010)", title: "Inception", year: "2010", quality: "1080p", ext: "mkv", file: "Inception.2010.1080p.mkv" },
   },
   tv: {
     icon: Tv,
+    noun: "TV",
+    kept: "Recordings",
     blurb: "Series, sorted by show and season, one item per episode.",
-    example: ["The Wire", "Season 01", "S01E02 - The Detail.mkv"],
+    example: ["The Wire", "Season 01", "The Wire - S01E02 - The Detail - 720p.mkv"],
     sample: { show: "The Wire", season: "Season 01", code: "S01E02", episode_title: "The Detail", title: "The Detail", quality: "720p", ext: "mkv", file: "the.wire.s01e02.mkv" },
   },
   custom: {
     icon: Shapes,
+    noun: "custom",
+    kept: "Archive",
     blurb: "Start simple and design your own folder structure.",
     example: ["Category", "Document.pdf"],
     sample: { category: "Reference", file: "Document.pdf", ext: "pdf", title: "Document" },

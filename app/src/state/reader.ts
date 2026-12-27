@@ -1,7 +1,8 @@
 // Which item the reader shows (it lies over the library, which stays as it was underneath).
 import { create } from "zustand";
-import type { ContentAt, ItemSummary, ReadingStatus } from "../api";
-import { keys, queryClient } from "../api/queries";
+import { api, type ContentAt, type ItemSummary, type ReadingStatus, type ReadingTarget } from "../api";
+import { invalidateLibrary, keys, libKey, queryClient } from "../api/queries";
+import { toast } from "../ui";
 import type { ItemPage } from "../api";
 import { load, save, useUI } from "./store";
 
@@ -15,7 +16,7 @@ export interface ContentTarget {
   /** The hit's snippet, shown when the words can't be found on the page. */
   snippet?: string;
   /**
-   * The search the hit came from ("Inside books"): the reader asks for the book's other matching
+   * The search the hit came from ("Inside files"): the reader asks for the book's other matching
    * pages, to move between them.
    */
   search?: { text: string; uid: string };
@@ -158,9 +159,43 @@ export const canRead = (item: Pick<ItemSummary, "readKind"> | null | undefined) 
 export function applyReading(uid: string, change: { reading?: ReadingStatus; progress?: number | null }) {
   const root = useUI.getState().library?.root;
   if (!root) return;
-  const patch = <T extends ItemSummary>(it: T): T => (it.uid === uid ? { ...it, ...change } : it);
+  let marked = false;
+  const patch = <T extends ItemSummary>(it: T): T => {
+    if (it.uid !== uid) return it;
+    if (change.reading && change.reading !== it.reading) marked = true;
+    return { ...it, ...change };
+  };
   queryClient.setQueriesData<{ pages: ItemPage[]; pageParams: unknown[] }>({ queryKey: [...keys.items(root, {}).slice(0, 3)] }, (data) =>
     data?.pages ? { ...data, pages: data.pages.map((p) => ({ ...p, items: p.items.map(patch) })) } : data,
   );
   queryClient.setQueryData<ItemSummary>(keys.item(root, uid), (it) => (it ? patch(it) : it));
+  if (marked) refreshCounts(root);
+}
+
+/** What counts reading statuses: the shows and "Browse by". */
+function refreshCounts(root: string) {
+  void queryClient.invalidateQueries({ queryKey: keys.shows(root) });
+  void queryClient.invalidateQueries({ queryKey: [...libKey(root), "facetCounts"] });
+}
+
+/** Mark several items (or a show, or a season) at once; `what` names them in the message ("4 items"). */
+export async function markReading(target: ReadingTarget, reading: ReadingStatus, what: string, word: string) {
+  try {
+    await api.itemsSetReading(target, reading);
+    toast({ tone: "success", title: `Marked ${what} as “${word}”` });
+  } catch (e) {
+    toast({ tone: "error", title: "Couldn’t save that", description: String(e) });
+  }
+  void invalidateLibrary();
+}
+
+/** The listed items among `uids` (what the app has loaded of them). */
+export function loadedItems(uids: string[]): ItemSummary[] {
+  const root = useUI.getState().library?.root;
+  if (!root) return [];
+  const want = new Set(uids);
+  const found = new Map<string, ItemSummary>();
+  for (const [, data] of queryClient.getQueriesData<{ pages: ItemPage[] }>({ queryKey: [...keys.items(root, {}).slice(0, 3)] }))
+    for (const page of data?.pages ?? []) for (const it of page.items) if (want.has(it.uid)) found.set(it.uid, it);
+  return [...found.values()];
 }

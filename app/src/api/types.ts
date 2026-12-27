@@ -22,6 +22,8 @@ export interface LibraryInfo {
   types: string[];
   /** Types left out of the lists unless shown (Map, Token). */
   hiddenTypes: string[];
+  /** File extensions the scan looks for (empty: every file). */
+  extensions: string[];
   /** What the user should know about this library, found when it was opened. */
   warnings: LibraryWarning[];
   /**
@@ -207,7 +209,52 @@ export interface ItemSummary {
    * (CBZ + PDF of the same volume: two). Extras and supplements are left out. May be empty.
    */
   formats: FileFormat[];
+  /**
+   * What is known about it, for lists: its fields over suggested ones over what its files and
+   * their names say (`year`, `author`, `quality`, `show`, `season`, `code`, `episode_title`, …).
+   */
+  facts: Record<string, string>;
+  /** Folder of its main file, relative to the library ("": the library folder). */
+  folder: string;
+  /** When it was first seen (ISO). */
+  added: string;
 }
+
+export interface Season {
+  name: string;
+  episodes: number;
+  watched: number;
+}
+
+/** `shows_list`: a show of a TV library. */
+export interface Show {
+  /** Names it in `ItemQuery.show`; "" for videos of no show (listed last). */
+  key: string;
+  name: string;
+  episodes: number;
+  watched: number;
+  watching: number;
+  /** In order, specials and extras last. */
+  seasons: Season[];
+  coverUid: string;
+  /** The next episode to watch, for a show that was begun and isn't finished. */
+  next: { uid: string; code: string | null; title: string | null } | null;
+  /** The show's poster, else its first episode's cover. */
+  thumb: string | null;
+  nextThumb: string | null;
+}
+
+/** `folder_guess`: what a folder seems to hold, by its files' names. */
+export interface FolderGuess {
+  /** The preset that fits, or null when the folder doesn't say. */
+  kind: string | null;
+  mostly: "videos" | "comics" | "ebooks" | "pdfs" | "images" | "audio" | null;
+  count: number;
+  files: number;
+}
+
+/** What `items_set_reading` changes: these items, or a show's episodes (all, or one season's). */
+export type ReadingTarget = { uids: string[] } | { show: string; season?: string };
 
 export type ReadingStatus = "unmarked" | "reading" | "read";
 export type ReadKind = "comic" | "image" | "pdf" | "epub";
@@ -520,6 +567,19 @@ export interface TagValue {
   count: number;
 }
 
+/** An additional folder of the library (Settings › General); paths in it start with `name:`. */
+export interface LibraryFolder {
+  name: string;
+  /** Where it is on this computer; null when it was never located here. */
+  path: string | null;
+  /** Where it was when it was added (maybe on another computer). */
+  hint: string;
+  /** It is there now. */
+  available: boolean;
+  /** Items with a file in it. */
+  items: number;
+}
+
 /** A folder of the library on disk that holds items (directly or in subfolders). */
 export interface FolderInfo {
   /** "/"-separated from the library folder ("D&D/5e"). */
@@ -594,20 +654,26 @@ export interface FacetValue {
 
 export type SmartList = "all" | "recent" | "review" | "unsorted" | "duplicates" | "missing";
 
+export type ItemSort = "title" | "added" | "size" | "year" | "aired";
+
 export interface ItemQuery {
   list?: SmartList;
   /** Restrict to a place in the tree (items with every one of these values; a tree row's `path`) or a free tag. */
   place?: number[];
   search?: string;
   /**
-   * Tag filters (`FacetValue.key`s, "t:12" / "d:1990" / "f:PDF"): values of one group are ORed, groups are ANDed.
+   * Tag filters (`FacetValue.key`s, "t:12" / "d:1990" / "f:PDF" / "s:read"): values of one group are ORed, groups are ANDed.
    */
   tags?: string[];
   /** Item types left out (the library's hidden types, unless shown). */
   hideTypes?: string[];
   /** Only items with a file under this folder of the library ("D&D/5e"). */
   folder?: string;
-  sort?: "title" | "added" | "size";
+  /** The episodes of a show (`Show.key`), in order unless `sort` is given. */
+  show?: string;
+  sort?: ItemSort;
+  /** The other way round (titles Z–A, the others smallest or oldest first). */
+  reverse?: boolean;
   /** Opaque keyset cursor from a previous page. */
   cursor?: string | null;
   limit?: number;
@@ -625,6 +691,8 @@ export interface LibraryStats {
   unsorted: number;
   duplicates: number;
   missing: number;
+  /** Items with a PDF or EPUB: "Inside files" can search them. */
+  searchable: number;
   /** Items whose files are not where the template says they belong. */
   toOrganize: number;
   /** Items that have a place (accepted in review) but whose files were not moved yet. */
@@ -828,6 +896,8 @@ export interface ScanProgress {
   excluded?: number;
   /** On "done": empty files that were left out. */
   skippedEmpty?: number;
+  /** On "done": additional folders that aren't there now (names); their files were left as they were. */
+  unavailableFolders?: string[];
   /** On "done": files an interrupted organize left under a temporary name (library paths). */
   parked?: string[];
   /** On "done": online-only cloud files that were never read (they show as greyed items). */

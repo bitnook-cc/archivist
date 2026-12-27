@@ -10,8 +10,18 @@ import { Button, Dialog, Loading, ProgressBar, toast } from "../../ui";
  * this computer with an honest estimate, how far reading has come, and the space search indexes
  * take on this computer. Changes apply right away (they are not part of the settings draft).
  */
-export function SearchPane() {
+export function SearchPane({ spaceOnly = false }: { /** A library without text to search: only the space other libraries use. */ spaceOnly?: boolean }) {
   const overview = useIndexOverview();
+  if (spaceOnly)
+    return (
+      <div className="pane">
+        <header className="pane__head">
+          <h2>Search indexes</h2>
+          <p>Your other libraries keep the text of their files on this computer to search it. Videos have none.</p>
+        </header>
+        <Space />
+      </div>
+    );
   return (
     <div className="pane">
       <header className="pane__head">

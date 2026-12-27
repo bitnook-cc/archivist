@@ -1,4 +1,4 @@
-// "Inside books" (indexing design §2.2): pages that contain the words, grouped by book, best first.
+// "Inside files" (indexing design §2.2): pages that contain the words, grouped by book, best first.
 // A hit opens the file that matched at that page, with the words marked; the arrow keys move
 // through the hits and Enter opens one.
 import { useQuery } from "@tanstack/react-query";
@@ -49,14 +49,14 @@ export function InsideResults() {
 
   if (!text)
     return (
-      <EmptyState icon={<TextSearch size={26} />} title="Search inside your books">
+      <EmptyState icon={<TextSearch size={26} />} title="Search inside your files">
         Type a few words and press Enter. Archivist finds the pages they’re on.
       </EmptyState>
     );
-  if (found.isLoading) return <Loading label="Searching inside your books…" />;
+  if (found.isLoading) return <Loading label="Searching inside your files…" />;
   if (found.isError)
     return (
-      <EmptyState icon={<TriangleAlert size={26} />} title="Couldn’t search inside your books" action={<Button onClick={() => found.refetch()}>Try again</Button>}>
+      <EmptyState icon={<TriangleAlert size={26} />} title="Couldn’t search inside your files" action={<Button onClick={() => found.refetch()}>Try again</Button>}>
         {String(found.error).replace(/^Error: /, "")}
       </EmptyState>
     );

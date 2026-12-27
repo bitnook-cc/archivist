@@ -19,7 +19,7 @@ const page = (over: Partial<InsidePage> = {}): InsidePage => ({
   ...over,
 });
 
-describe("Inside books results", () => {
+describe("Inside files results", () => {
   it("says the printed page number when there is one, else the page counted from 1", () => {
     expect(pageLabel({ page: 196, label: "195" })).toBe("p. 195");
     expect(pageLabel({ page: 196, label: null })).toBe("page 197");

@@ -4,7 +4,7 @@ import { CalendarRange, ChevronRight, Folder, Pencil, Plus, Trash2 } from "lucid
 import { useState, type FormEvent } from "react";
 import type { Facet, TagValue } from "../../api";
 import { useFacetAdd, useFacetRemove, useFacetRename, useFacets, useNodeMerge, useNodeRename, useTagRuleRemove, useTagRules, useTagValues, settle } from "../../api/queries";
-import { plural } from "../../lib/format";
+import { plural, showPath } from "../../lib/format";
 import { useBusy } from "../../state/store";
 import { BUSY_HINT } from "../../state/store";
 import { Button, DropdownMenu, IconButton, Loading, TextField, toast } from "../../ui";
@@ -91,8 +91,8 @@ function FolderRules() {
           {rules.data.map((r) => (
             <li key={r.id} className="folder-rules__row">
               <Folder size={14} aria-hidden className="folder-rules__icon" />
-              <span className="folder-rules__folder" title={r.folder}>
-                {r.folder}
+              <span className="folder-rules__folder" title={showPath(r.folder)}>
+                {showPath(r.folder)}
               </span>
               <span className="folder-rules__tag">
                 {groupLabel(r.facet)}: <strong>{r.value}</strong>

@@ -600,7 +600,7 @@ fn unreadable_root_is_an_error_not_a_mass_deletion() {
     let gone = dir.path().join("unplugged drive");
     let result = archivist_core::scan::scan(
         &mut catalog,
-        &gone,
+        &archivist_core::Roots::single(&gone),
         &ScanConfig::default(),
         &NoProgress,
         &AtomicBool::new(false),

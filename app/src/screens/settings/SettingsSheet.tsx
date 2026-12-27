@@ -3,7 +3,7 @@ import { useEffect, useState, type DragEvent, type ReactNode } from "react";
 import type { LibrarySettings } from "../../api";
 import { api } from "../../api";
 import { useBackups, useFacets, useFolders, usePresets, useSaveSettings, useSettings, useVersion } from "../../api/queries";
-import { formatBytes, formatDate, levelLabel, relativeTime } from "../../lib/format";
+import { formatBytes, formatDate, isVideoLibrary, levelLabel, relativeTime, showPath } from "../../lib/format";
 import { handleOutcome, whileSwitching } from "../../state/openFlow";
 import { skippedText, useBusy } from "../../state/store";
 import { useUpdate } from "../../state/updates";
@@ -14,7 +14,9 @@ import logo from "../../../app-icon.svg";
 import { LookupsPane } from "./LookupsPane";
 import { AssistantPane, TypesPane } from "./AssistantPane";
 import { SearchPane } from "./SearchPane";
+import { useIndexList } from "../../state/indexing";
 import { TagsPane } from "./TagsPane";
+import { LibraryFoldersField } from "./AdditionalFolders";
 import { askDeleteLibrary } from "./DeleteLibrary";
 import "./settings.css";
 
@@ -44,7 +46,11 @@ export function SettingsSheet() {
   const [draft, setDraft] = useState<LibrarySettings | null>(null);
   // The section shown lives in the store, so Back and Forward can go through them (state/navigation.ts).
   const wanted = useUI((s) => s.settingsSection);
-  const section: Section = SECTIONS.some((x) => x.id === wanted) ? (wanted as Section) : "general";
+  // Videos have no text to search. The space the other libraries' indexes take can still be freed here.
+  const video = isVideoLibrary(useUI((s) => s.library?.kind));
+  const indexes = useIndexList(open && video);
+  const sections = !video ? SECTIONS : SECTIONS.flatMap((s) => (s.id !== "search" ? [s] : indexes.data?.indexes.length ? [{ ...s, label: "Search indexes" }] : []));
+  const section: Section = sections.some((x) => x.id === wanted) ? (wanted as Section) : "general";
   const setSection = (settingsSection: Section) => useUI.setState({ settingsSection });
 
   useEffect(() => {
@@ -97,7 +103,7 @@ export function SettingsSheet() {
       ) : (
         <div className="settings">
           <nav className="settings__nav" aria-label="Settings sections">
-            {SECTIONS.map((s) => (
+            {sections.map((s) => (
               <button
                 key={s.id}
                 type="button"
@@ -126,7 +132,7 @@ export function SettingsSheet() {
             {section === "tags" && <TagsPane />}
             {section === "lookups" && <LookupsPane />}
             {section === "assistant" && <AssistantPane />}
-            {section === "search" && <SearchPane />}
+            {section === "search" && <SearchPane spaceOnly={video} />}
             {section === "backups" && <Backups />}
           </div>
         </div>
@@ -150,7 +156,6 @@ function PaneHead({ title, children }: { title: string; children?: ReactNode }) 
 }
 
 function General({ draft, update }: PaneProps) {
-  const library = useUI((s) => s.library)!;
   const presets = usePresets();
   const meta = presetMeta(draft.kind);
   const Icon = meta.icon;
@@ -168,11 +173,9 @@ function General({ draft, update }: PaneProps) {
             <p className="muted">{meta.blurb}</p>
           </div>
         </div>
+        <p className="field__hint">Set when the library was created. For another kind, delete this library (your files stay) and create it again.</p>
       </div>
-      <div className="field">
-        <span className="field__label">Folder</span>
-        <p className="settings__path" data-selectable>{library.root}</p>
-      </div>
+      <LibraryFoldersField />
       <div className="field">
         <span className="field__label">Organizing</span>
         <Segmented
@@ -387,7 +390,7 @@ function Folders({ draft, update }: PaneProps) {
   );
 }
 
-/** Folders left as they are: catalogued, but never given a place or moved (Maps, Tokens). */
+/** Folders left as they are: catalogued, but never given a place or moved (such as Maps in a library of rulebooks). */
 function KeptFolders({ draft, update }: PaneProps) {
   const [folder, setFolder] = useState("");
   const folders = useFolders();
@@ -405,8 +408,8 @@ function KeptFolders({ draft, update }: PaneProps) {
         {kept.length === 0 && <li className="rules__empty">Every folder is organized.</li>}
         {kept.map((k) => (
           <li key={k} className="rule">
-            <code>{k}</code>
-            <IconButton label={`Organize ${k} again`} icon={<X size={14} />} size="sm" onClick={() => update({ keptFolders: kept.filter((x) => x !== k) })} />
+            <code>{showPath(k)}</code>
+            <IconButton label={`Organize ${showPath(k)} again`} icon={<X size={14} />} size="sm" onClick={() => update({ keptFolders: kept.filter((x) => x !== k) })} />
           </li>
         ))}
       </ul>
@@ -417,7 +420,7 @@ function KeptFolders({ draft, update }: PaneProps) {
           add();
         }}
       >
-        <TextField aria-label="A folder to leave as it is" mono value={folder} onChange={(e) => setFolder(e.target.value)} placeholder="Maps" list="kept-folder-options" wrapClassName="rules__field" />
+        <TextField aria-label="A folder to leave as it is" mono value={folder} onChange={(e) => setFolder(e.target.value)} placeholder={presetMeta(draft.kind).kept} list="kept-folder-options" wrapClassName="rules__field" />
         <datalist id="kept-folder-options">
           {(folders.data ?? []).map((f) => (
             <option key={f.path} value={f.path} />

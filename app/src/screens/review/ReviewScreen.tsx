@@ -137,7 +137,7 @@ export function ReviewScreen() {
       toast({
         tone: "success",
         title: `Accepted ${plural(n, "item")}`,
-        description: items.length > ids.length ? "Now let’s look at the rest." : undefined,
+        description: items.length > ids.length ? "The rest is next." : undefined,
         // Nothing has moved yet: the placements can be taken back (F14).
         action: {
           label: "Undo",
@@ -167,9 +167,11 @@ export function ReviewScreen() {
           <button type="button" role="tab" aria-selected={tab === "items"} className={["tab", tab === "items" && "is-active"].filter(Boolean).join(" ")} onClick={() => setTab("items")}>
             Items <Count value={items.length} tone={tab === "items" ? "primary" : "neutral"} />
           </button>
-          <button type="button" role="tab" aria-selected={tab === "tags"} className={["tab", tab === "tags" && "is-active"].filter(Boolean).join(" ")} onClick={() => setTab("tags")}>
-            New names <Count value={nodes.length} tone={tab === "tags" ? "primary" : "neutral"} />
-          </button>
+          {(nodes.length > 0 || tab === "tags") && (
+            <button type="button" role="tab" aria-selected={tab === "tags"} className={["tab", tab === "tags" && "is-active"].filter(Boolean).join(" ")} onClick={() => setTab("tags")}>
+              New names <Count value={nodes.length} tone={tab === "tags" ? "primary" : "neutral"} />
+            </button>
+          )}
           {(lateFiles.length > 0 || tab === "files") && (
             <button type="button" role="tab" aria-selected={tab === "files"} className={["tab", tab === "files" && "is-active"].filter(Boolean).join(" ")} onClick={() => setTab("files")}>
               Added files <Count value={lateFiles.length} tone={tab === "files" ? "primary" : "neutral"} />
@@ -252,7 +254,7 @@ export function ReviewScreen() {
   );
 }
 
-/** "We sorted 340 items. 312 look right — accept them?" */
+/** "Archivist sorted 340 items. 312 look right — accept them?" */
 function BulkHero({ summary, busy, onAccept, onReviewAll }: { summary: ReturnType<typeof reviewSummary>; busy: boolean; onAccept: () => void; onReviewAll: () => void }) {
   const { sure } = summary;
   const acceptRef = useRef<HTMLButtonElement>(null);

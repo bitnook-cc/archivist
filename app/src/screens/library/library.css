@@ -248,10 +248,15 @@
 .grid-card.is-selected .grid-card__cover {
   box-shadow: 0 0 0 3px var(--bg), 0 0 0 5px var(--primary), var(--shadow-md);
 }
-.grid-card__flag {
+.grid-card__marks {
   position: absolute;
   top: 6px;
   right: 6px;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+.grid-card__flag {
   width: 10px;
   height: 10px;
   border-radius: 50%;
@@ -262,7 +267,6 @@
 }
 .grid-card__flag--missing {
   background: var(--danger);
-  right: 20px;
 }
 .grid-card__text {
   display: flex;
@@ -294,32 +298,54 @@
 .table__head,
 .table__row {
   display: grid;
-  grid-template-columns: minmax(180px, 2.2fr) minmax(120px, 2fr) 72px 56px 118px 72px;
   align-items: center;
   gap: var(--space-3);
   padding: 0 var(--space-4);
 }
-/* By the room the content column has (the details panel beside it takes some): the year
-   goes first, then the size (both are in Details), so the list never scrolls sideways. */
-@container content (max-width: 760px) {
-  .table__head,
-  .table__row {
-    grid-template-columns: minmax(140px, 2fr) minmax(72px, 1.4fr) 66px 104px 64px;
-  }
-  .table__head > :nth-child(4),
-  .table__row > :nth-child(4) {
-    display: none;
-  }
+/* The columns come from columns.tsx, by the kind of library and the room the list has. */
+.table__sort {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 0;
+  border: 0;
+  background: none;
+  font: inherit;
+  color: inherit;
+  cursor: pointer;
 }
-@container content (max-width: 560px) {
-  .table__head,
-  .table__row {
-    grid-template-columns: minmax(120px, 1.4fr) minmax(64px, 1fr) 66px 104px;
-  }
-  .table__head > :nth-child(6),
-  .table__row > :nth-child(6) {
-    display: none;
-  }
+.table__sort:hover,
+.table__sort.is-sorted {
+  color: var(--text);
+}
+.table__sort:focus-visible {
+  outline: none;
+  border-radius: 3px;
+  box-shadow: 0 0 0 2px var(--focus-ring);
+}
+.table__head .table__num {
+  display: flex;
+  justify-content: flex-end;
+}
+.table__head > *,
+.table__row > * {
+  min-width: 0;
+}
+.table__row .truncate {
+  display: block;
+}
+.table__reading {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+}
+.table__group {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 100%;
+  padding: 0 var(--space-4);
 }
 .table__head {
   height: 30px;
@@ -1589,4 +1615,161 @@ button.chip:hover {
   margin-right: auto;
   color: var(--text-3);
   font-size: var(--text-sm);
+}
+
+/* ---------------------------------------------------------- read, watched (ReadMark.tsx) */
+.read-mark {
+  display: inline-grid;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  flex-shrink: 0;
+  border-radius: 50%;
+  box-shadow: 0 0 0 1.5px rgba(255, 255, 255, 0.9);
+}
+.read-mark--done {
+  background: var(--success);
+  color: #fff;
+}
+/* Begun: half filled. */
+.read-mark--started {
+  background: linear-gradient(90deg, var(--primary) 50%, #fff 50%);
+  border: 2px solid var(--primary);
+}
+.table__reading .read-mark {
+  width: 15px;
+  height: 15px;
+  box-shadow: none;
+}
+
+/* ---------------------------------------------------------- shows (ShowsView.tsx) */
+.shows {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 24px;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-6, 24px);
+}
+.shows__heading,
+.season-head h2 {
+  font-size: var(--text-lg);
+  font-weight: 600;
+}
+.shows__heading {
+  margin-bottom: var(--space-3);
+}
+.next-up,
+.shows__grid {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.next-up {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+  gap: var(--space-3);
+}
+.next-up__card {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  width: 100%;
+  padding: var(--space-2) var(--space-3) var(--space-2) var(--space-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--surface-1);
+  text-align: left;
+  cursor: pointer;
+}
+.next-up__card:hover {
+  border-color: var(--primary);
+}
+.next-up__text {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+.next-up__show {
+  font-weight: var(--weight-medium);
+}
+.next-up__episode {
+  font-size: var(--text-sm);
+  color: var(--text-2);
+}
+.next-up__play {
+  color: var(--primary);
+  flex-shrink: 0;
+}
+.shows__grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(132px, 1fr));
+  gap: 18px;
+}
+.show-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  width: 100%;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  text-align: left;
+  color: inherit;
+  cursor: pointer;
+}
+.show-card:hover .grid-card__cover {
+  transform: translateY(-2px);
+  box-shadow: var(--shadow-lg);
+}
+.next-up__card:focus-visible,
+.show-card:focus-visible .grid-card__cover {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+.show-card:focus-visible {
+  outline: none;
+}
+.grid-head {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 100%;
+}
+.season-head {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  height: 100%;
+}
+.season-head__count {
+  color: var(--text-2);
+  font-size: var(--text-sm);
+}
+
+/* ---------------------------------------------------------- several selected (Details) */
+.insp__stack {
+  display: flex;
+  justify-content: center;
+  padding: var(--space-3) 0;
+}
+.insp__stack .cover {
+  width: 72px;
+  flex-shrink: 0;
+  box-shadow: var(--shadow-md);
+}
+.insp__stack .cover + .cover {
+  margin-left: -34px;
+}
+.insp__actions {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: var(--space-2);
+}
+.preview__facts {
+  width: 100%;
 }

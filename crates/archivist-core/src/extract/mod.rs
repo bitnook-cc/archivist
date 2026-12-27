@@ -92,8 +92,10 @@ impl Signal {
     }
 }
 
-/// Signals from a blob's relative path (`dir`) and its file name.
+/// Signals from a blob's relative path (`dir`) and its file name. The name of an additional
+/// folder of the library says nothing about its files.
 pub fn path_signals(rel: &str) -> Vec<Signal> {
+    let rel = crate::folders::inner(rel);
     let (dir, name) = match rel.rfind('/') {
         Some(i) => (&rel[..i], &rel[i + 1..]),
         None => ("", rel),
@@ -533,7 +535,7 @@ fn path_key(path: &str) -> String {
 /// (`renderer`); without it PDFs are left for a later run.
 pub(crate) fn run(
     catalog: &mut Catalog,
-    root: &Path,
+    roots: &crate::folders::Roots,
     renderer: Option<&RenderConfig>,
     progress: &dyn AnalysisSink,
     cancel: &AtomicBool,
@@ -572,7 +574,7 @@ pub(crate) fn run(
             if i % 256 == 0 && cancel.load(Ordering::Relaxed) {
                 break;
             }
-            let key = path_key(&blob.path);
+            let key = path_key(crate::folders::inner(&blob.path));
             if blob.path_key.as_deref() == Some(key.as_str()) {
                 continue;
             }
@@ -611,7 +613,7 @@ pub(crate) fn run(
                     return None;
                 }
                 let abs = crate::filing::fsops::abs_path(
-                    root,
+                    roots,
                     blob.disk_path.as_deref().unwrap_or(&blob.path),
                 );
                 // PDFs: read by the PDFium helper process ([`pdf`]). Without one they
@@ -629,7 +631,7 @@ pub(crate) fn run(
                 }
                 // An "attempting" marker: if parsing kills the process, the file is
                 // skipped (no metadata) next time, until CONTENT_VERSION changes.
-                let marker = extract_marker(root, &blob.hash);
+                let marker = extract_marker(roots.main(), &blob.hash);
                 // Evicted to the cloud since the last scan: skip, retry later (C13).
                 let local = crate::cloud::ensure_local(&abs);
                 let guarded = local.is_ok() && has_content_extractor(&abs, &blob.media_type);
@@ -723,7 +725,7 @@ pub(crate) fn run(
         // The skip is recorded (content_ver is current): the crash markers can go.
         for (blob, _, fate) in &results {
             if *fate == Fate::Crashed {
-                crate::attempt::clear(&extract_marker(root, &blob.hash));
+                crate::attempt::clear(&extract_marker(roots.main(), &blob.hash));
             }
         }
     }

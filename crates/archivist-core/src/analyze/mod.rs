@@ -43,7 +43,6 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    path::Path,
     sync::atomic::{AtomicBool, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -178,7 +177,7 @@ fn is_classifier(vocab: &Vocab, name: &str) -> bool {
 #[allow(clippy::too_many_arguments)]
 pub fn analyze(
     catalog: &mut Catalog,
-    root: &Path,
+    roots: &crate::folders::Roots,
     schema: &Schema,
     seed: &BTreeMap<String, Vec<SeedNode>>,
     renderer: Option<&crate::thumbs::RenderConfig>,
@@ -187,7 +186,7 @@ pub fn analyze(
     cancel: &AtomicBool,
 ) -> Result<AnalyzeReport> {
     let mut report = AnalyzeReport {
-        extract: extract::run(catalog, root, renderer, progress, cancel)?,
+        extract: extract::run(catalog, roots, renderer, progress, cancel)?,
         ..AnalyzeReport::default()
     };
     if report.extract.cancelled || cancel.load(Ordering::Relaxed) {
@@ -331,19 +330,29 @@ fn analyze_round(
         current_path: None,
     });
     let vocab = Vocab::load(tx, levels.to_vec(), seed)?;
-    let files = load_files(tx)?;
-    let dirs = group::DirIndex::new(files.iter().map(|f| f.path.as_str()));
+    // Each folder of the library is grouped on its own, as if it were the library folder:
+    // its name is no evidence, and files in two folders never make one item by their place.
+    let folders = load_files(tx)?;
+    let dirs: HashMap<&str, group::DirIndex> = folders
+        .iter()
+        .map(|(prefix, files)| {
+            let index = group::DirIndex::new(files.iter().map(|f| f.path.as_str()));
+            (prefix.as_str(), index)
+        })
+        .collect();
     let classifier = |name: &str| is_classifier(&vocab, name);
     let shelf = Shelf::of(levels.iter().map(|l| l.type_id.as_str()));
-    let groups = match shelf {
-        Some(shelf) => video::plan(&files, shelf),
-        None => group::plan(&files, &dirs, products, &classifier),
-    };
-    for (i, g) in groups.iter().enumerate() {
-        if i % 256 == 0 && cancel.load(Ordering::Relaxed) {
-            return Ok(None);
+    for (prefix, files) in &folders {
+        let groups = match shelf {
+            Some(shelf) => video::plan(files, shelf),
+            None => group::plan(files, &dirs[prefix.as_str()], products, &classifier),
+        };
+        for (i, g) in groups.iter().enumerate() {
+            if i % 256 == 0 && cancel.load(Ordering::Relaxed) {
+                return Ok(None);
+            }
+            round.joined += apply_group(tx, files, g)?;
         }
-        round.joined += apply_group(tx, &files, g)?;
     }
     crate::attach::prune(tx)?;
     if let Some(shelf) = shelf {
@@ -369,7 +378,7 @@ fn analyze_round(
     // Items in a folder left as it is get no place and wait nowhere: `kept`.
     let (kept, items): (Vec<ItemRow>, Vec<ItemRow>) = load_items(tx)?
         .into_iter()
-        .partition(|item| organize.keeps(&item.path));
+        .partition(|item| organize.keeps(&crate::folders::join(&item.prefix, &item.path)));
     for item in &kept {
         tx.prepare_cached("DELETE FROM suggestions WHERE item_id = ?1")?
             .execute([item.id])?;
@@ -385,7 +394,8 @@ fn analyze_round(
         .iter()
         .map(|item| {
             if products && !item.folder {
-                dirs.product_dir_of(&item.path, &|n| is_classifier(&vocab, n))
+                dirs.get(item.prefix.as_str())?
+                    .product_dir_of(&item.path, &|n| is_classifier(&vocab, n))
                     .map(|(dir, _)| dir)
             } else {
                 None
@@ -621,7 +631,9 @@ pub(crate) fn prune_proposed(conn: &Connection) -> Result<usize> {
     )?)
 }
 
-fn load_files(conn: &Connection) -> Result<Vec<group::FileRef>> {
+/// The present files by the folder of the library they are in (its prefix, `""` first, see
+/// [`crate::folders`]), with their paths inside it.
+fn load_files(conn: &Connection) -> Result<BTreeMap<String, Vec<group::FileRef>>> {
     let mut stmt = conn.prepare(
         "SELECT b.hash, min(l.path),
                 i.grouping = 'auto' AND i.status IN ('inbox', 'proposed', 'kept') AND i.assigned_by IS NULL,
@@ -642,7 +654,15 @@ fn load_files(conn: &Connection) -> Result<Vec<group::FileRef>> {
             item: r.get(4)?,
         })
     })?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
+    let mut folders: BTreeMap<String, Vec<group::FileRef>> = BTreeMap::new();
+    for row in rows {
+        let mut file = row?;
+        let (prefix, inside) = crate::folders::split(&file.path);
+        let (prefix, inside) = (prefix.to_owned(), inside.to_owned());
+        file.path = inside;
+        folders.entry(prefix).or_default().push(file);
+    }
+    Ok(folders)
 }
 
 /// Join the members of a planned group into the main file's item. When that item is
@@ -968,11 +988,18 @@ struct ItemRow {
     /// `None` for a placeholder item (an online-only file never read): its evidence is
     /// its path and file name only.
     hash: Option<ContentHash>,
-    /// The main file's path; for a folder of images, the folder's: the folder is the
+    /// The folder of the library it is in (its prefix, see [`crate::folders`]).
+    prefix: String,
+    /// The main file's path in it; for a folder of images, the folder's: the folder is the
     /// item's own name, as a file name is for other items.
     path: String,
     /// A folder of images (it has `page` files).
     folder: bool,
+}
+
+fn split_folder(path: String) -> (String, String) {
+    let (prefix, inside) = crate::folders::split(&path);
+    (prefix.to_owned(), inside.to_owned())
 }
 
 /// Undecided items with their main blob's first present path, then undecided items
@@ -991,10 +1018,12 @@ fn load_items(conn: &Connection) -> Result<Vec<ItemRow>> {
     )?;
     let mut items: Vec<ItemRow> = Vec::new();
     let rows = stmt.query_map([], |r| {
+        let (prefix, path) = split_folder(r.get(2)?);
         Ok(ItemRow {
             id: r.get(0)?,
             hash: r.get(1)?,
-            path: r.get(2)?,
+            prefix,
+            path,
             folder: r.get(3)?,
         })
     })?;
@@ -1022,10 +1051,12 @@ fn load_items(conn: &Connection) -> Result<Vec<ItemRow>> {
          ORDER BY i.id",
     )?;
     let rows = stmt.query_map([], |r| {
+        let (prefix, path) = split_folder(r.get(1)?);
         Ok(ItemRow {
             id: r.get(0)?,
             hash: None,
-            path: r.get(1)?,
+            prefix,
+            path,
             folder: false,
         })
     })?;

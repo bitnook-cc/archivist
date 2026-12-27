@@ -3,6 +3,7 @@
 import { useEffect } from "react";
 import { create } from "zustand";
 import { api, type ThumbReady } from "../api";
+import { keys, queryClient } from "../api/queries";
 import { useUI } from "./store";
 
 interface CoverState {
@@ -32,12 +33,21 @@ export function useThumbEvents() {
   useEffect(() => {
     let off: (() => void) | undefined;
     let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
     api
-      .onThumbsReady((items) => useCovers.getState().add(items))
+      .onThumbsReady((items) => {
+        useCovers.getState().add(items);
+        // Shows carry their own posters: look again once covers stop coming in.
+        const library = useUI.getState().library;
+        if (library?.kind !== "tv") return;
+        clearTimeout(timer);
+        timer = setTimeout(() => void queryClient.invalidateQueries({ queryKey: keys.shows(library.root) }), 400);
+      })
       .then((u) => (cancelled ? u() : (off = u)))
       .catch(() => undefined);
     return () => {
       cancelled = true;
+      clearTimeout(timer);
       off?.();
     };
   }, []);

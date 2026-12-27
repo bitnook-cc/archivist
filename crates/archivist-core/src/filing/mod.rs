@@ -14,6 +14,7 @@ pub mod fsops;
 
 use crate::{
     catalog::{self, Catalog},
+    folders::Roots,
     hash::ContentHash,
     journal::{self, Entry, EntryState, Journal, JournalItem, JournalState, JOURNAL_FORMAT},
     library::{FilingMode, Library},
@@ -155,7 +156,7 @@ fn is_part_name(path: &str) -> bool {
 
 /// Context for one run.
 struct Ctx<'a> {
-    root: PathBuf,
+    root: Roots,
     meta: PathBuf,
     /// The configured inbox folder: emptied, it stays.
     inbox: String,
@@ -176,8 +177,8 @@ impl<'a> Ctx<'a> {
     }
 }
 
-fn root_of(library: &Library) -> PathBuf {
-    std::path::absolute(library.root()).unwrap_or_else(|_| library.root().to_owned())
+fn root_of(library: &Library) -> Roots {
+    library.roots().clone()
 }
 
 fn exists(path: &Path) -> bool {
@@ -247,7 +248,7 @@ fn verify(catalog: &Catalog, abs: &Path, catalog_path: &str, expected: ContentHa
 /// if needed, and refresh the owning item's search text.
 fn catalog_move(
     catalog: &mut Catalog,
-    root: &Path,
+    root: &Roots,
     from: &str,
     to: &str,
     to_disk: Option<&str>,
@@ -261,7 +262,7 @@ fn catalog_move(
 /// hash change; the later step records the stat.
 fn catalog_move_recorded(
     catalog: &mut Catalog,
-    root: &Path,
+    root: &Roots,
     from: &str,
     to: &str,
     to_disk: Option<&str>,
@@ -272,7 +273,7 @@ fn catalog_move_recorded(
 
 fn catalog_move_inner(
     catalog: &mut Catalog,
-    root: &Path,
+    root: &Roots,
     from: &str,
     to: &str,
     to_disk: Option<&str>,
@@ -441,6 +442,10 @@ fn transfer(
             )?;
             journal.entries[i].copied_to = None;
             return Ok(Ok(()));
+        }
+        if !ctx.root.available(ends.src) {
+            let name = crate::folders::split(ends.src).0.trim_end_matches(':');
+            return Ok(Err(format!("the folder \"{name}\" is not connected")));
         }
         return Ok(Err(format!("{} is no longer there", ends.src)));
     }

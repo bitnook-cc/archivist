@@ -41,6 +41,8 @@ next to them, in a small `.archivist` folder.
   your place.
 - **Keep your movies and shows too.** Archivist recognizes them by their file names, reads
   `.nfo` files and posters, and remembers what you watched. They play in your own video player.
+- **More than one folder.** A library can take in folders from other places, such as a second
+  drive: Library settings › General › Folders.
 - **Find anything.** Search titles, search inside every book, or press Ctrl+F in an open
   document.
 - **Tag in bulk.** Tag a selection, a whole folder, or each subfolder by its name, after a
@@ -214,6 +216,7 @@ archivist undo --last                          # put the last run back
 archivist history
 archivist providers                            # look-ups, and whether this computer allowed them
 archivist recent                               # recently opened libraries (shared with the app)
+archivist folder add E:\Films                  # more folders in this library (also: list, locate, remove)
 archivist delete-library                       # forget the library (.archivist and its index); files stay
 archivist info                                 # configuration and location warnings
 archivist index --on                           # search inside books: index the PDFs' text here
@@ -237,6 +240,8 @@ macOS, `~/.cache/archivist/indexes` on Linux.
 
 - **Per library:** `.archivist/library.toml` (schema, filing, skip rules, look-up
   definitions) and the catalog, inside the library folder.
+- **Per computer:** where a library's additional folders are (`library-folders.json`), beside
+  the search indexes' folder.
 - **Per user:** one folder shared by the app and the CLI, holding the machine id, which
   look-ups this computer allowed (`provider-approvals.json`) and the recent libraries
   (`recent.json`):

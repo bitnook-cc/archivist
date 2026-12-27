@@ -32,6 +32,7 @@ pub mod cloud;
 pub mod delete;
 pub mod extract;
 pub mod filing;
+pub mod folders;
 pub mod forget;
 pub mod format;
 pub mod hash;
@@ -70,6 +71,7 @@ pub use catalog::{
 pub use delete::DeleteReport;
 pub use extract::unpack;
 pub use filing::{FilingProgress, FilingReport, FilingSink};
+pub use folders::{FolderConfig, LibraryFolder, Roots};
 pub use forget::ForgetReport;
 pub use hash::ContentHash;
 pub use journal::{history_at, iso_utc, HistoryEntry, Journal, JournalState};

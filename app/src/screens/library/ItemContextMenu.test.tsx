@@ -1,5 +1,6 @@
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { useUI } from "../../state/store";
 import { setBackend, type Backend, type FileEntry, type Item, type ItemSummary } from "../../api";
 import { useToasts } from "../../ui";
 import { fileToShow, ItemContextMenu } from "./ItemContextMenu";
@@ -78,6 +79,33 @@ describe("fileToShow", () => {
     expect(fileToShow([file("a.jpg", { role: "extra" }), file("b.pdf")])?.path).toBe("b.pdf");
     expect(fileToShow([file("b.pdf", { preferred: true, state: "missing" }), file("c.zip", { role: "extra" })])?.path).toBe("c.zip");
     expect(fileToShow([file("b.pdf", { state: "missing" })])).toBeUndefined();
+  });
+});
+
+describe("several selected items", () => {
+  it("are all marked by a right-click on one of them", async () => {
+    const itemsSetReading = vi.fn(async () => 2);
+    setBackend({ itemsSetReading } as unknown as Backend);
+    const formats = [{ format: "MKV", namedAs: null }];
+    const eps = ["e1", "e2", "e3"].map((uid) => ({ uid, title: uid, reading: "unmarked", readKind: null, formats, missing: false })) as unknown as ItemSummary[];
+    useUI.setState({ selection: ["e1", "e2"], selectedUid: "e2" });
+    render(
+      <ItemContextMenu items={eps} onActivate={vi.fn()}>
+        <div role="listbox">
+          <div role="option" id="item-e1">Pilot</div>
+          <div role="option" id="item-e3">Finale</div>
+        </div>
+      </ItemContextMenu>,
+    );
+    fireEvent.contextMenu(screen.getByText("Pilot"));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Mark as watched" }));
+    await waitFor(() => expect(itemsSetReading).toHaveBeenCalledWith({ uids: ["e1", "e2"] }, "read"));
+    expect(useUI.getState().selection).toEqual(["e1", "e2"]);
+    // An item outside the selection is chosen instead.
+    fireEvent.contextMenu(screen.getByText("Finale"));
+    await screen.findByRole("menuitem", { name: "Play" });
+    expect(useUI.getState().selectedUid).toBe("e3");
+    useUI.setState({ selection: [], selectedUid: null });
   });
 });
 

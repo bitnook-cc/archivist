@@ -3,7 +3,8 @@
 //! and shows each group's label; "facet" is only the internal word.
 //!
 //! Filter keys on the wire: `t:<tag id>` for a tag, `d:<decade>` for a decade,
-//! `f:<file type>` for a file type (`f:PDF`).
+//! `f:<file type>` for a file type (`f:PDF`), `s:<status>` for a reading status
+//! (`s:read`).
 
 use crate::{
     dto::{Facet, FacetCounts, FacetValue, ItemQuery, ItemTag, TagValue},
@@ -24,6 +25,7 @@ pub struct FilterKeys {
     pub tags: Vec<i64>,
     pub decades: Vec<i64>,
     pub formats: Vec<String>,
+    pub reading: Vec<String>,
 }
 
 /// `t:12` / `d:1990` / `f:PDF` keys → tag ids, decades and file types; unknown keys
@@ -43,6 +45,12 @@ pub fn filter_keys(keys: &[String]) -> FilterKeys {
             let format = format.to_ascii_uppercase();
             if !out.formats.contains(&format) {
                 out.formats.push(format);
+            }
+        } else if let Some(status) = key.strip_prefix("s:") {
+            if archivist_core::catalog::reading::STATUSES.contains(&status)
+                && !out.reading.iter().any(|s| s == status)
+            {
+                out.reading.push(status.to_owned());
             }
         }
     }
@@ -113,9 +121,14 @@ pub fn facet_counts(
                 .values
                 .into_iter()
                 .map(|v| FacetValue {
-                    key: match (v.node, v.decade, v.format) {
+                    key: match (
+                        v.node,
+                        v.decade,
+                        v.format.or(v.reading.map(|r| format!("s:{r}"))),
+                    ) {
                         (Some(id), _, _) => format!("t:{id}"),
                         (None, Some(decade), _) => format!("d:{decade}"),
+                        (None, None, Some(s)) if s.starts_with("s:") => s,
                         (None, None, Some(format)) => format!("f:{format}"),
                         (None, None, None) => String::new(),
                     },
@@ -228,7 +241,8 @@ mod tests {
     #[test]
     fn keys_parse() {
         let keys: Vec<String> = [
-            "t:12", "d:1990", "t:12", "x:1", "t:abc", "d:2000", "f:pdf", "f:PDF", "f:",
+            "t:12", "d:1990", "t:12", "x:1", "t:abc", "d:2000", "f:pdf", "f:PDF", "f:", "s:read",
+            "s:seen",
         ]
         .iter()
         .map(|s| (*s).to_owned())
@@ -238,6 +252,7 @@ mod tests {
             FilterKeys {
                 tags: vec![12],
                 decades: vec![1990, 2000],
+                reading: vec!["read".into()],
                 formats: vec!["PDF".into()],
             }
         );

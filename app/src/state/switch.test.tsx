@@ -31,7 +31,7 @@ const lib = (root: string, session: number): LibraryInfo => ({
   template: "",
   organize: true,
   types: [],
-  hiddenTypes: [],
+  hiddenTypes: [], extensions: [],
   warnings: [],
   session,
 });

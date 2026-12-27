@@ -46,6 +46,8 @@ import type {
   ReaderContent,
   InsideResults,
   ReadingStatus,
+  Show,
+  FolderGuess,
   RecentLibrary,
   ScanProgress,
   Lookups,
@@ -53,6 +55,7 @@ import type {
   TagValue,
   BulkTagReport,
   FolderInfo,
+  LibraryFolder,
   SelectionTag,
   SubfolderTag,
   TagRule,
@@ -91,6 +94,7 @@ export const tauriBackend: Backend = {
   coreVersion: () => invoke<string>("core_version"),
   presets: () => invoke<PresetInfo[]>("presets"),
   pickFolder: (title) => invoke<string | null>("folder_pick", { title }),
+  folderGuess: (root) => invoke<FolderGuess>("folder_guess", { root }),
 
   libraryCreate: (root, name, kind, organize) => invoke<LibraryInfo>("library_create", { root, name, kind, organize: organize ?? false }),
   libraryOpen: (root, force) => invoke<OpenOutcome>("library_open", { root, force: force ?? null }),
@@ -110,6 +114,7 @@ export const tauriBackend: Backend = {
   onScanProgress: (cb) => listen<ScanProgress>("scan://progress", (e) => cb(e.payload)),
 
 
+  showsList: async () => (await invoke<Show[]>("shows_list")).map((s) => ({ ...s, thumb: url(s.thumb), nextThumb: url(s.nextThumb) })),
   itemsQuery: async (query) => {
     const page = await invoke<ItemPage>("items_query", { query });
     return { ...page, items: page.items.map(withCovers) };
@@ -155,6 +160,10 @@ export const tauriBackend: Backend = {
   itemTagRemove: (uid, id) => invoke<void>("item_tag_remove", { uid, id }),
   tagsRemoveSource: (source) => invoke<number>("tags_remove_source", { source }),
   tagSourceCounts: () => invoke<Record<string, number>>("tag_source_counts"),
+  libraryFolders: () => invoke<LibraryFolder[]>("library_folders"),
+  libraryFolderAdd: (path) => invoke<string>("library_folder_add", { path }),
+  libraryFolderLocate: (name, path) => invoke<void>("library_folder_locate", { name, path }),
+  libraryFolderRemove: (name) => invoke<ForgetReport>("library_folder_remove", { name }),
   foldersList: () => invoke<FolderInfo[]>("folders_list"),
   openFolder: (path) => invoke<void>("open_folder", { path }),
   selectionTags: (uids) => invoke<SelectionTag[]>("selection_tags", { uids }),
@@ -258,6 +267,7 @@ export const tauriBackend: Backend = {
     });
   },
   itemSetReading: (uid, reading) => invoke<{ reading: ReadingStatus }>("item_set_reading", { uid, reading }),
+  itemsSetReading: (target, reading) => invoke<void>("items_set_reading", { uids: [], ...target, reading }),
   itemSetCover: (uid, choice) => invoke<void>("item_set_cover", { uid, choice }),
 
   indexOverview: () => invoke<IndexOverview>("index_overview"),

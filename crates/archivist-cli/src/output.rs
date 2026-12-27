@@ -190,6 +190,12 @@ pub fn print_scan_report(report: &ScanReport, elapsed: Duration) {
             report.skipped_empty
         );
     }
+    if !report.unavailable_folders.is_empty() {
+        println!(
+            "  away       {} (not connected; their files were left as they were)",
+            report.unavailable_folders.join(", ")
+        );
+    }
     if !report.parked.is_empty() {
         println!(
             "  parked     {} (left at a temporary name by an interrupted Organize; \

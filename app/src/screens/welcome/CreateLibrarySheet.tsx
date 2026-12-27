@@ -1,14 +1,25 @@
 import { useMutation } from "@tanstack/react-query";
 import { Check, Folder } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
-import { api } from "../../api";
+import { api, type FolderGuess } from "../../api";
 import { usePresets } from "../../api/queries";
-import { basename } from "../../lib/format";
+import { basename, plural } from "../../lib/format";
 import { presetMeta } from "../../lib/presets";
 import { whileSwitching } from "../../state/openFlow";
 import { useUI } from "../../state/store";
 import { Button, Dialog, ExamplePath, Switch, TextField, toast, Truncate } from "../../ui";
 import logo from "../../../app-icon.svg";
+
+const MOSTLY: Record<NonNullable<FolderGuess["mostly"]>, string> = { videos: "videos", comics: "comics", ebooks: "eBooks", pdfs: "PDFs", images: "pictures", audio: "sound files" };
+
+/** "Mostly videos: Movies fits." — what the folder's files say, or null when they say nothing. */
+export function guessText(g: FolderGuess | null, label?: string): string | null {
+  if (!g) return null;
+  if (!g.files) return "No comics, books or videos found in this folder yet.";
+  if (!g.mostly) return "This folder holds different kinds of files. Choose what you want to list.";
+  const what = `Mostly ${MOSTLY[g.mostly]} (${plural(g.count, "file")})`;
+  return label ? `${what}: ${label} fits.` : `${what}. Choose what they are.`;
+}
 
 const ORDER = ["comics", "ttrpg", "books", "movies", "tv", "custom"];
 
@@ -20,15 +31,21 @@ export function CreateLibrarySheet({ open, onOpenChange }: { open: boolean; onOp
   const presets = usePresets();
   const openLibrary = useUI((s) => s.openLibrary);
   const [folder, setFolder] = useState<string | null>(null);
-  const [kind, setKind] = useState("comics");
+  /** Nothing is chosen until the folder says what fits, or the user does. */
+  const [kind, setKind] = useState<string | null>(null);
+  const [guess, setGuess] = useState<FolderGuess | null>(null);
+  /** The user chose: a guess that comes in later doesn’t change it. */
+  const chosen = useRef(false);
   const [name, setName] = useState("");
   // Organizing is opt-in: off, the library is a searchable list of the files, left where they are.
   const [organize, setOrganize] = useState(false);
   const picking = useRef(false);
+  /** Tells the answer for this folder from one for a folder picked before. */
+  const asked = useRef(0);
 
   const create = useMutation({
     // While it is being created, a library on screen takes no input (S13).
-    mutationFn: () => whileSwitching(() => api.libraryCreate(folder!, name.trim(), kind, organize)),
+    mutationFn: () => whileSwitching(() => api.libraryCreate(folder!, name.trim(), kind!, organize)),
     onSuccess: (lib) => {
       // The first scan (and sorting) starts by itself in the core. Opening it drops the
       // previous library's cache; nothing of the new one is cached yet (F4).
@@ -44,6 +61,16 @@ export function CreateLibrarySheet({ open, onOpenChange }: { open: boolean; onOp
       if (dir) {
         setFolder(dir);
         setName(basename(dir));
+        setGuess(null);
+        const mine = ++asked.current;
+        api
+          .folderGuess(dir)
+          .then((g) => {
+            if (mine !== asked.current) return;
+            setGuess(g);
+            if (!chosen.current) setKind(g.kind);
+          })
+          .catch(() => undefined);
       } else if (initial) {
         onOpenChange(false);
       }
@@ -59,7 +86,10 @@ export function CreateLibrarySheet({ open, onOpenChange }: { open: boolean; onOp
     if (open) {
       setFolder(null);
       setName("");
-      setKind("comics");
+      setKind(null);
+      setGuess(null);
+      chosen.current = false;
+      asked.current++;
       setOrganize(false);
       create.reset(); // no stale error from last time (F9)
       void pick(true);
@@ -69,9 +99,13 @@ export function CreateLibrarySheet({ open, onOpenChange }: { open: boolean; onOp
 
   const submit = () => {
     // One create per click: a double Enter must not send it twice (S1).
-    if (name.trim() && !create.isPending) create.mutate();
+    if (name.trim() && kind && !create.isPending) create.mutate();
   };
 
+  const choose = (id: string) => {
+    chosen.current = true;
+    setKind(id);
+  };
   const list = [...(presets.data ?? [])].sort((a, b) => ((ORDER.indexOf(a.id) + 99) % 99) - ((ORDER.indexOf(b.id) + 99) % 99));
 
   return (
@@ -89,7 +123,7 @@ export function CreateLibrarySheet({ open, onOpenChange }: { open: boolean; onOp
           <Button variant="secondary" onClick={() => onOpenChange(false)} disabled={create.isPending}>
             Cancel
           </Button>
-          <Button variant="primary" onClick={submit} loading={create.isPending} disabled={!name.trim()}>
+          <Button variant="primary" onClick={submit} loading={create.isPending} disabled={!name.trim() || !kind} title={kind ? undefined : "Choose what’s in this folder first"}>
             Create library
           </Button>
         </>
@@ -102,8 +136,13 @@ export function CreateLibrarySheet({ open, onOpenChange }: { open: boolean; onOp
           submit();
         }}
       >
+        {guess && (
+          <p className="create__guess" role="status">
+            {guessText(guess, list.find((p) => p.id === guess.kind)?.label)}
+          </p>
+        )}
         <div className="type-grid" role="radiogroup" aria-label="Kind of library">
-          {list.map((p) => {
+          {list.map((p, index) => {
             const meta = presetMeta(p.id);
             const Icon = meta.icon;
             const selected = p.id === kind;
@@ -113,21 +152,21 @@ export function CreateLibrarySheet({ open, onOpenChange }: { open: boolean; onOp
                 type="button"
                 role="radio"
                 aria-checked={selected}
-                data-autofocus={selected || undefined}
+                data-autofocus={selected || (!kind && index === 0) || undefined}
                 className={["type-card", selected && "is-selected"].filter(Boolean).join(" ")}
-                onClick={() => setKind(p.id)}
+                onClick={() => choose(p.id)}
                 onKeyDown={(e) => {
-                  const i = list.findIndex((x) => x.id === kind);
+                  const i = Math.max(0, list.findIndex((x) => x.id === (kind ?? p.id)));
                   const d = e.key === "ArrowRight" || e.key === "ArrowDown" ? 1 : e.key === "ArrowLeft" || e.key === "ArrowUp" ? -1 : 0;
                   if (d) {
                     e.preventDefault();
                     const n = list[(i + d + list.length) % list.length];
-                    setKind(n.id);
+                    choose(n.id);
                     (e.currentTarget.parentElement?.querySelector(`[data-id="${n.id}"]`) as HTMLElement | null)?.focus();
                   }
                 }}
                 data-id={p.id}
-                tabIndex={selected ? 0 : -1}
+                tabIndex={selected || (!kind && index === 0) ? 0 : -1}
               >
                 <span className="type-card__head">
                   <span className="type-card__icon"><Icon size={18} /></span>

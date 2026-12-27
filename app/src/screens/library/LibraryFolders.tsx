@@ -5,6 +5,7 @@ import { ChevronDown, ChevronRight, Folder, FolderLock, FolderOpen, FolderTree, 
 import { Fragment, useMemo, useState } from "react";
 import { api, type FolderInfo, type LibrarySettings } from "../../api";
 import { invalidateLibrary, useFolders, useSettings } from "../../api/queries";
+import { isVideoLibrary, showPath } from "../../lib/format";
 import { load, save, useUI } from "../../state/store";
 import { askTagging } from "../../state/tagging";
 import { ContextMenu, DropdownMenu, IconButton, SidebarItem, SidebarSection, toast, type MenuEntry } from "../../ui";
@@ -20,7 +21,7 @@ export function folderTree(folders: FolderInfo[]): FolderNode[] {
   const roots: FolderNode[] = [];
   for (const f of [...folders].sort((a, b) => a.path.length - b.path.length)) {
     const cut = f.path.lastIndexOf("/");
-    const node: FolderNode = { ...f, name: f.path.slice(cut + 1), children: [] };
+    const node: FolderNode = { ...f, name: showPath(f.path.slice(cut + 1)), children: [] };
     byPath.set(f.path, node);
     const parent = cut > 0 ? byPath.get(f.path.slice(0, cut)) : undefined;
     (parent ? parent.children : roots).push(node);
@@ -49,7 +50,7 @@ export async function setFolderKept(folder: string, keep: boolean) {
     invalidateLibrary();
     toast({
       tone: "success",
-      title: keep ? `“${folder}” is left as it is` : `“${folder}” is organized again`,
+      title: keep ? `“${showPath(folder)}” is left as it is` : `“${showPath(folder)}” is organized again`,
       description: keep ? "Its items get no suggested place and never move." : "Archivist suggests places for its items again.",
     });
   } catch (e) {
@@ -69,7 +70,7 @@ export function folderEntries(folder: string, hasChildren: boolean, organize?: L
         ? [{ label: "Leave this folder as it is", icon: <FolderLock size={15} />, onSelect: () => void setFolderKept(folder, true) }]
         : kept.toLowerCase() === folder.toLowerCase()
           ? [{ label: "Organize this folder again", icon: <FolderLock size={15} />, onSelect: () => void setFolderKept(folder, false) }]
-          : [{ label: `Left as it is (in ${kept})`, icon: <FolderLock size={15} />, disabled: true, onSelect: () => {} }]
+          : [{ label: `Left as it is (in ${showPath(kept)})`, icon: <FolderLock size={15} />, disabled: true, onSelect: () => {} }]
       : []),
     "separator",
     {
@@ -80,13 +81,19 @@ export function folderEntries(folder: string, hasChildren: boolean, organize?: L
   ];
 }
 
-const OPEN_KEY = "foldersOpen";
 
 export function LibraryFolders() {
   const view = useUI((s) => s.view);
   const go = useUI((s) => s.go);
-  const [shown, setShown] = useState<boolean>(() => load(OPEN_KEY, true));
-  const folders = useFolders();
+  const library = useUI((s) => s.library);
+  const video = isVideoLibrary(library?.kind);
+  // Open at first only where folders are the way around: not beside the tree of an organized
+  // library, nor where a folder holds one movie.
+  const openKey = `foldersOpen.${library?.root ?? ""}`;
+  const [shown, setShown] = useState<boolean>(() => load(openKey, !library?.organize && !video));
+  const all = useFolders();
+  // A movie's own folder only repeats the movie; an additional folder of the library ("Movies 2:") is always listed.
+  const folders = useMemo(() => ({ data: library?.kind === "movies" ? (all.data ?? []).filter((f) => f.items > 1 || f.path.endsWith(":")) : all.data }), [all.data, library?.kind]);
   const settings = useSettings();
   const [open, setOpen] = useState<Set<string>>(new Set());
   const roots = useMemo(() => folderTree(folders.data ?? []), [folders.data]);
@@ -96,7 +103,7 @@ export function LibraryFolders() {
 
   const toggleShown = () => {
     setShown(!shown);
-    save(OPEN_KEY, !shown);
+    save(openKey, !shown);
   };
   const toggle = (path: string) =>
     setOpen((s) => {
@@ -117,7 +124,7 @@ export function LibraryFolders() {
           count={n.items}
           depth={depth}
           dataKey={n.path}
-          title={n.path}
+          title={showPath(n.path)}
           alignLeaf
           active={view.kind === "folder" && view.path === n.path}
           onClick={() => go({ kind: "folder", path: n.path })}

@@ -3576,6 +3576,54 @@ fn organizing_is_opt_in() {
 
 /// "Remove from library" forgets missing files and deletes items left without one.
 #[test]
+fn a_library_can_have_more_folders() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (root, more) = (tmp.path().join("Movies"), tmp.path().join("More"));
+    for (dir, name) in [(&root, "Heat (1995).mkv"), (&more, "Alien (1979).mkv")] {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(dir.join(name), name).unwrap();
+    }
+    let h = Harness::new(&tmp.path().join("config"));
+    h.create_with(&root, "movies", false);
+    assert_eq!(h.ok("library_folders", json!({})), json!([]));
+    // Only a folder picked in the dialog.
+    let add = json!({ "path": more });
+    assert!(h.call("library_folder_add", add.clone()).is_err());
+    allow(&h.app, more.clone());
+    assert_eq!(h.ok("library_folder_add", add), "More");
+    let done = h.wait_scan().pop().unwrap();
+    assert!(done["unavailableFolders"].is_null(), "{done}");
+    let folders = h.ok("library_folders", json!({}));
+    assert_eq!(folders[0]["name"], "More");
+    assert_eq!(folders[0]["available"], true);
+    assert_eq!(folders[0]["items"], 1);
+    assert_eq!(h.ok("library_stats", json!({}))["all"], 2);
+    let page = h.ok("items_query", json!({ "query": { "folder": "More:" } }));
+    assert_eq!(page["items"][0]["title"], "Alien");
+
+    // Away: nothing is lost, and the scan says so.
+    let away = tmp.path().join("Away");
+    fs::rename(&more, &away).unwrap();
+    h.ok("scan_start", json!({}));
+    let done = h.wait_scan().pop().unwrap();
+    assert_eq!(done["unavailableFolders"], json!(["More"]));
+    assert_eq!(h.ok("library_stats", json!({}))["missing"], 0);
+    assert_eq!(h.ok("library_folders", json!({}))[0]["available"], false);
+    allow(&h.app, away.clone());
+    h.ok(
+        "library_folder_locate",
+        json!({ "name": "More", "path": away }),
+    );
+    h.wait_scan();
+    assert_eq!(h.ok("library_folders", json!({}))[0]["available"], true);
+
+    let report = h.ok("library_folder_remove", json!({ "name": "More" }));
+    assert_eq!(report, json!({ "items": 1, "files": 1 }));
+    assert_eq!(h.ok("library_stats", json!({}))["all"], 1);
+    assert!(away.join("Alien (1979).mkv").is_file());
+}
+
+#[test]
 fn missing_items_can_be_removed() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("Comics");

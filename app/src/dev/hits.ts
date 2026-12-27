@@ -1,5 +1,5 @@
 // Development only: open a search hit from the browser console, without going through the
-// "Inside books" search (to try a particular file or position). `npm run dev`, open a library,
+// "Inside files" search (to try a particular file or position). `npm run dev`, open a library,
 // then in the console:
 //
 //   const hits = await archivist.sampleHits()   // a supplement PDF, a main PDF, an EPUB

@@ -3,7 +3,7 @@ import { Check, Copy, Eye, EyeOff, Plus, X } from "lucide-react";
 import { useState } from "react";
 import { api, type AssistantStatus, type LibrarySettings, type McpClient, type McpClientId } from "../../api";
 import { invalidateLibrary } from "../../api/queries";
-import { plural, pluralType } from "../../lib/format";
+import { isVideoLibrary, plural, pluralType } from "../../lib/format";
 import { useBusy, useUI } from "../../state/store";
 import { Button, IconButton, Switch, TextField, toast } from "../../ui";
 
@@ -11,6 +11,9 @@ interface PaneProps {
   draft: LibrarySettings;
   update: (p: Partial<LibrarySettings>) => void;
 }
+
+/** An example of a type of one’s own. */
+const NEW_TYPE: Record<string, string> = { ttrpg: "Sea chart", comics: "Artbook", books: "Poetry", movies: "Documentary", tv: "Miniseries" };
 
 /**
  * Settings › Types: the kinds of item this library holds (a closed list, design §4.2), the user's
@@ -33,8 +36,8 @@ export function TypesPane({ draft, update }: PaneProps) {
       <header className="pane__head">
         <h2>Types</h2>
         <p>
-          What kind of thing each item is. Archivist sets the obvious ones from names (a Maps folder holds maps), the assistant and you the rest. An
-          item has one type.
+          What kind of thing each item is. Archivist sets the obvious ones from names{draft.kind === "ttrpg" ? " (a Maps folder holds maps)" : ""}, the
+          assistant and you the rest. An item has one type.
         </p>
       </header>
       <ul role="list" className="rules">
@@ -68,7 +71,7 @@ export function TypesPane({ draft, update }: PaneProps) {
           add();
         }}
       >
-        <TextField aria-label="A new type" value={name} onChange={(e) => setName(e.target.value)} placeholder="Sea chart" wrapClassName="rules__field" />
+        <TextField aria-label="A new type" value={name} onChange={(e) => setName(e.target.value)} placeholder={NEW_TYPE[draft.kind] ?? "Magazine"} wrapClassName="rules__field" />
         <Button type="submit" icon={<Plus size={15} />} disabled={!name.trim() || taken(name)}>
           Add
         </Button>
@@ -77,6 +80,8 @@ export function TypesPane({ draft, update }: PaneProps) {
     </div>
   );
 }
+
+const TAG_EXAMPLE: Record<string, string> = { ttrpg: "what a map shows", comics: "the characters", movies: "the genre", tv: "the genre", books: "the subject" };
 
 const quote = (s: string) => (/[\s"]/.test(s) ? `"${s.replace(/"/g, '\\"')}"` : s);
 
@@ -96,6 +101,7 @@ export function AssistantPane() {
   const library = useUI((s) => s.library)!;
   const qc = useQueryClient();
   const busy = useBusy();
+  const video = isVideoLibrary(library.kind);
   const key = ["lib", library.root, "assistant"];
   const status = useQuery({ queryKey: key, queryFn: () => api.assistantStatus(), refetchInterval: 5000 });
   const [saving, setSaving] = useState(false);
@@ -131,8 +137,8 @@ export function AssistantPane() {
       <header className="pane__head">
         <h2>Assistant</h2>
         <p>
-          Let an AI app that speaks MCP, such as Claude or Codex, work through your libraries and describe each item: its type, tags such as what a map
-          shows, and details like the series. Its answers apply right away and are marked as the assistant’s, so you can take them all back.
+          Let an AI app that speaks MCP, such as Claude or Codex, work through your libraries and describe each item: its type, tags such as{" "}
+          {TAG_EXAMPLE[library.kind] ?? "the genre"}, and details like {video ? "the year" : "the series"}. Its answers apply right away and are marked as the assistant’s, so you can take them all back.
         </p>
       </header>
       {s && (
@@ -141,8 +147,8 @@ export function AssistantPane() {
             <div>
               <span className="field__label">Let the assistant read this library’s files</span>
               <p className="field__hint">
-                On this computer only. Off, it sees titles, folders, types and tags, but not what’s inside the files. On, it reads the first pages of a
-                document, or sees the pictures of a map.
+                On this computer only. Off, it sees titles, folders, types and tags, but not what’s inside the files.{" "}
+                {video ? "Videos are never read, only the .nfo files beside them." : "On, it reads the first pages of a document, or sees the pictures of an image."}
               </p>
             </div>
             <Switch label="Let the assistant read this library’s files" checked={s.allowed} onChange={(v) => !saving && allow(v)} />

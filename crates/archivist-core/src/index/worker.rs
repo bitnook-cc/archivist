@@ -559,7 +559,7 @@ impl<'a> Worker<'a> {
         };
         let mut result = (Read::Gone, None);
         for loc in locations.iter().filter(|l| l.state == "present") {
-            let abs: PathBuf = crate::filing::fsops::abs_path(self.library.root(), &loc.disk_path);
+            let abs: PathBuf = crate::filing::fsops::abs_path(self.library.roots(), &loc.disk_path);
             let shown = Some(loc.path.clone());
             // On this computer? Checked from metadata only (never downloads).
             if cloud::ensure_local(&abs).is_err() {

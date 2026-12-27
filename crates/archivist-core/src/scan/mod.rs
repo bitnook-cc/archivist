@@ -10,7 +10,9 @@ pub(crate) mod platform;
 mod record;
 pub(crate) mod walk;
 
-use crate::{catalog::Catalog, hash::ContentHash, library::ScanConfig, Error, Result};
+use crate::{
+    catalog::Catalog, folders::Roots, hash::ContentHash, library::ScanConfig, Error, Result,
+};
 use hasher::Hashed;
 use rayon::prelude::*;
 pub(crate) use record::title_from_path;
@@ -19,7 +21,6 @@ use rusqlite::OptionalExtension;
 use serde::Serialize;
 use std::{
     collections::{HashMap, HashSet},
-    path::Path,
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
 };
 use walk::{FileEntry, Filter};
@@ -119,6 +120,9 @@ pub struct ScanReport {
     /// interrupted Organize: not cataloged (they are dotfiles) but listed here so the
     /// user can resume or roll back the plan, or move them by hand.
     pub parked: Vec<String>,
+    /// Additional folders of the library that are not there now (names): their files were
+    /// left as they were (see [`crate::folders`]).
+    pub unavailable_folders: Vec<String>,
 }
 
 /// A vanished location: path, content and file key.
@@ -253,23 +257,24 @@ pub fn validate_config(config: &ScanConfig) -> Result<()> {
     Filter::new(config).map(|_| ())
 }
 
-/// Scan `root` into `catalog` using the `[scan]` rules from `library.toml`.
+/// Scan the library's folders into `catalog` using the `[scan]` rules from `library.toml`.
 ///
 /// `cancel` is polled throughout; share an `Arc<AtomicBool>` with the caller and set it
 /// to stop early. Usually called through [`crate::Library::scan`].
 pub fn scan(
     catalog: &mut Catalog,
-    root: &Path,
+    roots: &Roots,
     config: &ScanConfig,
     progress: &dyn ProgressSink,
     cancel: &AtomicBool,
     allow_vanish: bool,
 ) -> Result<ScanReport> {
     let filter = Filter::new(config)?;
+    let root = roots.main();
     if !root.is_dir() {
         return Err(Error::NotDirectory(root.to_owned()));
     }
-    let walked = walk::walk(root, &filter, progress, cancel);
+    let walked = walk::walk(roots, &filter, progress, cancel);
     if let Some(message) = walked.root_error {
         return Err(Error::Io(std::io::Error::other(format!(
             "the library folder {} cannot be read: {message}",
@@ -281,6 +286,7 @@ pub fn scan(
         cancelled: walked.cancelled,
         skipped_empty: walked.skipped_empty,
         parked: walked.parked,
+        unavailable_folders: walked.unavailable_folders,
         ..ScanReport::default()
     };
     if report.cancelled {
@@ -395,7 +401,9 @@ pub fn scan(
     });
     let tx = catalog.conn_mut().transaction()?;
     recorder.record_deferred(&tx)?;
-    recorder.mark_missing(&tx, allow_vanish, &|rel| walk::excluded(root, &filter, rel))?;
+    recorder.mark_missing(&tx, allow_vanish, &|rel| {
+        walk::excluded(roots, &filter, rel)
+    })?;
     recorder.flush_fts(&tx)?;
     tx.commit()?;
     Ok(report)

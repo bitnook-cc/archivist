@@ -28,7 +28,7 @@ const noPublisher = (n: number) => Array.from({ length: n }, () => proposal({ su
 describe("review summary", () => {
   it("says honestly how many need a publisher and accepts only the complete ones", () => {
     const s = reviewSummary([...sure(12), ...noPublisher(5)]);
-    expect(s.title).toBe("We sorted 17 items. 12 look right; 5 need a publisher.");
+    expect(s.title).toBe("Archivist sorted 17 items. 12 look right; 5 need a publisher.");
     expect(s.sure).toHaveLength(12);
     expect(s.incomplete).toHaveLength(5);
     expect(s.text).toContain("fill in the missing parts");
@@ -37,22 +37,22 @@ describe("review summary", () => {
   it("never counts a high score the core did not call sure (Fishflies without a publisher)", () => {
     const fishflies = proposal({ suggestion: [{ id: 3, type: "series", name: "Fishflies", isNew: true }], confidence: 0.99, confident: false, missing: "publisher" });
     const s = reviewSummary([...sure(16), fishflies]);
-    expect(s.title).toBe("We sorted 17 items. 16 look right; 1 needs a publisher.");
+    expect(s.title).toBe("Archivist sorted 17 items. 16 look right; 1 needs a publisher.");
     expect(s.sure).not.toContain(fishflies);
   });
 
   it("keeps the old copy when every suggestion is complete", () => {
-    expect(reviewSummary(sure(3)).title).toBe("We sorted 3 items. They all look right.");
+    expect(reviewSummary(sure(3)).title).toBe("Archivist sorted 3 items. They all look right.");
     const mixed = reviewSummary([...sure(2), proposal({ confidence: 0.6, confident: false })]);
-    expect(mixed.title).toBe("We sorted 3 items. 2 look right.");
+    expect(mixed.title).toBe("Archivist sorted 3 items. 2 look right.");
     expect(mixed.text).toContain("the other 1");
   });
 
   it("names the kind of missing level, or says a place is needed for several", () => {
     const cat = proposal({ confident: false, confidence: 0.3, missing: "category" });
     const ed = proposal({ confident: false, confidence: 0.3, missing: "edition" });
-    expect(reviewSummary([...sure(1), cat]).title).toBe("We sorted 2 items. 1 looks right; 1 needs a category.");
-    expect(reviewSummary([...sure(1), ed]).title).toBe("We sorted 2 items. 1 looks right; 1 needs an edition.");
-    expect(reviewSummary([...sure(1), cat, ...noPublisher(2)]).title).toBe("We sorted 4 items. 1 looks right; 3 need a place chosen.");
+    expect(reviewSummary([...sure(1), cat]).title).toBe("Archivist sorted 2 items. 1 looks right; 1 needs a category.");
+    expect(reviewSummary([...sure(1), ed]).title).toBe("Archivist sorted 2 items. 1 looks right; 1 needs an edition.");
+    expect(reviewSummary([...sure(1), cat, ...noPublisher(2)]).title).toBe("Archivist sorted 4 items. 1 looks right; 3 need a place chosen.");
   });
 });
