@@ -25,6 +25,8 @@ pub enum ProviderDraft {
     /// The built-in ComicVine look-up (id `comicvine`; needs an API key,
     /// [`super::set_key`]).
     ComicVine,
+    /// The built-in TMDB look-up (id `tmdb`; needs an API key, [`super::set_key`]).
+    Tmdb,
     /// An OpenAI-compatible model (id `ai-model`, `ai-model-2`, …).
     Llm {
         /// Usually ends in `/v1`.
@@ -36,7 +38,7 @@ pub enum ProviderDraft {
 }
 
 /// Add a provider to `[providers]` and to `enabled` (not approved). Returns its id.
-/// Adding a built-in (Open Library, Metron, ComicVine) again returns the existing one.
+/// Adding a built-in (Open Library, Metron, ComicVine, TMDB) again returns the existing one.
 pub fn add(root: &Path, draft: &ProviderDraft) -> Result<String> {
     if let ProviderDraft::Llm {
         endpoint, model, ..
@@ -48,10 +50,14 @@ pub fn add(root: &Path, draft: &ProviderDraft) -> Result<String> {
         }
     }
     edit(root, |section| match draft {
-        ProviderDraft::OpenLibrary | ProviderDraft::Metron | ProviderDraft::ComicVine => {
+        ProviderDraft::OpenLibrary
+        | ProviderDraft::Metron
+        | ProviderDraft::ComicVine
+        | ProviderDraft::Tmdb => {
             let id = match draft {
                 ProviderDraft::Metron => "metron",
                 ProviderDraft::ComicVine => "comicvine",
+                ProviderDraft::Tmdb => "tmdb",
                 _ => "openlibrary",
             };
             if !section.contains_key(id) {

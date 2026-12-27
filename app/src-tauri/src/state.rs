@@ -39,7 +39,7 @@ use crate::{
 };
 use archivist_core::{
     catalog::CATALOG_FILE, scan::ScanPhase, AnalysisPhase, AnalysisProgress, Catalog, ItemFilter,
-    Library, LibraryConfig, LibraryWarning, Plan, ProviderScope, StampHandle, META_DIR,
+    Library, LibraryConfig, LibraryWarning, Plan, ProviderScope, Roots, StampHandle, META_DIR,
 };
 use std::{
     panic::{catch_unwind, AssertUnwindSafe},
@@ -109,6 +109,8 @@ pub struct OpenLibrary {
     /// it is not the open one any more; events carry it.
     pub session: u64,
     pub root: PathBuf,
+    /// `root` and the additional folders, as they are on this computer.
+    pub roots: Roots,
     pub config: LibraryConfig,
     library: Arc<Mutex<Library>>,
     /// Query connection, independent of the scan's write connection.
@@ -136,6 +138,8 @@ pub struct OpenLibrary {
     reading_pending: Arc<Mutex<Vec<ReadingOp>>>,
     /// A download or "free up space" request (it needs no library lock).
     pub cloud: Arc<CloudTask>,
+    /// Notices changes in the library's folders (`watch.rs`).
+    watch: Option<crate::watch::Watch>,
     /// Search inside books: indexing passes after scans (no library lock).
     indexing: Arc<IndexTask>,
     /// Background work was stopped already ([`OpenLibrary::into_library`]).
@@ -201,6 +205,7 @@ impl OpenLibrary {
         if std::mem::replace(&mut self.stopped, true) {
             return;
         }
+        self.watch = None;
         self.filing.cancel.store(true, Ordering::Release);
         self.lookups.cancel();
         self.cloud.detach();
@@ -474,6 +479,7 @@ impl OpenLibrary {
         // The PDF helper: covers, and also PDF details in analysis and look-up text.
         library.set_renderer(crate::thumbs::renderer());
         let root = library.root().to_owned();
+        let roots = library.roots().clone();
         // Read-only: no migrations, and it can never take the write lock away from a scan.
         let reader =
             Catalog::open_readonly(&root.join(META_DIR).join(CATALOG_FILE)).map_err(open_error)?;
@@ -486,6 +492,7 @@ impl OpenLibrary {
             config,
             warnings,
             root,
+            roots,
             heartbeat,
             library,
             reader: Arc::new(Mutex::new(reader)),
@@ -498,6 +505,7 @@ impl OpenLibrary {
             books: Books::default(),
             reading_pending: Arc::default(),
             cloud: Arc::default(),
+            watch: None,
             indexing: Arc::default(),
             stopped: false,
             scan_switch: Arc::default(),
@@ -550,6 +558,26 @@ impl OpenLibrary {
         let status = op.predict(&current);
         lock(&self.reading_pending).push(op);
         status
+    }
+
+    /// Set the status of several items at once ("Mark as watched"), now or when the
+    /// library is free.
+    pub fn reading_set_many(&mut self, uids: &[String], status: &str) -> Result<(), String> {
+        if self.idle().is_ok() {
+            if let Some(library) = try_lock(&self.library) {
+                apply_pending(&self.reading_pending, library.catalog());
+                return library
+                    .catalog()
+                    .reading_set_many(uids, status)
+                    .map(|_| ())
+                    .map_err(|e| format!("The status couldn't be saved ({e})."));
+            }
+        }
+        lock(&self.reading_pending).extend(
+            uids.iter()
+                .map(|uid| ReadingOp::Set(uid.clone(), status.to_owned())),
+        );
+        Ok(())
     }
 
     /// Write the reading changes that waited, if the library is free now.
@@ -628,6 +656,7 @@ impl OpenLibrary {
             organize: self.config.organize.enabled,
             types: self.config.types.list.clone(),
             hidden_types: self.config.types.hidden.clone(),
+            extensions: self.config.scan.extensions.clone(),
             warnings: self.warnings.clone(),
             session: self.session,
         }
@@ -824,6 +853,13 @@ impl OpenLibrary {
         Ok(())
     }
 
+    /// Watch the library's folders for changes from now on, as its settings say.
+    pub fn start_watch<R: Runtime>(&mut self, app: &AppHandle<R>) {
+        self.watch = None;
+        self.watch =
+            crate::watch::start(app, self.session, self.roots.clone(), self.config.clone());
+    }
+
     /// Start a background scan; a no-op if one is already running. With
     /// `confirm_missing`, vanished files are marked missing even when most of the
     /// library vanished at once (the user confirmed it).
@@ -831,6 +867,17 @@ impl OpenLibrary {
         &mut self,
         app: &AppHandle<R>,
         confirm_missing: bool,
+    ) -> Result<(), String> {
+        self.start_scan_as(app, confirm_missing, false)
+    }
+
+    /// [`Self::start_scan`]; `auto`: started by itself after files changed, which the UI
+    /// shows less of.
+    pub fn start_scan_as<R: Runtime>(
+        &mut self,
+        app: &AppHandle<R>,
+        confirm_missing: bool,
+        auto: bool,
     ) -> Result<(), String> {
         if self.scanning() {
             return Ok(());
@@ -855,6 +902,7 @@ impl OpenLibrary {
         let detached = Arc::new(AtomicBool::new(false));
         let last = Arc::new(Mutex::new(Some(ScanProgress {
             session: self.session,
+            auto,
             ..ScanProgress::phase("walking")
         })));
         let job = ScanJob {
@@ -873,6 +921,7 @@ impl OpenLibrary {
         let throttle = Throttle {
             app: app.clone(),
             session: self.session,
+            auto,
             last_emit: Mutex::new((None, "", None)),
             detached: detached.clone(),
             last: last.clone(),
@@ -915,6 +964,20 @@ impl OpenLibrary {
         self.idle()?;
         self.plan = None;
         f(&mut lock(&self.library))
+    }
+
+    /// Add, locate or take out an additional folder (`f`), and use the new set from now on.
+    pub fn change_folders<T>(
+        &mut self,
+        f: impl FnOnce(&mut Library) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let (out, config, roots) = self.write(|lib| {
+            let out = f(lib)?;
+            Ok((out, lib.config().clone(), lib.roots().clone()))
+        })?;
+        self.config = config;
+        self.roots = roots;
+        Ok(out)
     }
 
     /// Read through the write connection (e.g. building a plan); refused while busy.
@@ -968,6 +1031,7 @@ type ScanOutcome = (ScanProgress, Option<ThumbJob>, bool);
 struct Throttle<R: Runtime> {
     app: AppHandle<R>,
     session: u64,
+    auto: bool,
     last_emit: Mutex<(Option<Instant>, &'static str, Option<&'static str>)>,
     detached: Arc<AtomicBool>,
     last: Arc<Mutex<Option<ScanProgress>>>,
@@ -976,6 +1040,7 @@ struct Throttle<R: Runtime> {
 impl<R: Runtime> Throttle<R> {
     fn emit(&self, mut p: ScanProgress) {
         p.session = self.session;
+        p.auto = self.auto;
         *lock(&self.last) = Some(p.clone());
         if !self.detached.load(Ordering::Acquire) {
             let _ = self.app.emit(SCAN_EVENT, p);
@@ -1144,6 +1209,7 @@ impl<R: Runtime> ScanJob<R> {
             suspicious_vanish: report.suspicious_vanish,
             excluded: report.excluded as u64,
             skipped_empty: report.skipped_empty as u64,
+            unavailable_folders: report.unavailable_folders.clone(),
             parked: report.parked.clone(),
             online_only: report.online_only as u64,
             online_only_paths: report.online_only_paths.clone(),

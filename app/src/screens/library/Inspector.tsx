@@ -1,9 +1,9 @@
-import { BookOpen, ChevronRight, Cloud, CloudDownload, FileQuestion, FileText, HelpCircle, PanelRightClose, PanelRightOpen, Pencil, Trash2, TriangleAlert } from "lucide-react";
+import { ChevronRight, Cloud, CloudDownload, FileQuestion, FileText, HelpCircle, PanelRightClose, PanelRightOpen, Pencil, Trash2, TriangleAlert } from "lucide-react";
 import { useState } from "react";
 import { api, type CoverChoice, type Item, type ItemLink, type ReadingStatus } from "../../api";
-import { applyReading, useReader } from "../../state/reader";
+import { applyReading, canRead, loadedItems } from "../../state/reader";
 import { invalidateLibrary, useAssignPath, useItem } from "../../api/queries";
-import { clueStrength, clueText, coverSeed, fieldLabel, itemSubtitle, sourceLabel, statusOf } from "../../lib/format";
+import { clueStrength, clueText, coverSeed, fieldLabel, formatBytes, hasReading, isVideo, itemLabel, plural, readingWords, sourceLabel, statusOf } from "../../lib/format";
 import { BUSY_HINT, mod, useBusy, useUI } from "../../state/store";
 import { Badge, Button, Cover, EmptyState, IconButton, Loading, Segmented, toast } from "../../ui";
 import { HierarchyPicker } from "../review/HierarchyPicker";
@@ -13,9 +13,13 @@ import { AskLookupsButton } from "./AskLookups";
 import { About } from "./About";
 import { ItemFiles } from "./ItemFiles";
 import { askRemoveMissing } from "./RemoveMissing";
+import { SelectionActions } from "./CloudActions";
+import { openAction, openItem } from "./openItem";
+import { areVideos } from "./ReadMark";
 
 export function Inspector() {
   const uid = useUI((s) => s.selectedUid);
+  const selection = useUI((s) => s.selection);
   const toggle = useUI((s) => s.toggleInspector);
   const item = useItem(uid);
 
@@ -26,7 +30,9 @@ export function Inspector() {
         <IconButton label="Collapse details" shortcut={`${mod}I`} icon={<PanelRightClose size={16} />} size="sm" onClick={() => toggle(false)} />
       </div>
       <div className="inspector__scroll">
-        {!uid ? (
+        {selection.length > 1 ? (
+          <SelectionDetails uids={selection} />
+        ) : !uid ? (
           <EmptyState compact icon={<FileText size={24} />} title="Nothing selected">
             Select an item to see where it lives, its files, and why it was put there.
           </EmptyState>
@@ -61,6 +67,7 @@ function InspectorBody({ item }: { item: Item }) {
   const [picking, setPicking] = useState(false);
   const status = statusOf(item.status);
   const organize = useUI((s) => s.library?.organize ?? false);
+  const label = itemLabel(item, useUI((s) => s.library?.kind));
 
   return (
     <div className="insp" key={item.uid}>
@@ -69,10 +76,11 @@ function InspectorBody({ item }: { item: Item }) {
       </div>
       <CoverSource item={item} />
       <div className="insp__titles">
-        <h2 className="insp__title" data-selectable>{item.title}</h2>
-        {itemSubtitle(item) && <p className="insp__sub">{itemSubtitle(item)}</p>}
+        <h2 className="insp__title" data-selectable>{label.title}</h2>
+        {label.subtitle && <p className="insp__sub">{label.subtitle}</p>}
         <div className="insp__badges">
-          <Badge tone={status.tone}>{status.label}</Badge>
+          {/* Where it stands with organizing: nothing to say while that is off. */}
+          {organize && <Badge tone={status.tone}>{status.label}</Badge>}
           {item.duplicate && <Badge tone="warning">Duplicate</Badge>}
           {item.missing && <Badge tone="danger">File missing</Badge>}
           {item.onlineOnly && !item.missing && <Badge icon={<Cloud size={12} />}>Online only</Badge>}
@@ -80,7 +88,7 @@ function InspectorBody({ item }: { item: Item }) {
       </div>
       {item.onlineOnly && !item.missing && <OnlineOnly item={item} />}
       {item.missing && <MissingNote item={item} />}
-      {item.readKind && !item.missing && <ReadButton item={item} />}
+      {!item.missing && <OpenButton item={item} />}
 
       {/* Off, organizing shows only where an item was already put; it offers nothing to change. */}
       {(organize || item.path.length > 0) && (
@@ -146,7 +154,7 @@ function InspectorBody({ item }: { item: Item }) {
         }}
       />
 
-      <ReadingSection item={item} />
+      {hasReading(item) && <ReadingSection item={item} />}
 
       <About item={item} />
 
@@ -181,7 +189,7 @@ function CoverSource({ item }: { item: Item }) {
       .catch((e) => toast({ tone: "error", title: "Couldn't change the cover", description: String(e) }))
       .finally(() => setSaving(false));
   };
-  const note = usingOnline ? "Cover from Open Library" : c.file ? "The file's own cover" : "The file has no cover";
+  const note = usingOnline ? (isVideo(item) ? "Poster from TMDB" : "Cover from Open Library") : c.file ? "The file's own cover" : "The file has no cover";
   return (
     <p className="insp__cover-source">
       <span>{note}</span>
@@ -293,38 +301,62 @@ function FreeUp({ item }: { item: Item }) {
   return null;
 }
 
-/** "Read" (or "Continue reading") opens the item in the reader. */
-function ReadButton({ item }: { item: Item }) {
-  const open = useReader((s) => s.open);
-  const started = item.reading === "reading" && (item.progress ?? 0) > 0;
+/** The main button: Read (or Continue reading) in the reader, Play in the user's video player, Open in another app. */
+function OpenButton({ item }: { item: Item }) {
+  const action = openAction(item);
   if (item.onlineOnly)
     return (
       <div className="insp__read">
-        <Button icon={<BookOpen size={15} />} disabled>
-          Read
+        <Button icon={action.icon} disabled>
+          {action.label}
         </Button>
-        <span className="insp__muted">Download it to read it.</span>
+        <span className="insp__muted">{action.offline}</span>
       </div>
     );
+  if (!item.files.length) return null;
+  const started = canRead(item) && item.reading === "reading" && (item.progress ?? 0) > 0;
   return (
     <div className="insp__read">
-      <Button variant="primary" icon={<BookOpen size={15} />} onClick={() => open(item)} shortcut="↵">
-        {started ? "Continue reading" : "Read"}
+      <Button variant="primary" icon={action.icon} title={action.hint} onClick={() => openItem(item)} shortcut="↵">
+        {action.label}
       </Button>
       {started && <span className="insp__muted">{Math.round((item.progress ?? 0) * 100)}% read</span>}
     </div>
   );
 }
 
-const READING_OPTIONS: { value: ReadingStatus; label: string }[] = [
-  { value: "unmarked", label: "Not started" },
-  { value: "reading", label: "Reading" },
-  { value: "read", label: "Read" },
-];
+const STATUS_ORDER: ReadingStatus[] = ["unmarked", "reading", "read"];
 
-/** The reading status; the reader moves it on by itself, and it can be changed here. */
+/** Several items selected: how many, how large, and what can be done with all of them. */
+function SelectionDetails({ uids }: { uids: string[] }) {
+  const items = loadedItems(uids);
+  const bytes = items.reduce((n, i) => n + i.size, 0);
+  const video = areVideos(items, false);
+  const words = readingWords(video);
+  const counts = STATUS_ORDER.map((s) => ({ s, n: items.filter((i) => hasReading(i) && i.reading === s).length })).filter((c) => c.n > 0);
+  return (
+    <div className="insp">
+      <div className="insp__stack" aria-hidden>
+        {items.slice(0, 4).map((i) => (
+          <Cover key={i.uid} title={i.title} seed={coverSeed(i)} cover={i} size="sm" />
+        ))}
+      </div>
+      <div className="insp__titles">
+        <h2 className="insp__title">{plural(uids.length, "item")} selected</h2>
+        {items.length === uids.length && <p className="insp__sub">{formatBytes(bytes)} in all</p>}
+        {counts.length > 0 && <p className="insp__sub">{counts.map((c) => `${c.n} ${words[c.s].toLowerCase()}`).join(" · ")}</p>}
+      </div>
+      <div className="insp__actions">
+        <SelectionActions uids={uids} stretch />
+      </div>
+    </div>
+  );
+}
+
+/** The reading status; the reader moves it on by itself, and it can be changed here. Videos play elsewhere: theirs is only set here. */
 function ReadingSection({ item }: { item: Item }) {
   const [saving, setSaving] = useState(false);
+  const video = isVideo(item);
   const change = (reading: ReadingStatus) => {
     if (reading === item.reading) return;
     setSaving(true);
@@ -340,8 +372,14 @@ function ReadingSection({ item }: { item: Item }) {
   };
   return (
     <section className="insp__section" aria-busy={saving || undefined}>
-      <h3>Reading</h3>
-      <Segmented label="Reading status" size="sm" value={item.reading} onChange={change} options={READING_OPTIONS} />
+      <h3>{video ? "Watching" : "Reading"}</h3>
+      <Segmented
+        label={video ? "Watched or not" : "Reading status"}
+        size="sm"
+        value={item.reading}
+        onChange={change}
+        options={STATUS_ORDER.map((value) => ({ value, label: readingWords(video)[value] }))}
+      />
     </section>
   );
 }

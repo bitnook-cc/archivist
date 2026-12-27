@@ -10,6 +10,10 @@ while that version's draft exists: a draft is never rebuilt from another commit.
 overlap (one waits for the other). The workflow's actions are pinned by commit. Nothing is
 public until you publish the draft.
 
+**macOS is off for now:** its jobs are commented out in `ci.yml` and `release.yml`, because
+GitHub often has no macOS runner free. Until both are turned back on, CI checks Windows only
+and a release has no `.dmg`.
+
 What a release contains:
 
 | File | Platform |

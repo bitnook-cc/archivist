@@ -29,8 +29,8 @@ export async function handleMenu(id: MenuId) {
   }
   switch (id) {
     case "new-library":
-      if (s.library && !(await closeOpen())) return;
-      useUI.getState().openSheet("create");
+      // The open library stays until the new one is created: cancelling loses nothing.
+      s.openSheet("create");
       break;
     case "open-library": {
       const dir = await api.pickFolder("Open a library folder");

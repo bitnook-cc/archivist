@@ -60,6 +60,10 @@ pub const THUMB_VERSION: u32 = 4;
 /// Written after the version in a PDF's "no cover" marker when no renderer was set:
 /// retried once one is.
 const UNRENDERED: &str = "unrendered";
+/// In a `.none` marker: a video without a picture beside it. One may be added any time,
+/// which leaves the video as it is, so the marker only holds for [`VIDEO_RECHECK`].
+const VIDEO: &str = "video";
+const VIDEO_RECHECK: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 /// JPEG quality of the cached files.
 const QUALITY: u8 = 85;
 /// Files rendered at the same time by [`Thumbs::generate_all`] (each may hold up to
@@ -398,7 +402,15 @@ impl Thumbs {
             .and_then(|v| v.parse::<u32>().ok())
             .is_some_and(|v| v >= THUMB_VERSION);
         // A PDF looked at without a renderer gets another chance with one.
-        let unrendered = words.next() == Some(UNRENDERED);
+        let why = words.next();
+        let unrendered = why == Some(UNRENDERED);
+        let recheck = why == Some(VIDEO)
+            && fs::metadata(self.marker(hash))
+                .and_then(|m| m.modified())
+                .is_ok_and(|m| m.elapsed().is_ok_and(|age| age > VIDEO_RECHECK));
+        if recheck {
+            return Cached::Unknown;
+        }
         if current && !(unrendered && self.renderer.is_some()) {
             Cached::NoCover
         } else {
@@ -504,19 +516,24 @@ impl Thumbs {
             crate::attempt::Begin::Go(attempt) => attempt,
             crate::attempt::Begin::Crashed => {
                 tracing::warn!(path = %source.path.display(), "reading this file stopped the program last time; no cover");
-                let result = self.mark_no_cover(&source.hash, false);
+                let result = self.mark_no_cover(&source.hash, None);
                 crate::attempt::clear(&marker);
                 return result;
             }
         };
-        let pdf = cover::kind(&source.path, &source.media_type) == cover::Kind::Pdf;
+        let kind = cover::kind(&source.path, &source.media_type);
+        let pdf = kind == cover::Kind::Pdf;
         let page = if pdf {
             self.render_page(source)?
         } else {
             PageRender::Off
         };
         // Without a renderer, a PDF without a cover is looked at again once there is one.
-        let unrendered = pdf && matches!(page, PageRender::Off);
+        let why = if pdf && matches!(page, PageRender::Off) {
+            Some(UNRENDERED)
+        } else {
+            (kind == cover::Kind::Video).then_some(VIDEO)
+        };
         let found = match page {
             PageRender::Image(image) => Ok(Some(image)),
             // Not the file's fault for sure: nothing cached, tried again later.
@@ -534,11 +551,11 @@ impl Thumbs {
         };
         let image = match found {
             Ok(Some(image)) => image,
-            Ok(None) => return self.mark_no_cover(&source.hash, unrendered),
+            Ok(None) => return self.mark_no_cover(&source.hash, why),
             Err(ReadError::Io(e)) => return Err(Error::Io(e)),
             Err(ReadError::Bad(message)) => {
                 tracing::debug!(path = %source.path.display(), %message, "no thumbnail");
-                return self.mark_no_cover(&source.hash, unrendered);
+                return self.mark_no_cover(&source.hash, why);
             }
         };
         let rendered = catch_unwind(AssertUnwindSafe(|| encode_sizes(&image)))
@@ -548,7 +565,7 @@ impl Thumbs {
             Ok(files) => files,
             Err(message) => {
                 tracing::debug!(path = %source.path.display(), %message, "thumbnail not encoded");
-                return self.mark_no_cover(&source.hash, false);
+                return self.mark_no_cover(&source.hash, None);
             }
         };
         fs::create_dir_all(self.shard(&source.hash))?;
@@ -559,13 +576,12 @@ impl Thumbs {
         Ok(Generated::Written)
     }
 
-    /// `unrendered`: a PDF looked at without a page renderer.
-    fn mark_no_cover(&self, hash: &ContentHash, unrendered: bool) -> Result<Generated> {
+    /// `why`: what makes the marker worth another look ([`UNRENDERED`], [`VIDEO`]).
+    fn mark_no_cover(&self, hash: &ContentHash, why: Option<&str>) -> Result<Generated> {
         fs::create_dir_all(self.shard(hash))?;
-        let text = if unrendered {
-            format!("{THUMB_VERSION} {UNRENDERED}")
-        } else {
-            THUMB_VERSION.to_string()
+        let text = match why {
+            Some(why) => format!("{THUMB_VERSION} {why}"),
+            None => THUMB_VERSION.to_string(),
         };
         write_replace(&self.marker(hash), text.as_bytes())?;
         Ok(Generated::NoCover)

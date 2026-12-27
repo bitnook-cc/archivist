@@ -1,7 +1,8 @@
-import { BookOpen, Bot, ChevronRight, ExternalLink, KeyRound, Library, Plus, ShieldAlert, Tags, Terminal, Trash2 } from "lucide-react";
+import { BookOpen, Bot, ChevronRight, Clapperboard, ExternalLink, KeyRound, Library, Plus, ShieldAlert, Tags, Terminal, Trash2 } from "lucide-react";
 import { useEffect, useState } from "react";
 import { api, type Lookup, type LookupDraft, type ServicePage } from "../../api";
 import { useLookupChange, useProviders, useTagSources, useTagsRemoveSource } from "../../api/queries";
+import { isVideoLibrary } from "../../lib/format";
 import { inSentence, nextStep } from "../../lib/lookups";
 import { useUI } from "../../state/store";
 import { Badge, Button, Dialog, Loading, Segmented, Switch, TextField, toast } from "../../ui";
@@ -15,14 +16,16 @@ const ICON: Record<Lookup["kind"], typeof Bot> = {
   openlibrary: BookOpen,
   metron: Library,
   comicvine: Library,
+  tmdb: Clapperboard,
   command: Terminal,
   invalid: ShieldAlert,
 };
 
-/** The comic services: where their login or key belongs, and where to get one. */
+/** The services with an account: where their login or key belongs, and where to get one. */
 const SERVICES = {
   metron: { origin: "https://metron.cloud", page: "metron-signup", link: "Create a free Metron account" },
   comicvine: { origin: "https://comicvine.gamespot.com", page: "comicvine-api", link: "Get a free API key" },
+  tmdb: { origin: "https://api.themoviedb.org", page: "tmdb-api", link: "Get a free API key" },
 } as const satisfies Record<string, { origin: string; page: ServicePage; link: string }>;
 type Service = keyof typeof SERVICES;
 const isService = (kind: string): kind is Service => kind in SERVICES;
@@ -30,16 +33,22 @@ const host = (origin: string | null) => (origin ?? "").replace(/^https?:\/\//, "
 
 const failed = (title: string) => (e: unknown) => toast({ tone: "error", title, description: String(e) });
 
-/** The built-in comic look-ups a library can add ("Comic details from Metron"). */
+/** TMDB asks every app that uses it to say this. */
+const TMDB_NOTICE = "This product uses the TMDB API but is not endorsed or certified by TMDB.";
+
+/** The built-in look-ups a comics or video library can add ("Comic details from Metron"). */
 const COMIC_OPTIONS: { kind: Service; title: string; text: string }[] = [
   { kind: "metron", title: "Comic details from Metron", text: "Series, publisher and issue details from the community comic database. Needs a free Metron account." },
   { kind: "comicvine", title: "Comic details from ComicVine", text: "Series, publisher and issue details from ComicVine. Needs a free API key." },
 ];
+const VIDEO_OPTIONS: typeof COMIC_OPTIONS = [
+  { kind: "tmdb", title: "Movie and TV details from TMDB", text: "Years, genres, cast, episode titles and posters. Needs a free API key." },
+];
 
 /**
  * Settings › Look-ups: services Archivist can ask about a file (tag providers, design §7). A look-up
- * defined in the library runs only after it was allowed on this computer (review D1); Metron and
- * ComicVine also need the user's login or API key first. Each row offers just the next step.
+ * defined in the library runs only after it was allowed on this computer (review D1); Metron,
+ * ComicVine and TMDB also need the user's login or API key first. Each row offers just the next step.
  */
 export function LookupsPane() {
   const providers = useProviders();
@@ -77,7 +86,8 @@ export function LookupsPane() {
     if (now.status === "not-allowed" || now.status === "changed") setAllowing(now.id);
   };
 
-  const comicButtons = COMIC_OPTIONS.map((o) => {
+  const videos = isVideoLibrary(libraryKind);
+  const serviceButtons = (comics ? COMIC_OPTIONS : videos ? VIDEO_OPTIONS : []).map((o) => {
     const added = has(o.kind);
     return (
       <button
@@ -85,9 +95,9 @@ export function LookupsPane() {
         type="button"
         className="lookups__option"
         disabled={busy || added || add.isPending}
-        onClick={() => add.mutate({ kind: o.kind }, { onError: failed(`Couldn’t add ${o.title.replace("Comic details from ", "")}`) })}
+        onClick={() => add.mutate({ kind: o.kind }, { onError: failed(`Couldn’t add ${o.title.replace(/^.* from /, "")}`) })}
       >
-        <Library size={18} aria-hidden />
+        {videos ? <Clapperboard size={18} aria-hidden /> : <Library size={18} aria-hidden />}
         <span>
           <strong>{o.title}</strong>
           <span className="muted">{added ? "Already added." : o.text}</span>
@@ -102,7 +112,7 @@ export function LookupsPane() {
       <header className="pane__head">
         <h2>Look-ups</h2>
         <p>
-          Look-ups help Archivist suggest where things belong by asking {comics ? "a comic database" : "a book catalog"}, an AI model or your own script. Nothing is sent anywhere
+          Look-ups help Archivist suggest where things belong by asking {comics ? "a comic database" : videos ? "a movie database" : "a book catalog"}, an AI model or your own script. Nothing is sent anywhere
           until you allow a look-up on this computer.
         </p>
       </header>
@@ -126,7 +136,7 @@ export function LookupsPane() {
       <div className="field">
         <span className="field__label">Add a look-up</span>
         <div className="lookups__add">
-          {comics && comicButtons}
+          {serviceButtons}
           <button type="button" className="lookups__option" disabled={busy} onClick={() => setAddingAi(true)}>
             <Bot size={18} aria-hidden />
             <span>
@@ -135,7 +145,7 @@ export function LookupsPane() {
             </span>
             <Plus size={15} aria-hidden />
           </button>
-          <button
+          {!videos && <button
             type="button"
             className="lookups__option"
             disabled={busy || has("openlibrary") || add.isPending}
@@ -147,8 +157,9 @@ export function LookupsPane() {
               <span className="muted">{has("openlibrary") ? "Already added." : "Author, series and year for books with an ISBN. Free, no account needed."}</span>
             </span>
             {!has("openlibrary") && <Plus size={15} aria-hidden />}
-          </button>
+          </button>}
         </div>
+        {(videos || has("tmdb")) && <p className="field__hint">{TMDB_NOTICE}</p>}
       </div>
 
       <div className="lookups__auto">
@@ -523,6 +534,9 @@ function CredentialDialog({ lookup, onClose, onSaved }: { lookup: Lookup | null;
             </p>
           )}
           {service === "comicvine" && <p>ComicVine answers with series, publisher and issue details. Paste the API key from your ComicVine account.</p>}
+          {service === "tmdb" && (
+            <p>TMDB answers with titles, years, genres, cast, episode names and posters. Paste the API key or the API read access token from your TMDB account.</p>
+          )}
           {l.credential === "login" && l.hasCredential && (
             <p className="lookup__key">
               <KeyRound size={12} aria-hidden /> {l.account ? `Signed in as ${l.account}. Enter it again to change it.` : "An API token is saved. Enter a new one to replace it."}
@@ -556,7 +570,7 @@ function CredentialDialog({ lookup, onClose, onSaved }: { lookup: Lookup | null;
           )}
           {service && (
             <div className="lookup-links">
-              {(service === "comicvine" || login) && <ServiceLink service={service} />}
+              {(service === "comicvine" || service === "tmdb" || login) && <ServiceLink service={service} />}
               {service === "metron" && (
                 <button type="button" className="lookup-link lookup-link--quiet" onClick={() => setUseToken(!useToken)}>
                   {useToken ? "Use your login instead" : "Use an API token instead"}

@@ -4,6 +4,7 @@
 pub mod query;
 pub mod reading;
 mod schema;
+pub mod shows;
 
 pub use query::{
     BlobInfo, CloudFileRow, ContentFilter, ContentState, DuplicateGroup, FacetCount,

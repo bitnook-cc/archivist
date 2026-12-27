@@ -178,6 +178,7 @@ fn node_ref(id: i64, kind: &str, name: &str) -> NodeRef {
 
 pub fn proposals_list(catalog: &Catalog, names: &clues::Names) -> Res<Proposals> {
     let suggestions = all_suggestions(catalog)?;
+    let shelf = catalog.shelf().map_err(db_err)?;
     let mut items = Vec::with_capacity(suggestions.len());
     // Example titles per node (for every node on a suggested path).
     let mut examples: HashMap<i64, Vec<String>> = HashMap::new();
@@ -192,7 +193,7 @@ pub fn proposals_list(catalog: &Catalog, names: &clues::Names) -> Res<Proposals>
         let Some(d) = catalog.item_get(&s.uid).map_err(db_err)? else {
             continue; // deleted meanwhile
         };
-        let mut summary = crate::items::to_summary(&d);
+        let mut summary = crate::items::to_summary(&d, shelf);
         summary.title = title;
         summary.path = s
             .path

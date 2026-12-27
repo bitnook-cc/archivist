@@ -322,6 +322,7 @@ fn ignore_globs_skip_files_and_folders() {
         ScanConfig {
             extensions: vec!["cbz".into(), "pdf".into(), "epub".into()],
             ignore: vec!["**/Scans in progress/**".into(), "*.part.pdf".into()],
+            ..ScanConfig::default()
         },
     );
     let report = scan(&mut lib);
@@ -343,6 +344,7 @@ fn extension_filter() {
         ScanConfig {
             extensions: vec!["pdf".into()],
             ignore: vec![],
+            ..ScanConfig::default()
         },
     );
     scan(&mut lib);
@@ -600,7 +602,7 @@ fn unreadable_root_is_an_error_not_a_mass_deletion() {
     let gone = dir.path().join("unplugged drive");
     let result = archivist_core::scan::scan(
         &mut catalog,
-        &gone,
+        &archivist_core::Roots::single(&gone),
         &ScanConfig::default(),
         &NoProgress,
         &AtomicBool::new(false),

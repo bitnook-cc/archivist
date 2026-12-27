@@ -119,7 +119,7 @@ export function EpubReader({ book, hit, onProgress, onClose }: { book: ReaderBoo
   chromeRef.current = chrome;
 
   // A search hit: open at its spine item and offset, and mark its words in that chapter (spine
-  // document). From "Inside books" the book's other matching places follow (`hit.pages`): the
+  // document). From "Inside files" the book's other matching places follow (`hit.pages`): the
   // reader moves between the chapters that have them.
   const initialAt = useMemo(() => (hit && "spine" in hit.at ? hit.at : null), [hit]);
   const [active, setActive] = useState<HitPage | null>(() => (hit && initialAt ? { at: initialAt, highlight: hit.highlight, snippet: hit.snippet } : null));

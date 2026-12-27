@@ -2,7 +2,9 @@ import { QueryClientProvider } from "@tanstack/react-query";
 import { useEffect, useRef, type ReactNode } from "react";
 import { queryClient } from "./api/queries";
 import { LibraryScreen } from "./screens/library/LibraryScreen";
+import { RemoveFolderDialog } from "./screens/settings/AdditionalFolders";
 import { DeleteLibraryDialog } from "./screens/settings/DeleteLibrary";
+import { CreateLibrarySheet } from "./screens/welcome/CreateLibrarySheet";
 import { OpenProblemDialog } from "./screens/welcome/OpenProblemDialog";
 import { Welcome } from "./screens/welcome/Welcome";
 import { ReaderTabs } from "./screens/reader/ReaderTabs";
@@ -16,6 +18,7 @@ import { useIndexEvents } from "./state/indexing";
 import { useScanEvents } from "./state/useScanEvents";
 import { useAssistantEvents } from "./state/useAssistantEvents";
 import { useRecentDocuments } from "./state/recentDocuments";
+import { useAutoScan } from "./state/useAutoScan";
 import { useTakenOver } from "./state/useTakenOver";
 import { useUpdates } from "./state/updates";
 import { ErrorBoundary, ToastViewport, TooltipProvider } from "./ui";
@@ -44,12 +47,15 @@ export function SwitchGuard({ children }: { children: ReactNode }) {
 /** Root: providers + a tiny state-based router (welcome ↔ library). */
 export function App() {
   const library = useUI((s) => s.library);
+  const sheet = useUI((s) => s.sheet);
+  const openSheet = useUI((s) => s.openSheet);
   useMenuEvents();
   useNavigationInput();
   useScanEvents();
   useAssistantEvents();
   useRecentDocuments();
   useTakenOver();
+  useAutoScan();
   useLookupEvents();
   useCloudEvents();
   useIndexEvents();
@@ -61,8 +67,11 @@ export function App() {
         <TooltipProvider>
           {library && <ReaderTabs />}
           <SwitchGuard>{library ? <LibraryScreen key={library.root} /> : <Welcome />}</SwitchGuard>
+          {/* Over the open library, which stays until the new one is created. */}
+          <CreateLibrarySheet open={sheet === "create"} onOpenChange={(o) => openSheet(o ? "create" : null)} />
           <OpenProblemDialog />
           <DeleteLibraryDialog />
+          <RemoveFolderDialog />
           <ToastViewport />
         </TooltipProvider>
       </QueryClientProvider>

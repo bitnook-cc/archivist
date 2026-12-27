@@ -38,6 +38,7 @@ pub fn sentence(source: &str, key: &str, value: &str, matched: bool) -> String {
         "opf" => format!("The eBook’s details say {what} is “{value}”"),
         "pdfinfo" if matched => format!("Found “{value}” in the PDF’s details"),
         "pdfinfo" => format!("The PDF’s details say {what} is “{value}”"),
+        "nfo" => format!("The .nfo file next to it says {what} is “{value}”"),
         "user" => format!("You chose “{value}” for this before"),
         "inferred" => format!("Similar items are already under “{value}”"),
         other if other.starts_with("provider:") => {
@@ -92,7 +93,7 @@ pub fn from_reasons(
                         None => comics.push((&r.source, name, vec![r])),
                     }
                 }
-                Some((kind, name)) if kind == "openlibrary" => {
+                Some((kind, name)) if kind == "openlibrary" || kind == "tmdb" => {
                     let text = format!("{name} says the {} is “{}”", noun(&r.level), r.value);
                     push(
                         &mut out,

@@ -132,7 +132,7 @@ function ReaderOverlay({ target, active }: { target: ReaderTarget; active: boole
         titleTab(target.key, book.title);
         if (!book.lookup) applyReading(book.uid, { reading: book.reading });
         setLoad({ state: "ready", book, hit });
-        // From "Inside books": the file's other matching pages, to move between them.
+        // From "Inside files": the file's other matching pages, to move between them.
         const search = content?.search;
         if (search && hit && !hit.newerVersion && content)
           api

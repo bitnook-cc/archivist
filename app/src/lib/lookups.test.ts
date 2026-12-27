@@ -19,8 +19,8 @@ describe("look-up copy", () => {
     expect(resultText({ ...r, answered: 0, touched: 0, failed: 0 })).toBe("Nothing found for these 34 items.");
     expect(resultText({ ...r, items: 0, answered: 0, touched: 0, failed: 0 }, true)).toBe("Stopped. There was nothing to ask about.");
     // Open Library found covers for books without one of their own.
-    expect(resultText({ ...r, failed: 0, covers: 2 })).toBe("Found suggestions for 21 of 34 items. Found 2 covers online for books without one.");
-    expect(resultText({ ...r, failed: 0, covers: 1 })).toBe("Found suggestions for 21 of 34 items. Found a cover online for a book without one.");
+    expect(resultText({ ...r, failed: 0, covers: 2 })).toBe("Found suggestions for 21 of 34 items. Found 2 covers online for items without one.");
+    expect(resultText({ ...r, failed: 0, covers: 1 })).toBe("Found suggestions for 21 of 34 items. Found a cover online for an item without one.");
   });
 });
 

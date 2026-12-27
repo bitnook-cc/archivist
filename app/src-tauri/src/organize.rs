@@ -11,11 +11,11 @@ use crate::{
     recent::iso_from_unix,
 };
 use archivist_core::{
-    Catalog, FilingMode, FilingProgress, FilingReport, JournalState, LibraryConfig, Plan, PlanScope,
+    Catalog, FilingMode, FilingProgress, FilingReport, JournalState, LibraryConfig, Plan,
+    PlanScope, Roots,
 };
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    path::Path,
     sync::Mutex,
     time::{Duration, Instant},
 };
@@ -262,12 +262,11 @@ pub fn preview(reader: &Catalog, plan: &Plan) -> Res<PlanPreview> {
 /// Filed items whose files are not where the template says (they need Organize
 /// again, e.g. after a template change). Always 0 in catalog-only mode, where files
 /// never move. Built from the query connection, so it works while a scan runs.
-pub fn to_organize(reader: &Catalog, config: &LibraryConfig, root: &Path) -> u64 {
+pub fn to_organize(reader: &Catalog, config: &LibraryConfig, roots: &Roots) -> u64 {
     if config.filing.mode == FilingMode::CatalogOnly {
         return 0;
     }
-    let root = std::path::absolute(root).unwrap_or_else(|_| root.to_owned());
-    let Ok(plan) = archivist_core::plan::plan_build(reader, config, &root, &PlanScope::All) else {
+    let Ok(plan) = archivist_core::plan::plan_build(reader, config, roots, &PlanScope::All) else {
         return 0;
     };
     let moving: HashSet<&str> = plan.moves.iter().map(|m| m.item_uid.as_str()).collect();

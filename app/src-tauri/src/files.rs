@@ -1,13 +1,19 @@
 //! Resolving library-relative paths from the webview to real files, safely.
 
+use archivist_core::{folders, Roots};
 use std::path::{Component, Path, PathBuf};
 
 pub const REFUSED: &str = "That file isn't part of this library.";
 
 /// Check the shape of a `/`-separated library-relative path from the webview: no
 /// absolute paths, drive prefixes, `.`/`..`, empty segments, backslashes, and nothing
-/// inside a `.archivist` folder (any segment, any case).
+/// inside a `.archivist` folder (any segment, any case). It may start with the name of one
+/// of the library's additional folders (`Movies 2:/…`, see `archivist_core::folders`).
 pub fn check(rel: &str) -> Result<(), String> {
+    let (folder, rel) = folders::split(rel);
+    if !folder.is_empty() && rel.is_empty() {
+        return Ok(());
+    }
     if rel.is_empty() || rel.contains('\\') || rel.contains('\0') {
         return Err(REFUSED.into());
     }
@@ -40,7 +46,10 @@ const OPENABLE: &[&str] = &[
     "jpg", "jpeg", "png", "gif", "webp", "avif", "heic", "heif", "bmp", "tif", "tiff", "jxl", "psd",
     // Audio and video
     "mp3", "m4a", "m4b", "aac", "ogg", "oga", "opus", "flac", "wav", "mp4", "m4v", "mkv", "avi",
-    "mov", "webm",
+    "mov", "webm", "wmv", "mpg", "mpeg", "ts", "m2ts", "mts", "vob", "flv", "ogv", "divx", "3gp",
+    // What belongs to a video
+    "srt", "ass", "ssa", "vtt", "sub", "idx", "sup", "nfo", // 3D models
+    "stl", "obj", "3mf",
 ];
 
 /// Whether "Open" may hand `rel` to its default app.
@@ -51,14 +60,19 @@ pub fn openable(rel: &str) -> bool {
         .is_some_and(|e| OPENABLE.iter().any(|k| k.eq_ignore_ascii_case(e)))
 }
 
-/// Resolve a library-relative path (as spelled on disk) against `root`: [`check`]ed,
-/// and refused if it (through links) ends up outside the library. The file must exist.
-pub fn resolve(root: &Path, rel: &str) -> Result<PathBuf, String> {
+/// Resolve a library-relative path (as spelled on disk) against the library's folders:
+/// [`check`]ed, and refused if it (through links) ends up outside its folder. The file must
+/// exist.
+pub fn resolve(roots: &Roots, rel: &str) -> Result<PathBuf, String> {
     check(rel)?;
-    let mut path = root.to_owned();
-    for part in rel.split('/') {
-        path.push(part);
+    let root = roots.folder_of(rel).map_err(|_| {
+        let name = folders::split(rel).0.trim_end_matches(':');
+        format!("“{name}” isn't set up on this computer. Choose where it is in Library settings.")
+    })?;
+    if !root.is_dir() {
+        return Err("The folder this file is in isn't connected.".into());
     }
+    let path = roots.abs(rel).map_err(|_| REFUSED.to_owned())?;
     let real = path
         .canonicalize()
         .map_err(|_| "That file can't be found. It may have been moved or deleted.".to_owned())?;
@@ -77,6 +91,16 @@ mod tests {
     use std::fs;
 
     #[test]
+    fn every_file_type_of_the_presets_opens() {
+        for preset in archivist_core::Preset::all() {
+            for ext in &preset.extensions {
+                assert!(openable(&format!("a.{ext}")), "{}: {ext}", preset.id);
+            }
+        }
+        assert!(!openable("setup.exe"));
+    }
+
+    #[test]
     fn refuses_escapes() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("lib");
@@ -87,7 +111,7 @@ mod tests {
         fs::write(dir.path().join("outside.pdf"), b"x").unwrap();
 
         assert_eq!(
-            resolve(&root, "a/x.pdf").unwrap(),
+            resolve(&Roots::single(&root), "a/x.pdf").unwrap(),
             root.join("a").join("x.pdf")
         );
         for bad in [
@@ -103,9 +127,12 @@ mod tests {
             "a//x.pdf",
             "./a/x.pdf",
         ] {
-            assert!(resolve(&root, bad).is_err(), "{bad} should be refused");
+            assert!(
+                resolve(&Roots::single(&root), bad).is_err(),
+                "{bad} should be refused"
+            );
         }
-        assert!(resolve(&root, "a/missing.pdf").is_err());
+        assert!(resolve(&Roots::single(&root), "a/missing.pdf").is_err());
     }
 
     #[test]

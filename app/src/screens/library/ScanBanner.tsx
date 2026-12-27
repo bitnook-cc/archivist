@@ -1,7 +1,8 @@
-import { Cloud, CloudOff, Copy, FileWarning, FolderSearch, Info, MonitorSmartphone, Network, X } from "lucide-react";
-import { useState } from "react";
+import { Cloud, CloudOff, Copy, FileWarning, FolderSearch, Info, MonitorSmartphone, Network, Unplug, X } from "lucide-react";
+import { useEffect, useState } from "react";
+import { locateFolder } from "../settings/AdditionalFolders";
 import { api, type LibraryWarning, type ScanProgress } from "../../api";
-import { plural, relativeTime } from "../../lib/format";
+import { plural, relativeTime, showPath } from "../../lib/format";
 import { changedText, detailsUnreadableText, dismissOnlineOnly, onlineOnlyText, useUI } from "../../state/store";
 import { Button, IconButton, ProgressBar, Spinner, toast } from "../../ui";
 import { LookupBanner } from "./LookupBanner";
@@ -43,7 +44,7 @@ export function ScanBanner() {
   const scan = useUI((s) => s.scan);
   return (
     <>
-      {scan ? <ScanProgressBanner scan={scan} /> : <ScanNoticeBanner />}
+      {scan ? <ScanProgressBanner key={scan.auto ? "auto" : "asked"} scan={scan} /> : <ScanNoticeBanner />}
       {!scan && <LookupBanner />}
       {!scan && <IndexBanner />}
       <CloudBanner />
@@ -65,10 +66,18 @@ export function cancelScan() {
 
 function ScanProgressBanner({ scan }: { scan: ScanProgress }) {
   const cancelling = useUI((s) => s.scanCancelling);
+  // A scan nobody asked for is only worth a word when it takes a while.
+  const [shown, setShown] = useState(!scan.auto);
+  useEffect(() => {
+    if (shown) return;
+    const timer = setTimeout(() => setShown(true), 4000);
+    return () => clearTimeout(timer);
+  }, [shown]);
   const label = cancelling ? "Stopping the scan…" : scanLabel(scan);
   const indeterminate = cancelling || scan.phase === "walking" || !scan.total;
   // Which file is being worked on, on request (it changes too fast to read by default).
   const [showFile, setShowFile] = useState(false);
+  if (!shown) return null;
   return (
     <div className="scan-banner-wrap">
       <div className="scan-banner" role="status" aria-live="polite">
@@ -104,12 +113,12 @@ function ScanNoticeBanner() {
   if (!notice) return null;
   // Dismissing another notice leaves the online-only one (it has its own memory).
   const dismiss = () =>
-    setNotice(notice.onlineOnly ? { ...notice, unreadable: 0, unreadablePaths: [], detailsUnreadable: 0, detailsUnreadablePaths: [], changedSinceScan: 0, parked: [], suspiciousVanish: false } : null);
+    setNotice(notice.onlineOnly ? { ...notice, unreadable: 0, unreadablePaths: [], detailsUnreadable: 0, detailsUnreadablePaths: [], changedSinceScan: 0, parked: [], unavailableFolders: [], suspiciousVanish: false } : null);
   // Remembered per library: it only comes back when the number of online-only files changes.
   const dismissCloud = () => {
     if (root) dismissOnlineOnly(root, notice.onlineOnly);
     const rest = { ...notice, onlineOnly: 0, onlineOnlyPaths: [] };
-    setNotice(rest.unreadable || rest.detailsUnreadable || rest.changedSinceScan || rest.parked.length ? rest : null);
+    setNotice(rest.unreadable || rest.detailsUnreadable || rest.changedSinceScan || rest.unavailableFolders.length || rest.parked.length ? rest : null);
   };
 
   if (notice.suspiciousVanish) {
@@ -150,6 +159,31 @@ function ScanNoticeBanner() {
             <DownloadAllButton />
           </div>
           <IconButton label="Dismiss" icon={<X size={14} />} size="sm" onClick={dismissCloud} />
+        </div>
+      )}
+      {notice.unavailableFolders.length > 0 && (
+        <div className="notice notice--warning" role="status">
+          <Unplug size={16} className="notice__icon" aria-hidden />
+          <div className="notice__body">
+            <strong>
+              {notice.unavailableFolders.length === 1 ? `The folder “${notice.unavailableFolders[0]}” isn’t connected` : `${notice.unavailableFolders.length} folders of this library aren’t connected`}
+            </strong>
+            <p>
+              {notice.unavailableFolders.length > 1 && `${notice.unavailableFolders.map((n) => `“${n}”`).join(", ")}. `}
+              {notice.unavailableFolders.length > 1 ? "Their" : "Its"} items stay in the library, but their files can’t be opened. Connect the drive and scan again, or say where the folder is now.
+            </p>
+            <div className="notice__actions">
+              <Button size="sm" variant="secondary" onClick={() => (dismiss(), startScan())}>
+                Scan again
+              </Button>
+              {notice.unavailableFolders.map((n) => (
+                <Button key={n} size="sm" variant="ghost" onClick={() => void locateFolder(n)}>
+                  {notice.unavailableFolders.length === 1 ? "Locate…" : `Locate “${n}”…`}
+                </Button>
+              ))}
+            </div>
+          </div>
+          <IconButton label="Dismiss" icon={<X size={14} />} size="sm" onClick={dismiss} />
         </div>
       )}
       {notice.unreadable > 0 && (
@@ -221,7 +255,7 @@ function FileReasonList({ files, all }: { files: { path: string; reason: string 
         {files.map((f) => (
           <li key={f.path} className="notice__file">
             <span className="notice__file-text">
-              <span className="mono">{f.path}</span>
+              <span className="mono">{showPath(f.path)}</span>
               <span className="notice__file-reason">{f.reason}</span>
             </span>
             <IconButton label="Show in folder" icon={<FolderSearch size={14} />} size="sm" onClick={() => void reveal(f.path)} />
@@ -239,7 +273,7 @@ function PathList({ paths, all, label }: { paths: string[]; all: boolean; label?
       <ul role="list">
         {paths.map((p) => (
           <li key={p} className="mono">
-            {p}
+            {showPath(p)}
           </li>
         ))}
       </ul>

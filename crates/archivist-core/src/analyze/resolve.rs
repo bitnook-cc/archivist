@@ -114,7 +114,7 @@ impl Option_ {
             .keys()
             .map(|source| match source.as_str() {
                 "user" => 4,
-                "comicinfo" | "opf" => 3,
+                "comicinfo" | "opf" | "nfo" => 3,
                 "path" => 2,
                 // Tag providers (capped separately, see `ceiling`).
                 p if p.starts_with(PROVIDER_PREFIX) => 2,
@@ -451,11 +451,11 @@ pub(crate) fn resolve(vocab: &mut Vocab, ev: &Evidence) -> Outcome {
         confidence = confidence.min(INCOMPLETE_CAP);
     }
     let embedded = !tiers.is_empty() && tiers.iter().all(|&t| t >= EMBEDDED_TIER);
-    if !embedded && !path.iter().any(|&n| vocab.is_known(n)) {
+    if !embedded && !ev.clear && !path.iter().any(|&n| vocab.is_known(n)) {
         // A place made only of nodes analysis proposed is its own guess, however many
         // folders and file names agree: never bulk-acceptable (review C2). Only what
         // the files themselves say (ComicInfo, OPF) or the user said for every level
-        // can carry it.
+        // can carry it, or a name in the form every video program uses.
         confidence = confidence.min(UNKNOWN_PATH_CAP);
     }
     let mut rejected = false;

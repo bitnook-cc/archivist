@@ -18,6 +18,10 @@ pub const READ: &str = "read";
 /// The values `items.reading` may take.
 pub const STATUSES: [&str; 3] = [UNMARKED, READING, READ];
 
+/// The derived "Browse by" group of reading statuses (not stored as tags).
+pub const STATUS: &str = "status";
+pub const STATUS_LABEL: &str = "Status";
+
 /// Where the reader left off in an item.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ReadingProgress {
@@ -178,6 +182,29 @@ impl Catalog {
         }
         let item = item_id(self.conn(), uid)?;
         set_status(self.conn(), item, status)
+    }
+
+    /// Set the reading status of several items at once (unknown uids are passed over).
+    /// Returns how many changed.
+    pub fn reading_set_many(&self, uids: &[String], status: &str) -> Result<usize> {
+        if !STATUSES.contains(&status) {
+            return Err(Error::Conflict(format!("unknown reading status {status}")));
+        }
+        let tx = self.conn().unchecked_transaction()?;
+        let mut changed = 0;
+        for uid in uids {
+            let item = match item_id(&tx, uid) {
+                Ok(item) => item,
+                Err(Error::ItemNotFound(_)) => continue,
+                Err(e) => return Err(e),
+            };
+            if status_of(&tx, item)? != status {
+                set_status(&tx, item, status)?;
+                changed += 1;
+            }
+        }
+        tx.commit()?;
+        Ok(changed)
     }
 
     /// A reader preference (e.g. `rtl:<series>`).

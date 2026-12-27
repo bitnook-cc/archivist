@@ -1,16 +1,18 @@
 // Downloading online-only files and freeing up space: the confirmation (with the free-space and
 // "being read" questions), the progress banner, and the buttons that start a request.
 import { useQuery } from "@tanstack/react-query";
-import { Cloud, CloudDownload, HardDriveDownload, Tag, TriangleAlert, X } from "lucide-react";
+import { CheckCheck, Cloud, CloudDownload, HardDriveDownload, Tag, TriangleAlert, X } from "lucide-react";
 import { useEffect, useState } from "react";
 import { api, type CloudAction, type CloudPlan, type CloudScope } from "../../api";
 import { libKey } from "../../api/queries";
 import { confirmText, downloadAllLabel, downloadSomeLabel, freeUpSomeLabel, inUseText, progressText } from "../../lib/cloud";
-import { plural } from "../../lib/format";
+import { isVideoLibrary, plural, readingWords } from "../../lib/format";
+import { loadedItems, markReading } from "../../state/reader";
 import { askCloud, useCloud } from "../../state/cloud";
 import { askTagging } from "../../state/tagging";
 import { useUI } from "../../state/store";
-import { Button, Dialog, IconButton, Loading, ProgressBar, toast } from "../../ui";
+import { Button, Dialog, DropdownMenu, IconButton, Loading, ProgressBar, toast } from "../../ui";
+import { areVideos, markEntries } from "./ReadMark";
 
 /** What a request would do (for a button's size, or its confirmation). */
 export function useCloudPlan(action: CloudAction, scope: CloudScope | null, enabled = true) {
@@ -41,22 +43,33 @@ export function DownloadAllButton() {
   );
 }
 
-/** Several items selected: "12 selected · Add tag… · Remove tag… · Download 12 files (860 MB) · Free up 2.1 GB". */
-export function SelectionBar() {
-  const selection = useUI((s) => s.selection);
-  const select = useUI((s) => s.select);
-  const scope: CloudScope | null = selection.length > 1 ? { kind: "items", uids: selection } : null;
+/** What can be done with several items: mark them, tag them, download them or free their space. */
+export function SelectionActions({ uids, stretch }: { uids: string[]; stretch?: boolean }) {
+  const kind = useUI((s) => s.library?.kind);
+  const scope: CloudScope = { kind: "items", uids };
   const download = useCloudPlan("download", scope);
   const freeUp = useCloudPlan("free-up", scope);
   const running = useCloud((s) => !!s.progress);
-  if (!scope) return null;
+  const items = loadedItems(uids);
+  const video = areVideos(items, isVideoLibrary(kind));
+  const marks = markEntries(items, video, (r) => void markReading({ uids }, r, plural(uids.length, "item"), readingWords(video)[r]));
   return (
-    <div className="selection-bar" role="region" aria-label="Selected items">
-      <span className="selection-bar__count">{plural(selection.length, "item")} selected</span>
-      <Button size="sm" variant="secondary" icon={<Tag size={14} />} onClick={() => askTagging({ kind: "add", uids: selection })}>
+    <>
+      {marks.length > 0 && (
+        <DropdownMenu
+          align="start"
+          trigger={
+            <Button size="sm" variant="secondary" icon={<CheckCheck size={14} />}>
+              Mark as…
+            </Button>
+          }
+          items={marks}
+        />
+      )}
+      <Button size="sm" variant="secondary" icon={<Tag size={14} />} onClick={() => askTagging({ kind: "add", uids })}>
         Add tag…
       </Button>
-      <Button size="sm" variant="ghost" icon={<X size={14} />} onClick={() => askTagging({ kind: "remove", uids: selection })}>
+      <Button size="sm" variant={stretch ? "secondary" : "ghost"} icon={<X size={14} />} onClick={() => askTagging({ kind: "remove", uids })}>
         Remove tag…
       </Button>
       {!running && !!download.data?.files && (
@@ -65,10 +78,23 @@ export function SelectionBar() {
         </Button>
       )}
       {!running && !!freeUp.data?.files && (
-        <Button size="sm" variant="ghost" icon={<Cloud size={14} />} onClick={() => askCloud("free-up", scope)}>
+        <Button size="sm" variant={stretch ? "secondary" : "ghost"} icon={<Cloud size={14} />} onClick={() => askCloud("free-up", scope)}>
           {freeUpSomeLabel(freeUp.data.bytes)}
         </Button>
       )}
+    </>
+  );
+}
+
+/** Several items selected: "12 selected · Mark as… · Add tag… · Remove tag… · Download 12 files (860 MB) · Free up 2.1 GB". */
+export function SelectionBar() {
+  const selection = useUI((s) => s.selection);
+  const select = useUI((s) => s.select);
+  if (selection.length < 2) return null;
+  return (
+    <div className="selection-bar" role="region" aria-label="Selected items">
+      <span className="selection-bar__count">{plural(selection.length, "item")} selected</span>
+      <SelectionActions uids={selection} />
       <span className="selection-bar__spacer" />
       <IconButton size="sm" label="Clear the selection" icon={<X size={14} />} onClick={() => select(null)} />
     </div>

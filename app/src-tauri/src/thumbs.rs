@@ -132,6 +132,49 @@ pub fn fill<'a>(
     }
 }
 
+/// A show's poster file and the hash its thumbnail is cached under.
+fn poster(
+    roots: &archivist_core::Roots,
+    show: &archivist_core::catalog::shows::ShowInfo,
+) -> Option<(ContentHash, PathBuf)> {
+    archivist_core::catalog::shows::poster(show, &|folder| roots.abs(folder).unwrap_or_default())
+}
+
+/// The shows of a TV library with their posters from the cache; a show without one gets
+/// its first episode's cover.
+pub fn shows(
+    reader: &Catalog,
+    roots: &archivist_core::Roots,
+) -> Result<Vec<crate::dto::Show>, String> {
+    let thumbs = cache(roots.main());
+    let shows = reader.shows().map_err(db_err)?;
+    let ids: Vec<i64> = shows
+        .iter()
+        .flat_map(|s| [Some(s.cover_id), s.next.as_ref().map(|n| n.id)])
+        .flatten()
+        .collect();
+    let covers: HashMap<i64, String> = reader
+        .cover_picks(&ids)
+        .map_err(db_err)?
+        .into_iter()
+        .filter_map(|(id, hash, choice)| {
+            let (path, _) = thumbs.cover(&hash, ThumbSize::Small, choice)?;
+            Some((id, text(path)))
+        })
+        .collect();
+    Ok(shows
+        .into_iter()
+        .map(|info| crate::dto::Show {
+            thumb: poster(roots, &info)
+                .and_then(|(hash, _)| hit(&thumbs, &hash, ThumbSize::Small))
+                .map(text)
+                .or_else(|| covers.get(&info.cover_id).cloned()),
+            next_thumb: info.next.as_ref().and_then(|n| covers.get(&n.id).cloned()),
+            info,
+        })
+        .collect())
+}
+
 /// An item's cover status for Details (`None`: no file here, or a catalog hiccup).
 pub fn status(reader: &Catalog, thumbs: &Thumbs, uid: &str) -> Option<CoverStatus> {
     let choice = reader.item_cover_choice(uid).ok()?;
@@ -141,6 +184,8 @@ pub fn status(reader: &Catalog, thumbs: &Thumbs, uid: &str) -> Option<CoverStatu
 
 /// What the worker renders: where to read each cover, and which items it stands for.
 pub struct ThumbJob {
+    /// Shows' own posters are among `sources`.
+    posters: bool,
     thumbs: Thumbs,
     sources: Vec<ThumbSource>,
     uids: HashMap<ContentHash, Vec<String>>,
@@ -171,7 +216,28 @@ impl ThumbJob {
             .collect();
         let mut sources = library.thumb_sources(&hashes).map_err(db_err)?;
         sources.sort_by_key(|s| order.get(&s.hash).copied().unwrap_or(usize::MAX));
+        // The shows' posters first: they are the first thing a TV library shows.
+        let posters = catalog
+            .shows()
+            .map_err(db_err)?
+            .iter()
+            .filter_map(|show| poster(library.roots(), show))
+            .map(|(hash, path)| ThumbSource {
+                hash,
+                media_type: match path.extension().and_then(|e| e.to_str()) {
+                    Some(e) if e.eq_ignore_ascii_case("png") => "image/png",
+                    Some(e) if e.eq_ignore_ascii_case("webp") => "image/webp",
+                    _ => "image/jpeg",
+                }
+                .to_owned(),
+                size: 0,
+                path,
+            })
+            .collect::<Vec<_>>();
+        let has_posters = !posters.is_empty();
+        sources.splice(0..0, posters);
         Ok(ThumbJob {
+            posters: has_posters,
             thumbs: library.thumbs().with_renderer(renderer()),
             sources,
             uids,
@@ -276,6 +342,10 @@ fn work<R: Runtime>(app: &AppHandle<R>, job: ThumbJob, cancel: &AtomicBool) {
             finished: true,
         }),
     );
+    // Posters belong to shows, not items: tell the list of shows to look again.
+    if job.posters && !cancel.load(Ordering::Acquire) {
+        let _ = app.emit(READY_EVENT, ThumbsReady { items: Vec::new() });
+    }
 }
 
 // ---- The thumbnail scheme (S14) --------------------------------------------------------

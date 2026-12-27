@@ -11,7 +11,7 @@ export interface ReviewSummary {
   sure: ItemProposal[];
   /** Missing a required level ("need a publisher"). */
   incomplete: ItemProposal[];
-  /** "We sorted 17 items. 12 look right; 5 need a publisher." */
+  /** "Archivist sorted 17 items. 12 look right; 5 need a publisher." */
   title: string;
   /** The line under it. */
   text: string;
@@ -35,7 +35,7 @@ function needPhrase(incomplete: ItemProposal[]): string {
 export function reviewSummary(items: ItemProposal[]): ReviewSummary {
   const sure = items.filter((p) => p.confident && !p.missing && p.suggestion.length > 0);
   const incomplete = items.filter((p) => !!p.missing);
-  const sorted = `We sorted ${plural(items.length, "item")}.`;
+  const sorted = `Archivist sorted ${plural(items.length, "item")}.`;
   const rest = items.length - sure.length;
   const unsure = rest - incomplete.length;
   const right = `${sure.length.toLocaleString()} ${sure.length === 1 ? "looks" : "look"} right`;
@@ -46,7 +46,7 @@ export function reviewSummary(items: ItemProposal[]): ReviewSummary {
   let text: string;
   if (rest === 0) text = "Accept them and they get their place in your library. Nothing is moved on disk until you organize.";
   else if (incomplete.length > 0 && unsure === 0)
-    text = `Accept those in one go, then we’ll fill in the missing ${incomplete.length === 1 ? "part" : "parts"} together. Nothing is moved on disk until you organize.`;
-  else text = `Accept those in one go, then we’ll look at the other ${rest.toLocaleString()} together. Nothing is moved on disk until you organize.`;
+    text = `Accept those in one go, then fill in the missing ${incomplete.length === 1 ? "part" : "parts"}. Nothing is moved on disk until you organize.`;
+  else text = `Accept those in one go, then look at the other ${rest.toLocaleString()} one by one. Nothing is moved on disk until you organize.`;
   return { sure, incomplete, title, text };
 }

@@ -21,6 +21,7 @@ export const keys = {
   recent: ["recent"] as const,
   stats: (root: string) => [...libKey(root), "stats"] as const,
   items: (root: string, q: ItemQuery) => [...libKey(root), "items", q] as const,
+  shows: (root: string) => [...libKey(root), "shows"] as const,
   item: (root: string, uid: string) => [...libKey(root), "item", uid] as const,
   tree: (root: string) => [...libKey(root), "tree"] as const,
   proposals: (root: string) => [...libKey(root), "proposals"] as const,
@@ -34,6 +35,7 @@ export const keys = {
   tagValues: (root: string, facet: string, search: string) => [...libKey(root), "tagValues", facet, search] as const,
   tagSources: (root: string) => [...libKey(root), "tagSources"] as const,
   folders: (root: string) => [...libKey(root), "folders"] as const,
+  libraryFolders: (root: string) => [...libKey(root), "libraryFolders"] as const,
   selectionTags: (root: string, uids: string[]) => [...libKey(root), "selectionTags", uids] as const,
   subfolderTags: (root: string, folder: string, facet: string) => [...libKey(root), "subfolderTags", folder, facet] as const,
   tagRules: (root: string) => [...libKey(root), "tagRules"] as const,
@@ -103,6 +105,11 @@ export function useTagSources(enabled = true) {
   return useQuery({ queryKey: keys.tagSources(useRoot()), queryFn: () => api.tagSourceCounts(), enabled });
 }
 
+/** The library's additional folders. */
+export function useLibraryFolders(enabled = true) {
+  return useQuery({ queryKey: keys.libraryFolders(useRoot()), queryFn: () => api.libraryFolders(), enabled });
+}
+
 /** The library's folders on disk. */
 export function useFolders(enabled = true) {
   return useQuery({ queryKey: keys.folders(useRoot()), queryFn: () => api.foldersList(), enabled });
@@ -128,12 +135,16 @@ export function useTagRules(enabled = true) {
 
 const PAGE = 400;
 const samePlace = (a?: number[], b?: number[]) => (a ?? []).join("/") === (b ?? []).join("/");
-const sameView = (a: ItemQuery, b: ItemQuery) => a.list === b.list && samePlace(a.place, b.place) && a.folder === b.folder;
+const sameView = (a: ItemQuery, b: ItemQuery) => a.list === b.list && samePlace(a.place, b.place) && a.folder === b.folder && a.show === b.show;
 
-export function useItems(q: ItemQuery) {
+/** The shows of a TV library. */
+export const useShows = (enabled = true) => useQuery({ queryKey: keys.shows(useRoot()), queryFn: () => api.showsList(), enabled });
+
+export function useItems(q: ItemQuery, enabled = true) {
   return useInfiniteQuery({
     queryKey: keys.items(useRoot(), q),
     queryFn: ({ pageParam }) => api.itemsQuery({ ...q, cursor: pageParam, limit: PAGE }),
+    enabled,
     initialPageParam: null as string | null,
     getNextPageParam: (last) => last.nextCursor,
     // Keep the old rows only while refining a search in the same view (F7); a new view

@@ -8,6 +8,7 @@
 use crate::dto::{FileEntry, Item, ItemPage, ItemQuery, ItemSummary, ItemTag, LibraryStats};
 use archivist_core::{
     catalog::{query::MAX_PAGE, ItemDetail, ItemSummary as CoreSummary},
+    video::Shelf,
     Catalog, ItemCursor, ItemFilter, SortKey,
 };
 use serde::{Deserialize, Serialize};
@@ -63,6 +64,7 @@ pub fn base_filter(query: &ItemQuery) -> ItemFilter {
         tags: keys.tags,
         decades: keys.decades,
         formats: keys.formats,
+        reading: keys.reading,
         text: query
             .search
             .as_deref()
@@ -73,6 +75,7 @@ pub fn base_filter(query: &ItemQuery) -> ItemFilter {
         place: query.place.clone(),
         hide_types: query.hide_types.clone(),
         folder: query.folder.clone(),
+        show: query.show.clone(),
         ..ItemFilter::default()
     }
 }
@@ -155,7 +158,8 @@ fn string_fields(fields: &serde_json::Value) -> BTreeMap<String, String> {
         .collect()
 }
 
-pub fn to_summary(d: &ItemDetail) -> ItemSummary {
+pub fn to_summary(d: &ItemDetail, shelf: Option<Shelf>) -> ItemSummary {
+    use archivist_core::catalog::shows;
     ItemSummary {
         id: d.item.id,
         uid: d.item.uid.clone(),
@@ -165,6 +169,12 @@ pub fn to_summary(d: &ItemDetail) -> ItemSummary {
         // proposed items, the suggested node).
         path: Vec::new(),
         fields: string_fields(&d.fields),
+        facts: shows::facts(d, shelf),
+        folder: shows::main_path(d)
+            .and_then(|p| p.rsplit_once('/'))
+            .map(|(dir, _)| dir.to_owned())
+            .unwrap_or_default(),
+        added: archivist_core::iso_utc(d.item.added),
         // Filled in by `thumbs::fill`.
         thumb: None,
         thumb_large: None,
@@ -182,7 +192,7 @@ pub fn to_summary(d: &ItemDetail) -> ItemSummary {
     }
 }
 
-pub fn to_item(d: &ItemDetail) -> Item {
+pub fn to_item(d: &ItemDetail, shelf: Option<Shelf>) -> Item {
     let files = d
         .blobs
         .iter()
@@ -223,7 +233,7 @@ pub fn to_item(d: &ItemDetail) -> Item {
         .unwrap_or_default();
     details.extend(string_fields(&d.fields));
     Item {
-        summary: to_summary(d),
+        summary: to_summary(d, shelf),
         files,
         // Filled in by `detail::enrich`.
         signals: Vec::new(),
@@ -246,7 +256,8 @@ pub fn to_item(d: &ItemDetail) -> Item {
 }
 
 pub fn item_get(catalog: &Catalog, uid: &str) -> Res<Item> {
-    detail(catalog, uid).map(|d| to_item(&d))
+    let shelf = catalog.shelf().map_err(db_err)?;
+    detail(catalog, uid).map(|d| to_item(&d, shelf))
 }
 
 /// Items read most recently in the Recent list (and File › Open Recent Document).
@@ -262,6 +273,7 @@ fn recent(catalog: &Catalog, query: &ItemQuery) -> Res<ItemPage> {
         .split_whitespace()
         .map(str::to_lowercase)
         .collect();
+    let shelf = catalog.shelf().map_err(db_err)?;
     let items = catalog
         .recent_items(RECENT_ITEMS)
         .map_err(db_err)?
@@ -272,7 +284,7 @@ fn recent(catalog: &Catalog, query: &ItemQuery) -> Res<ItemPage> {
         })
         .map(|row| {
             let path = crumbs(&row.path);
-            let mut summary = to_summary(&catalog.item_detail(row).map_err(db_err)?);
+            let mut summary = to_summary(&catalog.item_detail(row).map_err(db_err)?, shelf);
             summary.path = path;
             Ok(summary)
         })
@@ -291,6 +303,9 @@ pub fn items_query(catalog: &Catalog, query: &ItemQuery) -> Res<ItemPage> {
     if query.list.as_deref() == Some("recent") {
         return recent(catalog, query);
     }
+    if let (Some(show), None) = (query.show.as_deref(), query.sort.as_deref()) {
+        return episodes(catalog, query, show);
+    }
     let limit = query.limit.unwrap_or(DEFAULT_PAGE).clamp(1, MAX_PAGE);
     let filter = list_filter(query)?;
     let stale = || "This list is out of date. Please refresh.".to_owned();
@@ -306,6 +321,7 @@ pub fn items_query(catalog: &Catalog, query: &ItemQuery) -> Res<ItemPage> {
             archivist_core::Error::Conflict(_) => stale(),
             e => db_err(e),
         })?;
+    let shelf = catalog.shelf().map_err(db_err)?;
     // The rows are at hand: only their files are looked up (no second pass over the
     // whole catalog per row), and their breadcrumbs come with them.
     let items = page
@@ -313,7 +329,7 @@ pub fn items_query(catalog: &Catalog, query: &ItemQuery) -> Res<ItemPage> {
         .into_iter()
         .map(|row| {
             let path = crumbs(&row.path);
-            let mut summary = to_summary(&catalog.item_detail(row).map_err(db_err)?);
+            let mut summary = to_summary(&catalog.item_detail(row).map_err(db_err)?, shelf);
             summary.path = path;
             Ok(summary)
         })
@@ -330,6 +346,37 @@ pub fn items_query(catalog: &Catalog, query: &ItemQuery) -> Res<ItemPage> {
         items,
         total,
         next_cursor,
+    })
+}
+
+/// The episodes of a show in order, season by season, in one page.
+fn episodes(catalog: &Catalog, query: &ItemQuery, show: &str) -> Res<ItemPage> {
+    let shelf = catalog.shelf().map_err(db_err)?;
+    let order: std::collections::HashMap<String, usize> = catalog
+        .show_episodes(show, None)
+        .map_err(db_err)?
+        .into_iter()
+        .enumerate()
+        .map(|(i, uid)| (uid, i))
+        .collect();
+    let mut rows = collect_all(catalog, &list_filter(query)?)?;
+    rows.sort_by_key(|r| order.get(&r.uid).copied().unwrap_or(usize::MAX));
+    if query.reverse {
+        rows.reverse();
+    }
+    let items = rows
+        .into_iter()
+        .map(|row| {
+            let path = crumbs(&row.path);
+            let mut summary = to_summary(&catalog.item_detail(row).map_err(db_err)?, shelf);
+            summary.path = path;
+            Ok(summary)
+        })
+        .collect::<Res<Vec<_>>>()?;
+    Ok(ItemPage {
+        total: items.len() as u64,
+        items,
+        next_cursor: None,
     })
 }
 
@@ -355,12 +402,15 @@ fn list_filter(query: &ItemQuery) -> Res<ItemFilter> {
     let sort = match query.sort.as_deref().unwrap_or("title") {
         "added" => ItemSort::Added,
         "size" => ItemSort::Size,
+        "year" => ItemSort::Year,
+        "aired" => ItemSort::Aired,
         "title" => ItemSort::Title,
         other => return Err(format!("“{other}” isn't a way to sort the list.")),
     };
     Ok(ItemFilter {
         list,
         sort,
+        reverse: query.reverse,
         ..base_filter(query)
     })
 }
@@ -385,6 +435,13 @@ pub fn stats(catalog: &Catalog) -> Res<LibraryStats> {
         unsorted: core.items_inbox,
         duplicates: of(ItemList::Duplicates, None)?,
         missing: of(ItemList::Missing, None)?,
+        searchable: count(
+            catalog,
+            &ItemFilter {
+                formats: vec!["PDF".into(), "EPUB".into()],
+                ..ItemFilter::default()
+            },
+        )?,
         // Filled in by the caller from a filing plan (`organize::to_organize`).
         to_organize: 0,
     })

@@ -55,6 +55,16 @@ pub fn label_for_media(media_type: &str) -> Option<&'static str> {
         "image/avif" => "AVIF",
         "image/heif" | "image/heic" => "HEIC",
         "image/jxl" => "JXL",
+        "video/x-matroska" => "MKV",
+        "video/mp4" => "MP4",
+        "video/x-m4v" => "M4V",
+        "video/webm" => "WEBM",
+        "video/quicktime" => "MOV",
+        "video/x-msvideo" => "AVI",
+        "video/x-ms-wmv" => "WMV",
+        "video/mpeg" => "MPG",
+        "video/mp2t" => "TS",
+        "video/x-flv" => "FLV",
         "text/plain" => "TXT",
         "text/markdown" => "MD",
         "text/html" | "application/xhtml+xml" => "HTML",
@@ -209,7 +219,9 @@ UNION
 SELECT l.item_id, archivist_format('', l.path) FROM locations l WHERE l.item_id IS NOT NULL
 ";
 
-/// Register `archivist_format(media_type, path)` on a catalog connection.
+/// Register `archivist_format(media_type, path)`, and what a video's name says about
+/// when it came out: `archivist_year(path)` (movies), `archivist_aired(path)` (daily
+/// shows).
 pub(crate) fn register_sql(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
     use rusqlite::functions::FunctionFlags;
     conn.create_scalar_function(
@@ -223,6 +235,24 @@ pub(crate) fn register_sql(conn: &rusqlite::Connection) -> rusqlite::Result<()> 
                 media.as_deref().unwrap_or(""),
                 path.as_deref().unwrap_or(""),
             ))
+        },
+    )?;
+    conn.create_scalar_function(
+        "archivist_year",
+        1,
+        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+        |ctx| {
+            let path: Option<String> = ctx.get(0)?;
+            Ok(path.and_then(|p| crate::video::release_year(&p)))
+        },
+    )?;
+    conn.create_scalar_function(
+        "archivist_aired",
+        1,
+        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+        |ctx| {
+            let path: Option<String> = ctx.get(0)?;
+            Ok(path.and_then(|p| crate::video::air_date(&p)))
         },
     )
 }

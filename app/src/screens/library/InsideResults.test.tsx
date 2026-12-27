@@ -1,4 +1,4 @@
-// "Inside books": results grouped by book, the notes (typo, still reading), the state when search
+// "Inside files": results grouped by book, the notes (typo, still reading), the state when search
 // inside files is off, the arrow keys through the hits and opening one in the reader.
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
@@ -71,11 +71,11 @@ afterEach(() => {
   useReader.getState().reset();
 });
 
-describe("Inside books", () => {
+describe("Inside files", () => {
   it("asks for words before the first search", () => {
     const searchInside = vi.fn();
     show(searchInside);
-    expect(screen.getByText("Search inside your books")).toBeTruthy();
+    expect(screen.getByText("Search inside your files")).toBeTruthy();
     expect(searchInside).not.toHaveBeenCalled();
   });
 

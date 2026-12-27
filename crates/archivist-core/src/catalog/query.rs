@@ -8,7 +8,7 @@ use crate::{
     review::Suggestion,
     Error, Result,
 };
-use rusqlite::{params, types::Value, OptionalExtension, Row};
+use rusqlite::{params, types::Value, Connection, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -38,12 +38,18 @@ pub struct ItemFilter {
     /// Items with a file under this folder of the library (`D&D/5e`, see
     /// [`crate::bulk`]); `None` or `""` for all.
     pub folder: Option<String>,
+    /// Items with one of these reading statuses ([`super::reading::STATUSES`]).
+    pub reading: Vec<String>,
+    /// The videos of one show ([`super::shows::ShowInfo::key`]).
+    pub show: Option<String>,
     /// Leave out items of these item types (`[types] hidden`: Map, Token), by name.
     pub hide_types: Vec<String>,
     /// Smart list the items belong to.
     pub list: ItemList,
     /// Order of the results (and the shape of the cursor).
     pub sort: ItemSort,
+    /// The other way round.
+    pub reverse: bool,
 }
 
 /// Smart lists of the library browser.
@@ -73,6 +79,10 @@ pub enum ItemSort {
     Added,
     /// Largest first.
     Size,
+    /// Newest release first; items without a year last.
+    Year,
+    /// Episodes first shown most recently first; without a date last.
+    Aired,
 }
 
 /// Position after the last row of a page; pass it back to get the next page with the
@@ -290,9 +300,12 @@ impl ContentFilter {
             decades,
             formats,
             folder,
+            reading,
+            show,
             hide_types,
             list,
             sort: _,
+            reverse: _,
         } = &self.items;
         text.is_none()
             && status.is_none()
@@ -302,6 +315,8 @@ impl ContentFilter {
             && formats.is_empty()
             && folder.as_deref().is_none_or(str::is_empty)
             && hide_types.is_empty()
+            && reading.is_empty()
+            && show.is_none()
             && *list == ItemList::All
             && self.reading.is_none()
             && self.item_uids.is_empty()
@@ -346,12 +361,14 @@ pub struct FacetCount {
 }
 
 /// A value of a [`FacetCount`]: a tag (`node`), a decade (`decade`, e.g. 1990) or a
-/// file type (`format`, e.g. `PDF`).
+/// file type (`format`, e.g. `PDF`), or a
+/// reading status (`reading`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct FacetValueCount {
     pub node: Option<i64>,
     pub decade: Option<i64>,
     pub format: Option<String>,
+    pub reading: Option<String>,
     /// `Horror`, `1990s`.
     pub name: String,
     pub count: u64,
@@ -407,7 +424,8 @@ pub struct Stats {
 
 /// Items with their aggregates, one row per item, computed set-wise (no per-row
 /// subqueries). Columns are referenced by name in [`summary_from_row`] and the filters.
-/// `year`: the release year (the item's `year` field, else the suggested one).
+/// `year`: the release year (the item's `year` field, else the suggested one, else what
+/// its files or a movie's name say).
 pub(crate) const ROWS_CTE: &str = "
 WITH bstat AS (
   SELECT hash,
@@ -450,7 +468,13 @@ rows AS (
          NOT COALESCE(a.here, 0) AND (COALESCE(a.cloud, 0) OR COALESCE(p.cloud, 0) > 0)
            AS online_only,
          CAST(COALESCE(CASE WHEN json_valid(i.fields) THEN json_extract(i.fields, '$.year') END,
-                       CASE WHEN json_valid(g.fields) THEN json_extract(g.fields, '$.year') END)
+                       CASE WHEN json_valid(g.fields) THEN json_extract(g.fields, '$.year') END,
+                       (SELECT substr(s.value, 1, 4) FROM blobs b JOIN signals s ON s.hash = b.hash
+                        WHERE b.item_id = i.id AND s.key = 'year'
+                        ORDER BY s.source LIKE 'provider:%', s.confidence DESC LIMIT 1),
+                       (SELECT archivist_year(l.path) FROM blobs b JOIN locations l ON l.hash = b.hash
+                        WHERE b.item_id = i.id AND b.role = 'main' AND l.state <> 'excluded'
+                        ORDER BY b.preferred DESC, l.path LIMIT 1))
               AS INTEGER) AS year
   FROM items i
   LEFT JOIN istat a ON a.item_id = i.id
@@ -491,14 +515,15 @@ static ROWS_CTE_ONE: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
 });
 
 const ROW_COLUMNS: &str = "r.id, r.uid, r.title, r.status, r.reading, r.placed, r.fields, \
-     r.files, r.size, r.added, r.dup, r.missing, r.confidence, r.suggested, r.sort_title, \
+     r.files, r.size, r.added, r.dup, r.missing, r.confidence, r.suggested, \
      r.online_only, r.images";
+/// Columns in [`ROW_COLUMNS`].
+const ROW_COLUMN_COUNT: usize = 16;
 
-/// A summary row plus where its breadcrumb comes from and its title sort key.
+/// A summary row plus where its breadcrumb comes from.
 struct RawRow {
     summary: ItemSummary,
     crumb: Option<PathOf>,
-    sort_title: String,
 }
 
 fn summary_from_row(row: &Row<'_>) -> rusqlite::Result<RawRow> {
@@ -522,8 +547,8 @@ fn summary_from_row(row: &Row<'_>) -> rusqlite::Result<RawRow> {
             added: row.get(9)?,
             has_duplicates: row.get(10)?,
             has_missing: row.get(11)?,
-            online_only: row.get(15)?,
-            images: row.get(16)?,
+            online_only: row.get(14)?,
+            images: row.get(15)?,
         },
         crumb: if placed {
             Some(PathOf::Item)
@@ -532,7 +557,6 @@ fn summary_from_row(row: &Row<'_>) -> rusqlite::Result<RawRow> {
         } else {
             None
         },
-        sort_title: row.get(14)?,
     })
 }
 
@@ -547,7 +571,7 @@ fn fts_query(text: &str) -> Option<String> {
 }
 
 /// `WHERE` conditions (over `rows r`) for a filter, appending their arguments.
-fn filter_sql(filter: &ItemFilter, args: &mut Vec<Value>) -> String {
+fn filter_sql(conn: &Connection, filter: &ItemFilter, args: &mut Vec<Value>) -> Result<String> {
     // Items whose files are all excluded by the scan rules are not listed or counted
     // (review C29); they still open by uid.
     let mut sql = String::from(concat!(" WHERE r.id NOT IN (", excluded_items_sql!(), ")"));
@@ -603,6 +627,24 @@ fn filter_sql(filter: &ItemFilter, args: &mut Vec<Value>) -> String {
             crate::bulk::under_sql(args.len())
         );
     }
+    if !filter.reading.is_empty() {
+        args.push(Value::Text(
+            serde_json::to_string(&filter.reading).expect("statuses serialize"),
+        ));
+        sql += &format!(
+            " AND r.reading IN (SELECT value FROM json_each(?{}))",
+            args.len()
+        );
+    }
+    if let Some(show) = &filter.show {
+        args.push(Value::Text(
+            serde_json::to_string(&super::shows::ids(conn, show)?).expect("ids serialize"),
+        ));
+        sql += &format!(
+            " AND r.id IN (SELECT value FROM json_each(?{}))",
+            args.len()
+        );
+    }
     if !filter.hide_types.is_empty() {
         args.push(Value::Text(
             serde_json::to_string(&filter.hide_types).expect("names serialize"),
@@ -644,8 +686,22 @@ fn filter_sql(filter: &ItemFilter, args: &mut Vec<Value>) -> String {
         ItemList::Duplicates => " AND r.dup",
         ItemList::Missing => " AND r.missing",
     };
-    sql
+    Ok(sql)
 }
+
+/// When an episode was first shown (`2002-06-02`), `''` when unknown: a daily show's
+/// number is its date.
+const AIRED_SQL: &str = "COALESCE(
+  CASE WHEN json_valid(r.fields) THEN json_extract(r.fields, '$.aired') END,
+  (SELECT json_extract(g.fields, '$.aired') FROM suggestions g
+   WHERE g.item_id = r.id AND json_valid(g.fields)),
+  (SELECT s.value FROM blobs b JOIN signals s ON s.hash = b.hash
+   WHERE b.item_id = r.id AND s.key = 'aired'
+   ORDER BY s.source LIKE 'provider:%', s.confidence DESC LIMIT 1),
+  (SELECT archivist_aired(l.path) FROM blobs b JOIN locations l ON l.hash = b.hash
+   WHERE b.item_id = r.id AND b.role = 'main' AND l.state <> 'excluded'
+   ORDER BY b.preferred DESC, l.path LIMIT 1),
+  '')";
 
 impl Catalog {
     /// List items matching `filter` in `filter.sort` order. Pass the previous page's
@@ -659,17 +715,24 @@ impl Catalog {
     ) -> Result<ItemPage> {
         let limit = limit.clamp(1, MAX_PAGE);
         let mut args: Vec<Value> = Vec::new();
-        let mut sql = format!("{ROWS_CTE} SELECT {ROW_COLUMNS} FROM rows r");
-        sql += &filter_sql(filter, &mut args);
         let (key_expr, ascending) = match filter.sort {
             ItemSort::Title => ("r.sort_title", true),
             ItemSort::Added => ("r.added", false),
             ItemSort::Size => ("r.size", false),
+            ItemSort::Year => ("COALESCE(r.year, 0)", false),
+            ItemSort::Aired => (AIRED_SQL, false),
         };
+        let ascending = ascending != filter.reverse;
+        let mut sql = format!("{ROWS_CTE} SELECT {ROW_COLUMNS}, {key_expr} FROM rows r");
+        sql += &filter_sql(self.conn(), filter, &mut args)?;
         if let Some(cursor) = after {
             let key = match (&cursor.key, filter.sort) {
-                (SortKey::Text(text), ItemSort::Title) => Value::Text(text.clone()),
-                (SortKey::Int(n), ItemSort::Added | ItemSort::Size) => Value::Integer(*n),
+                (SortKey::Text(text), ItemSort::Title | ItemSort::Aired) => {
+                    Value::Text(text.clone())
+                }
+                (SortKey::Int(n), ItemSort::Added | ItemSort::Size | ItemSort::Year) => {
+                    Value::Integer(*n)
+                }
                 _ => {
                     return Err(Error::Conflict(
                         "the list cursor does not match the sort order".into(),
@@ -690,26 +753,27 @@ impl Catalog {
         let mut rows = {
             let mut stmt = self.conn().prepare(&sql)?;
             let rows = stmt
-                .query_map(rusqlite::params_from_iter(args), summary_from_row)?
+                .query_map(rusqlite::params_from_iter(args), |r| {
+                    let key = match r.get::<_, Value>(ROW_COLUMN_COUNT)? {
+                        Value::Integer(n) => SortKey::Int(n),
+                        Value::Text(text) => SortKey::Text(text),
+                        _ => SortKey::Text(String::new()),
+                    };
+                    Ok((summary_from_row(r)?, key))
+                })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             rows
         };
         let next = if rows.len() > limit {
             rows.truncate(limit);
-            rows.last().map(|last| ItemCursor {
-                key: match filter.sort {
-                    ItemSort::Title => SortKey::Text(last.sort_title.clone()),
-                    ItemSort::Added => SortKey::Int(last.summary.added),
-                    ItemSort::Size => {
-                        SortKey::Int(i64::try_from(last.summary.size).unwrap_or(i64::MAX))
-                    }
-                },
+            rows.last().map(|(last, key)| ItemCursor {
+                key: key.clone(),
                 id: last.summary.id,
             })
         } else {
             None
         };
-        let items = self.with_breadcrumbs(rows)?;
+        let items = self.with_breadcrumbs(rows.into_iter().map(|(row, _)| row).collect())?;
         Ok(ItemPage { items, next })
     }
 
@@ -754,7 +818,7 @@ impl Catalog {
                 }
                 let mut args: Vec<Value> = Vec::new();
                 let mut sql = format!("{ROWS_CTE}, m AS (SELECT r.id FROM rows r");
-                sql += &filter_sql(filter, &mut args);
+                sql += &filter_sql(self.conn(), filter, &mut args)?;
                 args.push(Value::Text(
                     serde_json::to_string(facets).expect("facets serialize"),
                 ));
@@ -786,6 +850,7 @@ impl Catalog {
                     node: Some(id),
                     decade: None,
                     format: None,
+                    reading: None,
                     name,
                     count,
                 });
@@ -820,7 +885,7 @@ impl Catalog {
             without.decades.clear();
             let mut args: Vec<Value> = Vec::new();
             let mut sql = format!("{ROWS_CTE}, m AS (SELECT r.year FROM rows r");
-            sql += &filter_sql(&without, &mut args);
+            sql += &filter_sql(conn, &without, &mut args)?;
             sql += ") SELECT (m.year / 10) * 10 AS d, count(*) AS c FROM m
                      WHERE m.year BETWEEN 1800 AND 2199 GROUP BY d ORDER BY c DESC, d DESC";
             let mut stmt = conn.prepare(&sql)?;
@@ -831,6 +896,7 @@ impl Catalog {
                         node: None,
                         decade: Some(decade),
                         format: None,
+                        reading: None,
                         name: crate::tags::decade_name(decade),
                         count: u64::try_from(r.get::<_, i64>(1)?).unwrap_or(0),
                     })
@@ -851,7 +917,7 @@ impl Catalog {
             without.formats.clear();
             let mut args: Vec<Value> = Vec::new();
             let mut sql = format!("{ROWS_CTE}, m AS (SELECT r.id FROM rows r");
-            sql += &filter_sql(&without, &mut args);
+            sql += &filter_sql(conn, &without, &mut args)?;
             sql += &format!(
                 ") SELECT f.format, count(DISTINCT f.item_id) AS c
                    FROM ({}) f JOIN m ON m.id = f.item_id
@@ -867,6 +933,7 @@ impl Catalog {
                         decade: None,
                         name: format.clone(),
                         format: Some(format),
+                        reading: None,
                         count: u64::try_from(r.get::<_, i64>(1)?).unwrap_or(0),
                     })
                 })?
@@ -887,6 +954,43 @@ impl Catalog {
                 ));
             }
         }
+        if only.is_none_or(|o| o == super::reading::STATUS) {
+            let mut without = filter.clone();
+            without.reading.clear();
+            let mut args: Vec<Value> = Vec::new();
+            let mut sql = format!("{ROWS_CTE} SELECT r.reading, count(*) FROM rows r");
+            sql += &filter_sql(conn, &without, &mut args)?;
+            sql += " GROUP BY r.reading";
+            let counts: HashMap<String, i64> = conn
+                .prepare(&sql)?
+                .query_map(rusqlite::params_from_iter(args), |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })?
+                .collect::<rusqlite::Result<_>>()?;
+            let all: Vec<FacetValueCount> = super::reading::STATUSES
+                .iter()
+                .filter_map(|status| {
+                    Some(FacetValueCount {
+                        node: None,
+                        decade: None,
+                        format: None,
+                        reading: Some((*status).to_owned()),
+                        name: (*status).to_owned(),
+                        count: u64::try_from(*counts.get(*status)?).unwrap_or(0),
+                    })
+                })
+                .collect();
+            // Nothing begun yet: nothing to choose.
+            if all.len() > 1 || !filter.reading.is_empty() {
+                out.push(trimmed(
+                    super::reading::STATUS.into(),
+                    super::reading::STATUS_LABEL.into(),
+                    all,
+                    limit.max(super::reading::STATUSES.len()),
+                    |_| true,
+                ));
+            }
+        }
         Ok(out)
     }
 
@@ -894,7 +998,7 @@ impl Catalog {
     pub fn items_count(&self, filter: &ItemFilter) -> Result<u64> {
         let mut args: Vec<Value> = Vec::new();
         let mut sql = format!("{ROWS_CTE} SELECT count(*) FROM rows r");
-        sql += &filter_sql(filter, &mut args);
+        sql += &filter_sql(self.conn(), filter, &mut args)?;
         let n: i64 = self
             .conn()
             .query_row(&sql, rusqlite::params_from_iter(args), |r| r.get(0))?;
@@ -1127,7 +1231,7 @@ impl Catalog {
             Some(filter) => {
                 let mut items = format!(
                     "SELECT r.id FROM rows r{}",
-                    filter_sql(&filter.items, &mut args)
+                    filter_sql(self.conn(), &filter.items, &mut args)?
                 );
                 if let Some(reading) = &filter.reading {
                     args.push(Value::Text(reading.clone()));

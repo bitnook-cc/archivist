@@ -1,18 +1,32 @@
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState, type MouseEvent } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent } from "react";
 import type { ItemSummary } from "../../api";
-import { coverSeed, formatBadge, itemSubtitle, readingText, shownProgress } from "../../lib/format";
+import { coverBadge, coverSeed, itemLabel, numberBadge, readingText, shownProgress } from "../../lib/format";
 import { useUI } from "../../state/store";
 import { Cover, Truncate } from "../../ui";
+import type { ListContext } from "./columns";
 import { ItemContextMenu } from "./ItemContextMenu";
-import { useIsSelected, useListKeys, usePick } from "./useItemList";
+import { ReadMark } from "./ReadMark";
+import type { Group } from "./SeasonHead";
+import { gridRows, useIsSelected, useListKeys, usePick } from "./useItemList";
 
 const PAD = 24;
 const GAP = 18;
 const MIN_CARD = 132;
 const TEXT_H = 46;
+const HEAD_H = 52;
 
-export function ItemGrid({ items, onActivate, loadMoreNear, label }: { items: ItemSummary[]; onActivate: (i: ItemSummary) => void; loadMoreNear: (i: number) => void; label: string }) {
+export interface ItemListProps {
+  items: ItemSummary[];
+  context: ListContext;
+  onActivate: (i: ItemSummary) => void;
+  loadMoreNear: (i: number) => void;
+  label: string;
+  /** Headings between the items (a show's seasons). */
+  groups?: Group[];
+}
+
+export function ItemGrid({ items, context, onActivate, loadMoreNear, label, groups }: ItemListProps) {
   const parentRef = useRef<HTMLDivElement>(null);
   const [width, setWidth] = useState(0);
   const selectedUid = useUI((s) => s.selectedUid);
@@ -33,12 +47,21 @@ export function ItemGrid({ items, onActivate, loadMoreNear, label }: { items: It
   const cols = Math.max(1, Math.floor((inner + GAP) / (MIN_CARD + GAP)));
   const cardW = cols > 0 ? (inner - GAP * (cols - 1)) / cols : MIN_CARD;
   const rowH = Math.round(cardW * 1.5 + TEXT_H + GAP);
-  const rows = Math.ceil(items.length / cols);
+  const starts = useMemo(() => groups?.map((g) => g.start), [groups]);
+  /** Rows of items, with the headings before the first row of their group. */
+  const rows = useMemo(() => {
+    const heads = new Map((groups ?? []).map((g) => [g.start, g]));
+    return gridRows(items.length, cols, starts).flatMap(([start, end]) => {
+      const row = { key: `row-${start}`, start, end, head: null as Group | null };
+      const head = heads.get(start);
+      return head ? [{ key: `head-${head.key}`, start, end: start, head }, row] : [row];
+    });
+  }, [items.length, cols, starts, groups]);
 
   const virtualizer = useVirtualizer({
-    count: rows,
+    count: rows.length,
     getScrollElement: () => parentRef.current,
-    estimateSize: () => rowH,
+    estimateSize: (i) => (rows[i]?.head ? HEAD_H : rowH),
     overscan: 4,
     paddingStart: PAD,
     paddingEnd: PAD,
@@ -46,16 +69,22 @@ export function ItemGrid({ items, onActivate, loadMoreNear, label }: { items: It
 
   useEffect(() => {
     virtualizer.measure();
-  }, [rowH, cols, virtualizer]);
+  }, [rowH, cols, rows, virtualizer]);
 
   const vRows = virtualizer.getVirtualItems();
-  const lastRow = vRows[vRows.length - 1]?.index ?? 0;
+  const lastShown = rows[vRows[vRows.length - 1]?.index ?? 0]?.end ?? 0;
   useEffect(() => {
-    loadMoreNear((lastRow + 1) * cols);
-  }, [lastRow, cols, loadMoreNear]);
+    loadMoreNear(lastShown);
+  }, [lastShown, loadMoreNear]);
 
-  const scrollTo = useCallback((index: number) => virtualizer.scrollToIndex(Math.floor(index / cols), { align: "auto" }), [virtualizer, cols]);
-  const onKeyDown = useListKeys(items, cols, scrollTo, onActivate);
+  const scrollTo = useCallback(
+    (index: number) => {
+      const at = rows.findIndex((r) => index >= r.start && index < r.end);
+      if (at >= 0) virtualizer.scrollToIndex(at, { align: "auto" });
+    },
+    [virtualizer, rows],
+  );
+  const onKeyDown = useListKeys(items, cols, scrollTo, onActivate, starts);
 
   return (
     <ItemContextMenu items={items} onActivate={onActivate}>
@@ -73,7 +102,13 @@ export function ItemGrid({ items, onActivate, loadMoreNear, label }: { items: It
     >
       <div style={{ height: virtualizer.getTotalSize(), position: "relative" }}>
         {vRows.map((row) => {
-          const start = row.index * cols;
+          const { start, end, head } = rows[row.index] ?? { start: 0, end: 0, head: null };
+          if (head)
+            return (
+              <div key={row.key} className="grid-head" style={{ transform: `translateY(${row.start}px)`, height: HEAD_H, padding: `0 ${PAD}px` }}>
+                {head.head}
+              </div>
+            );
           return (
             <div
               key={row.key}
@@ -86,8 +121,8 @@ export function ItemGrid({ items, onActivate, loadMoreNear, label }: { items: It
                 height: rowH - GAP,
               }}
             >
-              {items.slice(start, start + cols).map((it) => (
-                <GridCard key={it.uid} item={it} selected={isSelected(it.uid)} onSelect={pick} onActivate={onActivate} />
+              {items.slice(start, end).map((it) => (
+                <GridCard key={it.uid} item={it} context={context} selected={isSelected(it.uid)} onSelect={pick} onActivate={onActivate} />
               ))}
             </div>
           );
@@ -100,24 +135,27 @@ export function ItemGrid({ items, onActivate, loadMoreNear, label }: { items: It
 
 const GridCard = memo(function GridCard({
   item,
+  context,
   selected,
   onSelect,
   onActivate,
 }: {
   item: ItemSummary;
+  context: ListContext;
   selected: boolean;
   onSelect: (uid: string, e: MouseEvent) => void;
   onActivate: (i: ItemSummary) => void;
 }) {
-  const subtitle = itemSubtitle(item);
-  const format = formatBadge(item.formats);
+  const { title, subtitle } = itemLabel(item, context.kind, context.inShow);
+  const format = coverBadge(item);
   return (
     <div
       id={`item-${item.uid}`}
       role="option"
       aria-selected={selected}
       className={["grid-card", selected && "is-selected"].filter(Boolean).join(" ")}
-      onMouseDown={(e) => onSelect(item.uid, e)}
+      // The right button is for the menu, which keeps several selected items selected.
+      onMouseDown={(e) => e.button !== 2 && onSelect(item.uid, e)}
       onDoubleClick={() => onActivate(item)}
     >
       <div className="grid-card__cover">
@@ -125,15 +163,18 @@ const GridCard = memo(function GridCard({
           title={item.title}
           seed={coverSeed(item)}
           cover={item}
-          badge={item.fields.volume ? `#${item.fields.volume}` : undefined}
+          badge={numberBadge(item)}
           format={format}
           progress={shownProgress(item)}
         />
-        {item.status === "proposed" && <span className="grid-card__flag grid-card__flag--review" title="Needs review" />}
-        {item.missing && <span className="grid-card__flag grid-card__flag--missing" title="File missing" />}
+        <span className="grid-card__marks">
+          {item.missing && <span className="grid-card__flag grid-card__flag--missing" title="File missing" />}
+          {item.status === "proposed" && context.organize && <span className="grid-card__flag grid-card__flag--review" title="Needs review" />}
+          <ReadMark item={item} />
+        </span>
       </div>
       <div className="grid-card__text">
-        <Truncate className="grid-card__title">{item.title}</Truncate>
+        <Truncate className="grid-card__title">{title}</Truncate>
         {format && <span className="sr-only">{format.label}</span>}
         {item.onlineOnly && <span className="sr-only">Online only</span>}
         {readingText(item) && <span className="sr-only">{readingText(item)}</span>}

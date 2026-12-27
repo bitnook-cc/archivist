@@ -19,13 +19,16 @@
 //! unused seed entries.
 
 mod evidence;
+pub(crate) use evidence::is_junk_folder;
 mod group;
 mod resolve;
+mod video;
 mod vocab;
 
 pub use resolve::Reason;
 pub(crate) use resolve::PROVIDER_PREFIX;
 
+use crate::video::Shelf;
 use crate::{
     catalog::Catalog,
     extract::{self, ExtractReport, Signal},
@@ -40,7 +43,6 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    path::Path,
     sync::atomic::{AtomicBool, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -141,7 +143,8 @@ impl LevelSpec {
     /// Minimum similarity for a fuzzy match, `None` for exact-only levels.
     pub fn fuzzy_threshold(&self) -> Option<f64> {
         match self.type_id.as_str() {
-            "edition" => None,
+            // "Rocky II" and "Rocky III", "Season 01" and "Season 02" are no typos.
+            "edition" | crate::video::MOVIE | crate::video::SEASON => None,
             "category" => Some(0.86),
             _ => Some(0.88),
         }
@@ -174,7 +177,7 @@ fn is_classifier(vocab: &Vocab, name: &str) -> bool {
 #[allow(clippy::too_many_arguments)]
 pub fn analyze(
     catalog: &mut Catalog,
-    root: &Path,
+    roots: &crate::folders::Roots,
     schema: &Schema,
     seed: &BTreeMap<String, Vec<SeedNode>>,
     renderer: Option<&crate::thumbs::RenderConfig>,
@@ -183,7 +186,7 @@ pub fn analyze(
     cancel: &AtomicBool,
 ) -> Result<AnalyzeReport> {
     let mut report = AnalyzeReport {
-        extract: extract::run(catalog, root, renderer, progress, cancel)?,
+        extract: extract::run(catalog, roots, renderer, progress, cancel)?,
         ..AnalyzeReport::default()
     };
     if report.extract.cancelled || cancel.load(Ordering::Relaxed) {
@@ -327,17 +330,34 @@ fn analyze_round(
         current_path: None,
     });
     let vocab = Vocab::load(tx, levels.to_vec(), seed)?;
-    let files = load_files(tx)?;
-    let dirs = group::DirIndex::new(files.iter().map(|f| f.path.as_str()));
+    // Each folder of the library is grouped on its own, as if it were the library folder:
+    // its name is no evidence, and files in two folders never make one item by their place.
+    let folders = load_files(tx)?;
+    let dirs: HashMap<&str, group::DirIndex> = folders
+        .iter()
+        .map(|(prefix, files)| {
+            let index = group::DirIndex::new(files.iter().map(|f| f.path.as_str()));
+            (prefix.as_str(), index)
+        })
+        .collect();
     let classifier = |name: &str| is_classifier(&vocab, name);
-    let groups = group::plan(&files, &dirs, products, &classifier);
-    for (i, g) in groups.iter().enumerate() {
-        if i % 256 == 0 && cancel.load(Ordering::Relaxed) {
-            return Ok(None);
+    let shelf = Shelf::of(levels.iter().map(|l| l.type_id.as_str()));
+    for (prefix, files) in &folders {
+        let groups = match shelf {
+            Some(shelf) => video::plan(files, shelf),
+            None => group::plan(files, &dirs[prefix.as_str()], products, &classifier),
+        };
+        for (i, g) in groups.iter().enumerate() {
+            if i % 256 == 0 && cancel.load(Ordering::Relaxed) {
+                return Ok(None);
+            }
+            round.joined += apply_group(tx, files, g)?;
         }
-        round.joined += apply_group(tx, &files, g)?;
     }
     crate::attach::prune(tx)?;
+    if let Some(shelf) = shelf {
+        name_videos(tx, shelf)?;
+    }
     drop(vocab);
     if cancel.load(Ordering::Relaxed) {
         return Ok(None);
@@ -358,20 +378,24 @@ fn analyze_round(
     // Items in a folder left as it is get no place and wait nowhere: `kept`.
     let (kept, items): (Vec<ItemRow>, Vec<ItemRow>) = load_items(tx)?
         .into_iter()
-        .partition(|item| organize.keeps(&item.path));
+        .partition(|item| organize.keeps(&crate::folders::join(&item.prefix, &item.path)));
     for item in &kept {
         tx.prepare_cached("DELETE FROM suggestions WHERE item_id = ?1")?
             .execute([item.id])?;
         tx.prepare_cached("UPDATE items SET status = 'kept' WHERE id = ?1")?
             .execute([item.id])?;
     }
-    let signals = load_signals(tx, items.iter().filter_map(|i| i.hash).collect())?;
+    let mut signals = load_signals(tx, items.iter().filter_map(|i| i.hash).collect())?;
+    if shelf.is_some() {
+        add_nfo_signals(tx, &items, &mut signals)?;
+    }
     let placeholder_signals = load_placeholder_signals(tx, &items)?;
     let product_dirs: Vec<Option<String>> = items
         .iter()
         .map(|item| {
             if products && !item.folder {
-                dirs.product_dir_of(&item.path, &|n| is_classifier(&vocab, n))
+                dirs.get(item.prefix.as_str())?
+                    .product_dir_of(&item.path, &|n| is_classifier(&vocab, n))
                     .map(|(dir, _)| dir)
             } else {
                 None
@@ -397,17 +421,17 @@ fn analyze_round(
                 (None, Some(hash)) => signals.get(&hash).unwrap_or(&empty),
                 (None, None) => placeholder_signals.get(&item.id).unwrap_or(&empty),
             };
-            evidence::build(
-                &vocab,
-                &depth,
-                &ItemInput {
-                    item_id: item.id,
-                    path: &item.path,
-                    signals,
-                    product_dir: product_dir.as_deref(),
-                    products,
-                },
-            )
+            let input = ItemInput {
+                item_id: item.id,
+                path: &item.path,
+                signals,
+                product_dir: product_dir.as_deref(),
+                products,
+            };
+            match shelf {
+                Some(shelf) => video::build(&vocab, shelf, &input),
+                None => evidence::build(&vocab, &depth, &input),
+            }
         })
         .collect();
     // Strong evidence first, so its nodes exist when weaker items are matched.
@@ -607,7 +631,9 @@ pub(crate) fn prune_proposed(conn: &Connection) -> Result<usize> {
     )?)
 }
 
-fn load_files(conn: &Connection) -> Result<Vec<group::FileRef>> {
+/// The present files by the folder of the library they are in (its prefix, `""` first, see
+/// [`crate::folders`]), with their paths inside it.
+fn load_files(conn: &Connection) -> Result<BTreeMap<String, Vec<group::FileRef>>> {
     let mut stmt = conn.prepare(
         "SELECT b.hash, min(l.path),
                 i.grouping = 'auto' AND i.status IN ('inbox', 'proposed', 'kept') AND i.assigned_by IS NULL,
@@ -628,7 +654,15 @@ fn load_files(conn: &Connection) -> Result<Vec<group::FileRef>> {
             item: r.get(4)?,
         })
     })?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
+    let mut folders: BTreeMap<String, Vec<group::FileRef>> = BTreeMap::new();
+    for row in rows {
+        let mut file = row?;
+        let (prefix, inside) = crate::folders::split(&file.path);
+        let (prefix, inside) = (prefix.to_owned(), inside.to_owned());
+        file.path = inside;
+        folders.entry(prefix).or_default().push(file);
+    }
+    Ok(folders)
 }
 
 /// Join the members of a planned group into the main file's item. When that item is
@@ -860,16 +894,112 @@ fn name_after_folder(conn: &Connection, item: i64, dir: &str) -> Result<()> {
     Ok(())
 }
 
+/// Title the undecided videos after the movie or episode their path (or `.nfo`) names,
+/// `Inception` instead of `Inception 2010 1080p BluRay x264-GRP`, also when organizing is
+/// off. A title that is not one of those a path gave is someone's choice and stays.
+fn name_videos(conn: &Connection, shelf: Shelf) -> Result<()> {
+    let mut rename = conn.prepare_cached("UPDATE items SET title = ?2 WHERE id = ?1")?;
+    let mut current = conn.prepare_cached("SELECT title FROM items WHERE id = ?1")?;
+    let mut best = conn.prepare_cached(
+        "SELECT s.value FROM signals s JOIN blobs b ON b.hash = s.hash
+         WHERE b.item_id = ?1 AND s.key = ?2 AND (s.source = 'nfo' OR s.source LIKE 'provider:%')
+         ORDER BY s.source = 'nfo' DESC, s.confidence DESC LIMIT 1",
+    )?;
+    let mut renamed = Vec::new();
+    for item in load_items(conn)? {
+        if !crate::video::is_video(&item.path) {
+            continue;
+        }
+        let Some(from_path) = crate::video::title(shelf, &item.path) else {
+            continue;
+        };
+        let title: String = current.query_row([item.id], |r| r.get(0))?;
+        if title != from_path && title != crate::scan::title_from_path(&item.path) {
+            continue;
+        }
+        let mut known = |key: &str| -> Result<Option<String>> {
+            Ok(best
+                .query_row(params![item.id, key], |r| r.get(0))
+                .optional()?)
+        };
+        let better = match shelf {
+            Shelf::Movies if !crate::video::is_extra(&item.path) => known("title")?,
+            Shelf::Movies => None,
+            Shelf::Shows => {
+                let key = known("title")?;
+                let key = if key.is_none() {
+                    known("episode_title")?
+                } else {
+                    key
+                };
+                key.and_then(|name| {
+                    let e = crate::video::episode(&item.path)?;
+                    let code = e.code()?;
+                    Some(crate::video::episode_title(
+                        e.show()?,
+                        Some(&code),
+                        Some(&name),
+                    ))
+                })
+            }
+        };
+        let better = better.unwrap_or(from_path);
+        if better != title {
+            rename.execute(params![item.id, better])?;
+            renamed.push(item.id);
+        }
+    }
+    crate::catalog::refresh_fts(conn, renamed)
+}
+
+/// Add what the `.nfo` files of each item say to its main file's signals.
+fn add_nfo_signals(
+    conn: &Connection,
+    items: &[ItemRow],
+    signals: &mut HashMap<ContentHash, Vec<Signal>>,
+) -> Result<()> {
+    let mains: HashMap<i64, ContentHash> =
+        items.iter().filter_map(|i| Some((i.id, i.hash?))).collect();
+    let mut stmt = conn.prepare_cached(
+        "SELECT b.item_id, b.hash, s.key, s.value, s.confidence
+         FROM signals s JOIN blobs b ON b.hash = s.hash
+         WHERE s.source = 'nfo' AND b.item_id IS NOT NULL ORDER BY s.rowid",
+    )?;
+    let mut rows = stmt.query([])?;
+    while let Some(r) = rows.next()? {
+        let (Some(&main), hash) = (mains.get(&r.get(0)?), r.get::<_, ContentHash>(1)?) else {
+            continue;
+        };
+        if hash != main {
+            let signal = Signal::new(
+                extract::SOURCE_NFO,
+                &r.get::<_, String>(2)?,
+                &r.get::<_, String>(3)?,
+                r.get(4)?,
+            );
+            signals.entry(main).or_default().push(signal);
+        }
+    }
+    Ok(())
+}
+
 struct ItemRow {
     id: i64,
     /// `None` for a placeholder item (an online-only file never read): its evidence is
     /// its path and file name only.
     hash: Option<ContentHash>,
-    /// The main file's path; for a folder of images, the folder's: the folder is the
+    /// The folder of the library it is in (its prefix, see [`crate::folders`]).
+    prefix: String,
+    /// The main file's path in it; for a folder of images, the folder's: the folder is the
     /// item's own name, as a file name is for other items.
     path: String,
     /// A folder of images (it has `page` files).
     folder: bool,
+}
+
+fn split_folder(path: String) -> (String, String) {
+    let (prefix, inside) = crate::folders::split(&path);
+    (prefix.to_owned(), inside.to_owned())
 }
 
 /// Undecided items with their main blob's first present path, then undecided items
@@ -888,10 +1018,12 @@ fn load_items(conn: &Connection) -> Result<Vec<ItemRow>> {
     )?;
     let mut items: Vec<ItemRow> = Vec::new();
     let rows = stmt.query_map([], |r| {
+        let (prefix, path) = split_folder(r.get(2)?);
         Ok(ItemRow {
             id: r.get(0)?,
             hash: r.get(1)?,
-            path: r.get(2)?,
+            prefix,
+            path,
             folder: r.get(3)?,
         })
     })?;
@@ -919,10 +1051,12 @@ fn load_items(conn: &Connection) -> Result<Vec<ItemRow>> {
          ORDER BY i.id",
     )?;
     let rows = stmt.query_map([], |r| {
+        let (prefix, path) = split_folder(r.get(1)?);
         Ok(ItemRow {
             id: r.get(0)?,
             hash: None,
-            path: r.get(1)?,
+            prefix,
+            path,
             folder: false,
         })
     })?;

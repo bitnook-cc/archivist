@@ -28,7 +28,7 @@ export function About({ item }: { item: Item }) {
   const shown = groups.filter((g) => byGroup(g.id).length > 0 || adding === g.id);
   const empty = groups.filter((g) => byGroup(g.id).length === 0 && adding !== g.id);
   const skip = [...(library?.levels ?? []), ...groups.map((g) => g.id)];
-  const details: { key: string; label: string; value: string; title?: string }[] = detailRows(item.details, skip);
+  const details: { key: string; label: string; value: string; title?: string }[] = detailRows(item.details, skip, library?.kind);
   // What the files are ("CBZ · PDF"), after the details the files told us.
   const types = formatBadge(item.formats, 9);
   if (types) details.push({ key: "filetype", label: "File type", value: types.label, title: types.title ?? undefined });

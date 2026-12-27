@@ -25,6 +25,7 @@ mod state;
 mod tags;
 mod thumbs;
 mod updates;
+mod watch;
 
 use archivist_core::{Library, PlanScope, Preset};
 use dto::{
@@ -96,6 +97,19 @@ fn folder_pick<R: Runtime>(
     Some(path.to_string_lossy().into_owned())
 }
 
+/// What the picked folder `root` seems to hold, by its files' names, to suggest a type
+/// for a new library.
+#[tauri::command(async)]
+fn folder_guess(
+    state: State<'_, AppState>,
+    root: PathBuf,
+) -> CmdResult<archivist_core::preset::FolderGuess> {
+    if !state.picked(&root) {
+        return Err(NOT_PICKED.into());
+    }
+    Ok(archivist_core::preset::guess_folder(&root))
+}
+
 const NOT_PICKED: &str = "Please choose the folder again.";
 
 /// Bookkeeping after a library became the open one.
@@ -156,6 +170,7 @@ fn library_create<R: Runtime>(
     // The first scan starts right away; this is the only place that starts it.
     state.with(|open| {
         open.watch_takeover(&app);
+        open.start_watch(&app);
         open.start_first_scan(&app)
     })?;
     Ok(info)
@@ -239,6 +254,7 @@ fn open_root_with<R: Runtime>(
     // cache), and sort anything new. Held back while an organize was interrupted.
     state.with(|open| {
         open.watch_takeover(app);
+        open.start_watch(app);
         open.start_first_scan(app)
     })?;
     Ok(OpenOutcome::Opened { info })
@@ -436,8 +452,8 @@ fn library_recent_remove<R: Runtime>(app: AppHandle<R>, root: PathBuf) {
 fn library_stats(state: State<'_, AppState>) -> CmdResult<StatsOut> {
     // The state mutex only long enough to take a handle (S15): cancels and other commands
     // never wait for these counts.
-    let (reader, config, root) =
-        state.with(|open| Ok((open.read_handle(), open.config.clone(), open.root.clone())))?;
+    let (reader, config, roots) =
+        state.with(|open| Ok((open.read_handle(), open.config.clone(), open.roots.clone())))?;
     let reader = state::lock(&reader);
     let accepted = items::count(
         &reader,
@@ -447,7 +463,7 @@ fn library_stats(state: State<'_, AppState>) -> CmdResult<StatsOut> {
         },
     )?;
     let mut base = items::stats(&reader)?;
-    base.to_organize = organize::to_organize(&reader, &config, &root);
+    base.to_organize = organize::to_organize(&reader, &config, &roots);
     Ok(StatsOut { base, accepted })
 }
 
@@ -456,8 +472,11 @@ fn scan_start<R: Runtime>(
     app: AppHandle<R>,
     state: State<'_, AppState>,
     session: Option<u64>,
+    auto: Option<bool>,
 ) -> CmdResult<()> {
-    state.with_session(session, |open| open.start_scan(&app, false))
+    state.with_session(session, |open| {
+        open.start_scan_as(&app, false, auto.unwrap_or(false))
+    })
 }
 
 /// Rescan and mark vanished files missing, after the user confirmed a suspicious
@@ -494,6 +513,14 @@ fn items_query(state: State<'_, AppState>, query: ItemQuery) -> CmdResult<ItemPa
     thumbs::fill(&reader, &thumbs::cache(&root), &mut page.items);
     reader::fill_progress(&reader, &mut page.items);
     Ok(page)
+}
+
+/// The shows of a TV library, with counts and what to watch next.
+#[tauri::command(async)]
+fn shows_list(state: State<'_, AppState>) -> CmdResult<Vec<dto::Show>> {
+    let (reader, roots) = state.with(|open| Ok((open.read_handle(), open.roots.clone())))?;
+    let reader = state::lock(&reader);
+    thumbs::shows(&reader, &roots)
 }
 
 #[tauri::command(async)]
@@ -564,6 +591,7 @@ fn settings_save<R: Runtime>(
             Ok(lib.config().clone())
         })?;
         open.config = config;
+        open.start_watch(&app);
         Ok(open.info())
     })?;
     app.state::<RecentStore>()
@@ -590,7 +618,7 @@ fn catalogued_path(state: &AppState, path: &str) -> CmdResult<PathBuf> {
             "excluded" => return Err("Your skip rules leave this file out.".into()),
             _ => {}
         }
-        files::resolve(&open.root, &loc.disk_path)
+        files::resolve(&open.roots, &loc.disk_path)
     })
 }
 
@@ -653,7 +681,7 @@ fn open_folder<R: Runtime>(
         if !known {
             return Err("That folder isn't part of this library.".into());
         }
-        files::resolve(&open.root, &path)
+        files::resolve(&open.roots, &path)
     })?;
     if !abs.is_dir() {
         return Err("That folder can't be found. It may have been moved or deleted.".into());
@@ -810,6 +838,33 @@ fn item_set_reading(
     reader::set_reading(&state, &uid, &reading)
 }
 
+/// Set the reading status of several items: `uids`, or a show's episodes (all, or one
+/// season's).
+#[tauri::command(async)]
+fn items_set_reading(
+    state: State<'_, AppState>,
+    session: Option<u64>,
+    uids: Vec<String>,
+    show: Option<String>,
+    season: Option<String>,
+    reading: String,
+) -> CmdResult<()> {
+    if !archivist_core::catalog::reading::STATUSES.contains(&reading.as_str()) {
+        return Err("That isn't a reading status.".into());
+    }
+    state.with_session(session, |open| {
+        let mut uids = uids;
+        if let Some(show) = &show {
+            uids.extend(
+                open.read()
+                    .show_episodes(show, season.as_deref())
+                    .map_err(items::db_err)?,
+            );
+        }
+        open.reading_set_many(&uids, &reading)
+    })
+}
+
 // ---- Tags (tag groups = facets) ---------------------------------------------------
 
 #[tauri::command(async)]
@@ -904,6 +959,69 @@ fn item_tag_remove(
 #[tauri::command(async)]
 fn folders_list(state: State<'_, AppState>) -> CmdResult<Vec<archivist_core::FolderInfo>> {
     state.with(|open| open.read().folders().map_err(tags::tag_err))
+}
+
+/// The library's additional folders, and whether each is there now.
+#[tauri::command(async)]
+fn library_folders(state: State<'_, AppState>) -> CmdResult<Vec<archivist_core::LibraryFolder>> {
+    state.with(|open| {
+        archivist_core::folders::folders_at(&open.read(), &open.config, &open.roots)
+            .map_err(items::db_err)
+    })
+}
+
+/// Make the picked folder `path` part of the open library and scan it. Returns its name.
+#[tauri::command(async)]
+fn library_folder_add<R: Runtime>(
+    app: AppHandle<R>,
+    state: State<'_, AppState>,
+    session: Option<u64>,
+    path: PathBuf,
+) -> CmdResult<String> {
+    if !state.picked(&path) {
+        return Err(NOT_PICKED.into());
+    }
+    state.with_session(session, |open| {
+        let name = open.change_folders(|lib| lib.folder_add(&path).map_err(review::write_err))?;
+        open.start_watch(&app);
+        open.start_scan(&app, false)?;
+        Ok(name)
+    })
+}
+
+/// Say where the additional folder `name` is on this computer, and scan it.
+#[tauri::command(async)]
+fn library_folder_locate<R: Runtime>(
+    app: AppHandle<R>,
+    state: State<'_, AppState>,
+    session: Option<u64>,
+    name: String,
+    path: PathBuf,
+) -> CmdResult<()> {
+    if !state.picked(&path) {
+        return Err(NOT_PICKED.into());
+    }
+    state.with_session(session, |open| {
+        open.change_folders(|lib| lib.folder_locate(&name, &path).map_err(review::write_err))?;
+        open.start_watch(&app);
+        open.start_scan(&app, false)
+    })
+}
+
+/// Take an additional folder out of the library; its files stay where they are.
+#[tauri::command(async)]
+fn library_folder_remove<R: Runtime>(
+    app: AppHandle<R>,
+    state: State<'_, AppState>,
+    session: Option<u64>,
+    name: String,
+) -> CmdResult<archivist_core::ForgetReport> {
+    state.with_session(session, |open| {
+        let report =
+            open.change_folders(|lib| lib.folder_remove(&name).map_err(review::write_err))?;
+        open.start_watch(&app);
+        Ok(report)
+    })
 }
 
 /// The tags the selected items have, and on how many of them.
@@ -1600,6 +1718,10 @@ fn with_commands<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
             library_recent_remove,
             library_stats,
             folder_pick,
+            library_folders,
+            library_folder_add,
+            library_folder_locate,
+            library_folder_remove,
             scan_start,
             scan_confirm_missing,
             scan_cancel,
@@ -1675,6 +1797,9 @@ fn with_commands<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
             reader_progress,
             reader_set_rtl,
             item_set_reading,
+            items_set_reading,
+            shows_list,
+            folder_guess,
             item_set_cover,
             smoke::dev_log,
             providers_list,
@@ -1774,6 +1899,7 @@ pub mod testing {
     pub use crate::recent::RecentStore;
     pub use crate::state::{open_error, SCAN_EVENT, TAKEN_OVER_EVENT};
     pub use crate::thumbs::{PROGRESS_EVENT as THUMBS_PROGRESS, READY_EVENT as THUMBS_READY};
+    pub use crate::watch::CHANGED_EVENT;
     use std::{path::PathBuf, sync::Mutex};
 
     pub fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {

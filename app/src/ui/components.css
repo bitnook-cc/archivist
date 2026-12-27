@@ -1076,6 +1076,8 @@
 }
 .cover--sm {
   width: 32px;
+  /* A long title next to it is cut short instead. */
+  flex-shrink: 0;
   border-radius: 4px;
 }
 .cover--sm .cover__initials {

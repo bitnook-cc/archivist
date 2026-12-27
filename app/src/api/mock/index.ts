@@ -36,17 +36,20 @@ import type {
   FileEntry,
   ReaderBook,
   ReadingStatus,
+  ReadingTarget,
+  Show,
   CoverChoice,
   ItemCover,
   RecentLibrary,
   ScanProgress,
   ThumbReady,
 } from "../types";
+import { isVideo } from "../../lib/format";
 import { coverArt } from "./covers";
 import { createIndexMock } from "./indexing";
 import { demoComicPage, demoEpubFiles, demoPdfFind, demoPdfFindPages, demoPdfOutline, demoPdfPage, kindOf } from "./reader";
 import { epubLoader } from "../epub";
-import { buildComics, buildTtrpg, emptyLibrary, fakeHash, markFreshNodes, rng, type MItem, type MLibrary, type MNode } from "./data";
+import { buildBooks, buildComics, buildMovies, buildTtrpg, buildTv, emptyLibrary, fakeHash, markFreshNodes, rng, type MItem, type MLibrary, type MNode } from "./data";
 import { applied, decorate, DECADE, facetCounts, itemDecade, matchesTags } from "./tags";
 import { mockSearchInside } from "./search";
 
@@ -61,12 +64,16 @@ const PRESETS: PresetInfo[] = [
   { id: "comics", label: "Comics", description: "Publisher › Series › Volume" },
   { id: "ttrpg", label: "Tabletop RPGs", description: "Game system › Edition › Category › Product › Files" },
   { id: "books", label: "Books", description: "Author › Series › Book" },
+  { id: "movies", label: "Movies", description: "Movie › Files" },
+  { id: "tv", label: "TV shows", description: "Show › Season › Episode" },
   { id: "custom", label: "Custom", description: "Define your own hierarchy" },
 ];
 const PRESET_SCHEMA: Record<string, { levels: string[]; template: string }> = {
   comics: { levels: ["publisher", "series"], template: "{publisher}/{series}/{series} v{volume:02}{ #issue:03?}{ - subtitle?}.{ext}" },
   ttrpg: { levels: ["system", "edition", "category", "product"], template: "{system}/{edition}/{category}/{product}/{file}" },
   books: { levels: ["author", "series"], template: "{author}/{series?}/{title}.{ext}" },
+  movies: { levels: ["movie"], template: "{movie}/{movie}{ - cut?}{ - quality?}{ - part?}.{ext}" },
+  tv: { levels: ["show", "season"], template: "{show}/{season}/{show} - {code}{ - episode_title?}{ - quality?}.{ext}" },
   custom: { levels: ["category"], template: "{category}/{file}" },
 };
 /** The item types of each preset (`[types]`), like the presets in the repo. */
@@ -74,11 +81,21 @@ const PRESET_TYPES: Record<string, string[]> = {
   ttrpg: ["Core rules", "Supplement", "Setting", "Adventure", "Bestiary", "Monster", "Character option", "Map", "Token", "Handout", "Character sheet", "GM screen", "GM advice", "Magazine", "Art", "Audio", "3D model", "Other"],
   books: ["Novel", "Short stories", "Nonfiction", "Reference", "Comic", "Magazine", "Other"],
 };
-const typesOf = (kind: string) => ({ types: [...(PRESET_TYPES[kind] ?? [])], hiddenTypes: kind === "ttrpg" ? ["Token"] : [] });
+const VIDEO_EXTENSIONS = ["mkv", "mp4", "m4v", "webm", "mov", "avi", "wmv", "mpg", "ts"];
+const BOOK_EXTENSIONS = ["pdf", "epub", "mobi", "azw3"];
+const EXTENSIONS: Record<string, string[]> = {
+  comics: ["cbz", "cbr", "cb7", "pdf", "epub"],
+  ttrpg: ["pdf", "epub", "zip", "jpg", "png", "webp", "mp3", "stl"],
+  books: BOOK_EXTENSIONS,
+  movies: VIDEO_EXTENSIONS,
+  tv: VIDEO_EXTENSIONS,
+};
+const typesOf = (kind: string) => ({ extensions: EXTENSIONS[kind] ?? [], types: [...(PRESET_TYPES[kind] ?? [])], hiddenTypes: kind === "ttrpg" ? ["Token"] : [] });
 
 const TYPE_LABELS: Record<string, string> = {
   publisher: "Publisher", series: "Series", system: "Game system", edition: "Edition",
   category: "Category", product: "Product", author: "Author", genre: "Genre",
+  movie: "Movie", show: "Show", season: "Season",
 };
 
 /**
@@ -86,6 +103,8 @@ const TYPE_LABELS: Record<string, string> = {
  * - interrupted: opening a library finds an organize that didn't finish
  * - vanish: the next rescan finds most files gone (a drive not connected)
  * - unreadable: the next rescan can’t read a few files, and can’t look inside two others
+ * - changes: files change on disk 15 seconds after the app started
+ * - away: the drive of the folders added in Settings is unplugged once they were scanned
  * - parked: the next rescan finds a file an interrupted organize left under a temporary name
  * - sync: libraries are in a sync folder (location warning)
  * - cloud: scans report the online-only files they couldn't read (the greyed items with a cloud
@@ -103,9 +122,9 @@ const TYPE_LABELS: Record<string, string> = {
  *   key saved); other libraries Open Library (not allowed yet), a local AI model (allowed) and a
  *   script (changed since it was allowed). Without it, comics libraries list Metron and ComicVine,
  *   neither allowed, like a new library.
- * - searchoff: "Inside books" says search inside files is off (with the way to Settings)
- * - indexing: "Inside books" results come with "Still reading the text of your books"
- * - slowsearch: "Inside books" takes a moment to answer
+ * - searchoff: "Inside files" says search inside files is off (with the way to Settings)
+ * - indexing: "Inside files" results come with "Still reading the text of your books"
+ * - slowsearch: "Inside files" takes a moment to answer
  * - catalog: opened libraries have organizing off (a searchable catalog: no suggestions, no
  *   Review or Organize), like a new library; Settings › General turns it on
  *   Without them, every PDF has made-up rulebook text (try "grapple", "dragon lair", the typo
@@ -133,6 +152,9 @@ const assistantAllowed = new Set<string>();
 const recent: RecentLibrary[] = [
   { root: "D:\\Libraries\\Comics", name: "My Comics", kind: "comics", openedAt: new Date(Date.now() - 36e5 * 3).toISOString(), itemCount: 2003, available: true },
   { root: "D:\\Libraries\\Tabletop RPGs", name: "Tabletop RPGs", kind: "ttrpg", openedAt: new Date(Date.now() - 864e5 * 2).toISOString(), itemCount: 112, available: true },
+  { root: "D:\\Libraries\\Movies", name: "Movies", kind: "movies", openedAt: new Date(Date.now() - 864e5 * 3).toISOString(), itemCount: 18, available: true },
+  { root: "D:\\Libraries\\TV", name: "TV shows", kind: "tv", openedAt: new Date(Date.now() - 864e5 * 4).toISOString(), itemCount: 21, available: true },
+  { root: "D:\\Libraries\\Books", name: "Books", kind: "books", openedAt: new Date(Date.now() - 864e5 * 5).toISOString(), itemCount: 24, available: true },
   { root: "E:\\Old drive\\Manga", name: "Manga", kind: "comics", openedAt: new Date(Date.now() - 864e5 * 20).toISOString(), itemCount: 640, available: false },
 ];
 
@@ -163,9 +185,12 @@ interface Session {
   settings: LibrarySettings;
   journals: MJournal[];
   plan: PlanPreview | null;
+  /** Additional folders (Settings › General). */
+  folders?: { name: string; path: string; available: boolean }[];
 }
 let session: Session | null = null;
 let scanTimer: ReturnType<typeof setInterval> | null = null;
+let scanAuto = false;
 let lastScan: ScanProgress | null = null;
 let filingCancel = false;
 let filing = false;
@@ -281,15 +306,17 @@ const isLocal = (origin: string) => {
 };
 const thousands = (n: number) => n.toLocaleString("en-US");
 
-const COMIC_ADDRESS = { metron: "https://metron.cloud", comicvine: "https://comicvine.gamespot.com" } as const;
+const COMIC_ADDRESS = { metron: "https://metron.cloud", comicvine: "https://comicvine.gamespot.com", tmdb: "https://api.themoviedb.org" } as const;
+
+const TMDB_SENDS = "The title and year of a movie, or the show, season and episode number (for videos without a poster of their own, the poster is downloaded from TMDB)";
 
 function makeLookup(id: string, kind: Lookup["kind"], opts: { address?: string; model?: string; textChars?: number; runs?: string; status?: Lookup["status"] }): Lookup {
   const status = opts.status ?? "not-allowed";
-  const comic = kind === "metron" || kind === "comicvine";
+  const comic = kind === "metron" || kind === "comicvine" || kind === "tmdb";
   const address = comic ? COMIC_ADDRESS[kind] : opts.address;
   const origin = address ? new URL(address).origin : null;
   const local = !!origin && isLocal(origin);
-  const credential: Lookup["credential"] = kind === "metron" ? "login" : kind === "comicvine" || kind === "llm" ? "api-key" : "none";
+  const credential: Lookup["credential"] = kind === "metron" ? "login" : kind === "comicvine" || kind === "tmdb" || kind === "llm" ? "api-key" : "none";
   // The whole address a key is bound to (origin and path), like the app.
   const keyFor = address && credential !== "none" ? `${origin}${new URL(address).pathname.replace(/\/+$/, "")}` : null;
   const shown = keyFor ?? address ?? origin;
@@ -318,7 +345,7 @@ function makeLookup(id: string, kind: Lookup["kind"], opts: { address?: string; 
       : kind === "openlibrary"
         ? ["The ISBN of books that have one"]
         : comic
-          ? ["The series name and the issue (or volume) number"]
+          ? [kind === "tmdb" ? TMDB_SENDS : "The series name and the issue (or volume) number"]
           : ["The file's full path on this computer (the command can read the whole file)", ...common];
   return {
     id, kind, name: id, title: id, status, problem: null, summary, sends,
@@ -340,21 +367,24 @@ function named(list: Lookup[]): Lookup[] {
           ? "Metron"
           : l.kind === "comicvine"
             ? "ComicVine"
+            : l.kind === "tmdb"
+            ? "TMDB"
             : l.kind === "llm"
               ? models <= 1
                 ? "Your AI model"
                 : `AI model “${l.model ?? l.id}”`
               : `Your script “${l.id}”`;
     const hasCredential = !!l.keyFor && savedKeys.has(l.keyFor);
-    const comic = l.kind === "metron" || l.kind === "comicvine";
-    const what = l.kind === "metron" ? "Metron login" : "ComicVine API key";
+    const comic = l.kind === "metron" || l.kind === "comicvine" || l.kind === "tmdb";
+    const what = l.kind === "metron" ? "Metron login" : `${name} API key`;
+    const sent = l.kind === "tmdb" ? TMDB_SENDS.replace(/^T/, "t") : "the series name and the issue (or volume) number";
     return {
       ...l,
       name,
-      title: l.kind === "openlibrary" ? `Book details from ${name}` : comic ? `Comic details from ${name}` : name,
+      title: l.kind === "openlibrary" ? `Book details from ${name}` : l.kind === "tmdb" ? `Movie and TV details from ${name}` : comic ? `Comic details from ${name}` : name,
       hasCredential,
       account: l.kind === "metron" && l.keyFor ? (savedKeys.get(l.keyFor) ?? null) : null,
-      summary: comic ? `Sends the series name and the issue (or volume) number to ${l.origin?.replace(/^https?:\/\//, "")} (${hasCredential ? "with" : "needs"} your ${what}).` : l.summary,
+      summary: comic ? `Sends ${sent} to ${l.origin?.replace(/^https?:\/\//, "")} (${hasCredential ? "with" : "needs"} your ${what}).` : l.summary,
       ready: l.status === "allowed" && l.enabled && (!l.credentialRequired || hasCredential),
     };
   });
@@ -368,6 +398,11 @@ function seedLookups(kind: string) {
     savedKeys.clear();
     if (demo) savedKeys.set(COMIC_ADDRESS.comicvine, null);
     lookups = named([makeLookup("metron", "metron", { status: demo ? "allowed" : undefined }), makeLookup("comicvine", "comicvine", { status: demo ? "allowed" : undefined })]);
+    return;
+  }
+  if (kind === "movies" || kind === "tv") {
+    savedKeys.clear();
+    lookups = named([makeLookup("tmdb", "tmdb", {})]);
     return;
   }
   lookups = DEMO.has("lookups")
@@ -464,7 +499,7 @@ function startLookups(scope: LookupScope, automatic: boolean) {
         const text =
           lookup.kind === "openlibrary"
             ? `Open Library says the ${leafNode.type} is “${leafNode.name}”`
-            : lookup.kind === "metron" || lookup.kind === "comicvine"
+            : lookup.kind === "metron" || lookup.kind === "comicvine" || lookup.kind === "tmdb"
               ? `${lookup.name} says the ${leafNode.type} is “${leafNode.name}”${crumbs.length > 1 ? ` (${crumbs[0].name})` : ""}`
               : `${lookup.name} suggested “${value}”`;
         it.signals = [...it.signals.filter((x) => x.source !== `provider:${lookup.id}`), { source: `provider:${lookup.id}`, key: crumbs[crumbs.length - 1].type, value, confidence: 0.7, text }];
@@ -516,6 +551,7 @@ function openSession(info: LibraryInfo, lib: MLibrary) {
       hiddenTypes: [...info.hiddenTypes],
       filingMode: "move",
       ignore: ["**/Scans in progress/**", "**/*.part"],
+      watch: true,
       keptFolders: [],
     },
     journals: seeded ? seedJournals() : [],
@@ -614,8 +650,50 @@ function giveTag(s: Session, it: MItem, node: MNode, source: string) {
   return true;
 }
 
+/** The show an episode belongs to ("" for a video of no show), like the core's shelf. */
+const showOf = (it: MItem) => (it.fields.show ?? "").toLowerCase();
+
+function showsOf(lib: MLibrary): Show[] {
+  const shows = new Map<string, MItem[]>();
+  for (const it of lib.items) shows.set(showOf(it), [...(shows.get(showOf(it)) ?? []), it]);
+  return [...shows.entries()]
+    .sort(([a], [b]) => (a === "" ? 1 : b === "" ? -1 : collator.compare(a, b)))
+    .map(([key, items]) => {
+      const eps = [...items].sort((a, b) => collator.compare(a.fields.code ?? "", b.fields.code ?? ""));
+      const seasons = [...new Set(eps.map((i) => i.fields.season ?? ""))];
+      const count = (list: MItem[], r: ReadingStatus) => list.filter((i) => i.reading === r).length;
+      const begun = count(eps, "read") + count(eps, "reading") > 0;
+      const next = begun && key ? (eps.find((i) => i.reading === "reading") ?? eps.slice(eps.map((i) => i.reading).lastIndexOf("read") + 1).find((i) => i.reading !== "read")) : undefined;
+      return {
+        key,
+        name: eps[0].fields.show ?? "",
+        episodes: eps.length,
+        watched: count(eps, "read"),
+        watching: count(eps, "reading"),
+        seasons: seasons.map((name) => {
+          const of = eps.filter((i) => (i.fields.season ?? "") === name);
+          return { name, episodes: of.length, watched: count(of, "read") };
+        }),
+        coverUid: eps[0].uid,
+        next: next ? { uid: next.uid, code: next.fields.code ?? null, title: next.fields.episode_title ?? null } : null,
+        thumb: null,
+        nextThumb: null,
+      };
+    });
+}
+
+function setReading(it: MItem, reading: ReadingStatus) {
+  it.reading = reading;
+  if (reading !== "unmarked") return;
+  it.progress = undefined;
+  it.position = undefined;
+}
+
+const itemYear = (it: MItem) => Number(it.fields.year ?? it.fields.aired?.slice(0, 4) ?? 0);
+
 function baseList(lib: MLibrary, q: ItemQuery): MItem[] {
   let list = lib.items;
+  if (q.show != null) list = list.filter((i) => showOf(i) === q.show);
   switch (q.list ?? "all") {
     case "review": list = list.filter((i) => i.status === "proposed"); break;
     case "unsorted": list = list.filter((i) => i.status === "inbox"); break;
@@ -692,8 +770,11 @@ function summary(lib: MLibrary, it: MItem): ItemSummary {
     onlineOnly: !!it.onlineOnly,
     reading: it.reading ?? "unmarked",
     progress: it.progress ?? null,
-    readKind: isImageFolder(it) ? "comic" : readFile(it) ? kindOf(readFile(it)!.path) : null,
+    readKind: isVideo({ formats: itemFormats(it.files) }) ? null : isImageFolder(it) ? "comic" : readFile(it) ? kindOf(readFile(it)!.path) : null,
     formats: itemFormats(it.files),
+    facts: { ...it.details, ...it.fields },
+    folder: it.files[0].path.split("/").slice(0, -1).join("/"),
+    added: new Date(Date.UTC(2026, 0, 1) + it.added * 36e5).toISOString(),
   };
 }
 
@@ -774,7 +855,8 @@ function emit<T>(set: Set<(p: T) => void>, p: T) {
   set.forEach((cb) => cb(p));
 }
 
-function emitScan(p: ScanProgress) {
+function emitScan(progress: ScanProgress) {
+  const p = scanAuto ? { ...progress, auto: true } : progress;
   lastScan = ["done", "cancelled", "error"].includes(p.phase) ? null : p;
   emit(scanListeners, p);
 }
@@ -836,7 +918,7 @@ async function runScan(confirm: boolean) {
         scanTimer = null;
         let added = 0;
         if (fresh) {
-          const lib = s.info.kind === "ttrpg" ? buildTtrpg(true, 23) : s.info.kind === "comics" ? buildComics(1200, true, 31) : buildComics(400, true, 31);
+          const lib = s.info.kind === "ttrpg" ? buildTtrpg(true, 23) : s.info.kind === "movies" ? buildMovies(true) : s.info.kind === "tv" ? buildTv(true) : s.info.kind === "comics" ? buildComics(1200, true, 31) : buildComics(400, true, 31);
           markFreshNodes(lib);
           decorate(lib);
           s.lib = lib;
@@ -887,6 +969,11 @@ async function runScan(confirm: boolean) {
         } else if (!fresh && DEMO.has("parked")) {
           DEMO.delete("parked");
           extra.parked = ["Image/Saga/.archivist-20261121-101500-ab12-3.tmp"];
+        }
+        if (!fresh && DEMO.has("away") && s.folders?.length) {
+          // `?demo=away`: the additional folders' drive is unplugged after the first scan of them.
+          if (s.folders.some((f) => !f.available)) extra.unavailableFolders = s.folders.map((f) => f.name);
+          s.folders = s.folders.map((f) => ({ ...f, available: false }));
         }
         if (DEMO.has("cloud")) {
           const cloud = s.lib.items.filter((i) => i.onlineOnly).flatMap((i) => i.files.map((f) => f.path)).sort();
@@ -1066,6 +1153,12 @@ export const mockBackend: Backend = {
     return title.toLowerCase().includes("open") ? recent[0].root : "D:\\Libraries\\Graphic Novels";
   },
 
+  async folderGuess(root) {
+    await delay(400);
+    if (/movie/i.test(root)) return { kind: "movies", mostly: "videos", count: 312, files: 330 };
+    return { kind: "comics", mostly: "comics", count: 1210, files: 1290 };
+  },
+
   async libraryCreate(root, name, kind, organize) {
     await delay(300);
     const schema = PRESET_SCHEMA[kind] ?? PRESET_SCHEMA.custom;
@@ -1087,7 +1180,7 @@ export const mockBackend: Backend = {
     if (known && !known.available) throw new Error("That folder can't be found. If it's on an external drive, check that the drive is connected.");
     if (filing) throw new Error("Archivist is organizing your files right now. Please wait until it's finished.");
     const info: LibraryInfo = { root, name: known?.name ?? root.split(/[\\/]/).pop() ?? "Library", kind, ...schema, tagLevels: [], organize: !DEMO.has("catalog"), ...typesOf(kind), warnings: warningsFor(root), session: nextSession++ };
-    DEMO.delete("took-over");    openSession(info, kind === "ttrpg" ? buildTtrpg(false) : buildComics(1950, false));
+    DEMO.delete("took-over");    openSession(info, kind === "ttrpg" ? buildTtrpg(false) : kind === "movies" ? buildMovies(false) : kind === "tv" ? buildTv(false) : kind === "books" ? buildBooks(false) : buildComics(1950, false));
     // Like the app: opening a library checks for changes and sorts anything new, unless
     // an organize was interrupted (the user decides first).
     if (!session!.journals.some((j) => j.entry.status === "interrupted")) setTimeout(() => mockBackend.scanStart().catch(() => undefined), 300);
@@ -1103,6 +1196,11 @@ export const mockBackend: Backend = {
     await delay(400);
     DEMO.delete("missing");
     return mockBackend.libraryOpen(root);
+  },
+  async onFilesChanged(cb) {
+    // `?demo=changes`: files change on disk after a while.
+    const timer = DEMO.has("changes") ? setTimeout(() => session && cb({ session: session.info.session }), 15_000) : undefined;
+    return () => clearTimeout(timer);
   },
   async onTakenOver() {
     // One computer in the browser.
@@ -1161,10 +1259,11 @@ export const mockBackend: Backend = {
       if (it.missing) missing++;
       if (it.status === "filed" && !it.placed) toOrganize++;
     }
-    return { all: lib.items.length, review, unsorted, duplicates, missing, toOrganize, accepted };
+    return { all: lib.items.length, review, unsorted, duplicates, missing, searchable: lib.items.filter((i) => itemFormats(i.files).some((f) => f.format === "PDF" || f.format === "EPUB")).length, toOrganize, accepted };
   },
 
-  async scanStart() {
+  async scanStart(auto) {
+    scanAuto = !!auto;
     return runScan(false);
   },
   async scanConfirmMissing() {
@@ -1193,9 +1292,16 @@ export const mockBackend: Backend = {
     await delay(90);
     const { lib } = need();
     const list = baseList(lib, q).filter((i) => matchesTags(lib, i, q.tags));
-    const sorted = [...list].sort((a, b) =>
-      q.sort === "added" ? b.added - a.added : q.sort === "size" ? b.files[0].size - a.files[0].size : collator.compare(displayTitle(a.title, a.fields), displayTitle(b.title, b.fields)),
-    );
+    const title = (a: MItem, b: MItem) => collator.compare(displayTitle(a.title, a.fields), displayTitle(b.title, b.fields));
+    const sorted = [...list].sort((a, b) => {
+      if (q.show != null && !q.sort) return collator.compare(a.fields.code ?? "", b.fields.code ?? "");
+      if (q.sort === "added") return b.added - a.added;
+      if (q.sort === "size") return b.files[0].size - a.files[0].size;
+      if (q.sort === "year") return itemYear(b) - itemYear(a) || title(a, b);
+      if (q.sort === "aired") return (b.fields.aired ?? "").localeCompare(a.fields.aired ?? "") || title(a, b);
+      return title(a, b);
+    });
+    if (q.reverse) sorted.reverse();
     const offset = q.cursor ? Number(q.cursor) : 0;
     const limit = q.limit ?? 500;
     const page = sorted.slice(offset, offset + limit);
@@ -1204,6 +1310,10 @@ export const mockBackend: Backend = {
       total: sorted.length,
       nextCursor: offset + limit < sorted.length ? String(offset + limit) : null,
     };
+  },
+  async showsList() {
+    await delay(80);
+    return showsOf(need().lib);
   },
   async itemGet(uid) {
     await delay(70);
@@ -1616,6 +1726,47 @@ export const mockBackend: Backend = {
     for (const it of need().lib.items) for (const t of applied(it)) out[t.source] = (out[t.source] ?? 0) + 1;
     return out;
   },
+  async libraryFolders() {
+    await delay(60);
+    const s = need();
+    return (s.folders ?? []).map((f) => ({ ...f, hint: f.path, items: s.lib.items.filter((i) => i.files.some((x) => x.path.startsWith(`${f.name}:/`))).length }));
+  },
+  async libraryFolderAdd(path) {
+    await delay(200);
+    const s = needIdle();
+    refuseWhileInterrupted(s);
+    if ((s.folders ?? []).some((f) => f.path === path)) throw new Error("This folder is part of this library already.");
+    const base = path.split(/[\\/]/).filter(Boolean).pop() ?? "Folder";
+    let name = base;
+    for (let n = 2; (s.folders ?? []).some((f) => f.name === name); n++) name = `${base} ${n}`;
+    s.folders = [...(s.folders ?? []), { name, path, available: true }];
+    // What the scan finds there.
+    for (const src of s.lib.items.slice(0, 8))
+      s.lib.items.push({
+        ...src,
+        uid: `${src.uid}_${name.toLowerCase().replace(/\W/g, "")}`,
+        title: `${src.title} (${name})`,
+        added: s.lib.items.length + 1,
+        files: src.files.map((f) => ({ ...f, hash: `${f.hash}${name}`, path: `${name}:/${f.path}` })),
+      });
+    await runScan(false);
+    return name;
+  },
+  async libraryFolderLocate(name, path) {
+    await delay(150);
+    const s = needIdle();
+    s.folders = (s.folders ?? []).map((f) => (f.name === name ? { ...f, path, available: true } : f));
+    DEMO.delete("away");
+    await runScan(false);
+  },
+  async libraryFolderRemove(name) {
+    await delay(200);
+    const s = needIdle();
+    const gone = s.lib.items.filter((i) => i.files.length > 0 && i.files.every((f) => f.path.startsWith(`${name}:/`)));
+    s.lib.items = s.lib.items.filter((i) => !gone.includes(i));
+    s.folders = (s.folders ?? []).filter((f) => f.name !== name);
+    return { items: gone.length, files: gone.reduce((n, i) => n + i.files.length, 0) };
+  },
   async foldersList() {
     await delay(60);
     const under = new Map<string, Set<string>>();
@@ -1957,7 +2108,7 @@ export const mockBackend: Backend = {
   async providerAdd(draft) {
     await delay(250);
     needNoLookupRun();
-    if (draft.kind === "openlibrary" || draft.kind === "metron" || draft.kind === "comicvine") {
+    if (draft.kind === "openlibrary" || draft.kind === "metron" || draft.kind === "comicvine" || draft.kind === "tmdb") {
       const id = draft.kind;
       if (!lookups.some((l) => l.id === id)) lookups.push(makeLookup(id, id, { address: id === "openlibrary" ? "https://openlibrary.org" : undefined }));
       return { id, list: lookupList() };
@@ -2163,12 +2314,13 @@ export const mockBackend: Backend = {
     await delay(60);
     const it = need().lib.items.find((i) => i.uid === uid);
     if (!it) throw new Error("This item no longer exists.");
-    it.reading = reading;
-    if (reading === "unmarked") {
-      it.progress = undefined;
-      it.position = undefined;
-    }
+    setReading(it, reading);
     return { reading };
+  },
+  async itemsSetReading(target: ReadingTarget, reading) {
+    await delay(120);
+    for (const it of need().lib.items)
+      if ("uids" in target ? target.uids.includes(it.uid) : showOf(it) === target.show && (target.season == null || (it.fields.season ?? "") === target.season)) setReading(it, reading);
   },
   async itemSetCover(uid, choice) {
     await delay(60);

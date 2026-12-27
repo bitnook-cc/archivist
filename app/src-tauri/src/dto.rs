@@ -22,6 +22,8 @@ pub struct LibraryInfo {
     /// lists unless shown.
     pub types: Vec<String>,
     pub hidden_types: Vec<String>,
+    /// File extensions the scan looks for (empty: every file).
+    pub extensions: Vec<String>,
     /// What the user should know about this library (location, conflict copies, a
     /// taken-over or uncleanly closed session), found when it was opened.
     pub warnings: Vec<archivist_core::LibraryWarning>,
@@ -44,6 +46,7 @@ pub struct BackupRef {
 /// resolve (D2: open on another computer; D3: the catalog is damaged).
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "kind", rename_all = "kebab-case")]
+#[allow(clippy::large_enum_variant)] // sent to the webview once, never kept
 pub enum OpenOutcome {
     Opened {
         info: LibraryInfo,
@@ -110,6 +113,8 @@ pub struct LibraryStats {
     pub unsorted: u64,
     pub duplicates: u64,
     pub missing: u64,
+    /// Items with a PDF or EPUB: "Inside files" can search them.
+    pub searchable: u64,
     pub to_organize: u64,
 }
 
@@ -121,6 +126,9 @@ pub struct ScanProgress {
     pub phase: &'static str,
     /// The library opening the scan belongs to (`LibraryInfo::session`).
     pub session: u64,
+    /// The app started it by itself, because files changed.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub auto: bool,
     pub done: u64,
     pub total: u64,
     pub current_path: Option<String>,
@@ -162,6 +170,10 @@ pub struct ScanProgress {
     /// On `done`: empty (zero-length) files that were left out.
     #[serde(skip_serializing_if = "is_zero")]
     pub skipped_empty: u64,
+    /// On `done`: additional folders of the library that are not there now (their names);
+    /// their files were left as they were.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unavailable_folders: Vec<String>,
     /// On `done`: files an interrupted organize left under a temporary name (library
     /// paths). Finishing or putting back that organize moves them.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -184,6 +196,7 @@ impl ScanProgress {
         ScanProgress {
             phase,
             session: 0,
+            auto: false,
             done: 0,
             total: 0,
             current_path: None,
@@ -200,6 +213,7 @@ impl ScanProgress {
             suspicious_vanish: false,
             excluded: 0,
             skipped_empty: 0,
+            unavailable_folders: Vec::new(),
             parked: Vec::new(),
             online_only: 0,
             online_only_paths: Vec::new(),
@@ -215,7 +229,7 @@ pub struct ItemQuery {
     /// A place in the sidebar tree: items with every one of these values.
     pub place: Vec<i64>,
     pub search: Option<String>,
-    /// Tag filters: `t:<node id>`, `d:<decade>` or `f:<file type>` (values of one group ORed, groups
+    /// Tag filters: `t:<node id>`, `d:<decade>`, `f:<file type>` or `s:<reading status>` (values of one group ORed, groups
     /// ANDed).
     pub tags: Vec<String>,
     /// Item types left out (the library's hidden types, unless the user shows them).
@@ -223,6 +237,12 @@ pub struct ItemQuery {
     pub hide_types: Vec<String>,
     /// Only items with a file under this folder of the library (`D&D/5e`).
     pub folder: Option<String>,
+    /// The videos of one show (`ShowInfo::key`), sorted as episodes unless `sort` says otherwise.
+    #[serde(default)]
+    pub show: Option<String>,
+    /// The other way round.
+    #[serde(default)]
+    pub reverse: bool,
     pub sort: Option<String>,
     pub cursor: Option<String>,
     pub limit: Option<usize>,
@@ -248,6 +268,13 @@ pub struct ItemSummary {
     pub status: String,
     pub path: Vec<NodeRef>,
     pub fields: BTreeMap<String, String>,
+    /// What is known about it for lists: `fields` over suggested ones over what its files
+    /// and their names say (`year`, `author`, `quality`, `show`, `season`, `code`, …).
+    pub facts: BTreeMap<String, String>,
+    /// Folder of its main file, relative to the library (`""`: the library folder).
+    pub folder: String,
+    /// When it was first seen, ISO 8601 (UTC).
+    pub added: String,
     /// Absolute path of the small (256 px) cover thumbnail, once generated; the
     /// webview turns it into an asset URL. `None`: a generated cover is shown.
     pub thumb: Option<String>,
@@ -576,6 +603,10 @@ pub struct ItemPage {
     pub next_cursor: Option<String>,
 }
 
+fn yes() -> bool {
+    true
+}
+
 /// The editable part of `library.toml`. Tag providers are not part of it until M7
 /// (decision D1: they need per-machine consent first).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -596,6 +627,9 @@ pub struct LibrarySettings {
     pub hidden_types: Vec<String>,
     pub filing_mode: String,
     pub ignore: Vec<String>,
+    /// Scan by itself when files change while the library is open (`[scan] watch`).
+    #[serde(default = "yes")]
+    pub watch: bool,
     /// Folders left as they are (`[[organize.folder]]` with `scheme = "keep"`).
     #[serde(default)]
     pub kept_folders: Vec<String>,
@@ -868,7 +902,7 @@ pub struct ThumbsProgress {
 #[serde(rename_all = "camelCase")]
 pub struct Lookup {
     pub id: String,
-    /// `openlibrary` | `metron` | `comicvine` | `llm` | `command` | `invalid`
+    /// `openlibrary` | `metron` | `comicvine` | `tmdb` | `llm` | `command` | `invalid`
     pub kind: String,
     /// In sentences: "Open Library", "Metron", "Your AI model", "Your script “tag”"
     pub name: String,
@@ -899,7 +933,7 @@ pub struct Lookup {
     /// What it uses from the keychain: `none` | `api-key` | `login` (Metron; an API
     /// token works too).
     pub credential: &'static str,
-    /// It runs only once that credential is saved (Metron, ComicVine).
+    /// It runs only once that credential is saved (Metron, ComicVine, TMDB).
     pub credential_required: bool,
     /// Metron: the user name saved (never the password).
     pub account: Option<String>,
@@ -950,6 +984,7 @@ pub enum LookupDraft {
     Openlibrary,
     Metron,
     Comicvine,
+    Tmdb,
 }
 
 /// A look-up skipped by a run because its login or key isn't saved.
@@ -1124,4 +1159,15 @@ pub struct CloudProgress {
 pub struct UnreadableFile {
     pub path: String,
     pub reason: String,
+}
+
+/// `shows_list`: a show of a TV library, with its poster (or an episode's cover).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Show {
+    #[serde(flatten)]
+    pub info: archivist_core::catalog::shows::ShowInfo,
+    pub thumb: Option<String>,
+    /// Cover of the next episode, for "Next up".
+    pub next_thumb: Option<String>,
 }

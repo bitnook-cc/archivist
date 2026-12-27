@@ -26,8 +26,10 @@ pub const METRON_ENDPOINT: &str = "https://metron.cloud";
 /// Default endpoint of the built-in ComicVine look-up (its API key is saved for this
 /// origin).
 pub const COMICVINE_ENDPOINT: &str = "https://comicvine.gamespot.com";
+/// Default endpoint of the built-in TMDB look-up (its API key is saved for this origin).
+pub const TMDB_ENDPOINT: &str = "https://api.themoviedb.org";
 /// Ids that name a built-in provider, usable in `enabled` without a table.
-pub(crate) const BUILT_IN: &[&str] = &["openlibrary", "metron", "comicvine"];
+pub(crate) const BUILT_IN: &[&str] = &["openlibrary", "metron", "comicvine", "tmdb"];
 
 /// `[providers]`: definitions, the enabled order and the auto flag.
 #[derive(Debug, Clone, Default)]
@@ -112,6 +114,7 @@ pub enum Kind {
     OpenLibrary,
     Metron,
     ComicVine,
+    Tmdb,
 }
 
 impl Kind {
@@ -122,6 +125,7 @@ impl Kind {
             Kind::OpenLibrary => "openlibrary",
             Kind::Metron => "metron",
             Kind::ComicVine => "comicvine",
+            Kind::Tmdb => "tmdb",
         }
     }
 
@@ -131,6 +135,7 @@ impl Kind {
             "openlibrary" => Some(Kind::OpenLibrary),
             "metron" => Some(Kind::Metron),
             "comicvine" => Some(Kind::ComicVine),
+            "tmdb" => Some(Kind::Tmdb),
             _ => None,
         }
     }
@@ -141,6 +146,7 @@ impl Kind {
             Kind::OpenLibrary => Some(OPENLIBRARY_ENDPOINT),
             Kind::Metron => Some(METRON_ENDPOINT),
             Kind::ComicVine => Some(COMICVINE_ENDPOINT),
+            Kind::Tmdb => Some(TMDB_ENDPOINT),
             Kind::Command | Kind::Llm => None,
         }
     }
@@ -153,7 +159,7 @@ impl Kind {
             Kind::Command | Kind::OpenLibrary => (Credential::None, false),
             Kind::Llm => (Credential::ApiKey, false),
             Kind::Metron => (Credential::Login, true),
-            Kind::ComicVine => (Credential::ApiKey, true),
+            Kind::ComicVine | Kind::Tmdb => (Credential::ApiKey, true),
         }
     }
 
@@ -188,7 +194,7 @@ impl Parsed {
         let default = match self.kind {
             Kind::Command => 60,
             Kind::Llm => 120,
-            Kind::OpenLibrary => 20,
+            Kind::OpenLibrary | Kind::Tmdb => 20,
             Kind::Metron | Kind::ComicVine => 30,
         };
         self.def
@@ -200,6 +206,7 @@ impl Parsed {
     pub fn concurrency(&self) -> usize {
         let default = match self.kind {
             Kind::Command | Kind::OpenLibrary => 2,
+            Kind::Tmdb => 4,
             Kind::Llm => 1,
             // Rate-limited services: one request at a time (more would only queue).
             Kind::Metron | Kind::ComicVine => return 1,
@@ -209,7 +216,7 @@ impl Parsed {
 
     pub fn text_chars(&self) -> usize {
         match self.kind {
-            Kind::OpenLibrary | Kind::Metron | Kind::ComicVine => 0,
+            Kind::OpenLibrary | Kind::Metron | Kind::ComicVine | Kind::Tmdb => 0,
             _ => self.def.send.text_chars.min(MAX_TEXT_CHARS),
         }
     }
@@ -282,8 +289,9 @@ pub(crate) fn parse(id: &str, table: Option<&toml::Table>) -> Result<Parsed, Str
         Some("openlibrary") => Kind::OpenLibrary,
         Some("metron") => Kind::Metron,
         Some("comicvine") => Kind::ComicVine,
+        Some("tmdb") => Kind::Tmdb,
         None => Kind::built_in(id).ok_or_else(|| {
-            "missing kind (command, llm, openlibrary, metron or comicvine)".to_owned()
+            "missing kind (command, llm, openlibrary, metron, comicvine or tmdb)".to_owned()
         })?,
         Some(other) => return Err(format!("unknown kind '{other}'")),
     };
@@ -303,7 +311,7 @@ pub(crate) fn parse(id: &str, table: Option<&toml::Table>) -> Result<Parsed, Str
                 return Err("llm providers need a model".into());
             }
         }
-        Kind::OpenLibrary | Kind::Metron | Kind::ComicVine => {
+        Kind::OpenLibrary | Kind::Metron | Kind::ComicVine | Kind::Tmdb => {
             if let Some(endpoint) = &def.endpoint {
                 secrets::key_scope(endpoint).map_err(|e| e.to_string())?;
             }

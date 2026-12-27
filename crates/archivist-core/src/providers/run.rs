@@ -213,6 +213,7 @@ pub(crate) fn run(
 ) -> Result<ProviderReport> {
     let mut report = ProviderReport::default();
     let root = library.root().to_owned();
+    let roots = library.roots().clone();
     let (_, all) = entries(&root)?;
     let library_id = library.config().id.clone();
     let root_key = super::root_key(&root);
@@ -255,7 +256,7 @@ pub(crate) fn run(
     let renderer = library.renderer().cloned();
     let extract = crate::extract::run(
         library.catalog_mut(),
-        &root,
+        &roots,
         renderer.as_ref(),
         &Quiet,
         cancel,
@@ -264,8 +265,7 @@ pub(crate) fn run(
         report.cancelled = true;
         return Ok(report);
     }
-    let abs_root = std::path::absolute(&root).unwrap_or_else(|_| root.clone());
-    let targets = load_targets(library.catalog().conn(), &abs_root, scope)?;
+    let targets = load_targets(library.catalog().conn(), &roots, scope)?;
     report.items = targets.len();
     let hint = LibraryHint {
         kind: kind.clone(),
@@ -782,7 +782,7 @@ fn apply(
 /// location.
 fn load_targets(
     conn: &Connection,
-    abs_root: &std::path::Path,
+    roots: &crate::folders::Roots,
     scope: &ProviderScope,
 ) -> Result<Vec<Target>> {
     let filter = match scope {
@@ -813,9 +813,12 @@ fn load_targets(
         }
         _ => stmt.query_map([], map)?.collect::<rusqlite::Result<_>>()?,
     };
+    // The main file's own signals, and those of an `.nfo` that belongs to it.
     let mut signal_stmt = conn.prepare_cached(
         "SELECT source, key, value FROM signals
-         WHERE hash = ?1 AND source NOT LIKE 'provider:%' ORDER BY rowid",
+         WHERE hash = ?1 AND source NOT LIKE 'provider:%'
+            OR source = 'nfo' AND hash IN (SELECT hash FROM blobs WHERE item_id = ?2)
+         ORDER BY hash != ?1, rowid",
     )?;
     let mut targets: Vec<Target> = Vec::new();
     let mut last_item = None;
@@ -825,7 +828,7 @@ fn load_targets(
         }
         last_item = Some(item);
         let signals = signal_stmt
-            .query_map([hash], |r| {
+            .query_map(params![hash, item], |r| {
                 Ok(RequestSignal {
                     source: r.get(0)?,
                     key: r.get(1)?,
@@ -841,7 +844,7 @@ fn load_targets(
         targets.push(Target {
             hash,
             media_type,
-            abs: crate::filing::fsops::abs_path(abs_root, disk_path.as_deref().unwrap_or(&path)),
+            abs: crate::filing::fsops::abs_path(roots, disk_path.as_deref().unwrap_or(&path)),
             path,
             signals,
         });

@@ -2,7 +2,11 @@
 //! are normalized (relative, `/`-separated, NFC; design §3).
 
 use super::{platform, ProgressSink, ScanPhase, ScanProgress};
-use crate::{library::ScanConfig, Error, Result, META_DIR};
+use crate::{
+    folders::{join, split, Roots},
+    library::ScanConfig,
+    Error, Result, META_DIR,
+};
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use std::{
     collections::HashSet,
@@ -66,6 +70,8 @@ pub(crate) struct WalkOutcome {
     /// Files at a filing temporary name (`.archivist-<id>-<n>.tmp`): left behind by an
     /// interrupted Organize. Not part of the library (dotfiles), but reported.
     pub parked: Vec<String>,
+    /// Names of the additional folders that are not there.
+    pub unavailable_folders: Vec<String>,
 }
 
 /// Compiled filter rules from `library.toml` `[scan]`.
@@ -169,14 +175,58 @@ pub(crate) fn mtime_nanos(metadata: &Metadata) -> i64 {
     }
 }
 
-/// Walk `root` and return the library's files.
+/// Walk the library folder and its additional ones, and return the library's files.
 pub(crate) fn walk(
-    root: &Path,
+    roots: &Roots,
     filter: &Filter,
     progress: &dyn ProgressSink,
     cancel: &AtomicBool,
 ) -> WalkOutcome {
     let mut out = WalkOutcome::default();
+    walk_folder(&mut out, roots.main(), "", filter, progress, cancel);
+    if out.root_error.is_some() {
+        return out;
+    }
+    for (prefix, path) in roots.extra() {
+        if out.cancelled {
+            break;
+        }
+        let name = prefix.trim_end_matches(':').to_owned();
+        // Not there (a drive that is off): nothing may be concluded about its files.
+        let Some(path) = path.filter(|p| p.is_dir()) else {
+            out.unreadable_dirs.push(prefix.to_owned());
+            out.unavailable_folders.push(name);
+            continue;
+        };
+        if crate::folders::is_library(path) {
+            out.unreadable_dirs.push(prefix.to_owned());
+            out.errors.push((
+                prefix.to_owned(),
+                "skipped: this folder has become a library of its own".into(),
+            ));
+            continue;
+        }
+        walk_folder(&mut out, path, prefix, filter, progress, cancel);
+        if let Some(message) = out.root_error.take() {
+            out.unreadable_dirs.push(prefix.to_owned());
+            out.errors.push((prefix.to_owned(), message));
+            out.unavailable_folders.push(name);
+        }
+    }
+    finish(&mut out);
+    out
+}
+
+/// Walk one folder of the library; the catalog paths of its files start with `prefix`.
+fn walk_folder(
+    out: &mut WalkOutcome,
+    root: &Path,
+    prefix: &str,
+    filter: &Filter,
+    progress: &dyn ProgressSink,
+    cancel: &AtomicBool,
+) {
+    let within = |rel: String| join(prefix, &rel);
     let keep = |entry: &DirEntry| keep_entry(root, filter, entry);
     let mut walker = WalkDir::new(root).follow_links(false).into_iter();
 
@@ -198,9 +248,9 @@ pub(crate) fn walk(
                 if e.io_error().is_some() && !path.is_empty() {
                     // A folder we could not list (or an entry we could not stat).
                     // Catalog paths are NFC, so compare in NFC.
-                    out.unreadable_dirs.push(path.nfc().collect());
+                    out.unreadable_dirs.push(within(path.nfc().collect()));
                 }
-                out.errors.push((path, e.to_string()));
+                out.errors.push((within(path), e.to_string()));
                 continue;
             }
         };
@@ -208,9 +258,20 @@ pub(crate) fn walk(
             if entry.file_type().is_file() {
                 let rel = display_rel(root, entry.path());
                 if crate::filing::is_temp_name(&rel) {
-                    out.parked.push(rel.nfc().collect());
+                    out.parked.push(within(rel.nfc().collect()));
                 }
             }
+            if entry.file_type().is_dir() {
+                walker.skip_current_dir();
+            }
+            continue;
+        }
+        // Only the names of additional folders end with a colon (possible on Linux only).
+        if entry.depth() == 1 && !split(&display_rel(root, entry.path())).0.is_empty() {
+            out.errors.push((
+                display_rel(root, entry.path()),
+                "skipped: its name ends with a colon".into(),
+            ));
             if entry.file_type().is_dir() {
                 walker.skip_current_dir();
             }
@@ -219,13 +280,15 @@ pub(crate) fn walk(
         if !entry.file_type().is_file() {
             continue;
         }
-        if let Some(file) = file_entry(root, filter, &entry, &mut out.errors) {
+        if let Some(mut file) = file_entry(root, filter, &entry, &mut out.errors, prefix) {
+            file.rel = within(file.rel);
+            file.disk_rel = within(file.disk_rel);
             if file.size == 0 && !file.placeholder {
                 out.skipped_empty += 1;
                 continue;
             }
             out.files.push(file);
-            if out.files.len() % WALK_PROGRESS_EVERY == 0 {
+            if out.files.len().is_multiple_of(WALK_PROGRESS_EVERY) {
                 progress.progress(ScanProgress {
                     phase: ScanPhase::Walking,
                     done: out.files.len() as u64,
@@ -235,7 +298,9 @@ pub(crate) fn walk(
             }
         }
     }
+}
 
+fn finish(out: &mut WalkOutcome) {
     // Sort and drop placeholder stubs whose real file is also present. Two real files
     // whose names differ only in Unicode normalization (possible on NTFS) share one
     // catalog path: the second is reported, never silently dropped.
@@ -259,13 +324,16 @@ pub(crate) fn walk(
         }
     }
     out.files = kept;
-    out
 }
 
 /// Whether the current rules leave the catalog path `rel` out of the library: a dot or
 /// junk name on the way, an ignore glob, the extension filter, or a nested library
 /// (review C5: such files are excluded, not missing).
-pub(crate) fn excluded(root: &Path, filter: &Filter, rel: &str) -> bool {
+pub(crate) fn excluded(roots: &Roots, filter: &Filter, rel: &str) -> bool {
+    let (folder, rel) = split(rel);
+    let Ok(root) = roots.base(folder) else {
+        return false;
+    };
     let parts: Vec<&str> = rel.split('/').collect();
     let Some((name, dirs)) = parts.split_last() else {
         return false;
@@ -284,6 +352,61 @@ pub(crate) fn excluded(root: &Path, filter: &Filter, rel: &str) -> bool {
         }
     }
     is_junk(name) || !filter.extension_allowed(name) || filter.ignored(rel, name)
+}
+
+/// A file's stat as the scan sees it, for [`super::changes`].
+pub(crate) struct Stat {
+    pub rel: String,
+    pub abs: std::path::PathBuf,
+    pub size: u64,
+    pub mtime: i64,
+    pub placeholder: bool,
+}
+
+/// The files a scan would take at `path` (catalog path `rel`): itself, or everything in
+/// it when it is a folder. Nothing is read.
+pub(crate) fn stats_at(roots: &Roots, filter: &Filter, path: &Path, rel: &str) -> Vec<Stat> {
+    let (prefix, inside) = split(rel);
+    let Ok(root) = roots.base(prefix) else {
+        return Vec::new();
+    };
+    // Left out on the way there (`.archivist`, an ignored folder, a nested library).
+    let mut dir = String::new();
+    for part in inside
+        .split('/')
+        .rev()
+        .skip(1)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+    {
+        if !dir.is_empty() {
+            dir.push('/');
+        }
+        dir.push_str(part);
+        if is_junk(part)
+            || part.starts_with('.')
+            || filter.ignored(&dir, part)
+            || root.join(&dir).join(META_DIR).is_dir()
+        {
+            return Vec::new();
+        }
+    }
+    WalkDir::new(path)
+        .follow_links(false)
+        .into_iter()
+        .filter_entry(|e| keep_entry(root, filter, e))
+        .flatten()
+        .filter(|e| e.file_type().is_file())
+        .filter_map(|e| file_entry(root, filter, &e, &mut Vec::new(), prefix))
+        .map(|f| Stat {
+            rel: join(prefix, &f.rel),
+            abs: f.abs,
+            size: f.size,
+            mtime: f.mtime,
+            placeholder: f.placeholder,
+        })
+        .collect()
 }
 
 /// Folder/file-name level filtering, applied before descending.
@@ -312,10 +435,11 @@ fn file_entry(
     filter: &Filter,
     entry: &DirEntry,
     errors: &mut Vec<(String, String)>,
+    prefix: &str,
 ) -> Option<FileEntry> {
     let Some(mut disk_rel) = relative_path(root, entry.path()) else {
         errors.push((
-            display_rel(root, entry.path()),
+            join(prefix, &display_rel(root, entry.path())),
             "file name is not valid Unicode".into(),
         ));
         return None;
@@ -335,7 +459,7 @@ fn file_entry(
     let metadata = match entry.metadata() {
         Ok(metadata) => metadata,
         Err(e) => {
-            errors.push((rel, e.to_string()));
+            errors.push((join(prefix, &rel), e.to_string()));
             return None;
         }
     };
@@ -370,6 +494,7 @@ mod tests {
         let filter = Filter::new(&ScanConfig {
             extensions: vec!["PDF".into(), ".cbz".into()],
             ignore: vec![],
+            ..ScanConfig::default()
         })
         .unwrap();
         assert!(filter.extension_allowed("a.pdf"));
@@ -384,6 +509,7 @@ mod tests {
         let filter = Filter::new(&ScanConfig {
             extensions: vec![],
             ignore: vec!["*.tmp".into(), "**/Scans in progress/**".into()],
+            ..ScanConfig::default()
         })
         .unwrap();
         assert!(filter.ignored("deep/x.tmp", "x.tmp"));
@@ -392,6 +518,7 @@ mod tests {
         assert!(Filter::new(&ScanConfig {
             extensions: vec![],
             ignore: vec!["a[".into()],
+            ..ScanConfig::default()
         })
         .is_err());
     }

@@ -107,7 +107,7 @@ export function createIndexMock(ctx: IndexContext) {
     const s = state(info.root);
     const t = totals();
     const kind = info.kind;
-    const eligible = kind === "comics" ? false : kind === "ttrpg" || kind === "books" ? t.files > 0 : t.files >= 20 || t.pages >= 2_000;
+    const eligible = kind === "comics" || kind === "movies" || kind === "tv" ? false : kind === "ttrpg" || kind === "books" ? t.files > 0 : t.files >= 20 || t.pages >= 2_000;
     const bytes = s.exists ? s.pagesDone * 3_900 + 120_000 : 0;
     return {
       enabled: s.enabled,

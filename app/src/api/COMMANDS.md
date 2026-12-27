@@ -38,7 +38,8 @@ Status today: ✅ = implemented in `src-tauri/src/lib.rs`.
 | `core_version` | – | `string` | ✅ |
 | `presets` | – | `PresetInfo[]` `{ id, label, description }` | ✅ |
 | `folder_pick` | `{ title: string }` | `string \| null` — native folder dialog, shown by the core | ✅ |
-| `library_create` | `{ root: string, name: string, kind: string, organize?: boolean }` (`root` from `folder_pick`; `organize` default `false`: a searchable catalog, design §6) | `LibraryInfo` `{ root, name, kind, levels: string[], tagLevels: string[], template, organize: boolean, warnings: LibraryWarning[], session: number }` | ✅ |
+| `folder_guess` | `{ root: string }` (from `folder_pick`) | `FolderGuess` `{ kind: string \| null, mostly: "videos" \| "comics" \| "ebooks" \| "pdfs" \| "images" \| "audio" \| null, count, files }`: what the folder seems to hold, by its files’ names only (nothing is read or downloaded); `kind` is the preset that fits, `null` when unclear | ✅ |
+| `library_create` | `{ root: string, name: string, kind: string, organize?: boolean }` (`root` from `folder_pick`; `organize` default `false`: a searchable catalog, design §6) | `LibraryInfo` `{ root, name, kind, levels: string[], tagLevels: string[], template, organize: boolean, extensions: string[], warnings: LibraryWarning[], session: number }` (`extensions`: what the scan looks for, `[]` = every file) | ✅ |
 | `library_open` | `{ root: string, force?: boolean }` (any folder inside the library; picked or on the recent list) | `OpenOutcome` | ✅ |
 | `library_restore_backup` | `{ root: string, id: string, force?: boolean }` (library not open) | `OpenOutcome` — restores that snapshot, then opens. `open-elsewhere` when another computer seems to have it open: the UI offers "Restore anyway" (`force: true`) | ✅ |
 | `library_new_catalog` | `{ root: string, force?: boolean }` | `OpenOutcome` — opens a library whose records are missing (`catalog-damaged` with `missing`) with new, empty ones ("Start new, empty records") | ✅ |
@@ -46,7 +47,7 @@ Status today: ✅ = implemented in `src-tauri/src/lib.rs`.
 | `library_delete` | – (session) | `LibraryDeleted` `{ name, root, indexBytes, metaBytes, leftover: string \| null, error: string \| null }` — deletes the open library's `.archivist` folder and its search index on this computer; the user's files are never touched. Refused (rejects, the library stays open) while a scan, Organize or look-ups run, while an Organize run is interrupted, or while another computer has the library open. Otherwise the library is closed like `library_close` first; `error` set means it was closed but not deleted; `leftover` names what a program still held (no longer a library). Removes it from the recent list | ✅ |
 | `library_recent` | – | `RecentLibrary[]` `{ root, name, kind, openedAt: ISO string, itemCount?: number, available: boolean }`, most recent first | ✅ |
 | `library_recent_remove` | `{ root: string }` | `null` | ✅ |
-| `library_stats` | – | `LibraryStats` `{ all, review, unsorted, duplicates, missing, toOrganize, accepted }` (all numbers) | ✅ |
+| `library_stats` | – | `LibraryStats` `{ all, review, unsorted, duplicates, missing, toOrganize, accepted, searchable }` (all numbers; `searchable`: items with a PDF or EPUB, for "Inside files") | ✅ |
 
 **Which folders.** The webview has no filesystem access: `library_create` only accepts a folder
 returned by `folder_pick` in this session; `library_open` / `library_restore_backup` also accept a
@@ -103,10 +104,15 @@ shell closes it here; the UI leaves it and says so calmly.
 
 | Command | Args | Returns | |
 |---|---|---|---|
-| `scan_start` | – | `null` (returns immediately; work runs in the background) | ✅ |
+| `scan_start` | `{ auto?: boolean }` (`auto`: the UI starts it by itself after `library://files-changed`) | `null` (returns immediately; work runs in the background) | ✅ |
 | `scan_confirm_missing` | – | `null` — rescan that marks vanished files missing after a `suspiciousVanish` | ✅ |
 | `scan_cancel` | – | `null` | ✅ |
 | `scan_status` | – | `ScanProgress \| null` — the scan's latest progress; once it ended, its terminal event (so a scan that finished before the UI listened is not missed). `null` before the first scan | ✅ |
+
+Event **`library://files-changed`**, payload `{ "session": 4 }`: files in the library's folders
+changed on disk and are no longer being written (`watch.rs`; off with `watch: false` in the
+settings). The UI starts a scan when the user isn't in the middle of something
+(`useAutoScan.ts`). Archivist's own moves and downloads don't cause it.
 
 Event **`scan://progress`**, payload `ScanProgress`:
 
@@ -117,6 +123,7 @@ Event **`scan://progress`**, payload `ScanProgress`:
   "done": 1240, "total": 5000,          // files (items while "resolving"); 0 = unknown;
                                         // total may grow during "walking"
   "currentPath": "Marvel/…/x.cbz",      // or null
+  "auto": true,                         // when it started by itself (shown only if it takes a while)
   "newItems": 12,                       // on "done": items added by this scan
   "needsReview": 48,                    // on "done": items now in Needs review
   "unreadable": 3, "unreadablePaths": ["…"],   // on "done", when > 0: files that couldn't be read
@@ -125,6 +132,8 @@ Event **`scan://progress`**, payload `ScanProgress`:
                                         // the UI asks, then calls scan_confirm_missing
   "excluded": 12,                       // on "done", when > 0: known files the skip rules now leave out
   "skippedEmpty": 3,                    // on "done", when > 0: empty files left out
+  "unavailableFolders": ["Movies 2"],   // on "done", when any: additional folders that are not there;
+                                        // their files were left as they were
   "parked": ["Image/.archivist-…-3.tmp"], // on "done", when any: files an interrupted organize left
                                         // under a temporary name (shown in the scan notice)
   "onlineOnly": 42,                     // on "done", when > 0: online-only cloud files (Dropbox,
@@ -164,14 +173,18 @@ runs. Reads keep working. The UI disables those buttons with that text as a tool
 |---|---|---|---|
 | `items_query` | `{ query: ItemQuery }` | `ItemPage` | ✅ |
 | `item_get` | `{ uid: string }` | `Item` (with `cloud`: what Details offers, see "Cloud files") | ✅ |
+| `shows_list` | – | `Show[]` `{ key, name, episodes, watched, watching, seasons: { name, episodes, watched }[], coverUid, next: { uid, code, title } \| null, thumb, nextThumb }`: a TV library’s shows by name, videos of no show last (`key` `""`). `next` is the first unwatched episode of a show that was begun; `thumb` its poster, else its first episode’s cover | ✅ |
+| `items_set_reading` | `{ uids: string[] }` or `{ show: string, season?: string }`, and `reading` | `number` of items changed: marks many at once ("Mark season as watched") | ✅ |
 
 ```jsonc
 // ItemQuery (all optional)
 { "list": "all" | "review" | "unsorted" | "duplicates" | "missing",
   "place": [3, 42],            // a tree row's path: items with every one of these values (design §4.3), or [tag id]
   "search": "saga 2012",       // FTS over title, path, places, tag names and aliases; terms are ANDed
-  "tags": ["t:12", "t:40", "d:1990", "f:PDF"],   // tag filters (FacetValue.key): values of one group ORed, groups ANDed
-  "sort": "title" | "added" | "size",   // default title (natural sort)
+  "tags": ["t:12", "t:40", "d:1990", "f:PDF", "s:read"],   // tag filters (FacetValue.key): values of one group ORed, groups ANDed
+  "show": "the wire",          // the episodes of a show (Show.key), in order unless "sort" is given
+  "sort": "title" | "added" | "size" | "year" | "aired",   // default title (natural sort)
+  "reverse": false,            // the other way round
   "cursor": null | "opaque",   // keyset cursor from the previous page
   "limit": 400 }
 
@@ -182,6 +195,8 @@ runs. Reads keep working. The UI disables those buttons with that text as a tool
 { "uid": "itm_…", "title": "Saga v01", "status": "inbox" | "proposed" | "kept" | "accepted" | "filed",
   "path": [ { "id": 1, "type": "publisher", "name": "Image" }, { "id": 7, "type": "series", "name": "Saga" } ],
   "fields": { "volume": "1", "year": "2012" },     // string values
+  "facts": { "author": "…", "show": "…", "quality": "1080p" },   // what tells its kind apart, from its tags, place and names
+  "folder": "Image/Saga", "added": "2026-01-01T…",   // its main file’s folder; when it was first seen
   "thumb": "/abs/…/.archivist/thumbs/ab/<hash>-256.jpg" | null,   // file path; the webview converts it
   "thumbLarge": "/abs/…/<hash>-512.jpg" | null,
   "fileCount": 1, "size": 123456789, "duplicate": false, "missing": false,
@@ -256,6 +271,10 @@ merge them (the old name stays an alias).
 | `item_tag_remove` | `{ uid, id }` | `null`: removed for good (a tombstone) | ✅ |
 | `tags_remove_source` | `{ source }` (e.g. `"provider:comicvine"`) | `number` of tags removed (for good) | ✅ |
 | `tag_source_counts` | – | `{ [source]: number }` applied tags per source | ✅ |
+| `library_folders` | – | `LibraryFolder[]` `{ name, path: string \| null, hint, available, items }`: the library's additional folders. Catalog paths of files in one start with its name and a colon (`"Movies 2:/Heat (1995)/…"`). `path` is where it is on this computer (`null`: not located here yet; `hint` is what `library.toml` says, never used on its own) | ✅ |
+| `library_folder_add` | `{ path }` (from `folder_pick`) | `string`: its name; a scan starts. Refused when it overlaps a folder of this or another library | ✅ |
+| `library_folder_locate` | `{ name, path }` (from `folder_pick`) | `null`: the folder is there now; a scan starts | ✅ |
+| `library_folder_remove` | `{ name }` | `ForgetReport` `{ items, files }`: forgets its files, and the items without a file elsewhere; nothing on disk changes | ✅ |
 | `folders_list` | – | `FolderInfo[]` `{ path, items }`: the library's folders on disk that hold items (`"D&D/5e"`), by path | ✅ |
 | `open_folder` | `{ path }` | `null`: opens one of `folders_list`'s folders in the file manager | ✅ |
 | `selection_tags` | `{ uids }` | `SelectionTag[]` `{ id, facet, name, count }`: tags the items have, on how many | ✅ |
@@ -274,7 +293,8 @@ selected values always included; `total` is the number of distinct values. Keys:
 `d:<decade>` (`"d:1990"`, name `"1990s"`, from the release year), `f:<type>` (group `"filetype"`,
 label `"File type"`, name `"PDF"`: items with a file of that type, the `formats` rule above; returned
 only when the list has two types or more, or one is selected; not in `facets_list`, never a folder
-level). `tag_values.search` matches word
+level), `s:unmarked` / `s:reading` / `s:read` (group `"status"`, listed first; the UI puts the names in
+words, "Watched" for videos). `tag_values.search` matches word
 starts of names and aliases (`"sci"` finds Science Fiction). `ItemQuery.folder` / `InsideQuery.folder` (`"D&D/5e"`) list only items with a file under that folder.
 Writes (`facet_add` … `tags_remove_source`, `items_tag_*`, `folders_tag`, `tag_rule_remove`)
 are refused while a scan, look-up run or organize is going on, like other changes. Errors are plain
@@ -460,6 +480,7 @@ template path (0 in catalog-only mode).
   "hiddenTypes": ["Map"],                 // left out of the lists unless shown
   "filingMode": "move" | "catalog-only",
   "ignore": ["**/Scans in progress/**"],
+  "watch": true,                         // scan by itself when files change ([scan] watch)
   "keptFolders": ["Maps"] }               // folders left as they are ([[organize.folder]] keep):
                                           // their items get no place (status "kept"), never move
 ```
@@ -501,7 +522,7 @@ with the count from `tag_source_counts`.
 | `provider_set_key` | `{ id: string, keyFor: string, key: string }` | `Lookups` — an API key (AI models, ComicVine) or a Metron API token, trimmed, saved in the system keychain for that whole address (`Lookup.keyFor`: origin and path, review P5); refused when `keyFor` is no longer the look-up's, for plain `http://` to another computer, for look-ups without a credential, and for a Metron token containing `:` | ✅ |
 | `provider_set_login` | `{ id: string, keyFor: string, user: string, password: string }` | `Lookups` — Metron's user name and password (one keychain secret for that address, sent only there as HTTP Basic auth); `user` is trimmed and may not be empty or contain `:`, an empty password is refused (a trailing line break from pasting is dropped, spaces are kept) | ✅ |
 | `provider_clear_key` | `{ id: string, keyFor: string }` | `Lookups` — removes the saved key, token or login | ✅ |
-| `open_service_page` | `{ page: "metron-signup" \| "comicvine-api" }` | `null` — opens https://metron.cloud/accounts/signup/ or https://comicvine.gamespot.com/api/ in the system browser (by name; the webview never passes a URL) | ✅ |
+| `open_service_page` | `{ page: "metron-signup" \| "comicvine-api" \| "tmdb-api" }` | `null` — opens https://metron.cloud/accounts/signup/, https://comicvine.gamespot.com/api/ or https://www.themoviedb.org/settings/api in the system browser (by name; the webview never passes a URL) | ✅ |
 | `provider_add` | `{ draft: LookupDraft }` | `{ id: string, list: Lookups }` — written to `library.toml` (enabled, **not** allowed) | ✅ |
 | `provider_remove` | `{ id: string }` | `Lookups` — removed from `library.toml`, permission withdrawn | ✅ |
 | `providers_set_auto` | `{ auto: boolean }` | `Lookups` — "Ask automatically after each scan": sets `[providers] auto` and this computer's consent together (review P8: a synced `library.toml` alone never turns it on; `Lookups.auto` is true only with both) | ✅ |
@@ -515,7 +536,7 @@ with the count from `tag_source_counts`.
   "busy": false }   // true while a look-up run is going on: changes are refused until it's done
 
 // Lookup
-{ "id": "ai-model", "kind": "llm" | "openlibrary" | "metron" | "comicvine" | "command" | "invalid",
+{ "id": "ai-model", "kind": "llm" | "openlibrary" | "metron" | "comicvine" | "tmdb" | "command" | "invalid",
   "name": "Your AI model",            // in sentences: "Open Library", "Metron", "ComicVine", "AI model “x”" when there are several, "Your script “id”"
   "title": "Your AI model",           // the row's heading: "Comic details from Metron", "Book details from Open Library", else the name
   "status": "not-allowed" | "allowed" | "changed" | "problem", "problem": null | "…",
@@ -533,7 +554,7 @@ with the count from `tag_source_counts`.
 
 // LookupDraft (command look-ups are added by editing library.toml)
 { "kind": "llm", "address": "http://localhost:11434/v1", "model": "qwen2.5:14b", "textChars": 0 | 4000 | 12000 }
-{ "kind": "openlibrary" } | { "kind": "metron" } | { "kind": "comicvine" }
+{ "kind": "openlibrary" } | { "kind": "metron" } | { "kind": "comicvine" } | { "kind": "tmdb" }
 ```
 
 Comics libraries list Metron and ComicVine from the start (enabled, not allowed, no
@@ -554,7 +575,7 @@ Event **`providers://progress`**, payload `LookupProgress` (at most ~10/s, one t
   "automatic": false,                   // started by itself after a scan ([providers] auto)
   "result": { "items": 34, "answered": 21 /* items a look-up had an answer for, cached ones included */,
               "touched": 21 /* items with new suggestions */, "failed": 3, "reused": 0, "asked": 34,
-              "covers": 2 /* online covers downloaded for books without one of their own */,
+              "covers": 2 /* online covers downloaded for items without one of their own */,
               "askedLookups": ["Open Library"], "notAllowed": ["Your script “tagger”"],
               "missingCredential": [ { "id": "metron", "lookup": "Metron", "credential": "login" | "api-key" } ],  // allowed, but skipped: no login / key
               "failures": [ { "lookup": "…", "path": "…", "message": "…" } ] },   // on done / cancelled (first 20 failures)
@@ -874,7 +895,7 @@ whenever an online cover exists, through `item_set_cover` (kept in the catalog, 
 
 | Event | Payload |
 |---|---|
-| **`thumbs://ready`** | `{ "items": [ { "uid": "itm_…", "thumb": "/abs/…-256.jpg", "thumbLarge": "/abs/…-512.jpg" \| null } ] }` — batches (~4/s, or every 48 items); the UI swaps covers in without refetching |
+| **`thumbs://ready`** | `{ "items": [ { "uid": "itm_…", "thumb": "/abs/…-256.jpg", "thumbLarge": "/abs/…-512.jpg" \| null } ] }` — batches (~4/s, or every 48 items); the UI swaps covers in without refetching. An empty batch ends a run that made posters of shows: the UI asks for `shows_list` again |
 | **`thumbs://progress`** | `{ "done": 40, "total": 1200, "finished": false }` — the last one has `finished: true` (`total` 0 when everything was cached) |
 
 ## Updates

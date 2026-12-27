@@ -855,7 +855,7 @@ fn a_parked_file_that_cannot_leave_keeps_the_journal_pending() {
         Err(Error::OrganizePending { .. })
     ));
     let walked = crate::scan::walk::walk(
-        dir.path(),
+        &crate::folders::Roots::single(dir.path()),
         &crate::scan::walk::Filter::new(&lib.config().scan).unwrap(),
         &NoProgress,
         &AtomicBool::new(false),

@@ -70,7 +70,7 @@ describe("tabs kept per library", () => {
     }),
   );
   afterAll(() => vi.unstubAllGlobals());
-  const lib = (root: string, session: number) => ({ root, name: root, kind: "ttrpg", levels: [], tagLevels: [], template: "", organize: false, types: [], hiddenTypes: [], warnings: [], session });
+  const lib = (root: string, session: number) => ({ root, name: root, kind: "ttrpg", levels: [], tagLevels: [], template: "", organize: false, types: [], hiddenTypes: [], extensions: [], warnings: [], session });
 
   it("come back when the library opens again, their books opening when first shown", () => {
     useUI.setState({ library: lib("D:/RPG", 1) });

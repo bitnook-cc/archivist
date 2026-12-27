@@ -1,4 +1,4 @@
-// "Inside books" search (indexing design §2.2): pure helpers for the results list, tested without
+// "Inside files" search (indexing design §2.2): pure helpers for the results list, tested without
 // a backend.
 import type { InsideBook, InsideCitation, InsidePage, InsideQuery, ReadingStatus } from "../../api";
 import type { ContentTarget } from "../../state/reader";

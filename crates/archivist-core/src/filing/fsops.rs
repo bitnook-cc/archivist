@@ -5,7 +5,12 @@
 //! `MoveFileExW` without `MOVEFILE_REPLACE_EXISTING` on Windows, and `link` + `unlink`
 //! elsewhere. These are the only `unsafe` blocks in the workspace.
 
-use crate::{hash::ContentHash, scan::hasher, META_DIR};
+use crate::{
+    folders::{self, Roots},
+    hash::ContentHash,
+    scan::hasher,
+    META_DIR,
+};
 use std::{
     fs::{self, File},
     io::{self, Read, Write},
@@ -29,8 +34,18 @@ const PART_PREFIX: &str = ".archivist-part-";
 /// Whether `rel` is a safe library-relative path (`/`-separated): not empty, every
 /// part one plain name (no `.`/`..`, no absolute, drive or UNC part, no `\` or `:` on
 /// Windows, no NUL), and nothing inside a `.archivist` folder (any part, any case).
+/// The first part may name an additional folder of the library ([`folders::split`]).
 /// Journals and catalog paths must pass this before they reach the disk (review O2).
 pub(crate) fn is_safe_rel(rel: &str) -> bool {
+    let (prefix, inside) = folders::split(rel);
+    if !prefix.is_empty() {
+        return folders::valid_name(prefix.trim_end_matches(':'))
+            && (inside.is_empty() || is_safe_rel_inside(inside));
+    }
+    is_safe_rel_inside(rel)
+}
+
+fn is_safe_rel_inside(rel: &str) -> bool {
     if rel.is_empty() || rel.contains('\0') || (cfg!(windows) && rel.contains(':')) {
         return false;
     }
@@ -45,11 +60,12 @@ pub(crate) fn is_safe_rel(rel: &str) -> bool {
     })
 }
 
-/// Absolute path of the catalog path `rel` under `root` (`""` is the root itself);
-/// `InvalidInput` unless `rel` [`is_safe_rel`].
-pub(crate) fn try_abs_path(root: &Path, rel: &str) -> io::Result<PathBuf> {
+/// Absolute path of the catalog path `rel` in the library's folders (`""` is the library
+/// folder itself); `InvalidInput` unless `rel` [`is_safe_rel`], `NotFound` when it is in an
+/// additional folder that is not set up on this computer.
+pub(crate) fn try_abs_path(roots: &Roots, rel: &str) -> io::Result<PathBuf> {
     if rel.is_empty() {
-        return Ok(root.to_path_buf());
+        return Ok(roots.main().to_path_buf());
     }
     if !is_safe_rel(rel) {
         return Err(io::Error::new(
@@ -57,19 +73,20 @@ pub(crate) fn try_abs_path(root: &Path, rel: &str) -> io::Result<PathBuf> {
             format!("refusing the path {rel:?}: it is not a plain path inside the library"),
         ));
     }
-    let mut path = root.to_path_buf();
-    for part in rel.split('/') {
+    let (prefix, inside) = folders::split(rel);
+    let mut path = roots.base(prefix)?.to_path_buf();
+    for part in inside.split('/').filter(|p| !p.is_empty()) {
         path.push(part);
     }
     Ok(path)
 }
 
-/// Absolute path of the catalog path `rel` (`/`-separated) under `root`. A path that
+/// Absolute path of the catalog path `rel` (`/`-separated) on this computer. A path that
 /// is not [`is_safe_rel`] is refused: the result then contains a NUL, so every file
 /// operation on it fails (`InvalidInput`) instead of reaching outside the library.
 /// Code that can report the reason uses [`try_abs_path`].
-pub(crate) fn abs_path(root: &Path, rel: &str) -> PathBuf {
-    try_abs_path(root, rel).unwrap_or_else(|_| root.join(META_DIR).join("refused\0path"))
+pub(crate) fn abs_path(roots: &Roots, rel: &str) -> PathBuf {
+    try_abs_path(roots, rel).unwrap_or_else(|_| roots.main().join(META_DIR).join("refused\0path"))
 }
 
 /// `path` in a form the Windows API accepts beyond `MAX_PATH` (`\\?\C:\…`,
@@ -331,6 +348,9 @@ pub(crate) fn copy_to_part(from: &Path, part: &Path, expected: ContentHash) -> R
         .create_new(true)
         .open(long_path(part))
         .map_err(|e| describe(&e))?;
+    // All of what was read is compared with all of the copy: a large video's `expected`
+    // is only a fingerprint of it (`hasher::hash_file`).
+    let mut whole = blake3::Hasher::new();
     let result = (|| -> Result<(), String> {
         let mut buffer = vec![0u8; 1 << 20];
         loop {
@@ -340,6 +360,7 @@ pub(crate) fn copy_to_part(from: &Path, part: &Path, expected: ContentHash) -> R
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e) => return Err(describe(&e)),
             };
+            whole.update(&buffer[..n]);
             target.write_all(&buffer[..n]).map_err(|e| describe(&e))?;
         }
         if let Some(modified) = modified {
@@ -351,8 +372,12 @@ pub(crate) fn copy_to_part(from: &Path, part: &Path, expected: ContentHash) -> R
     drop(target);
     drop(source);
     let result = result.and_then(|()| {
-        let copied = hasher::hash_file(&long_path(part)).map_err(|e| describe(&e))?;
-        if copied.hash == expected {
+        let part = long_path(part);
+        let copied = hasher::hash_whole(&part).map_err(|e| describe(&e))?;
+        let same = copied == whole.finalize().into()
+            && (copied == expected
+                || hasher::hash_file(&part).map_err(|e| describe(&e))?.hash == expected);
+        if same {
             Ok(())
         } else {
             Err("the copy on the other drive did not verify; nothing was moved".into())
@@ -446,7 +471,7 @@ fn only_junk(dir: &Path) -> Option<Vec<PathBuf>> {
 /// OS junk files. Never removes the root, anything under `.archivist/`, or a folder in
 /// `keep` (the configured inbox, compared like [`crate::schema::path_key`]). Returns
 /// the removed folders (relative).
-pub(crate) fn remove_empty_dirs(root: &Path, dir: &str, keep: &[&str]) -> Vec<String> {
+pub(crate) fn remove_empty_dirs(roots: &Roots, dir: &str, keep: &[&str]) -> Vec<String> {
     let keep: Vec<String> = keep
         .iter()
         .map(|k| crate::schema::path_key(k.trim_matches('/')))
@@ -454,11 +479,12 @@ pub(crate) fn remove_empty_dirs(root: &Path, dir: &str, keep: &[&str]) -> Vec<St
         .collect();
     let mut removed = Vec::new();
     let mut current = dir.trim_matches('/').to_owned();
-    while !current.is_empty() {
+    // An additional folder itself stays, however empty (like the library folder).
+    while !folders::inner(&current).is_empty() {
         if keep.contains(&crate::schema::path_key(&current)) {
             break;
         }
-        let Ok(abs) = try_abs_path(root, &current) else {
+        let Ok(abs) = try_abs_path(roots, &current) else {
             break;
         };
         let abs = long_path(&abs);
@@ -486,7 +512,9 @@ pub(crate) fn remove_empty_dirs(root: &Path, dir: &str, keep: &[&str]) -> Vec<St
         };
     }
     if !removed.is_empty() {
-        sync_dir(root);
+        if let Ok(base) = roots.base(folders::split(dir).0) {
+            sync_dir(base);
+        }
     }
     removed
 }
@@ -588,11 +616,17 @@ mod tests {
             "Mörk/ü.pdf",
         ] {
             assert!(is_safe_rel(good), "{good}");
-            assert_eq!(abs_path(root, good), try_abs_path(root, good).unwrap());
+            assert_eq!(
+                abs_path(&Roots::single(root), good),
+                try_abs_path(&Roots::single(root), good).unwrap()
+            );
         }
         // The root itself is a folder, never a file path.
         assert!(!is_safe_rel(""));
-        assert_eq!(try_abs_path(root, "").unwrap(), root);
+        assert_eq!(
+            try_abs_path(&Roots::single(root), "").unwrap(),
+            std::path::absolute(root).unwrap()
+        );
         let mut bad = vec![
             "..",
             "../x",
@@ -615,8 +649,11 @@ mod tests {
         }
         for rel in bad {
             assert!(!is_safe_rel(rel), "{rel:?}");
-            assert!(try_abs_path(root, rel).is_err(), "{rel:?}");
-            assert!(fs::metadata(abs_path(root, rel)).is_err(), "{rel:?}");
+            assert!(try_abs_path(&Roots::single(root), rel).is_err(), "{rel:?}");
+            assert!(
+                fs::metadata(abs_path(&Roots::single(root), rel)).is_err(),
+                "{rel:?}"
+            );
         }
     }
 
@@ -628,24 +665,27 @@ mod tests {
         fs::write(root.join("a/b/c/.DS_Store"), b"x").unwrap();
         fs::write(root.join("a/b/Thumbs.db"), b"x").unwrap();
         fs::write(root.join("a/keep.pdf"), b"x").unwrap();
-        assert_eq!(remove_empty_dirs(root, "a/b/c", &[]), ["a/b/c", "a/b"]);
+        assert_eq!(
+            remove_empty_dirs(&Roots::single(root), "a/b/c", &[]),
+            ["a/b/c", "a/b"]
+        );
         assert!(root.join("a/keep.pdf").exists());
         fs::create_dir_all(root.join(".archivist/journal")).unwrap();
-        assert!(remove_empty_dirs(root, ".archivist/journal", &[]).is_empty());
+        assert!(remove_empty_dirs(&Roots::single(root), ".archivist/journal", &[]).is_empty());
         fs::create_dir_all(root.join("x")).unwrap();
-        assert_eq!(remove_empty_dirs(root, "x", &[]), ["x"]);
+        assert_eq!(remove_empty_dirs(&Roots::single(root), "x", &[]), ["x"]);
         assert!(root.exists());
         // The inbox stays, even when emptied (review O9).
         fs::create_dir_all(root.join("_Inbox/sub")).unwrap();
         assert_eq!(
-            remove_empty_dirs(root, "_Inbox/sub", &["_inbox/"]),
+            remove_empty_dirs(&Roots::single(root), "_Inbox/sub", &["_inbox/"]),
             ["_Inbox/sub"]
         );
         assert!(root.join("_Inbox").is_dir());
         // A folder with a leftover partial copy is kept.
         fs::create_dir_all(root.join("p")).unwrap();
         fs::write(root.join("p").join(part_name()), b"x").unwrap();
-        assert!(remove_empty_dirs(root, "p", &[]).is_empty());
+        assert!(remove_empty_dirs(&Roots::single(root), "p", &[]).is_empty());
     }
 
     #[test]

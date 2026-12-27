@@ -1,0 +1,125 @@
+id = "tv"
+label = "TV shows"
+description = "Show › Season › Episode"
+extensions = [
+  "mkv", "mp4", "m4v", "avi", "mov", "webm", "wmv", "mpg", "mpeg", "ts", "m2ts", "flv", "ogv", "divx",
+  "srt", "ass", "ssa", "sub", "idx", "vtt", "sup",
+  "nfo", "jpg", "jpeg", "png", "webp",
+]
+# Pictures and details of a whole show or season belong to no episode: they stay out of
+# the catalog and where they are. Covers are still read from them.
+ignore = [
+  "tvshow.nfo", "season.nfo", "season[0-9]*.nfo",
+  "{poster,folder,cover,show,fanart,backdrop,banner,logo,clearlogo,clearart,landscape,keyart,thumb}.{jpg,jpeg,png,webp}",
+  "{fanart,backdrop}[0-9]*.{jpg,jpeg,png,webp}",
+  "season*-{poster,banner,fanart,landscape,thumb}.{jpg,jpeg,png,webp}",
+  ".actors", "extrafanart", "extrathumbs", "*.trickplay",
+]
+
+# "The Wire/Season 01/The Wire - S01E02 - The Detail - 1080p.mkv": the names Plex,
+# Jellyfin and Kodi read too. "code" is S01E02, S01E02-E03 or a daily show's date.
+[schema]
+levels = ["show", "season"]
+item = "episode"
+template = "{show}/{season}/{show} - {code}{ - episode_title?}{ - quality?}.{ext}"
+fallback = "_Unsorted/{original_path}"
+
+# The online look-up listed for new TV libraries. Listing is not permission: it does
+# nothing until this computer allows it (Settings › Look-ups) and its API key is saved.
+[providers]
+enabled = ["tmdb"]
+
+[providers.tmdb]
+kind = "tmdb"
+
+# Seed vocabulary: known genres and their other spellings.
+
+[[seed.genre]]
+name = "Action"
+
+[[seed.genre]]
+name = "Adventure"
+
+[[seed.genre]]
+name = "Animation"
+aliases = ["Animated", "Anime"]
+
+[[seed.genre]]
+name = "Comedy"
+aliases = ["Comedies", "Sitcom"]
+
+[[seed.genre]]
+name = "Crime"
+
+[[seed.genre]]
+name = "Documentary"
+aliases = ["Documentaries"]
+
+[[seed.genre]]
+name = "Drama"
+
+[[seed.genre]]
+name = "Family"
+aliases = ["Kids", "Children"]
+
+[[seed.genre]]
+name = "Fantasy"
+
+[[seed.genre]]
+name = "History"
+aliases = ["Historical"]
+
+[[seed.genre]]
+name = "Horror"
+
+[[seed.genre]]
+name = "Music"
+aliases = ["Musical", "Concert"]
+
+[[seed.genre]]
+name = "Mystery"
+
+[[seed.genre]]
+name = "Romance"
+aliases = ["Romantic"]
+
+[[seed.genre]]
+name = "Science Fiction"
+aliases = ["Sci-Fi", "SciFi", "SF"]
+
+[[seed.genre]]
+name = "Thriller"
+aliases = ["Suspense"]
+
+[[seed.genre]]
+name = "War"
+
+[[seed.genre]]
+name = "Western"
+aliases = ["Westerns"]
+
+# Tag groups in display order.
+
+[[facets]]
+id = "genre"
+label = "Genre"
+
+[[facets]]
+id = "cast"
+label = "Cast"
+
+[[facets]]
+id = "network"
+label = "Network"
+
+[[facets]]
+id = "quality"
+label = "Quality"
+
+[[facets]]
+id = "age_rating"
+label = "Age rating"
+
+[[facets]]
+id = "language"
+label = "Language"

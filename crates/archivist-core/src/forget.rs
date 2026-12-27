@@ -67,6 +67,50 @@ impl Catalog {
     }
 }
 
+impl Catalog {
+    /// Forget every file in the library's additional folder with this prefix (`Movies 2:`),
+    /// and delete the items that have no file elsewhere ([`crate::Library::folder_remove`]).
+    pub(crate) fn forget_folder(&mut self, prefix: &str) -> Result<ForgetReport> {
+        let tx = self.conn_mut().transaction()?;
+        let ids = crate::bulk::items_under(&tx, prefix)?;
+        // Copies elsewhere keep their file; the others are gone from here.
+        tx.execute(
+            "UPDATE locations SET state = 'missing' WHERE substr(path, 1, length(?1)) = ?1",
+            [format!("{prefix}/")],
+        )?;
+        let mut report = ForgetReport::default();
+        for &id in &ids {
+            let (files, removed) = forget_item(&tx, id)?;
+            report.files += files;
+            report.items += usize::from(removed);
+        }
+        // What is left of it: second copies, and files the scan rules leave out.
+        tx.execute(
+            "DELETE FROM locations WHERE substr(path, 1, length(?1)) = ?1",
+            [format!("{prefix}/")],
+        )?;
+        tx.execute(
+            "DELETE FROM tag_rules WHERE folder = ?1 OR substr(folder, 1, length(?1) + 1) = ?1 || '/'",
+            [prefix],
+        )?;
+        let left: Vec<i64> = {
+            let mut known = tx.prepare_cached("SELECT 1 FROM items WHERE id = ?1")?;
+            let mut left = Vec::new();
+            for id in ids {
+                if known.exists([id])? {
+                    left.push(id);
+                }
+            }
+            left
+        };
+        catalog::refresh_fts(&tx, left)?;
+        crate::analyze::prune_proposed(&tx)?;
+        crate::ontology::bump_rev(&tx)?;
+        tx.commit()?;
+        Ok(report)
+    }
+}
+
 /// Forget item `id`'s missing files: `(files forgotten, item deleted)`.
 fn forget_item(tx: &Connection, id: i64) -> Result<(usize, bool)> {
     let gone: Vec<ContentHash> = tx

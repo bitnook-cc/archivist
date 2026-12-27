@@ -14,6 +14,8 @@ const BY_MEDIA: Record<string, string> = {
   "image/png": "PNG",
   "image/gif": "GIF",
   "image/webp": "WEBP",
+  "video/x-matroska": "MKV",
+  "video/mp4": "MP4",
 };
 const KNOWN_EXT = new Set(["pdf", "cbz", "cbr", "cb7", "epub", "zip", "rar", "7z", "jpg", "jpeg", "png", "gif", "webp"]);
 

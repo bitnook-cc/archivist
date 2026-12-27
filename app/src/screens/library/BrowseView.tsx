@@ -1,8 +1,9 @@
 import { CheckCircle2, Clock, Copy, EyeOff, FileQuestion, FolderOpen, FolderSearch, LayoutGrid, List, RefreshCw, SearchX, Sparkles, Tags, Trash2, TriangleAlert, Wand2, X } from "lucide-react";
-import { forwardRef, useCallback, useMemo } from "react";
-import { api, type ItemSummary } from "../../api";
-import { useFolders, useSettings, useStats, useTree } from "../../api/queries";
-import { listWords, plural, pluralType } from "../../lib/format";
+import { forwardRef, useMemo } from "react";
+import { api } from "../../api";
+import { useFolders, useSettings, useShows, useStats, useTree } from "../../api/queries";
+import { listWords, plural, pluralType, showPath } from "../../lib/format";
+import { presetMeta } from "../../lib/presets";
 import { mod, useBusy, useUI, type SearchScope, type View } from "../../state/store";
 import { Button, DropdownMenu, EmptyState, IconButton, Loading, SearchField, Segmented, toast, Tooltip, Truncate, Toolbar } from "../../ui";
 import { folderEntries } from "./LibraryFolders";
@@ -13,8 +14,12 @@ import { SelectionBar } from "./CloudActions";
 import { AskLookupsButton } from "./AskLookups";
 import { LookupHint } from "./LookupBanner";
 import { AssistantHint } from "./AssistantHint";
-import { useItemList } from "./useItemList";
-import { canRead, useReader } from "../../state/reader";
+import { useItemList, useOnShows, useSearchScope } from "./useItemList";
+import type { ListContext } from "./columns";
+import { openItem } from "./openItem";
+import { seasonGroups } from "./SeasonHead";
+import { ShowsView } from "./ShowsView";
+import { SortMenu } from "./SortMenu";
 import { focusFirstHit, InsideResults } from "./InsideResults";
 import { askRemoveMissing } from "./RemoveMissing";
 
@@ -33,7 +38,9 @@ export function useViewTitle(view: View) {
   const tree = useTree();
   if (view.kind === "list") return LIST_TITLES[view.list];
   if (view.kind === "history") return "History";
-  if (view.kind === "folder") return view.path.split("/").pop() || "Library folder";
+  if (view.kind === "shows") return "Shows";
+  if (view.kind === "show") return view.season == null ? view.name : `${view.name}, ${view.season || "Episodes"}`;
+  if (view.kind === "folder") return showPath(view.path).split("/").pop() || "Library folder";
   return tree.data?.nodes.find((n) => n.id === view.path[view.path.length - 1])?.name ?? "…";
 }
 
@@ -43,7 +50,7 @@ export const BrowseView = forwardRef<HTMLInputElement>(function BrowseView(_prop
   const setViewMode = useUI((s) => s.setViewMode);
   const search = useUI((s) => s.search);
   const setSearch = useUI((s) => s.setSearch);
-  const scope = useUI((s) => s.searchScope);
+  const scope = useSearchScope();
   const setScope = useUI((s) => s.setSearchScope);
   const searchInside = useUI((s) => s.searchInside);
   const inside = scope === "inside";
@@ -54,39 +61,41 @@ export const BrowseView = forwardRef<HTMLInputElement>(function BrowseView(_prop
   const busy = useBusy();
   const title = useViewTitle(view);
   const list = useItemList();
+  const onShows = useOnShows();
+  const kind = useUI((s) => s.library?.kind ?? "custom");
+  const extensions = useUI((s) => s.library?.extensions ?? EMPTY);
+  const shows = useShows(kind === "tv");
   const filters = useUI((s) => s.filters);
   const removeFilter = useUI((s) => s.removeFilter);
   const clearFilters = useUI((s) => s.clearFilters);
-
-  const activate = useCallback((it: ItemSummary) => {
-    // Books, comics, PDFs and pictures open in the reader; anything else in its own app.
-    if (canRead(it)) {
-      useReader.getState().open(it);
-      return;
-    }
-    api
-      .itemGet(it.uid)
-      .then((full) => {
-        const f = full.files.find((x) => x.preferred) ?? full.files[0];
-        if (f) return api.openPath(f.path);
-      })
-      .catch((e) => toast({ tone: "error", title: "Couldn't open the file", description: String(e) }));
-  }, []);
 
   const scanNotice = useUI((s) => s.scanNotice);
   const lookup = useUI((s) => s.lookup);
   const lookupDone = useUI((s) => s.lookupDone);
   // Off, the library is a searchable catalog: nothing asks to be reviewed or organized.
   const organize = useUI((s) => s.library?.organize ?? false);
+  // Movies and episodes have no text to search; nor has a library of comics without PDFs.
+  const searchable = stats.data?.searchable !== 0;
+  const inShow = view.kind === "show" && view.key !== "";
+  const context: ListContext = useMemo(() => ({ kind, organize, inShow }), [kind, organize, inShow]);
+  const groups = useMemo(() => {
+    if (view.kind !== "show" || !view.key) return undefined;
+    const show = shows.data?.find((s) => s.key === view.key);
+    return seasonGroups(list.items, show ?? { key: view.key, name: view.name });
+  }, [view, list.items, shows.data]);
   const hiddenTypes = useUI((s) => s.library?.hiddenTypes ?? EMPTY);
   const showHidden = useUI((s) => s.showHiddenTypes);
   const setShowHidden = useUI((s) => s.setShowHiddenTypes);
   const nudge = organize && (stats.data?.review ?? 0) > 0 && !busy && view.kind === "list" && view.list === "all" && !search && !inside;
   const ready = organize ? (stats.data?.toOrganize ?? 0) + (stats.data?.accepted ?? 0) : 0;
   const missingList = view.kind === "list" && view.list === "missing" && !search && !inside && list.total > 0;
-  const label = `${title}, ${plural(list.total, "item")}`;
+  const episodes = view.kind === "show" && view.key !== "";
+  const count = plural(list.total, episodes ? "episode" : "item");
+  const label = `${title}, ${count}`;
 
   const body = useMemo(() => {
+    const nothing = <ViewEmpty view={view} scanning={!!scan} organize={organize} review={stats.data?.review ?? 0} kind={kind} extensions={extensions} />;
+    if (onShows) return <ShowsView empty={nothing} />;
     if (list.isLoading) return <Loading label="Loading items…" />;
     if (list.isError)
       return (
@@ -97,8 +106,8 @@ export const BrowseView = forwardRef<HTMLInputElement>(function BrowseView(_prop
     if (!list.items.length) {
       if (filters.length)
         return (
-          <EmptyState icon={<Tags size={26} />} title="Nothing matches these tags" action={<Button onClick={clearFilters}>Clear filters</Button>}>
-            {search.trim() ? "Try fewer tags, or a shorter search." : "Try fewer tags, or look in All items."}
+          <EmptyState icon={<Tags size={26} />} title="Nothing matches these filters" action={<Button onClick={clearFilters}>Clear filters</Button>}>
+            {search.trim() ? "Try fewer filters, or a shorter search." : "Try fewer filters, or look in All items."}
           </EmptyState>
         );
       if (search.trim())
@@ -107,25 +116,33 @@ export const BrowseView = forwardRef<HTMLInputElement>(function BrowseView(_prop
             Try a shorter word, or search in All items.
           </EmptyState>
         );
-      return <ViewEmpty view={view} scanning={!!scan} organize={organize} />;
+      return nothing;
     }
     // Keyed by the query: a new view or search starts at the top (F7).
     const key = JSON.stringify(list.query);
-    return viewMode === "grid" ? (
-      <ItemGrid key={key} items={list.items} onActivate={activate} loadMoreNear={list.loadMoreNear} label={label} />
-    ) : (
-      <ItemTable key={key} items={list.items} onActivate={activate} loadMoreNear={list.loadMoreNear} label={label} />
-    );
-  }, [list, search, viewMode, activate, label, view, scan, setSearch, filters.length, clearFilters, organize]);
+    const List = viewMode === "grid" ? ItemGrid : ItemTable;
+    return <List key={key} items={list.items} context={context} groups={groups} onActivate={openItem} loadMoreNear={list.loadMoreNear} label={label} />;
+  }, [list, search, viewMode, label, view, scan, setSearch, filters.length, clearFilters, organize, onShows, context, groups, stats.data?.review, kind, extensions]);
 
   return (
     <>
       <Toolbar>
         <div className="toolbar__title">
           <Truncate as="h1">{title}</Truncate>
-          {view.kind === "folder" && view.path.includes("/") && <span className="toolbar__count">{view.path.split("/").slice(0, -1).join(" › ")}</span>}
-          {!list.isLoading && !inside && <span className="toolbar__count">{plural(list.total, "item")}</span>}
+          {view.kind === "folder" && view.path.includes("/") && <span className="toolbar__count">{showPath(view.path).split("/").slice(0, -1).join(" › ")}</span>}
+          {onShows && !inside && !!shows.data?.length && <span className="toolbar__count">{plural(shows.data.filter((s) => s.key).length, "show")}</span>}
+          {!onShows && !list.isLoading && !inside && <span className="toolbar__count">{count}</span>}
         </div>
+        {/* The primary action appears only when there is something to organize: left of the other controls, so none of them moves. */}
+        {ready > 0 && (
+          <Tooltip content={busy ? "You can organize as soon as Archivist has finished looking through your files." : `${plural(ready, "item")} ready to move into place`}>
+            <span>
+              <Button variant="primary" icon={<Wand2 size={15} />} disabled={busy} onClick={() => openSheet("organize")}>
+                Organize…
+              </Button>
+            </span>
+          </Tooltip>
+        )}
         <SearchField
           ref={searchRef}
           className="toolbar__search"
@@ -135,7 +152,7 @@ export const BrowseView = forwardRef<HTMLInputElement>(function BrowseView(_prop
             if (inside && !v.trim()) searchInside("");
           }}
           onKeyDown={(e) => {
-            // Inside books: Enter searches, Down moves into the results.
+            // Inside files: Enter searches, Down moves into the results.
             if (!inside) return;
             if (e.key === "Enter") {
               e.preventDefault();
@@ -145,20 +162,23 @@ export const BrowseView = forwardRef<HTMLInputElement>(function BrowseView(_prop
               focusFirstHit();
             }
           }}
-          placeholder={inside ? "Search inside books" : view.kind === "list" && view.list === "all" ? "Search library" : `Search ${title}`}
+          placeholder={inside ? "Search inside files" : view.kind === "shows" || (view.kind === "list" && view.list === "all") ? "Search library" : `Search ${title}`}
           shortcut={`${mod}F`}
         />
-        <Segmented<SearchScope>
-          label="Search in"
-          size="sm"
-          value={scope}
-          onChange={setScope}
-          options={[
-            { value: "titles", label: "Titles" },
-            { value: "inside", label: "Inside books" },
-          ]}
-        />
-        {!inside && (
+        {searchable && (
+          <Segmented<SearchScope>
+            label="Search in"
+            size="sm"
+            value={scope}
+            onChange={setScope}
+            options={[
+              { value: "titles", label: "Titles" },
+              { value: "inside", label: "Inside files" },
+            ]}
+          />
+        )}
+        {!inside && !onShows && view.kind !== "show" && !(view.kind === "list" && view.list === "recent") && <SortMenu kind={kind} />}
+        {!inside && !onShows && (
           <Segmented
             label="View as"
             value={viewMode}
@@ -191,19 +211,9 @@ export const BrowseView = forwardRef<HTMLInputElement>(function BrowseView(_prop
             Remove all…
           </Button>
         )}
-        {/* The primary action appears only when there is something to organize. */}
-        {ready > 0 && (
-          <Tooltip content={busy ? "You can organize as soon as Archivist has finished looking through your files." : `${plural(ready, "item")} ready to move into place`}>
-            <span>
-              <Button variant="primary" icon={<Wand2 size={15} />} disabled={busy} onClick={() => openSheet("organize")}>
-                Organize…
-              </Button>
-            </span>
-          </Tooltip>
-        )}
       </Toolbar>
       {filters.length > 0 && (
-        <div className="filter-bar" role="region" aria-label="Tag filters">
+        <div className="filter-bar" role="region" aria-label="Filters">
           <span className="filter-bar__label">Showing items with</span>
           {filters.map((f) => (
             <span key={f.key} className="filter-chip">
@@ -271,18 +281,28 @@ function FolderTagMenu({ path }: { path: string }) {
   );
 }
 
-function ViewEmpty({ view, scanning, organize }: { view: View; scanning: boolean; organize: boolean }) {
+/** "MKV, MP4, AVI and 6 more". */
+export function extensionWords(extensions: string[], shown = 5): string {
+  const names = extensions.map((e) => e.toUpperCase());
+  return listWords(names.length > shown + 1 ? [...names.slice(0, shown), `${names.length - shown} more`] : names);
+}
+
+function ViewEmpty({ view, scanning, organize, review, kind, extensions }: { view: View; scanning: boolean; organize: boolean; review: number; kind: string; extensions: string[] }) {
   if (scanning)
     return (
       <EmptyState icon={<FolderSearch size={26} />} title="Archivist is looking through your files">
         Items appear here as they’re found. A big folder can take a few minutes.{" "}
-        {organize ? "When it’s done, you’ll check where everything goes." : "When it’s done, you can search them by title, or inside books."}
+        {organize ? "When it’s done, you’ll check where everything goes." : "When it’s done, you can search them."}
       </EmptyState>
     );
-  if (view.kind === "list") {
-    switch (view.list) {
+  if (view.kind === "list" || view.kind === "shows") {
+    switch (view.kind === "list" ? view.list : "all") {
       case "unsorted":
-        return <EmptyState icon={<CheckCircle2 size={26} />} title="Nothing unsorted">Every item has a place. Nice work.</EmptyState>;
+        return (
+          <EmptyState icon={<CheckCircle2 size={26} />} title="Nothing unsorted">
+            {review > 0 ? `${plural(review, "item")} ${review === 1 ? "is" : "are"} waiting for review.` : "Every item has a place."}
+          </EmptyState>
+        );
       case "recent":
         return <EmptyState icon={<Clock size={26} />} title="Nothing read yet">Books, comics and maps you open show up here, the latest first.</EmptyState>;
       case "duplicates":
@@ -293,10 +313,12 @@ function ViewEmpty({ view, scanning, organize }: { view: View; scanning: boolean
         return (
           <EmptyState
             icon={<FolderOpen size={26} />}
-            title="This library is empty"
+            title={kind === "tv" ? "No episodes found" : kind === "movies" ? "No movies found" : "This library is empty"}
             action={<Button variant="primary" icon={<RefreshCw size={15} />} onClick={() => api.scanStart().catch(() => undefined)}>Scan for files</Button>}
           >
-            Copy some files into the library folder, then scan to bring them in.
+            {extensions.length > 0
+              ? `This is a ${presetMeta(kind).noun} library: it lists ${extensionWords(extensions)} files. Copy some into its folder and scan, or create another library for other kinds of files.`
+              : "Copy some files into the library folder, then scan to bring them in."}
           </EmptyState>
         );
     }

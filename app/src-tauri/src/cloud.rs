@@ -125,7 +125,10 @@ pub fn plan(
     let mut unsupported = 0;
     let mut use_finder = false;
     for row in rows {
-        let path = open.root.join(&row.disk_path);
+        // A folder that isn't set up on this computer has nothing to download or free up.
+        let Ok(path) = open.roots.abs(&row.disk_path) else {
+            continue;
+        };
         let state = backend.state(&path);
         let can = support.get(&path);
         let wanted = match action {

@@ -52,6 +52,7 @@ use std::path::{Path, PathBuf};
 #[derive(Debug)]
 pub struct ReadOnlyLibrary {
     root: PathBuf,
+    roots: crate::folders::Roots,
     config: LibraryConfig,
     catalog: Catalog,
 }
@@ -95,6 +96,7 @@ impl ReadOnlyLibrary {
         }
         Ok(ReadOnlyLibrary {
             root: root.to_owned(),
+            roots: crate::folders::Roots::of(root, &config),
             config,
             catalog,
         })
@@ -113,6 +115,16 @@ impl ReadOnlyLibrary {
 
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// See [`Library::folders`].
+    pub fn folders(&self) -> Result<Vec<crate::folders::LibraryFolder>> {
+        crate::folders::folders_at(&self.catalog, &self.config, &self.roots)
+    }
+
+    /// See [`Library::roots`].
+    pub fn roots(&self) -> &crate::folders::Roots {
+        &self.roots
     }
 
     /// The library's stable id (`library.toml`).

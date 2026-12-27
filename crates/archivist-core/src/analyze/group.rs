@@ -55,7 +55,7 @@ pub(crate) struct Group {
 }
 
 impl Group {
-    fn of(members: Vec<(usize, &'static str)>) -> Group {
+    pub(super) fn of(members: Vec<(usize, &'static str)>) -> Group {
         Group {
             members,
             anchor: None,

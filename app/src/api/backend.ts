@@ -47,6 +47,9 @@ import type {
   InsideResults,
   ReaderPosition,
   ReadingStatus,
+  ReadingTarget,
+  Show,
+  FolderGuess,
   CoverChoice,
   RecentLibrary,
   ScanProgress,
@@ -58,6 +61,7 @@ import type {
   TagValue,
   BulkTagReport,
   FolderInfo,
+  LibraryFolder,
   FolderTag,
   SelectionTag,
   SubfolderTag,
@@ -76,6 +80,8 @@ export interface Backend {
   presets(): Promise<PresetInfo[]>;
   /** Native folder dialog (shown by the core; library commands only accept folders picked here or on the recent list). */
   pickFolder(title: string): Promise<string | null>;
+  /** What the picked folder seems to hold, to suggest a type for a new library. */
+  folderGuess(root: string): Promise<FolderGuess>;
 
   /** `organize`: suggest places and organize files (off by default: a searchable catalog). */
   libraryCreate(root: string, name: string, kind: string, organize?: boolean): Promise<LibraryInfo>;
@@ -87,6 +93,8 @@ export interface Backend {
   /** Open a library whose records are missing with new, empty ones ("Start new, empty records"). */
   libraryNewCatalog(root: string, force?: boolean): Promise<OpenOutcome>;
   /** Another computer took the open library over; it was closed here. */
+  /** Files in the open library's folders changed: a scan would find something. */
+  onFilesChanged(cb: (e: { session: number }) => void): Promise<Unlisten>;
   onTakenOver(cb: (e: TakenOver) => void): Promise<Unlisten>;
   /** Release the open library (stops a running scan). */
   libraryClose(): Promise<void>;
@@ -99,7 +107,8 @@ export interface Backend {
   libraryRecentRemove(root: string): Promise<void>;
   libraryStats(): Promise<LibraryStats>;
 
-  scanStart(): Promise<void>;
+  /** `auto`: started by itself after files changed (shown quietly). */
+  scanStart(auto?: boolean): Promise<void>;
   scanCancel(): Promise<void>;
   /** Rescan and mark vanished files missing (after the user confirmed a suspicious vanish). */
   scanConfirmMissing(): Promise<void>;
@@ -109,6 +118,8 @@ export interface Backend {
 
   itemsQuery(query: ItemQuery): Promise<ItemPage>;
   itemGet(uid: string): Promise<Item>;
+  /** The shows of a TV library with counts and what to watch next. */
+  showsList(): Promise<Show[]>;
   /** Covers rendered in the background (after a scan), in batches. */
   onThumbsReady(cb: (items: ThumbReady[]) => void): Promise<Unlisten>;
 
@@ -179,6 +190,14 @@ export interface Backend {
   /** Applied tags per source (e.g. { "provider:comicvine": 120, "comicinfo": 840 }). */
   tagSourceCounts(): Promise<Record<string, number>>;
 
+  /** The library's additional folders and whether each is there. */
+  libraryFolders(): Promise<LibraryFolder[]>;
+  /** Make a folder (from `pickFolder`) part of the library and scan it; returns its name. */
+  libraryFolderAdd(path: string): Promise<string>;
+  /** Say where an additional folder is on this computer (from `pickFolder`), and scan it. */
+  libraryFolderLocate(name: string, path: string): Promise<void>;
+  /** Take an additional folder out of the library; its files stay on disk. */
+  libraryFolderRemove(name: string): Promise<ForgetReport>;
   /** The library's folders on disk that hold items, by path, with how many items are under each. */
   foldersList(): Promise<FolderInfo[]>;
   /** Open a folder of the library (one `foldersList` gives) in the file manager. */
@@ -277,7 +296,7 @@ export interface Backend {
    */
   readerOpenContent(hash: string, at: ContentAt): Promise<ReaderContent>;
   /**
-   * Search inside the books (the "Inside books" scope): pages grouped by book, best first. Resolves to
+   * Search inside the books (the "Inside files" scope): pages grouped by book, best first. Resolves to
    * `off` when search inside files is off for this library on this computer.
    */
   searchInside(query: InsideQuery): Promise<InsideResults>;
@@ -301,6 +320,8 @@ export interface Backend {
   readerEpubLoader(book: ReaderBook): Promise<EpubLoader>;
   /** Set an item's reading status (Details). */
   itemSetReading(uid: string, reading: ReadingStatus): Promise<{ reading: ReadingStatus }>;
+  /** Set the reading status of several items at once. */
+  itemsSetReading(target: ReadingTarget, reading: ReadingStatus): Promise<void>;
   /** Choose which cover an item shows (Details): its file's own or the online one. */
   itemSetCover(uid: string, choice: CoverChoice): Promise<void>;
 

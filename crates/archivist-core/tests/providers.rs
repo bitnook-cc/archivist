@@ -2184,3 +2184,198 @@ fn pdf_text_excerpts_come_from_the_pdf_helper() {
     assert_eq!(got[0].1, "text page 1 ", "{got:?}");
     assert!(got[1].1.is_null(), "{got:?}");
 }
+
+// --- TMDB against a mock server -----------------------------------------------------
+
+/// A 40×60 PNG.
+fn poster_png() -> Vec<u8> {
+    let mut out = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::new_rgb8(40, 60)
+        .write_to(&mut out, image::ImageFormat::Png)
+        .unwrap();
+    out.into_inner()
+}
+
+fn tmdb_server() -> Mock {
+    serve_bytes(|req| {
+        let query = param(&req.target, "query").unwrap_or_default();
+        let body = match path_of(&req.target) {
+            "/images/heat.jpg" | "/images/dark1.jpg" => {
+                return (
+                    200,
+                    vec![("content-type", "image/png".to_owned())],
+                    poster_png(),
+                )
+            }
+            "/3/search/movie" if query == "Heat" => serde_json::json!({"results": [
+                {"id": 1, "title": "Heat", "release_date": "1986-11-13", "popularity": 5.0},
+                {"id": 949, "title": "Heat", "release_date": "1995-12-15", "popularity": 60.0}
+            ]}),
+            "/3/movie/949" => serde_json::json!({
+                "title": "Heat", "release_date": "1995-12-15", "runtime": 170,
+                "original_language": "en", "poster_path": "/heat.jpg",
+                "genres": [{"name": "Crime"}, {"name": "Drama"}],
+                "production_companies": [{"name": "Regency Enterprises"}],
+                "belongs_to_collection": null,
+                "credits": {
+                    "cast": [{"name": "Al Pacino"}, {"name": "Robert De Niro"}],
+                    "crew": [{"job": "Director", "name": "Michael Mann"},
+                             {"job": "Editor", "name": "Dov Hoenig"}]
+                },
+                "release_dates": {"results": [
+                    {"iso_3166_1": "DE", "release_dates": [{"certification": "16"}]},
+                    {"iso_3166_1": "US", "release_dates": [{"certification": "R"}]}
+                ]}
+            }),
+            "/3/search/tv" if query == "Dark" => serde_json::json!({"results": [
+                {"id": 70523, "name": "Dark", "first_air_date": "2017-12-01", "popularity": 50.0}
+            ]}),
+            "/3/tv/70523" => serde_json::json!({
+                "name": "Dark", "original_language": "de", "poster_path": "/dark.jpg",
+                "genres": [{"name": "Sci-Fi & Fantasy"}], "networks": [{"name": "Netflix"}],
+                "credits": {"cast": [{"name": "Louis Hofmann"}]},
+                "content_ratings": {"results": [{"iso_3166_1": "US", "rating": "TV-MA"}]}
+            }),
+            "/3/tv/70523/season/1" => serde_json::json!({
+                "poster_path": "/dark1.jpg",
+                "episodes": [
+                    {"episode_number": 1, "name": "Secrets", "air_date": "2017-12-01", "runtime": 51},
+                    {"episode_number": 2, "name": "Lies", "air_date": "2017-12-01", "runtime": 44}
+                ]
+            }),
+            _ => serde_json::json!({"results": []}),
+        };
+        (200, Vec::new(), json(body).into_bytes())
+    })
+}
+
+fn tmdb_provider(f: &Fixture, origin: &str) {
+    f.set_providers(&format!(
+        "enabled = [\"tmdb\"]\n\n[providers.tmdb]\nkind = \"tmdb\"\nendpoint = \"{origin}\"\n"
+    ));
+}
+
+const TMDB_KEY: &str = "0123456789abcdef0123456789abcdef";
+
+fn tags_of(f: &Fixture, title: &str) -> Vec<String> {
+    let page = f
+        .library
+        .catalog()
+        .items_query(&Default::default(), None, 100)
+        .unwrap();
+    let item = page
+        .items
+        .iter()
+        .find(|i| i.title == title)
+        .unwrap_or_else(|| panic!("no {title}: {:?}", page.items));
+    let mut tags: Vec<String> = f
+        .library
+        .catalog()
+        .item_tags(&item.uid)
+        .unwrap()
+        .iter()
+        .map(|t| format!("{}={}", t.facet, t.name))
+        .collect();
+    tags.sort();
+    tags
+}
+
+#[test]
+fn new_video_libraries_list_tmdb_which_does_nothing_until_allowed() {
+    archivist_core::home::isolate_for_tests();
+    for kind in ["movies", "tv"] {
+        let mut f = fixture(kind, &[("Heat.1995.mkv", b"heat".to_vec())]);
+        let info = f.info("tmdb");
+        assert!(info.enabled && !info.approved && info.error.is_none());
+        assert!(info.credential_required && !info.has_key);
+        assert_eq!(info.origin.as_deref(), Some("https://api.themoviedb.org"));
+        assert!(info.summary.contains("needs your TMDB API key"), "{info:?}");
+        assert_eq!(f.run().not_approved, ["tmdb"]);
+        f.approve("tmdb");
+        let report = f.run();
+        assert_eq!(
+            report.missing_credential,
+            [("tmdb".to_owned(), "needs your TMDB API key".to_owned())]
+        );
+    }
+}
+
+#[test]
+fn tmdb_describes_a_movie_and_fetches_its_poster() {
+    archivist_core::home::isolate_for_tests();
+    let server = tmdb_server();
+    let mut f = fixture(
+        "movies",
+        &[
+            ("Heat.1995.1080p.mkv", b"heat".to_vec()),
+            ("Unheard Of (2001).mkv", b"unheard".to_vec()),
+        ],
+    );
+    tmdb_provider(&f, &server.origin);
+    providers::set_key_in(f.secrets.as_ref(), &server.origin, TMDB_KEY).unwrap();
+    f.approve("tmdb");
+    let report = f.run();
+    assert!(report.failures.is_empty(), "{report:?}");
+    assert_eq!(report.providers[0].covers, 1, "{report:?}");
+    f.library
+        .analyze(&NoProgress, &AtomicBool::new(false))
+        .unwrap();
+    let tags = tags_of(&f, "Heat");
+    for tag in [
+        "genre=Crime",
+        "director=Michael Mann",
+        "cast=Al Pacino",
+        "studio=Regency Enterprises",
+        "age_rating=R",
+    ] {
+        assert!(tags.iter().any(|t| t == tag), "{tag} not in {tags:?}");
+    }
+    // Only the title is searched for; the file name never leaves.
+    for request in server.requests() {
+        assert!(!request.target.contains("mkv") && !request.target.contains("1080p"));
+    }
+
+    // A second run answers from the cache.
+    let before = server.requests().len();
+    f.run();
+    assert_eq!(server.requests().len(), before);
+}
+
+#[test]
+fn tmdb_names_episodes_and_asks_about_the_show_once() {
+    archivist_core::home::isolate_for_tests();
+    let server = tmdb_server();
+    let mut f = fixture(
+        "tv",
+        &[
+            ("Dark/Season 1/Dark S01E01.mkv", b"one".to_vec()),
+            ("Dark/Season 1/Dark S01E02.mkv", b"two".to_vec()),
+        ],
+    );
+    tmdb_provider(&f, &server.origin);
+    providers::set_key_in(f.secrets.as_ref(), &server.origin, TMDB_KEY).unwrap();
+    f.approve("tmdb");
+    let report = f.run();
+    assert!(report.failures.is_empty(), "{report:?}");
+    f.library
+        .analyze(&NoProgress, &AtomicBool::new(false))
+        .unwrap();
+    let tags = tags_of(&f, "Dark S01E02 - Lies");
+    for tag in ["network=Netflix", "genre=Fantasy", "age_rating=TV-MA"] {
+        assert!(tags.iter().any(|t| t == tag), "{tag} not in {tags:?}");
+    }
+    tags_of(&f, "Dark S01E01 - Secrets");
+}
+
+#[test]
+fn tmdb_keys_never_appear_in_errors() {
+    archivist_core::home::isolate_for_tests();
+    let server = serve(|req| (401, Vec::new(), format!("bad key in {}", req.target)));
+    let mut f = fixture("movies", &[("Heat.1995.mkv", b"heat".to_vec())]);
+    tmdb_provider(&f, &server.origin);
+    providers::set_key_in(f.secrets.as_ref(), &server.origin, TMDB_KEY).unwrap();
+    f.approve("tmdb");
+    let report = f.run();
+    assert_eq!(report.providers[0].failed, 1, "{report:?}");
+    assert!(!format!("{report:?}").contains(TMDB_KEY), "{report:?}");
+}

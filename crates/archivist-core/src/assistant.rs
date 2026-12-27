@@ -890,14 +890,13 @@ impl ReadOnlyLibrary {
         let detail = self
             .item_get(uid)?
             .ok_or_else(|| Error::Conflict(format!("there is no item {uid}")))?;
-        let root = std::path::absolute(self.root()).unwrap_or_else(|_| self.root().to_owned());
         // Files on disk, the item's main one first.
         let files: Vec<(PathBuf, String)> = detail
             .blobs
             .iter()
             .filter_map(|b| {
                 let at = b.locations.iter().find(|l| l.state == "present")?;
-                Some((root.join(&at.disk_path), b.media_type.clone()))
+                Some((self.roots().abs(&at.disk_path).ok()?, b.media_type.clone()))
             })
             .collect();
         let mut content = Content::default();

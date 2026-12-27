@@ -16,6 +16,7 @@ import { PendingPrompt } from "../organize/PendingPrompt";
 import { AdoptConfirm } from "../organize/AdoptConfirm";
 import { Reader } from "../reader/Reader";
 import { useReader } from "../../state/reader";
+import { useOnShows } from "./useItemList";
 import { isForControl } from "../../lib/keys";
 import "./library.css";
 
@@ -46,7 +47,8 @@ export function LibraryScreen() {
     if (!organize && view.kind === "list" && (view.list === "review" || view.list === "unsorted")) useUI.getState().go({ kind: "list", list: "all" });
   }, [organize, view]);
 
-  const isBrowse = view.kind === "node" || view.kind === "folder" || (view.kind === "list" && view.list !== "review");
+  const onShows = useOnShows();
+  const isBrowse = view.kind === "shows" || view.kind === "show" || view.kind === "node" || view.kind === "folder" || (view.kind === "list" && view.list !== "review");
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -86,8 +88,8 @@ export function LibraryScreen() {
           that expands it; collapsing is remembered per view mode. */}
       <SplitView
         sidebar={<LibrarySidebar />}
-        inspector={!isBrowse ? undefined : !inspectorOpen ? <InspectorStrip /> : wide || selectedUid ? <Inspector /> : undefined}
-        inspectorCollapsed={isBrowse && !inspectorOpen}
+        inspector={!isBrowse || onShows ? undefined : !inspectorOpen ? <InspectorStrip /> : wide || selectedUid ? <Inspector /> : undefined}
+        inspectorCollapsed={isBrowse && !onShows && !inspectorOpen}
       >
         {view.kind === "history" ? <HistoryScreen /> : isBrowse ? <BrowseView ref={searchRef} /> : <ReviewScreen />}
       </SplitView>

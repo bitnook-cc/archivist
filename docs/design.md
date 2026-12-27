@@ -328,6 +328,10 @@ item     = "volume"                         # what a leaf item is called in the 
 template = "{publisher}/{series}/{series} v{volume:02} ({year}).{ext}"
 fallback = "_Unsorted/{original_path}"      # where items with missing levels go
 
+[[folders]]               # additional folders (see below), absent without any
+name      = "Movies 2"
+path      = "E:\\Films"   # where it was when added: a hint, never used on its own
+
 [organize]
 enabled   = false         # suggest places and organize (§6); off: a searchable catalog
 
@@ -515,6 +519,52 @@ not synced: the folder is disposable (`Thumbs::clear`, CLI `archivist thumbs --c
   "Use the file's cover" whenever an online cover exists. CLI: `archivist cover [dir]
   <uid> [auto|file|online]` shows or sets it; `archivist providers run` fetches covers
   and reports them per provider.
+
+### Additional folders
+
+A library is one folder with the catalog (`.archivist/`), and may have more folders whose
+files belong to it (`folders.rs`; CLI `archivist folder`, app: Settings › General).
+
+- **Paths.** A file in one has a catalog path that starts with the folder's name and a
+  colon: `Movies 2:/Heat (1995)/Heat.mkv`. No real folder can be called that on Windows or
+  macOS; on Linux such a top-level folder is skipped with an error. `folders::split`,
+  `inner` and `join` take paths apart, and `Roots` turns them into real ones, for every
+  reader and writer of files.
+- **Where it is** is kept per computer (`library-folders.json` in `home::local_dir()`, by
+  library id). `library.toml` only holds the name and a hint: a library from someone else
+  must not make Archivist read (or move files in) a folder nobody chose here, and drive
+  letters differ. On another computer the user locates the folder once.
+- **Adding** is refused for a folder that contains, lies in or is a folder of this library,
+  or belongs to another one. Creating a library in such a folder is refused too.
+- **Not there** (a drive that is off, or not located here): the scan leaves its files as
+  they were and reports it (`ScanReport.unavailable_folders`), Organize skips its items
+  ("its folder is not connected"), and nothing creates the folder.
+- **Analysis** runs per folder, on the paths inside it: the folder's name is no evidence.
+  A show's episodes in two folders are still one show, since that goes by name.
+- **Filing** keeps every file in the folder it is in; the template applies inside it. The
+  folder itself is never removed, even when it is empty.
+- **Watched** like the library folder (below); one that comes back is noticed within seconds.
+- **Taking it out** forgets its files, the items without a file elsewhere, its tag rules
+  and its organize exceptions (`Catalog::forget_folder`). Nothing on disk changes.
+
+### Noticing changes
+
+While a library is open the app watches its folders (`watch.rs`, the `notify` crate) and
+scans by itself; `[scan] watch = false` (Settings › General) turns it off. Opening a library
+always scans.
+
+- After three quiet seconds `scan::changes::Changes::settle` compares the reported paths with
+  the catalog by size and modification time, as a scan does. What makes no difference is
+  dropped: attributes, skipped files, and Archivist's own moves and downloads, so its work
+  never sets off a scan.
+- A file that differs must look the same twice, and must not be held by the program writing
+  it (Windows), so half-copied files are not read. Finished ones wait at most two minutes
+  for the others.
+- Only then does `library://files-changed` go out. The UI starts the scan (`useAutoScan.ts`)
+  when nothing is open or being typed, and leaves a gap between scans that grows with how
+  long they take. Its progress shows only after a few seconds.
+- Limits: network shares may not report every change, and Windows can refuse to eject a drive
+  whose folder is being watched. A scan by hand, or turning it off, covers both.
 
 ## 4. Data model
 
@@ -793,6 +843,21 @@ The provider cache table is defined in §7.3.
 Rules: index every foreign key, never correlate a subquery per row, paginate every list
 (keyset pagination), use FTS5 with Unicode folding for search.
 
+#### Large videos: a quick fingerprint
+
+Reading a whole film just to identify it would make the first scan of a movie library take
+hours. A video (recognized by its content, not its name) of 64 MiB or more is therefore
+identified by a **fingerprint**: BLAKE3 over a tag that sets it apart from every ordinary
+content hash, its size, 16 samples of 1 MiB spread evenly over it and its last MiB
+(`scan/hasher.rs`). Everything keyed by hash works as before: renames, duplicates,
+covers, look-up answers.
+
+- **What it can miss:** a change of the same size that falls between two samples goes
+  unnoticed. Players and taggers rewrite the start or end of a file, which are sampled.
+- **Filing does not rely on it.** A move to another drive hashes every byte it reads and
+  every byte of the copy before the original is deleted (§8.1).
+- Videos catalogued before this keep the hash they have until they change on disk.
+
 ### 4.2 Tags (facets)
 
 **Item types** (`[types]` in `library.toml`, `tags::TYPE`): what kind of thing an item is
@@ -980,6 +1045,8 @@ gets no seed and none of those heuristics, only generic folder and filename matc
 | Comics  | publisher › series                      | volume   | `{publisher}/{series}/{series} v{volume:02}{ #issue:03?}{ - subtitle?}.{ext}` |
 | TTRPG   | system › edition? › category › product  | file set | `{system}/{edition?}/{category}/{product}/{file}` |
 | Books   | author › series?                        | book     | `{author}/{series?}/{series_index?} - {title}.{ext}` |
+| Movies  | movie (title and year)                  | movie    | `{movie}/{movie}{ - cut?}{ - quality?}{ - part?}.{ext}` |
+| TV      | show › season                           | episode  | `{show}/{season}/{show} - {code}{ - episode_title?}{ - quality?}.{ext}` |
 | Custom  | user-defined                            | user     | user-defined |
 
 Tag groups per preset (`[[facets]]`, §4.2; Decade is added to every library, derived):
@@ -988,6 +1055,8 @@ Tag groups per preset (`[[facets]]`, §4.2; Decade is added to every library, de
 |--------|---------------------|
 | Comics | Genre, Universe, Imprint, Writer, Artist, Story arc, Characters, Format (TPB, Hardcover, Issue, Omnibus…), Age rating, Language; Publisher (only when it is not a folder level) |
 | TTRPG  | Genre / Setting, Product type, Designer, Level range, Edition era |
+| Movies | Genre, Director, Cast, Collection, Studio, Quality, Age rating, Language |
+| TV     | Genre, Cast, Network, Quality, Age rating, Language |
 | Books  | Genre, Author (only when it is not a folder level), Language, Subjects |
 | Custom | Genre |
 
@@ -1605,6 +1674,37 @@ background scheduling (below) and "Inside books" search (below and §9).
   recorded once and a damaged EPUB declined. Each clean-up rule also has unit tests with
   negatives (`index::clean`).
 
+### 6.7 Movies and TV shows
+
+A library whose levels name a `movie` or a `show` is a video library (`video::Shelf`), and
+its files are read by rules of their own (`video.rs`, `analyze/video.rs`) instead of the
+ones for books.
+
+- **Names.** `Inception.2010.1080p.BluRay.x264-GRP` is a title, a year and release words
+  (resolution, HDR and source are kept as the quality; the rest is dropped). Episodes are
+  numbered `S01E02`, `S01E01-E02`, `1x02`, by date (`2024-03-01`), or by a number alone
+  below a show's folder, which is a guess and never accepted in bulk. The show comes from
+  the folder above a season's folder, else from the file name.
+- **Items.** One per movie, holding its versions (`1080p`, `2160p`, a director's cut) and
+  parts (`cd1`, `cd2`); one per episode; one per extra of a show. A file belongs to the
+  video it is named after (`Heat.en.srt`, `Heat-poster.jpg`), else to the movie whose own
+  folder it is in (`Subs/`, `Sample/`, `poster.jpg`). Loose movies in one folder take only
+  what is named after them.
+- **Show-level files** (`poster.jpg`, `tvshow.nfo`, `season01-poster.jpg`) belong to no
+  episode: the TV preset ignores them, so they are neither catalogued nor moved. They
+  still serve as covers.
+- **`.nfo` files** (Kodi, Jellyfin and others; `extract/nfo.rs`) give the title, year,
+  season and episode, genres, director, cast, collection, studio or network, age rating
+  and running time, and rank above file names.
+- **Titles** are "Inception" and "The Wire S01E02 - The Detail", also with organizing off.
+- **Filing** renders the template once per video, with the quality, cut and part of that
+  file. What belongs to a video goes with it: named after it keeps its ending on the new
+  name, everything else keeps its place in the movie's folder; beside an episode, which
+  shares its folder, it is put behind the episode's name (`plan::companion_target`).
+- **Covers** are the pictures beside a video, `<name>-poster`, `poster`, `folder`, `cover`
+  first, then the season's and the show's. The video itself is never opened. "No picture"
+  is remembered for 10 minutes only, since one can be added without the video changing.
+
 ## 7. Tag providers
 
 Anything beyond built-in extraction (online databases, LLMs, custom scripts) plugs in
@@ -1738,6 +1838,20 @@ used up for now; try again in 37 min" instead of blocking the run. Endpoints on 
 machine (tests, mirrors) are not throttled. ComicVine's `status_code` 100 (bad key) and
 107 (limit) become plain errors. The ComicVine key travels in the URL, so it is redacted
 (`[redacted]`, also URL-encoded) from every error text.
+
+**TMDB** (`kind = "tmdb"`, `providers/tmdb.rs`; listed by the Movies and TV presets):
+`/3/search/movie`, `/3/movie/<id>`, `/3/search/tv`, `/3/tv/<id>` and
+`/3/tv/<id>/season/<n>`. Needs a free key: an API key travels in the URL and is redacted
+like ComicVine's, an API read access token goes in the `Authorization` header. It is
+asked with the title and year, or the show, season and episode, from the user's own
+place, else the `.nfo` (whose TMDB or IMDb number is used directly), else the name. Only
+an equal title counts, with a year at most one off: 0.9 for the same year, 0.8 one off,
+0.8 / 0.6 without a year (one or several of that name). Answers carry the year, running
+time, episode title and air date as fields and genres, director, 10 cast members,
+collection, studios or network, age rating and language as tags. The poster is fetched
+from `image.tmdb.org` for videos without a picture of their own. A show and a season are
+asked for once per run. At most 100 requests in 10 s. The app shows the notice TMDB asks
+for in Settings › Look-ups.
 
 Text excerpts (`send.text_chars`, default 0, max 20000): the first 3 pages of a PDF
 read by PDFium in the PDF helper (`--info --text-chars`, §6.5; none without a renderer),
@@ -2388,6 +2502,12 @@ move between hits, Enter opens one in the reader at that file and page. The list
 
 Platform polish: one instance per user (`tauri-plugin-single-instance`: launching Archivist again unminimizes and focuses the open window and exits), native menus and shortcuts, drag files in from Finder/Explorer,
 "Reveal in Finder/Explorer", open in default app, Quick Look (macOS) on space.
+
+**Videos** play in the user's own player: Details offers "Play" instead of "Read", and
+double-click or Enter does the same. Archivist can't see how far they were watched, so
+Not watched / Watching / Watched is set by hand. Movie and TV libraries leave out what
+only makes sense for reading: "Recent" and "Inside books". A movie library lists no
+folder tree, since each movie is its own folder.
 
 ### 9.1 Reader
 

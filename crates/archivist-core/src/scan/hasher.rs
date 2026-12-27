@@ -2,7 +2,7 @@
 
 use crate::hash::ContentHash;
 use std::{
-    io::{self, Read},
+    io::{self, Read, Seek, SeekFrom},
     path::Path,
     sync::atomic::{AtomicBool, Ordering},
 };
@@ -17,16 +17,27 @@ const CHUNK: usize = 4 * 1024 * 1024;
 /// Bytes read from the start of a file for content sniffing.
 const SNIFF_LEN: usize = 8192;
 
+/// Videos at least this big are fingerprinted instead of read whole ([`sample`]): a
+/// folder of movies is terabytes, and reading it all would take days.
+const SAMPLE_FROM: u64 = 64 * 1024 * 1024;
+/// Pieces of a video read for its fingerprint, spread evenly from its start to its end.
+const SAMPLES: u64 = 16;
+/// Bytes per piece.
+const SAMPLE_LEN: usize = 1024 * 1024;
+/// Keeps a fingerprint from ever equalling the hash of some file's whole content.
+/// Changing it, or the numbers above, makes every large video a new file.
+const SAMPLE_TAG: &[u8] = b"archivist video fingerprint 1\0";
+
 /// Result of hashing one file.
 #[derive(Debug, Clone)]
 pub(crate) struct Hashed {
     pub hash: ContentHash,
-    /// Bytes actually hashed.
+    /// The file's size.
     pub size: u64,
     pub media_type: String,
 }
 
-/// Hash the file at `path` and sniff its media type (falling back to the extension).
+/// Hash the file at `path` (a large video: its fingerprint, [`SAMPLE_FROM`]) and sniff its media type (falling back to the extension).
 /// Fails if the file changed while it was read (size or modification time differ
 /// afterwards), so a half-written file is never recorded; the next scan retries.
 pub(crate) fn hash_file(path: &Path) -> io::Result<Hashed> {
@@ -45,11 +56,18 @@ pub(crate) fn hash_file_until(path: &Path, cancel: &AtomicBool) -> io::Result<Op
     head.truncate(head_len);
 
     let mut hasher = blake3::Hasher::new();
-    hasher.update(&head);
-    if !stream(&mut file, &mut hasher, before.len(), cancel)? {
-        return Ok(None);
-    }
-    let size = hasher.count();
+    let size = if before.len() >= SAMPLE_FROM && is_video(&head) {
+        if !sample(&mut file, &mut hasher, before.len(), cancel)? {
+            return Ok(None);
+        }
+        before.len()
+    } else {
+        hasher.update(&head);
+        if !stream(&mut file, &mut hasher, before.len(), cancel)? {
+            return Ok(None);
+        }
+        hasher.count()
+    };
     let after = std::fs::metadata(path)?;
     if after.len() != before.len()
         || after.len() != size
@@ -68,6 +86,60 @@ pub(crate) fn hash_file_until(path: &Path, cancel: &AtomicBool) -> io::Result<Op
         size,
         media_type: media_type(&head, ext),
     }))
+}
+
+/// The hash of all of the file at `path`, a large video too: for checking a copy.
+pub(crate) fn hash_whole(path: &Path) -> io::Result<ContentHash> {
+    let mut file = crate::cloud::open_local(path)?;
+    let len = file.metadata()?.len();
+    let mut hasher = blake3::Hasher::new();
+    stream(&mut file, &mut hasher, len, &AtomicBool::new(false))?;
+    Ok(hasher.finalize().into())
+}
+
+/// Fingerprint a video of `len` bytes: its size and [`SAMPLES`] pieces of it. An edit
+/// that keeps the size and falls between the pieces goes unnoticed; every real
+/// re-encode, cut or tag edit changes the size or the first piece. `false` when `cancel`
+/// was set first.
+fn sample(
+    file: &mut (impl Read + Seek),
+    hasher: &mut blake3::Hasher,
+    len: u64,
+    cancel: &AtomicBool,
+) -> io::Result<bool> {
+    hasher.update(SAMPLE_TAG);
+    hasher.update(&len.to_le_bytes());
+    let mut buffer = vec![0u8; SAMPLE_LEN];
+    let last = len - SAMPLE_LEN as u64;
+    for i in 0..SAMPLES {
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(false);
+        }
+        file.seek(SeekFrom::Start(last / (SAMPLES - 1) * i))?;
+        let n = read_up_to(file, &mut buffer)?;
+        hasher.update(&buffer[..n]);
+    }
+    // The very end, where the pieces' rounding stops short.
+    file.seek(SeekFrom::Start(last))?;
+    let n = read_up_to(file, &mut buffer)?;
+    hasher.update(&buffer[..n]);
+    Ok(true)
+}
+
+/// Media type of a transport stream (`.ts`, `.m2ts`), which `infer` does not know: a
+/// sync byte every 188 bytes, or every 192 after a time code.
+fn is_transport_stream(head: &[u8]) -> bool {
+    let synced = |start: usize, step: usize| {
+        head.len() > start + 4 * step && (0..5).all(|i| head[start + i * step] == 0x47)
+    };
+    synced(0, 188) || synced(4, 192)
+}
+
+/// Whether content starting with `head` is a video, whatever the file is called (a file
+/// renamed must keep its hash).
+fn is_video(head: &[u8]) -> bool {
+    is_transport_stream(head)
+        || infer::get(head).is_some_and(|kind| kind.mime_type().starts_with("video/"))
 }
 
 /// Hash the rest of `reader` (about `len` bytes) into `hasher`, one [`CHUNK`] at a
@@ -125,6 +197,9 @@ pub(crate) fn media_type(head: &[u8], ext: &str) -> String {
             None => {}
         }
     }
+    if is_transport_stream(head) {
+        return "video/mp2t".to_owned();
+    }
     let by_ext = media_type_for_extension(ext);
     match infer::get(head) {
         Some(kind) => match by_ext {
@@ -161,6 +236,11 @@ fn media_type_for_extension(ext: &str) -> Option<(&'static str, Option<&'static 
         "png" => ("image/png", None),
         "jpg" | "jpeg" => ("image/jpeg", None),
         "webp" => ("image/webp", None),
+        // Subtitles, and details beside a video (XML or a release group's text).
+        "srt" => ("application/x-subrip", None),
+        "ass" | "ssa" => ("text/x-ssa", None),
+        "vtt" => ("text/vtt", None),
+        "nfo" => ("text/x-nfo", None),
         _ => return None,
     };
     Some(found)
@@ -169,6 +249,63 @@ fn media_type_for_extension(ext: &str) -> Option<(&'static str, Option<&'static 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The start of a Matroska file.
+    const MKV: &[u8] = b"\x1a\x45\xdf\xa3\x93\x42\x82\x88matroska\x42\x87\x81\x01";
+
+    #[test]
+    fn a_large_video_is_fingerprinted_by_its_content() {
+        let dir = tempfile::tempdir().unwrap();
+        // Sparse: 65 MB on paper.
+        let write = |name: &str, head: &[u8], at: u64, byte: &[u8]| {
+            use std::io::Write;
+            let path = dir.path().join(name);
+            let mut f = std::fs::File::create(&path).unwrap();
+            f.write_all(head).unwrap();
+            f.set_len(SAMPLE_FROM + SAMPLE_LEN as u64).unwrap();
+            f.seek(SeekFrom::Start(at)).unwrap();
+            f.write_all(byte).unwrap();
+            drop(f);
+            path
+        };
+        let plain = write("a.mkv", MKV, 100, b"x");
+        let hash = |p: &Path| hash_file(p).unwrap().hash;
+        assert_ne!(hash(&plain), hash_whole(&plain).unwrap(), "fingerprinted");
+        assert_eq!(
+            hash_file(&plain).unwrap().size,
+            SAMPLE_FROM + SAMPLE_LEN as u64
+        );
+        // The name plays no part; the start, the end and the size do.
+        assert_eq!(hash(&plain), hash(&write("b.bin", MKV, 100, b"x")));
+        assert_ne!(hash(&plain), hash(&write("c.mkv", MKV, 100, b"y")));
+        let end = SAMPLE_FROM + SAMPLE_LEN as u64 - 1;
+        assert_ne!(
+            hash(&write("d.mkv", MKV, end, b"x")),
+            hash(&write("e.mkv", MKV, end, b"y"))
+        );
+        // Anything else is read whole, and so is a small video.
+        let other = write("f.mkv", b"not a video", 5_500_000, b"x");
+        assert_eq!(hash(&other), hash_whole(&other).unwrap());
+        let small = dir.path().join("g.mkv");
+        std::fs::write(&small, MKV).unwrap();
+        assert_eq!(hash(&small), hash_whole(&small).unwrap());
+    }
+
+    #[test]
+    fn transport_streams_are_recognized() {
+        let mut ts = vec![0u8; 1200];
+        for i in 0..6 {
+            ts[i * 188] = 0x47;
+        }
+        assert_eq!(media_type(&ts, "ts"), "video/mp2t");
+        assert_eq!(
+            media_type(b"const a = 1;", "ts"),
+            "application/octet-stream"
+        );
+        let mut mkv = MKV.to_vec();
+        mkv.resize(300, 0);
+        assert_eq!(media_type(&mkv, "mkv"), "video/x-matroska");
+    }
 
     #[test]
     fn sniffs_content_and_refines_containers() {

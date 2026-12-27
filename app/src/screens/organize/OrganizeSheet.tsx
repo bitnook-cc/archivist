@@ -3,7 +3,7 @@ import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { api, type FilingResult, type PlanPreview, type PlanProgress } from "../../api";
 import { invalidateLibrary } from "../../api/queries";
 import { isCurrent } from "../../api/session";
-import { basename, formatBytes, plural } from "../../lib/format";
+import { basename, formatBytes, plural, showPath } from "../../lib/format";
 import { useBusy, useUI } from "../../state/store";
 import { Button, Dialog, EmptyState, Loading, ProgressBar, toast, Truncate } from "../../ui";
 import "./organize.css";
@@ -294,7 +294,7 @@ function Failed({ result }: { result: FilingResult }) {
         <ul role="list">
           {result.failed.slice(0, 8).map((f) => (
             <li key={f.path}>
-              <Truncate className="mono">{f.path}</Truncate>
+              <Truncate className="mono">{showPath(f.path)}</Truncate>
               <span className="muted"> · {f.message}</span>
             </li>
           ))}
@@ -378,7 +378,7 @@ function Preview({ plan, excluded, setExcluded }: { plan: PlanPreview; excluded:
         <ul role="list" className="org__groups">
           {groups.map((g) => {
             const isOpen = !!open[g.folder];
-            const label = g.folder ? g.folder.split("/").join(" / ") : "Library folder";
+            const label = g.folder ? showPath(g.folder).split("/").join(" / ") : "Library folder";
             return (
               <li key={g.folder} className="org__group">
                 <button type="button" className="org__group-head" aria-expanded={isOpen} onClick={() => setOpen((o) => ({ ...o, [g.folder]: !isOpen }))}>
@@ -401,7 +401,7 @@ function Preview({ plan, excluded, setExcluded }: { plan: PlanPreview; excluded:
                             aria-label={skip ? `Include ${m.title}` : `Leave ${m.title} where it is this time`}
                             title={skip ? "Include" : "Leave out this time"}
                           />
-                          <Truncate className="org__from">{m.from}</Truncate>
+                          <Truncate className="org__from">{showPath(m.from)}</Truncate>
                           <ArrowRight size={13} className="org__arrow" aria-label="moves to" />
                           <Truncate className="org__to">{basename(m.to)}</Truncate>
                         </li>
@@ -434,7 +434,7 @@ function Leftovers({ plan }: { plan: PlanPreview }) {
           <ul role="list">
             {plan.duplicates.map((d) => (
               <li key={d.path ?? d.itemUid}>
-                <Truncate className="mono">{d.path ?? ""}</Truncate>
+                <Truncate className="mono">{showPath(d.path ?? "")}</Truncate>
                 <span className="muted"> · copy of {d.title}</span>
               </li>
             ))}

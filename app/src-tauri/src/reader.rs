@@ -26,7 +26,7 @@ use crate::{
 use archivist_core::{
     catalog::{reading, BlobInfo, ItemDetail, ReadingUpdate},
     reader::{BookKind, ComicBook, OutlineItem, PageFind, PdfBook, ReaderError},
-    Catalog, ContentHash,
+    Catalog, ContentHash, Roots,
 };
 use std::{
     collections::HashMap,
@@ -195,7 +195,7 @@ enum NoFile {
 }
 
 /// The first present file of `blobs` (in that order) the reader can show.
-fn pick<'a>(root: &Path, blobs: impl IntoIterator<Item = &'a BlobInfo>) -> Result<Chosen, NoFile> {
+fn pick<'a>(root: &Roots, blobs: impl IntoIterator<Item = &'a BlobInfo>) -> Result<Chosen, NoFile> {
     let (mut offline, mut here) = (false, false);
     for blob in blobs {
         for loc in &blob.locations {
@@ -230,12 +230,26 @@ fn pick<'a>(root: &Path, blobs: impl IntoIterator<Item = &'a BlobInfo>) -> Resul
     })
 }
 
+/// The item's files, the one it stands for first. What belongs to a video (its poster, a
+/// booklet) is left out: opening the item must play the video, not show the poster.
+fn by_preference(detail: &ItemDetail) -> Vec<&BlobInfo> {
+    let mut blobs: Vec<_> = detail.blobs.iter().collect();
+    blobs.sort_by_key(|b| (!b.preferred, b.role != "main"));
+    let video = blobs
+        .first()
+        .and_then(|b| b.locations.first())
+        .is_some_and(|l| archivist_core::video::is_video(&l.path));
+    if video {
+        blobs.retain(|b| b.role == "main" || b.role == "alt-format");
+    }
+    blobs
+}
+
 /// The item's file the reader opens: the preferred one if it can be read, else a main
 /// one, else any readable one; for a folder of images, all its images that are here.
 /// `Err` says why there is none.
-fn choose(root: &Path, detail: &ItemDetail) -> Result<Chosen, String> {
-    let mut blobs: Vec<_> = detail.blobs.iter().collect();
-    blobs.sort_by_key(|b| (!b.preferred, b.role != "main"));
+fn choose(root: &Roots, detail: &ItemDetail) -> Result<Chosen, String> {
+    let blobs = by_preference(detail);
     let picked = if detail.is_image_folder() {
         pick_images(root, blobs)
     } else {
@@ -262,7 +276,7 @@ fn choose(root: &Path, detail: &ItemDetail) -> Result<Chosen, String> {
 /// as one book; the first of `blobs` (the main image) names it. Online-only and
 /// missing images are left out.
 fn pick_images<'a>(
-    root: &Path,
+    root: &Roots,
     blobs: impl IntoIterator<Item = &'a BlobInfo>,
 ) -> Result<Chosen, NoFile> {
     let mut pages = Vec::new();
@@ -308,8 +322,7 @@ impl NoFile {
 /// its files (present or online-only) can be read in the app. A folder of images
 /// reads like a comic.
 pub fn read_kind(detail: &ItemDetail) -> Option<String> {
-    let mut blobs: Vec<_> = detail.blobs.iter().collect();
-    blobs.sort_by_key(|b| (!b.preferred, b.role != "main"));
+    let blobs = by_preference(detail);
     let from_blobs = blobs.into_iter().find_map(|b| {
         b.locations
             .iter()
@@ -395,7 +408,7 @@ pub fn open(state: &AppState, uid: &str) -> Result<ReaderBook, String> {
             .item_get(uid)
             .map_err(items::db_err)?
             .ok_or("This item no longer exists. Try refreshing the list.")?;
-        let chosen = choose(&open.root, &detail)?;
+        let chosen = choose(&open.roots, &detail)?;
         Ok((open.root.clone(), open.session, detail, chosen))
     })?;
     open_chosen(state, &root, session, &detail, &chosen, false)
@@ -416,7 +429,7 @@ enum Content {
 /// A present file of content `hash`, else of its newest later version that is here
 /// (indexing design §6.4). The content's own online-only file comes before any later
 /// version; one of a later version only when nothing is here at all.
-fn find_content(catalog: &Catalog, root: &Path, hash: &ContentHash) -> Result<Content, String> {
+fn find_content(catalog: &Catalog, root: &Roots, hash: &ContentHash) -> Result<Content, String> {
     let owner = |h: &ContentHash| -> Result<Option<ItemDetail>, String> {
         match catalog.item_uid_by_hash(h) {
             Ok(Some(uid)) => catalog.item_get(&uid).map_err(items::db_err),
@@ -475,7 +488,7 @@ pub fn open_content(
 ) -> Result<ReaderContent, String> {
     let hash = ContentHash::parse(hash).ok_or(BAD_HASH)?;
     let (root, session, found) = state.with_session(session, |open| {
-        let found = find_content(&open.read(), &open.root, &hash)?;
+        let found = find_content(&open.read(), &open.roots, &hash)?;
         Ok((open.root.clone(), open.session, found))
     })?;
     let (detail, chosen, newer) = match found {
@@ -881,7 +894,7 @@ fn relocate<R: Runtime>(app: &AppHandle<R>, session: &Session) -> bool {
                 .filter(|b| b.hash == *hash)
                 .flat_map(|b| b.locations.iter())
                 .filter(|l| is_present(&l.state))
-                .find_map(|l| files::resolve(&open.root, &l.disk_path).ok())
+                .find_map(|l| files::resolve(&open.roots, &l.disk_path).ok())
                 .ok_or_else(|| "gone".to_owned())
         };
         wanted.iter().map(path_of).collect::<Result<Vec<_>, _>>()
@@ -1110,6 +1123,33 @@ mod tests {
     }
 
     #[test]
+    fn a_movie_never_opens_its_poster_in_the_reader() {
+        use archivist_core::{Library, NoProgress};
+        use std::sync::atomic::AtomicBool;
+        archivist_core::home::isolate_for_tests();
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("Heat (1995)");
+        std::fs::create_dir_all(&folder).unwrap();
+        for name in ["Heat (1995).mkv", "poster.jpg"] {
+            std::fs::write(folder.join(name), name).unwrap();
+        }
+        let mut lib = Library::create(dir.path(), "Test", "movies").unwrap();
+        let cancel = AtomicBool::new(false);
+        lib.scan(&NoProgress, &cancel).unwrap();
+        lib.analyze(&NoProgress, &cancel).unwrap();
+        let items = lib
+            .catalog()
+            .items_query(&Default::default(), None, 10)
+            .unwrap()
+            .items;
+        assert_eq!(items.len(), 1);
+        let detail = lib.catalog().item_get(&items[0].uid).unwrap().unwrap();
+        assert_eq!(detail.blobs.len(), 2);
+        assert_eq!(read_kind(&detail), None);
+        assert!(choose(&Roots::single(dir.path()), &detail).is_err());
+    }
+
+    #[test]
     fn a_folder_of_images_opens_as_one_comic_of_its_images() {
         use archivist_core::{Library, NoProgress};
         use std::sync::atomic::AtomicBool;
@@ -1140,7 +1180,7 @@ mod tests {
 
         let folder = detail("Moebius");
         assert_eq!(read_kind(&folder).as_deref(), Some("comic"));
-        let chosen = choose(root, &folder).unwrap();
+        let chosen = choose(&Roots::single(root), &folder).unwrap();
         assert_eq!(chosen.kind, BookKind::Comic);
         assert_eq!(chosen.rel, "Art/Moebius/p1.jpg");
         assert_eq!(chosen.pages.len(), 3);
@@ -1151,7 +1191,7 @@ mod tests {
         // A single image is still a book of one page.
         let single = detail("world");
         assert_eq!(read_kind(&single).as_deref(), Some("image"));
-        let chosen = choose(root, &single).unwrap();
+        let chosen = choose(&Roots::single(root), &single).unwrap();
         assert_eq!((chosen.kind, chosen.pages.len()), (BookKind::Image, 0));
     }
 
