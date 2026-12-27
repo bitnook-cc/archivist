@@ -13,7 +13,10 @@ use crate::{
     video::{self, Shelf, MOVIE, SEASON, SHOW},
 };
 use serde_json::{Map, Value};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    sync::atomic::{AtomicBool, Ordering},
+};
 
 /// Files with this key in one folder are versions (or parts) of one movie or episode:
 /// title and year, or show, episode, and its title when the number is only guessed at.
@@ -81,11 +84,15 @@ fn main_of(shelf: Shelf, index: usize, path: &str) -> Option<Main> {
 ///
 /// A file whose content also lies beside another video (the same advert in every release)
 /// stays with the video that has it: two movies are never joined through it.
-pub(super) fn plan(files: &[FileRef], shelf: Shelf) -> Vec<Group> {
+/// Nothing once `cancel` is set (the caller checks it too).
+pub(super) fn plan(files: &[FileRef], shelf: Shelf, cancel: &AtomicBool) -> Vec<Group> {
     // Folder → its movies or episodes.
     let mut folders: BTreeMap<&str, BTreeMap<Key, Vec<Main>>> = BTreeMap::new();
     let mut taken = vec![false; files.len()];
     for (i, file) in files.iter().enumerate() {
+        if i % 256 == 0 && cancel.load(Ordering::Relaxed) {
+            return Vec::new();
+        }
         if let Some(main) = main_of(shelf, i, &file.path) {
             taken[i] = true;
             folders
@@ -192,6 +199,9 @@ pub(super) fn plan(files: &[FileRef], shelf: Shelf) -> Vec<Group> {
     // A show's extras are items of their own, with what is named after them.
     let mut extras: HashMap<&str, Vec<(&str, usize)>> = HashMap::new();
     for (i, file) in files.iter().enumerate() {
+        if i % 256 == 0 && cancel.load(Ordering::Relaxed) {
+            return Vec::new();
+        }
         if taken[i] {
             continue;
         }
@@ -269,7 +279,7 @@ pub(crate) fn companions(paths: &[String], shelf: Shelf) -> HashMap<String, Stri
         })
         .collect();
     let mut out = HashMap::new();
-    for group in plan(&files, shelf) {
+    for group in plan(&files, shelf, &AtomicBool::new(false)) {
         let main = &files[group.members[0].0].path;
         for (i, _) in &group.members[1..] {
             out.insert(files[*i].path.clone(), main.clone());
@@ -588,7 +598,7 @@ mod tests {
                 item: Some(i as i64),
             })
             .collect();
-        plan(&files, shelf)
+        plan(&files, shelf, &AtomicBool::new(false))
             .into_iter()
             .map(|g| {
                 g.members

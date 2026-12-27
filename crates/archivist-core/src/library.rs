@@ -1221,6 +1221,12 @@ impl Library {
     /// it after accepting suggestions or placing items through the [`Catalog`], so items
     /// like the one just placed follow it.
     pub fn refresh_suggestions(&mut self) -> Result<AnalyzeReport> {
+        self.refresh_suggestions_until(&AtomicBool::new(false))
+    }
+
+    /// [`Library::refresh_suggestions`], writing nothing when `cancel` is set before it is
+    /// finished (`AnalyzeReport::cancelled`).
+    pub fn refresh_suggestions_until(&mut self, cancel: &AtomicBool) -> Result<AnalyzeReport> {
         self.ensure_owner()?;
         let seed = self.seed();
         analyze::refresh(
@@ -1228,6 +1234,7 @@ impl Library {
             &self.config.schema,
             &seed,
             &self.config.organize,
+            cancel,
         )
     }
 
@@ -1315,6 +1322,20 @@ impl Library {
         &mut self,
         uid: &str,
         names: &[&str],
+        fields: Map<String, Value>,
+        options: &AssignOptions,
+    ) -> Result<Vec<i64>> {
+        let place = self.item_place(uid, names, fields, options)?;
+        self.refresh_suggestions()?;
+        Ok(place)
+    }
+
+    /// [`Library::item_assign_path_with`] without suggesting again: the caller sees to
+    /// [`Library::refresh_suggestions`].
+    pub fn item_place(
+        &mut self,
+        uid: &str,
+        names: &[&str],
         mut fields: Map<String, Value>,
         options: &AssignOptions,
     ) -> Result<Vec<i64>> {
@@ -1333,7 +1354,6 @@ impl Library {
         }
         crate::review::assign_with(&tx, uid, &place, &fields, options)?;
         tx.commit()?;
-        self.refresh_suggestions()?;
         Ok(place)
     }
 }

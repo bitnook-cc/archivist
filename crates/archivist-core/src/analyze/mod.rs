@@ -207,6 +207,7 @@ pub fn refresh(
     schema: &Schema,
     seed: &BTreeMap<String, Vec<SeedNode>>,
     organize: &OrganizeConfig,
+    cancel: &AtomicBool,
 ) -> Result<AnalyzeReport> {
     resolve_rounds(
         catalog,
@@ -214,7 +215,7 @@ pub fn refresh(
         seed,
         organize,
         &crate::scan::NoProgress,
-        &AtomicBool::new(false),
+        cancel,
         AnalyzeReport::default(),
     )
 }
@@ -308,11 +309,11 @@ const MAX_ROUNDS: usize = 4;
 /// runs, subtitles and pictures are not listed as items of their own.
 pub(crate) fn group_videos(tx: &Connection, shelf: Shelf) -> Result<()> {
     for files in load_files(tx)?.values() {
-        for group in &video::plan(files, shelf) {
+        for group in &video::plan(files, shelf, &AtomicBool::new(false)) {
             apply_group(tx, files, group)?;
         }
     }
-    name_videos(tx, shelf)
+    name_videos(tx, shelf, &AtomicBool::new(false))
 }
 
 /// What one round of [`analyze`] did.
@@ -369,7 +370,7 @@ fn analyze_round(
     let shelf = Shelf::of(levels.iter().map(|l| l.type_id.as_str()));
     for (prefix, files) in &folders {
         let groups = match shelf {
-            Some(shelf) => video::plan(files, shelf),
+            Some(shelf) => video::plan(files, shelf, cancel),
             None => group::plan(files, &dirs[prefix.as_str()], products, &classifier),
         };
         for (i, g) in groups.iter().enumerate() {
@@ -381,7 +382,7 @@ fn analyze_round(
     }
     crate::attach::prune(tx)?;
     if let Some(shelf) = shelf {
-        name_videos(tx, shelf)?;
+        name_videos(tx, shelf, cancel)?;
     }
     drop(vocab);
     if cancel.load(Ordering::Relaxed) {
@@ -449,6 +450,9 @@ fn analyze_round(
             }
         })
         .collect();
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(None);
+    }
     // Strong evidence first, so its nodes exist when weaker items are matched.
     evidence.sort_by(|a, b| {
         b.strength
@@ -951,7 +955,8 @@ fn name_after_folder(conn: &Connection, item: i64, dir: &str) -> Result<()> {
 /// off. Also over a title an earlier version read from the path. One someone chose (it is
 /// among the item's fields too: the user's, the assistant's, an accepted suggestion's)
 /// stays.
-fn name_videos(conn: &Connection, shelf: Shelf) -> Result<()> {
+/// Stops early when `cancel` is set (the caller rolls back).
+fn name_videos(conn: &Connection, shelf: Shelf, cancel: &AtomicBool) -> Result<()> {
     let mut rename = conn.prepare_cached("UPDATE items SET title = ?2 WHERE id = ?1")?;
     let mut current = conn.prepare_cached(
         "SELECT title, json_valid(fields) AND json_extract(fields, '$.title') IS NOT NULL
@@ -963,7 +968,10 @@ fn name_videos(conn: &Connection, shelf: Shelf) -> Result<()> {
          ORDER BY s.source = 'nfo' DESC, s.confidence DESC LIMIT 1",
     )?;
     let mut renamed = Vec::new();
-    for item in load_items(conn)? {
+    for (i, item) in load_items(conn)?.into_iter().enumerate() {
+        if i % 256 == 0 && cancel.load(Ordering::Relaxed) {
+            return Ok(());
+        }
         if !crate::video::is_video(&item.path) {
             continue;
         }

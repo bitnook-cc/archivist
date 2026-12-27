@@ -150,6 +150,7 @@ export const tauriBackend: Backend = {
   assistantConnect: (client) => invoke<ClientConnected>("assistant_connect", { client }),
   assistantReset: () => invoke<number>("assistant_reset"),
   onAssistantImported: (cb) => listen<AssistantImported>("assistant://imported", (e) => cb(e.payload)),
+  onSuggested: (cb) => listen<{ session: number }>("library://suggested", (e) => cb(e.payload)),
   attachmentDecide: (hash, keep) => invoke<string>("attachment_decide", { hash, keep }),
 
   facetsList: () => invoke<Facet[]>("facets_list"),

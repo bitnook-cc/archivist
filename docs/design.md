@@ -1429,8 +1429,12 @@ signals (`dir`)
   reading any file, so a place the user just created or confirmed is vocabulary for
   every undecided item: after "Black Cloak v01" goes under a new `Image › Black Cloak`,
   "Black Cloak v02" is suggested there (the series is known, its publisher inferred).
-  `Library::item_assign_path` and `item_unplace` refresh themselves; the app refreshes
-  after `proposal_accept` / `proposal_accept_all`. Results equal a full analysis.
+  `Library::item_assign_path` and `item_unplace` refresh themselves (`item_place` does
+  not); the app refreshes in the background, see below. Results equal a full analysis.
+- **The app suggests again in the background** (`resort.rs`): a placement answers at once,
+  and the pass above runs 1.5 s after the last one (`library://suggested` when it is done).
+  It gives way to every other use of the library, writing nothing until it is finished; an
+  Organize preview makes an owed pass up first.
 - **A missing upper level.** When a required level has no evidence (loose
   `The Invisibles v1 001 [Morrison & Yeowell].cbr` files, no publisher anywhere), no
   node is proposed (parent constraints) and the item stays in the inbox, but the

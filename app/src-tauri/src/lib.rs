@@ -17,6 +17,7 @@ mod organize;
 mod reader;
 mod reader_log;
 mod recent;
+mod resort;
 mod review;
 mod search;
 mod settings;
@@ -1206,7 +1207,9 @@ fn proposals_list(state: State<'_, AppState>) -> CmdResult<Proposals> {
 /// user asked to always file under the chosen place ("Always file … under …", C6);
 /// without it a correction applies to these items only.
 #[tauri::command(async)]
-fn proposal_accept(
+fn proposal_accept<R: Runtime>(
+    app: AppHandle<R>,
+
     state: State<'_, AppState>,
     session: Option<u64>,
     ids: Vec<i64>,
@@ -1215,13 +1218,10 @@ fn proposal_accept(
 ) -> CmdResult<usize> {
     let teach = teach.unwrap_or_default();
     state.with_session(session, |open| {
-        open.write(|lib| {
+        open.place(&app, |lib| {
             let placed =
                 review::proposal_accept(lib.catalog_mut(), &ids, place.as_deref(), &teach)?;
-            if placed > 0 {
-                review::refresh_suggestions(lib)?;
-            }
-            Ok(placed)
+            Ok((placed, placed > 0))
         })
     })
 }
@@ -1229,7 +1229,9 @@ fn proposal_accept(
 /// Place an item under a path of names (outermost first), creating the places that
 /// do not exist yet. Returns the place's values.
 #[tauri::command(async)]
-fn item_assign_path(
+fn item_assign_path<R: Runtime>(
+    app: AppHandle<R>,
+
     state: State<'_, AppState>,
     session: Option<u64>,
     uid: String,
@@ -1238,7 +1240,9 @@ fn item_assign_path(
 ) -> CmdResult<Vec<i64>> {
     let teach = teach.unwrap_or_default();
     state.with_session(session, |open| {
-        open.write(|lib| review::item_assign_path(lib, &uid, &names, &teach))
+        open.place(&app, |lib| {
+            review::item_assign_path(lib, &uid, &names, &teach).map(|place| (place, true))
+        })
     })
 }
 
@@ -1246,12 +1250,16 @@ fn item_assign_path(
 /// an added file in its item or joins an offered one; otherwise the file becomes (or
 /// stays) an item of its own. Returns the uid of the item it belongs to afterwards.
 #[tauri::command(async)]
-fn attachment_decide(state: State<'_, AppState>, hash: String, keep: bool) -> CmdResult<String> {
+fn attachment_decide<R: Runtime>(
+    app: AppHandle<R>,
+    state: State<'_, AppState>,
+    hash: String,
+    keep: bool,
+) -> CmdResult<String> {
     state.with(|open| {
-        open.write(|lib| {
+        open.place(&app, |lib| {
             let uid = review::attachment_decide(lib.catalog_mut(), &hash, keep)?;
-            review::refresh_suggestions(lib)?;
-            Ok(uid)
+            Ok((uid, true))
         })
     })
 }
@@ -1294,22 +1302,21 @@ fn items_unplace(
 /// "sure" threshold; incomplete ones, missing a level, never). Returns how many were
 /// accepted.
 #[tauri::command(async)]
-fn proposal_accept_all(
+fn proposal_accept_all<R: Runtime>(
+    app: AppHandle<R>,
+
     state: State<'_, AppState>,
     session: Option<u64>,
     min_confidence: Option<f64>,
 ) -> CmdResult<usize> {
     let min = min_confidence.unwrap_or(archivist_core::HIGH_CONFIDENCE);
     state.with_session(session, |open| {
-        open.write(|lib| {
+        open.place(&app, |lib| {
             let accepted = lib
                 .catalog_mut()
                 .accept_all(min)
                 .map_err(review::write_err)?;
-            if accepted > 0 {
-                review::refresh_suggestions(lib)?;
-            }
-            Ok(accepted)
+            Ok((accepted, accepted > 0))
         })
     })
 }
@@ -1338,6 +1345,8 @@ fn plan_build(state: State<'_, AppState>, session: Option<u64>) -> CmdResult<Pla
         if !open.pending().is_empty() {
             return Err(organize::INTERRUPTED.into());
         }
+        // Suggesting again may match more items: the preview shows them.
+        open.settle()?;
         let plan =
             open.with_library(|lib| lib.plan(&PlanScope::All).map_err(organize::filing_err))?;
         let preview = organize::preview(&open.read(), &plan)?;
@@ -1912,6 +1921,7 @@ pub mod testing {
     pub use crate::lookups::PROGRESS_EVENT as PROVIDERS_EVENT;
     pub use crate::organize::PLAN_EVENT;
     pub use crate::recent::RecentStore;
+    pub use crate::resort::SUGGESTED_EVENT;
     pub use crate::state::{open_error, SCAN_EVENT, TAKEN_OVER_EVENT};
     pub use crate::thumbs::{PROGRESS_EVENT as THUMBS_PROGRESS, READY_EVENT as THUMBS_READY};
     pub use crate::watch::CHANGED_EVENT;

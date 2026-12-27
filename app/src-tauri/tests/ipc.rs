@@ -5,7 +5,7 @@ use archivist_app_lib::testing::{
     allow, confirm_lookups, confirm_prompts, heartbeat_now, hold_scans, hold_state,
     navigation_allowed, open_error, provider_env, reader_get, thumb_get, with_commands, OpenLog,
     RecentStore, CHANGED_EVENT, INDEX_EVENT, PLAN_EVENT, PROVIDERS_EVENT, SCAN_EVENT,
-    TAKEN_OVER_EVENT, THUMBS_PROGRESS, THUMBS_READY,
+    SUGGESTED_EVENT, TAKEN_OVER_EVENT, THUMBS_PROGRESS, THUMBS_READY,
 };
 use serde_json::{json, Value};
 use std::{
@@ -29,6 +29,7 @@ struct Harness {
     thumb_progress: mpsc::Receiver<Value>,
     provider_events: mpsc::Receiver<Value>,
     changed_events: mpsc::Receiver<Value>,
+    suggested_events: mpsc::Receiver<Value>,
 }
 
 /// Tests that hold scans (a process-wide switch) run one at a time.
@@ -74,6 +75,7 @@ impl Harness {
         let thumb_progress = listen(THUMBS_PROGRESS);
         let provider_events = listen(PROVIDERS_EVENT);
         let changed_events = listen(CHANGED_EVENT);
+        let suggested_events = listen(SUGGESTED_EVENT);
         let webview = WebviewWindowBuilder::new(&app, "main", Default::default())
             .build()
             .unwrap();
@@ -86,6 +88,7 @@ impl Harness {
             thumb_progress,
             provider_events,
             changed_events,
+            suggested_events,
         }
     }
 
@@ -138,6 +141,13 @@ impl Harness {
                 return seen;
             }
         }
+    }
+
+    /// The suggestions followed the last placement (in the background).
+    fn wait_suggested(&self) {
+        self.suggested_events
+            .recv_timeout(Duration::from_secs(30))
+            .expect("suggested event");
     }
 
     /// Plan events until the terminal one.
@@ -662,6 +672,7 @@ fn scan_analyze_review() {
         ),
         1
     );
+    h.wait_suggested();
     let tree = h.ok("ontology_tree", json!({}));
     let image = node(&tree, "Image").unwrap();
     assert_eq!(image["status"], "confirmed");
@@ -702,6 +713,7 @@ fn scan_analyze_review() {
         ),
         1
     );
+    h.wait_suggested();
     let item = h.ok("item_get", json!({ "uid": corrected["item"]["uid"] }));
     assert_eq!(item["path"][1]["name"], "Saga");
 
@@ -719,6 +731,7 @@ fn scan_analyze_review() {
         .unwrap();
     // Saga v07 and the corrected item were sure ones and are already placed.
     assert!(n as usize + 2 >= sure, "{n} of {sure}");
+    h.wait_suggested();
     // Accepted places are known now, so items like them may have become sure in turn
     // (suggestions are refreshed after every placement); accept those too.
     for _ in 0..4 {
@@ -726,6 +739,7 @@ fn scan_analyze_review() {
         if more == 0 {
             break;
         }
+        h.wait_suggested();
     }
     let left = h.ok("proposals_list", json!({}));
     assert!(left["items"]
@@ -799,6 +813,7 @@ fn scan_analyze_review() {
             "item_assign_path",
             json!({ "uid": uid, "names": ["Night Owl Press", "Lanterns"] }),
         );
+        h.wait_suggested();
         let item = h.ok("item_get", json!({ "uid": uid }));
         assert_eq!(item["status"], "accepted");
         assert_eq!(item["path"][0]["name"], "Night Owl Press", "{item}");
@@ -1961,12 +1976,13 @@ fn placing_an_item_gives_its_siblings_a_suggestion() {
     };
     assert!(names(&proposal("Black Cloak v02")).is_empty());
 
-    // A new place typed in the picker: the other volume follows right away.
+    // A new place typed in the picker: the other volume follows.
     let v01 = proposal("Black Cloak v01");
     h.ok(
         "item_assign_path",
         json!({ "uid": v01["item"]["uid"], "names": ["Image", "Black Cloak"] }),
     );
+    h.wait_suggested();
     let v02 = proposal("Black Cloak v02");
     assert_eq!(names(&v02), ["Image", "Black Cloak"]);
     assert!(v02["confidence"].as_f64().unwrap() >= 0.5, "{v02}");
@@ -1986,6 +2002,7 @@ fn placing_an_item_gives_its_siblings_a_suggestion() {
         ),
         1
     );
+    h.wait_suggested();
     assert_eq!(names(&proposal("Saga v02")), ["Image", "Saga"]);
 
     // "Undo" in the toast: the card comes back with a suggestion.
@@ -1993,6 +2010,58 @@ fn placing_an_item_gives_its_siblings_a_suggestion() {
     assert_eq!(names(&proposal("Saga v01")), ["Image", "Saga"]);
     assert!(h
         .call("items_unplace", json!({ "uids": [saga1["item"]["uid"]] }))
+        .is_err());
+}
+
+/// Placements in a row share one pass, and a preview asked for before it has its result.
+#[test]
+fn suggestions_follow_placements_in_the_background() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("lib");
+    fs::create_dir_all(&root).unwrap();
+    for name in ["Black Cloak", "Night Train", "Lanterns"] {
+        for v in 1..=2 {
+            let file = format!("{name} v0{v}.cbz");
+            fs::write(root.join(&file), &file).unwrap();
+        }
+    }
+    let h = Harness::new(&tmp.path().join("config"));
+    h.create(&root, "comics");
+    let suggested = |title: &str| {
+        h.ok("proposals_list", json!({}))["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["item"]["title"] == title)
+            .map(|p| p["suggestion"].as_array().unwrap().len())
+            .unwrap()
+    };
+    let place = |name: &str| {
+        let items = h.ok("proposals_list", json!({}))["items"].clone();
+        let first = format!("{name} v01");
+        let item = items
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["item"]["title"] == first.as_str());
+        h.ok(
+            "item_assign_path",
+            json!({ "uid": item.unwrap()["item"]["uid"], "names": ["Image", name] }),
+        );
+    };
+    place("Black Cloak");
+    place("Night Train");
+    h.wait_suggested();
+    assert_eq!(suggested("Black Cloak v02"), 2);
+    assert_eq!(suggested("Night Train v02"), 2);
+
+    place("Lanterns");
+    h.ok("plan_build", json!({}));
+    assert_eq!(suggested("Lanterns v02"), 2);
+    // One pass for the first two, none after the preview made up the last.
+    assert!(h
+        .suggested_events
+        .recv_timeout(Duration::from_secs(3))
         .is_err());
 }
 

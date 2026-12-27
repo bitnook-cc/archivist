@@ -1607,6 +1607,9 @@ export const mockBackend: Backend = {
   async onAssistantImported() {
     return () => undefined;
   },
+  async onSuggested() {
+    return () => undefined;
+  },
 
   async itemsForgetMissing(uids) {
     await delay(150);

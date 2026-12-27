@@ -18,6 +18,9 @@
 //! library, started by `providers_run` or by the scan thread after a scan when the library asks
 //! for it (`[providers] auto`). Writes, scans and Organize are refused meanwhile.
 //!
+//! Suggesting again after a placement (`resort.rs`) holds the library too, but gives way to
+//! everything else, so nothing is refused or waits meanwhile.
+//!
 //! Four helpers never take the library lock: the heartbeat (a `StampHandle`), so the
 //! machine stamp stays fresh during long scans and Organize runs, the thumbnail
 //! worker (`thumbs::ThumbWorker`), which renders covers after each scan, cloud
@@ -35,6 +38,7 @@ use crate::{
     organize,
     reader::Books,
     recent::RecentStore,
+    resort::ResortTask,
     thumbs::{ThumbJob, ThumbWorker},
 };
 use archivist_core::{
@@ -136,6 +140,8 @@ pub struct OpenLibrary {
     /// Reading changes waiting for the library (busy with a scan, Organize or look-ups).
     /// Shared with the scan thread, which writes them when it lets go of the library.
     reading_pending: Arc<Mutex<Vec<ReadingOp>>>,
+    /// Suggests again after placements, in the background (`resort.rs`).
+    resort: Arc<ResortTask>,
     /// A download or "free up space" request (it needs no library lock).
     pub cloud: Arc<CloudTask>,
     /// Notices changes in the library's folders (`watch.rs`).
@@ -208,6 +214,7 @@ impl OpenLibrary {
         self.watch = None;
         self.filing.cancel.store(true, Ordering::Release);
         self.lookups.cancel();
+        self.resort.stop();
         self.cloud.detach();
         self.indexing.detach();
         if let Some(scan) = &mut self.scan {
@@ -442,7 +449,7 @@ pub(crate) fn try_lock<T>(m: &Mutex<T>) -> Option<MutexGuard<'_, T>> {
 }
 
 /// Write the reading changes that waited for the library.
-fn apply_pending(pending: &Mutex<Vec<ReadingOp>>, catalog: &Catalog) {
+pub(crate) fn apply_pending(pending: &Mutex<Vec<ReadingOp>>, catalog: &Catalog) {
     for op in lock(pending).drain(..) {
         if let Err(e) = op.apply(catalog) {
             eprintln!("archivist: reading progress not saved ({e})");
@@ -453,6 +460,7 @@ fn apply_pending(pending: &Mutex<Vec<ReadingOp>>, catalog: &Catalog) {
 /// Releases the Organize flag when a run ends, however it ends.
 pub struct FilingRun {
     library: Arc<Mutex<Library>>,
+    resort: Arc<ResortTask>,
     flag: Arc<FilingFlag>,
 }
 
@@ -462,7 +470,7 @@ impl FilingRun {
         &self,
         f: impl FnOnce(&mut Library, &AtomicBool) -> Result<T, String>,
     ) -> Result<T, String> {
-        let mut library = lock(&self.library);
+        let mut library = self.resort.take(&self.library);
         catch_unwind(AssertUnwindSafe(|| f(&mut library, &self.flag.cancel)))
             .unwrap_or_else(|_| Err(organize::PANIC.into()))
     }
@@ -504,6 +512,7 @@ impl OpenLibrary {
             lookups: Arc::default(),
             books: Books::default(),
             reading_pending: Arc::default(),
+            resort: Arc::default(),
             cloud: Arc::default(),
             watch: None,
             indexing: Arc::default(),
@@ -839,7 +848,7 @@ impl OpenLibrary {
         if self.organizing() || self.scanning() || self.looking_up() {
             return;
         }
-        if let Ok(job) = ThumbJob::collect(&lock(&self.library)) {
+        if let Ok(job) = ThumbJob::collect(&self.resort.take(&self.library)) {
             self.thumbs.start(app, job);
         }
     }
@@ -908,6 +917,7 @@ impl OpenLibrary {
         let job = ScanJob {
             app: app.clone(),
             library: self.library.clone(),
+            resort: self.resort.clone(),
             root: self.root.clone(),
             cancel: cancel.clone(),
             finished: finished.clone(),
@@ -963,7 +973,30 @@ impl OpenLibrary {
     ) -> Result<T, String> {
         self.idle()?;
         self.plan = None;
-        f(&mut lock(&self.library))
+        f(&mut self.resort.take(&self.library))
+    }
+
+    /// [`OpenLibrary::write`] for a change that places items (`f` says whether it did):
+    /// the suggestions follow in the background.
+    pub fn place<R: Runtime, T>(
+        &mut self,
+        app: &AppHandle<R>,
+        f: impl FnOnce(&mut Library) -> Result<(T, bool), String>,
+    ) -> Result<T, String> {
+        let (out, placed) = self.write(f)?;
+        if placed {
+            self.resort
+                .schedule(app, self.session, &self.library, &self.reading_pending);
+        }
+        Ok(out)
+    }
+
+    /// Bring the suggestions up to date now if a placement still owes that.
+    pub fn settle(&self) -> Result<(), String> {
+        self.idle()?;
+        self.resort
+            .settle(&mut self.resort.take(&self.library))
+            .map_err(items::db_err)
     }
 
     /// Add, locate or take out an additional folder (`f`), and use the new set from now on.
@@ -986,7 +1019,7 @@ impl OpenLibrary {
         f: impl FnOnce(&Library) -> Result<T, String>,
     ) -> Result<T, String> {
         self.idle()?;
-        f(&lock(&self.library))
+        f(&self.resort.take(&self.library))
     }
 
     /// Start an Organize run: refused during a scan or another run.
@@ -1004,6 +1037,7 @@ impl OpenLibrary {
         self.plan = None;
         Ok(FilingRun {
             library: self.library.clone(),
+            resort: self.resort.clone(),
             flag: self.filing.clone(),
         })
     }
@@ -1012,6 +1046,7 @@ impl OpenLibrary {
 struct ScanJob<R: Runtime> {
     app: AppHandle<R>,
     library: Arc<Mutex<Library>>,
+    resort: Arc<ResortTask>,
     root: PathBuf,
     cancel: Arc<AtomicBool>,
     finished: Arc<AtomicBool>,
@@ -1112,7 +1147,7 @@ impl<R: Runtime> ScanJob<R> {
         if self.cancel.load(Ordering::Acquire) {
             return Ok((ScanProgress::phase("cancelled"), None, false));
         }
-        let mut library = lock(&self.library);
+        let mut library = self.resort.take(&self.library);
         let before = library.catalog().stats().map(|s| s.items).unwrap_or(0);
         // A cancelled scan keeps what it committed: say how many items that made. No
         // covers, look-ups or indexing follow (the next scan catches up).

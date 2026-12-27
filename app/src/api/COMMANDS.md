@@ -345,6 +345,8 @@ schema levels minus a last level that names the item itself (TTRPG `product` is 
 | `assistant_reset` | – | `number` (tags removed) — forget every answer of the assistant: its tags go as the user's removals, every item is pending again | ✅ |
 | `menu_set_recent_documents` | `{ items: { uid, title }[] }` | `null` — fill File › Open Recent Document (first 10); choosing one emits `menu://open-document` with its uid | ✅ |
 
+Event `library://suggested` `{ session }`: the suggestions followed the last placements. Placing items (`proposal_accept`, `proposal_accept_all`, `item_assign_path`, `attachment_decide`) answers at once; suggesting again for the undecided items runs 1.5 s after the last one, in the background, and gives way to every other command.
+
 Event `assistant://imported` `{ session, applied, failed: string[] }`: the app applied answers the assistant queued (every 3 s while the library is open and idle); the lists and Details follow, failures are said once.
 | `attachment_decide` | `{ hash: string, keep: boolean }` (from `Proposals.attachments`) | `string` (uid of the item the file belongs to now) — `keep`: an `added` file stays in its item, an `offered` one is joined to it; otherwise the file becomes (or stays) an item of its own, grouped by hand so analysis leaves it alone | ✅ |
 

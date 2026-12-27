@@ -1628,6 +1628,14 @@ fn only_matches_a_source_knows_are_made_by_themselves() {
     assert_eq!(one.len(), 1);
     assert_eq!(one[0].status, "accepted");
 
+    // A pass that is stopped changes nothing.
+    let before = library.catalog().stats().unwrap();
+    let stopped = library
+        .refresh_suggestions_until(&std::sync::atomic::AtomicBool::new(true))
+        .unwrap();
+    assert!(stopped.cancelled);
+    assert_eq!(library.catalog().stats().unwrap(), before);
+
     library.item_unplace(&one[0].uid).unwrap();
     analyze(&mut library);
     assert!(matched(&library).is_empty());

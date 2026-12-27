@@ -165,6 +165,8 @@ export interface Backend {
   assistantReset(): Promise<number>;
   /** The assistant's answers were applied. */
   onAssistantImported(cb: (e: AssistantImported) => void): Promise<Unlisten>;
+  /** Suggestions followed the last placements (a moment after them). */
+  onSuggested(cb: (e: { session: number }) => void): Promise<Unlisten>;
   /** Keep a late file in (or add it to) its item, or make it an item of its own. Resolves to the item it belongs to. */
   attachmentDecide(hash: string, keep: boolean): Promise<string>;
 
