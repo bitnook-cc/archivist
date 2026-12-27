@@ -4,8 +4,8 @@
 use archivist_app_lib::testing::{
     allow, confirm_lookups, confirm_prompts, heartbeat_now, hold_scans, hold_state,
     navigation_allowed, open_error, provider_env, reader_get, thumb_get, with_commands, OpenLog,
-    RecentStore, INDEX_EVENT, PLAN_EVENT, PROVIDERS_EVENT, SCAN_EVENT, TAKEN_OVER_EVENT,
-    THUMBS_PROGRESS, THUMBS_READY,
+    RecentStore, CHANGED_EVENT, INDEX_EVENT, PLAN_EVENT, PROVIDERS_EVENT, SCAN_EVENT,
+    TAKEN_OVER_EVENT, THUMBS_PROGRESS, THUMBS_READY,
 };
 use serde_json::{json, Value};
 use std::{
@@ -28,6 +28,7 @@ struct Harness {
     thumb_events: mpsc::Receiver<Value>,
     thumb_progress: mpsc::Receiver<Value>,
     provider_events: mpsc::Receiver<Value>,
+    changed_events: mpsc::Receiver<Value>,
 }
 
 /// Tests that hold scans (a process-wide switch) run one at a time.
@@ -72,6 +73,7 @@ impl Harness {
         let thumb_events = listen(THUMBS_READY);
         let thumb_progress = listen(THUMBS_PROGRESS);
         let provider_events = listen(PROVIDERS_EVENT);
+        let changed_events = listen(CHANGED_EVENT);
         let webview = WebviewWindowBuilder::new(&app, "main", Default::default())
             .build()
             .unwrap();
@@ -83,6 +85,7 @@ impl Harness {
             thumb_events,
             thumb_progress,
             provider_events,
+            changed_events,
         }
     }
 
@@ -3621,6 +3624,61 @@ fn a_library_can_have_more_folders() {
     assert_eq!(report, json!({ "items": 1, "files": 1 }));
     assert_eq!(h.ok("library_stats", json!({}))["all"], 1);
     assert!(away.join("Alien (1979).mkv").is_file());
+}
+
+#[test]
+fn changed_files_are_noticed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (root, more) = (tmp.path().join("Movies"), tmp.path().join("More"));
+    for (dir, name) in [(&root, "Heat.1995.mkv"), (&more, "Alien.1979.mkv")] {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(dir.join(name), name).unwrap();
+    }
+    let h = Harness::new(&tmp.path().join("config"));
+    let info = h.create(&root, "movies");
+    let path = h.pick(&more);
+    h.ok("library_folder_add", json!({ "path": path }));
+    h.wait_scan();
+    let noticed = || {
+        let e = h
+            .changed_events
+            .recv_timeout(Duration::from_secs(20))
+            .expect("noticed");
+        assert_eq!(e["session"], info["session"]);
+        h.ok("scan_start", json!({ "auto": true }));
+        let done = h.wait_scan().pop().unwrap();
+        assert_eq!(
+            (&done["phase"], &done["auto"]),
+            (&json!("done"), &json!(true))
+        );
+        done
+    };
+    let nothing = || {
+        h.changed_events
+            .recv_timeout(Duration::from_secs(6))
+            .is_err()
+    };
+    // Organize moves files itself: the catalog knows.
+    h.ok("proposal_accept_all", json!({}));
+    let plan = h.ok("plan_build", json!({}));
+    h.ok("plan_apply", json!({ "planId": plan["id"], "exclude": [] }));
+    assert!(more.join("Alien (1979)").is_dir());
+    fs::write(root.join("notes.xyz"), "not a movie").unwrap();
+    assert!(nothing(), "nothing a scan would see");
+
+    // New in the additional folder, then gone again.
+    fs::write(more.join("Dune (2021).mkv"), "dune").unwrap();
+    assert_eq!(noticed()["newItems"], 1);
+    fs::remove_file(more.join("Dune (2021).mkv")).unwrap();
+    noticed();
+    assert_eq!(h.ok("library_stats", json!({}))["missing"], 1);
+
+    // Turned off in the settings.
+    let mut settings = h.ok("settings_get", json!({}));
+    settings["watch"] = json!(false);
+    h.ok("settings_save", json!({ "settings": settings }));
+    fs::write(more.join("Seven (1995).mkv"), "seven").unwrap();
+    assert!(nothing());
 }
 
 #[test]

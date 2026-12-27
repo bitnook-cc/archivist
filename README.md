@@ -43,6 +43,8 @@ next to them, in a small `.archivist` folder.
   `.nfo` files and posters, and remembers what you watched. They play in your own video player.
 - **More than one folder.** A library can take in folders from other places, such as a second
   drive: Library settings › General › Folders.
+- **Always up to date.** While a library is open, Archivist notices added, changed and
+  removed files and scans by itself.
 - **Find anything.** Search titles, search inside every book, or press Ctrl+F in an open
   document.
 - **Tag in bulk.** Tag a selection, a whole folder, or each subfolder by its name, after a

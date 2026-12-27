@@ -148,6 +148,32 @@ impl Roots {
         crate::filing::fsops::try_abs_path(self, rel)
     }
 
+    /// The catalog path of `path`, a file or folder inside one of the library's folders,
+    /// and `path` spelled from that folder (`None`: outside them, or one of them itself).
+    pub(crate) fn locate(&self, path: &Path) -> Option<(String, PathBuf)> {
+        use unicode_normalization::UnicodeNormalization;
+        let extra = self
+            .extra
+            .iter()
+            .filter_map(|(p, at)| Some((p.as_str(), at.as_deref()?)));
+        std::iter::once(("", self.main()))
+            .chain(extra)
+            .find_map(|(prefix, root)| {
+                let real_root;
+                let rest = match path.strip_prefix(root) {
+                    Ok(rest) => rest,
+                    // Watchers may report the real place of a folder reached through a link.
+                    Err(_) => {
+                        real_root = fs::canonicalize(root).ok()?;
+                        path.strip_prefix(&real_root).ok()?
+                    }
+                };
+                let parts: Option<Vec<&str>> = rest.iter().map(|c| c.to_str()).collect();
+                let inside: String = parts?.join("/").nfc().collect();
+                (!inside.is_empty()).then(|| (join(prefix, &inside), root.join(rest)))
+            })
+    }
+
     /// The folder of the library that holds the catalog path `rel`, on this computer.
     pub fn folder_of(&self, rel: &str) -> io::Result<&Path> {
         self.base(split(rel).0)

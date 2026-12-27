@@ -126,6 +126,9 @@ pub struct ScanProgress {
     pub phase: &'static str,
     /// The library opening the scan belongs to (`LibraryInfo::session`).
     pub session: u64,
+    /// The app started it by itself, because files changed.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub auto: bool,
     pub done: u64,
     pub total: u64,
     pub current_path: Option<String>,
@@ -193,6 +196,7 @@ impl ScanProgress {
         ScanProgress {
             phase,
             session: 0,
+            auto: false,
             done: 0,
             total: 0,
             current_path: None,
@@ -599,6 +603,10 @@ pub struct ItemPage {
     pub next_cursor: Option<String>,
 }
 
+fn yes() -> bool {
+    true
+}
+
 /// The editable part of `library.toml`. Tag providers are not part of it until M7
 /// (decision D1: they need per-machine consent first).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -619,6 +627,9 @@ pub struct LibrarySettings {
     pub hidden_types: Vec<String>,
     pub filing_mode: String,
     pub ignore: Vec<String>,
+    /// Scan by itself when files change while the library is open (`[scan] watch`).
+    #[serde(default = "yes")]
+    pub watch: bool,
     /// Folders left as they are (`[[organize.folder]]` with `scheme = "keep"`).
     #[serde(default)]
     pub kept_folders: Vec<String>,

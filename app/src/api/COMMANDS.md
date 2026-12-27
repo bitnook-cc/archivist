@@ -104,10 +104,15 @@ shell closes it here; the UI leaves it and says so calmly.
 
 | Command | Args | Returns | |
 |---|---|---|---|
-| `scan_start` | – | `null` (returns immediately; work runs in the background) | ✅ |
+| `scan_start` | `{ auto?: boolean }` (`auto`: the UI starts it by itself after `library://files-changed`) | `null` (returns immediately; work runs in the background) | ✅ |
 | `scan_confirm_missing` | – | `null` — rescan that marks vanished files missing after a `suspiciousVanish` | ✅ |
 | `scan_cancel` | – | `null` | ✅ |
 | `scan_status` | – | `ScanProgress \| null` — the scan's latest progress; once it ended, its terminal event (so a scan that finished before the UI listened is not missed). `null` before the first scan | ✅ |
+
+Event **`library://files-changed`**, payload `{ "session": 4 }`: files in the library's folders
+changed on disk and are no longer being written (`watch.rs`; off with `watch: false` in the
+settings). The UI starts a scan when the user isn't in the middle of something
+(`useAutoScan.ts`). Archivist's own moves and downloads don't cause it.
 
 Event **`scan://progress`**, payload `ScanProgress`:
 
@@ -118,6 +123,7 @@ Event **`scan://progress`**, payload `ScanProgress`:
   "done": 1240, "total": 5000,          // files (items while "resolving"); 0 = unknown;
                                         // total may grow during "walking"
   "currentPath": "Marvel/…/x.cbz",      // or null
+  "auto": true,                         // when it started by itself (shown only if it takes a while)
   "newItems": 12,                       // on "done": items added by this scan
   "needsReview": 48,                    // on "done": items now in Needs review
   "unreadable": 3, "unreadablePaths": ["…"],   // on "done", when > 0: files that couldn't be read
@@ -474,6 +480,7 @@ template path (0 in catalog-only mode).
   "hiddenTypes": ["Map"],                 // left out of the lists unless shown
   "filingMode": "move" | "catalog-only",
   "ignore": ["**/Scans in progress/**"],
+  "watch": true,                         // scan by itself when files change ([scan] watch)
   "keptFolders": ["Maps"] }               // folders left as they are ([[organize.folder]] keep):
                                           // their items get no place (status "kept"), never move
 ```

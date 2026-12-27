@@ -93,6 +93,8 @@ export interface Backend {
   /** Open a library whose records are missing with new, empty ones ("Start new, empty records"). */
   libraryNewCatalog(root: string, force?: boolean): Promise<OpenOutcome>;
   /** Another computer took the open library over; it was closed here. */
+  /** Files in the open library's folders changed: a scan would find something. */
+  onFilesChanged(cb: (e: { session: number }) => void): Promise<Unlisten>;
   onTakenOver(cb: (e: TakenOver) => void): Promise<Unlisten>;
   /** Release the open library (stops a running scan). */
   libraryClose(): Promise<void>;
@@ -105,7 +107,8 @@ export interface Backend {
   libraryRecentRemove(root: string): Promise<void>;
   libraryStats(): Promise<LibraryStats>;
 
-  scanStart(): Promise<void>;
+  /** `auto`: started by itself after files changed (shown quietly). */
+  scanStart(auto?: boolean): Promise<void>;
   scanCancel(): Promise<void>;
   /** Rescan and mark vanished files missing (after the user confirmed a suspicious vanish). */
   scanConfirmMissing(): Promise<void>;

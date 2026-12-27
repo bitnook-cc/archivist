@@ -543,8 +543,28 @@ files belong to it (`folders.rs`; CLI `archivist folder`, app: Settings › Gene
   A show's episodes in two folders are still one show, since that goes by name.
 - **Filing** keeps every file in the folder it is in; the template applies inside it. The
   folder itself is never removed, even when it is empty.
+- **Watched** like the library folder (below); one that comes back is noticed within seconds.
 - **Taking it out** forgets its files, the items without a file elsewhere, its tag rules
   and its organize exceptions (`Catalog::forget_folder`). Nothing on disk changes.
+
+### Noticing changes
+
+While a library is open the app watches its folders (`watch.rs`, the `notify` crate) and
+scans by itself; `[scan] watch = false` (Settings › General) turns it off. Opening a library
+always scans.
+
+- After three quiet seconds `scan::changes::Changes::settle` compares the reported paths with
+  the catalog by size and modification time, as a scan does. What makes no difference is
+  dropped: attributes, skipped files, and Archivist's own moves and downloads, so its work
+  never sets off a scan.
+- A file that differs must look the same twice, and must not be held by the program writing
+  it (Windows), so half-copied files are not read. Finished ones wait at most two minutes
+  for the others.
+- Only then does `library://files-changed` go out. The UI starts the scan (`useAutoScan.ts`)
+  when nothing is open or being typed, and leaves a gap between scans that grows with how
+  long they take. Its progress shows only after a few seconds.
+- Limits: network shares may not report every change, and Windows can refuse to eject a drive
+  whose folder is being watched. A scan by hand, or turning it off, covers both.
 
 ## 4. Data model
 

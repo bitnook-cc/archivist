@@ -290,6 +290,7 @@ fn c5_excluded_files_are_not_missing() {
         ScanConfig {
             extensions: vec!["cbz".into()],
             ignore: vec![],
+            ..ScanConfig::default()
         },
     );
     let report = scan(&mut lib);
@@ -306,6 +307,7 @@ fn c5_excluded_files_are_not_missing() {
         ScanConfig {
             extensions: vec!["cbz".into()],
             ignore: vec!["B".into()],
+            ..ScanConfig::default()
         },
     );
     let report = scan(&mut lib);

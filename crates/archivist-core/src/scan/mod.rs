@@ -5,6 +5,7 @@
 //! Scans are incremental and resumable: results are committed in batches, so a
 //! cancelled scan keeps everything hashed so far and the next scan picks up from there.
 
+pub mod changes;
 pub(crate) mod hasher;
 pub(crate) mod platform;
 mod record;

@@ -27,6 +27,7 @@ pub fn get(config: &LibraryConfig) -> LibrarySettings {
         hidden_types: config.types.hidden.clone(),
         filing_mode: mode_id(config.filing.mode).to_owned(),
         ignore: config.scan.ignore.clone(),
+        watch: config.scan.watch,
         kept_folders: config
             .organize
             .folders
@@ -129,6 +130,7 @@ pub fn save(library: &mut Library, settings: &LibrarySettings) -> Res<()> {
     config.schema.template = settings.template.trim().to_owned();
     config.schema.fallback = settings.fallback.trim().to_owned();
     config.filing.mode = mode;
+    config.scan.watch = settings.watch;
     config.scan.ignore = settings
         .ignore
         .iter()

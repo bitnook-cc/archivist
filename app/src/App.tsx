@@ -18,6 +18,7 @@ import { useIndexEvents } from "./state/indexing";
 import { useScanEvents } from "./state/useScanEvents";
 import { useAssistantEvents } from "./state/useAssistantEvents";
 import { useRecentDocuments } from "./state/recentDocuments";
+import { useAutoScan } from "./state/useAutoScan";
 import { useTakenOver } from "./state/useTakenOver";
 import { useUpdates } from "./state/updates";
 import { ErrorBoundary, ToastViewport, TooltipProvider } from "./ui";
@@ -54,6 +55,7 @@ export function App() {
   useAssistantEvents();
   useRecentDocuments();
   useTakenOver();
+  useAutoScan();
   useLookupEvents();
   useCloudEvents();
   useIndexEvents();

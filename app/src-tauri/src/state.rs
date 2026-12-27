@@ -138,6 +138,8 @@ pub struct OpenLibrary {
     reading_pending: Arc<Mutex<Vec<ReadingOp>>>,
     /// A download or "free up space" request (it needs no library lock).
     pub cloud: Arc<CloudTask>,
+    /// Notices changes in the library's folders (`watch.rs`).
+    watch: Option<crate::watch::Watch>,
     /// Search inside books: indexing passes after scans (no library lock).
     indexing: Arc<IndexTask>,
     /// Background work was stopped already ([`OpenLibrary::into_library`]).
@@ -203,6 +205,7 @@ impl OpenLibrary {
         if std::mem::replace(&mut self.stopped, true) {
             return;
         }
+        self.watch = None;
         self.filing.cancel.store(true, Ordering::Release);
         self.lookups.cancel();
         self.cloud.detach();
@@ -502,6 +505,7 @@ impl OpenLibrary {
             books: Books::default(),
             reading_pending: Arc::default(),
             cloud: Arc::default(),
+            watch: None,
             indexing: Arc::default(),
             stopped: false,
             scan_switch: Arc::default(),
@@ -849,6 +853,13 @@ impl OpenLibrary {
         Ok(())
     }
 
+    /// Watch the library's folders for changes from now on, as its settings say.
+    pub fn start_watch<R: Runtime>(&mut self, app: &AppHandle<R>) {
+        self.watch = None;
+        self.watch =
+            crate::watch::start(app, self.session, self.roots.clone(), self.config.clone());
+    }
+
     /// Start a background scan; a no-op if one is already running. With
     /// `confirm_missing`, vanished files are marked missing even when most of the
     /// library vanished at once (the user confirmed it).
@@ -856,6 +867,17 @@ impl OpenLibrary {
         &mut self,
         app: &AppHandle<R>,
         confirm_missing: bool,
+    ) -> Result<(), String> {
+        self.start_scan_as(app, confirm_missing, false)
+    }
+
+    /// [`Self::start_scan`]; `auto`: started by itself after files changed, which the UI
+    /// shows less of.
+    pub fn start_scan_as<R: Runtime>(
+        &mut self,
+        app: &AppHandle<R>,
+        confirm_missing: bool,
+        auto: bool,
     ) -> Result<(), String> {
         if self.scanning() {
             return Ok(());
@@ -880,6 +902,7 @@ impl OpenLibrary {
         let detached = Arc::new(AtomicBool::new(false));
         let last = Arc::new(Mutex::new(Some(ScanProgress {
             session: self.session,
+            auto,
             ..ScanProgress::phase("walking")
         })));
         let job = ScanJob {
@@ -898,6 +921,7 @@ impl OpenLibrary {
         let throttle = Throttle {
             app: app.clone(),
             session: self.session,
+            auto,
             last_emit: Mutex::new((None, "", None)),
             detached: detached.clone(),
             last: last.clone(),
@@ -1007,6 +1031,7 @@ type ScanOutcome = (ScanProgress, Option<ThumbJob>, bool);
 struct Throttle<R: Runtime> {
     app: AppHandle<R>,
     session: u64,
+    auto: bool,
     last_emit: Mutex<(Option<Instant>, &'static str, Option<&'static str>)>,
     detached: Arc<AtomicBool>,
     last: Arc<Mutex<Option<ScanProgress>>>,
@@ -1015,6 +1040,7 @@ struct Throttle<R: Runtime> {
 impl<R: Runtime> Throttle<R> {
     fn emit(&self, mut p: ScanProgress) {
         p.session = self.session;
+        p.auto = self.auto;
         *lock(&self.last) = Some(p.clone());
         if !self.detached.load(Ordering::Acquire) {
             let _ = self.app.emit(SCAN_EVENT, p);

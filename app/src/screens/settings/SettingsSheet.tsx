@@ -9,7 +9,7 @@ import { skippedText, useBusy } from "../../state/store";
 import { useUpdate } from "../../state/updates";
 import { PART_LABELS, presetMeta, renderTemplate, syncTemplate } from "../../lib/presets";
 import { useUI } from "../../state/store";
-import { Button, Dialog, DropdownMenu, ExamplePath, IconButton, Loading, Segmented, TextField, toast } from "../../ui";
+import { Button, Dialog, DropdownMenu, ExamplePath, IconButton, Loading, Segmented, Switch, TextField, toast } from "../../ui";
 import logo from "../../../app-icon.svg";
 import { LookupsPane } from "./LookupsPane";
 import { AssistantPane, TypesPane } from "./AssistantPane";
@@ -176,6 +176,17 @@ function General({ draft, update }: PaneProps) {
         <p className="field__hint">Set when the library was created. For another kind, delete this library (your files stay) and create it again.</p>
       </div>
       <LibraryFoldersField />
+      <div className="field">
+        <div className="settings__switch">
+          <span className="field__label">Notice changes to your files</span>
+          <Switch label="Notice changes to your files" checked={draft.watch} onChange={(watch) => update({ watch })} />
+        </div>
+        <p className="field__hint">
+          {draft.watch
+            ? "While the library is open, Archivist scans by itself shortly after files are added, changed or removed."
+            : "Archivist scans when you open the library, and when you ask it to."}
+        </p>
+      </div>
       <div className="field">
         <span className="field__label">Organizing</span>
         <Segmented

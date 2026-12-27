@@ -867,6 +867,8 @@ export interface FilingResult {
 }
 
 export interface ScanProgress {
+  /** The app started it by itself, because files changed. */
+  auto?: boolean;
   phase: "walking" | "hashing" | "analyzing" | "done" | "cancelled" | "error";
   /** The library opening the scan belongs to (`LibraryInfo.session`). */
   session?: number;
@@ -923,6 +925,8 @@ export interface LibrarySettings {
   filingMode: "move" | "catalog-only";
   ignore: string[];
   /** Folders left as they are: their items get no place and never move (status `kept`). */
+  /** Scan by itself when files change while the library is open. */
+  watch: boolean;
   keptFolders: string[];
 }
 

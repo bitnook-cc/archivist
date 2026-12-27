@@ -2,8 +2,8 @@
 //! each organized on its own, and nothing lost while one of them is away.
 
 use archivist_core::{
-    analyze::HIGH_CONFIDENCE, catalog::ItemDetail, home, Error, ItemFilter, Library, NoProgress,
-    PlanScope, ScanReport,
+    analyze::HIGH_CONFIDENCE, catalog::ItemDetail, home, scan::changes::Changes, Error, ItemFilter,
+    Library, NoProgress, PlanScope, ScanReport,
 };
 use std::{
     collections::BTreeSet,
@@ -348,4 +348,85 @@ fn moves_wait_for_a_folder_that_went_away() {
             "{report:?}"
         );
     }
+}
+
+/// What a watcher's report of `paths` comes to: the first look and one a moment later.
+fn settled(library: &Library, paths: &[PathBuf]) -> (bool, bool) {
+    let mut changes = Changes::default();
+    for path in paths {
+        changes.report(path.clone());
+    }
+    let mut look = || {
+        changes
+            .settle(library.catalog(), library.roots(), &library.config().scan)
+            .unwrap()
+    };
+    (look(), look())
+}
+
+#[test]
+fn only_changes_a_scan_would_see_count() {
+    let (_dir, mut library, extra) =
+        two_folders(&["Heat (1995)/Heat (1995).mkv"], &["Alien (1979).mkv"]);
+    let root = library.root().to_owned();
+    // The scan itself, a touched folder, Archivist's own files, other kinds of files.
+    put(&root, &["notes.xyz", "New/readme.xyz"]);
+    fs::write(root.join("empty.mkv"), "").unwrap();
+    let nothing = [
+        root.clone(),
+        root.join("Heat (1995)"),
+        root.join("Heat (1995)/Heat (1995).mkv"),
+        root.join(".archivist/catalog.db"),
+        root.join("notes.xyz"),
+        root.join("New"),
+        root.join("empty.mkv"),
+        root.join("never/was.mkv"),
+        extra.join("Alien (1979).mkv"),
+        extra.parent().unwrap().join("Outside.mkv"),
+    ];
+    assert_eq!(settled(&library, &nothing), (false, false));
+
+    // New files, alone or in a folder that arrived whole: once they stay the same.
+    put(
+        &extra,
+        &["Dune (2021).mkv", "Box/Seven (1995)/Seven (1995).mkv"],
+    );
+    for new in ["Dune (2021).mkv", "Box"] {
+        assert_eq!(
+            settled(&library, &[extra.join(new)]),
+            (false, true),
+            "{new}"
+        );
+    }
+    // Still growing: not yet.
+    let mut changes = Changes::default();
+    changes.report(extra.join("Dune (2021).mkv"));
+    for n in 0..3 {
+        fs::write(extra.join("Dune (2021).mkv"), "x".repeat(100 + n)).unwrap();
+        let (catalog, roots, scan) = (library.catalog(), library.roots(), &library.config().scan);
+        assert!(!changes.settle(catalog, roots, scan).unwrap());
+        assert!(!changes.is_empty());
+    }
+    scan(&mut library);
+    assert_eq!(settled(&library, &[extra.join("Box")]), (false, false));
+
+    // Changed, deleted, and a deleted folder.
+    fs::write(extra.join("Alien (1979).mkv"), "another cut").unwrap();
+    assert_eq!(
+        settled(&library, &[extra.join("Alien (1979).mkv")]),
+        (false, true)
+    );
+    fs::remove_dir_all(extra.join("Box")).unwrap();
+    assert!(settled(&library, &[extra.join("Box")]).0);
+    scan(&mut library);
+    assert_eq!(settled(&library, &[extra.join("Box")]), (false, false));
+
+    // What Organize did is in the catalog already.
+    let before = files(&library, "present");
+    let after = organize(&mut library);
+    let touched: Vec<PathBuf> = before
+        .union(&after)
+        .map(|p| library.roots().abs(p).unwrap())
+        .collect();
+    assert_eq!(settled(&library, &touched), (false, false));
 }

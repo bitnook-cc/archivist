@@ -333,7 +333,7 @@ impl Schema {
 }
 
 /// What a scan includes (`[scan]` in `library.toml`).
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ScanConfig {
     /// File extensions to include (case-insensitive, without the dot); empty = all files.
     #[serde(default)]
@@ -342,6 +342,24 @@ pub struct ScanConfig {
     /// (e.g. `**/Scans in progress/**`); others match any file or folder name (`*.tmp`).
     #[serde(default)]
     pub ignore: Vec<String>,
+    /// The app watches the library's folders while it is open, and scans by itself when
+    /// something changed.
+    #[serde(default = "yes")]
+    pub watch: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+impl Default for ScanConfig {
+    fn default() -> ScanConfig {
+        ScanConfig {
+            extensions: Vec::new(),
+            ignore: Vec::new(),
+            watch: true,
+        }
+    }
 }
 
 /// An opened library. Holds the catalog connection, the exclusive library lock and this
@@ -501,6 +519,7 @@ impl Library {
             kind: preset.id,
             schema: preset.schema,
             scan: ScanConfig {
+                watch: true,
                 extensions: preset.extensions,
                 ignore: preset.ignore,
             },
@@ -1471,7 +1490,7 @@ fn is_modelled(table: &str, key: &str) -> bool {
         (
             "schema",
             "levels" | "tag_levels" | "item" | "template" | "fallback"
-        ) | ("scan", "extensions" | "ignore")
+        ) | ("scan", "extensions" | "ignore" | "watch")
             | ("organize", "enabled" | "folder")
             | ("filing", "mode" | "inbox")
             | ("backups", "keep")

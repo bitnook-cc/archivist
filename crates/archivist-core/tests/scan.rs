@@ -322,6 +322,7 @@ fn ignore_globs_skip_files_and_folders() {
         ScanConfig {
             extensions: vec!["cbz".into(), "pdf".into(), "epub".into()],
             ignore: vec!["**/Scans in progress/**".into(), "*.part.pdf".into()],
+            ..ScanConfig::default()
         },
     );
     let report = scan(&mut lib);
@@ -343,6 +344,7 @@ fn extension_filter() {
         ScanConfig {
             extensions: vec!["pdf".into()],
             ignore: vec![],
+            ..ScanConfig::default()
         },
     );
     scan(&mut lib);

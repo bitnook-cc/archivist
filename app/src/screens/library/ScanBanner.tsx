@@ -1,5 +1,5 @@
 import { Cloud, CloudOff, Copy, FileWarning, FolderSearch, Info, MonitorSmartphone, Network, Unplug, X } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { locateFolder } from "../settings/AdditionalFolders";
 import { api, type LibraryWarning, type ScanProgress } from "../../api";
 import { plural, relativeTime, showPath } from "../../lib/format";
@@ -44,7 +44,7 @@ export function ScanBanner() {
   const scan = useUI((s) => s.scan);
   return (
     <>
-      {scan ? <ScanProgressBanner scan={scan} /> : <ScanNoticeBanner />}
+      {scan ? <ScanProgressBanner key={scan.auto ? "auto" : "asked"} scan={scan} /> : <ScanNoticeBanner />}
       {!scan && <LookupBanner />}
       {!scan && <IndexBanner />}
       <CloudBanner />
@@ -66,10 +66,18 @@ export function cancelScan() {
 
 function ScanProgressBanner({ scan }: { scan: ScanProgress }) {
   const cancelling = useUI((s) => s.scanCancelling);
+  // A scan nobody asked for is only worth a word when it takes a while.
+  const [shown, setShown] = useState(!scan.auto);
+  useEffect(() => {
+    if (shown) return;
+    const timer = setTimeout(() => setShown(true), 4000);
+    return () => clearTimeout(timer);
+  }, [shown]);
   const label = cancelling ? "Stopping the scan…" : scanLabel(scan);
   const indeterminate = cancelling || scan.phase === "walking" || !scan.total;
   // Which file is being worked on, on request (it changes too fast to read by default).
   const [showFile, setShowFile] = useState(false);
+  if (!shown) return null;
   return (
     <div className="scan-banner-wrap">
       <div className="scan-banner" role="status" aria-live="polite">

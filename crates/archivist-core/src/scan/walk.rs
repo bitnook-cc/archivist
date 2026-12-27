@@ -354,6 +354,61 @@ pub(crate) fn excluded(roots: &Roots, filter: &Filter, rel: &str) -> bool {
     is_junk(name) || !filter.extension_allowed(name) || filter.ignored(rel, name)
 }
 
+/// A file's stat as the scan sees it, for [`super::changes`].
+pub(crate) struct Stat {
+    pub rel: String,
+    pub abs: std::path::PathBuf,
+    pub size: u64,
+    pub mtime: i64,
+    pub placeholder: bool,
+}
+
+/// The files a scan would take at `path` (catalog path `rel`): itself, or everything in
+/// it when it is a folder. Nothing is read.
+pub(crate) fn stats_at(roots: &Roots, filter: &Filter, path: &Path, rel: &str) -> Vec<Stat> {
+    let (prefix, inside) = split(rel);
+    let Ok(root) = roots.base(prefix) else {
+        return Vec::new();
+    };
+    // Left out on the way there (`.archivist`, an ignored folder, a nested library).
+    let mut dir = String::new();
+    for part in inside
+        .split('/')
+        .rev()
+        .skip(1)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+    {
+        if !dir.is_empty() {
+            dir.push('/');
+        }
+        dir.push_str(part);
+        if is_junk(part)
+            || part.starts_with('.')
+            || filter.ignored(&dir, part)
+            || root.join(&dir).join(META_DIR).is_dir()
+        {
+            return Vec::new();
+        }
+    }
+    WalkDir::new(path)
+        .follow_links(false)
+        .into_iter()
+        .filter_entry(|e| keep_entry(root, filter, e))
+        .flatten()
+        .filter(|e| e.file_type().is_file())
+        .filter_map(|e| file_entry(root, filter, &e, &mut Vec::new(), prefix))
+        .map(|f| Stat {
+            rel: join(prefix, &f.rel),
+            abs: f.abs,
+            size: f.size,
+            mtime: f.mtime,
+            placeholder: f.placeholder,
+        })
+        .collect()
+}
+
 /// Folder/file-name level filtering, applied before descending.
 fn keep_entry(root: &Path, filter: &Filter, entry: &DirEntry) -> bool {
     let name = entry.file_name().to_string_lossy();
@@ -439,6 +494,7 @@ mod tests {
         let filter = Filter::new(&ScanConfig {
             extensions: vec!["PDF".into(), ".cbz".into()],
             ignore: vec![],
+            ..ScanConfig::default()
         })
         .unwrap();
         assert!(filter.extension_allowed("a.pdf"));
@@ -453,6 +509,7 @@ mod tests {
         let filter = Filter::new(&ScanConfig {
             extensions: vec![],
             ignore: vec!["*.tmp".into(), "**/Scans in progress/**".into()],
+            ..ScanConfig::default()
         })
         .unwrap();
         assert!(filter.ignored("deep/x.tmp", "x.tmp"));
@@ -461,6 +518,7 @@ mod tests {
         assert!(Filter::new(&ScanConfig {
             extensions: vec![],
             ignore: vec!["a[".into()],
+            ..ScanConfig::default()
         })
         .is_err());
     }

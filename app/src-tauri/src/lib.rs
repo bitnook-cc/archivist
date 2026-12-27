@@ -25,6 +25,7 @@ mod state;
 mod tags;
 mod thumbs;
 mod updates;
+mod watch;
 
 use archivist_core::{Library, PlanScope, Preset};
 use dto::{
@@ -169,6 +170,7 @@ fn library_create<R: Runtime>(
     // The first scan starts right away; this is the only place that starts it.
     state.with(|open| {
         open.watch_takeover(&app);
+        open.start_watch(&app);
         open.start_first_scan(&app)
     })?;
     Ok(info)
@@ -252,6 +254,7 @@ fn open_root_with<R: Runtime>(
     // cache), and sort anything new. Held back while an organize was interrupted.
     state.with(|open| {
         open.watch_takeover(app);
+        open.start_watch(app);
         open.start_first_scan(app)
     })?;
     Ok(OpenOutcome::Opened { info })
@@ -469,8 +472,11 @@ fn scan_start<R: Runtime>(
     app: AppHandle<R>,
     state: State<'_, AppState>,
     session: Option<u64>,
+    auto: Option<bool>,
 ) -> CmdResult<()> {
-    state.with_session(session, |open| open.start_scan(&app, false))
+    state.with_session(session, |open| {
+        open.start_scan_as(&app, false, auto.unwrap_or(false))
+    })
 }
 
 /// Rescan and mark vanished files missing, after the user confirmed a suspicious
@@ -585,6 +591,7 @@ fn settings_save<R: Runtime>(
             Ok(lib.config().clone())
         })?;
         open.config = config;
+        open.start_watch(&app);
         Ok(open.info())
     })?;
     app.state::<RecentStore>()
@@ -976,6 +983,7 @@ fn library_folder_add<R: Runtime>(
     }
     state.with_session(session, |open| {
         let name = open.change_folders(|lib| lib.folder_add(&path).map_err(review::write_err))?;
+        open.start_watch(&app);
         open.start_scan(&app, false)?;
         Ok(name)
     })
@@ -995,19 +1003,24 @@ fn library_folder_locate<R: Runtime>(
     }
     state.with_session(session, |open| {
         open.change_folders(|lib| lib.folder_locate(&name, &path).map_err(review::write_err))?;
+        open.start_watch(&app);
         open.start_scan(&app, false)
     })
 }
 
 /// Take an additional folder out of the library; its files stay where they are.
 #[tauri::command(async)]
-fn library_folder_remove(
+fn library_folder_remove<R: Runtime>(
+    app: AppHandle<R>,
     state: State<'_, AppState>,
     session: Option<u64>,
     name: String,
 ) -> CmdResult<archivist_core::ForgetReport> {
     state.with_session(session, |open| {
-        open.change_folders(|lib| lib.folder_remove(&name).map_err(review::write_err))
+        let report =
+            open.change_folders(|lib| lib.folder_remove(&name).map_err(review::write_err))?;
+        open.start_watch(&app);
+        Ok(report)
     })
 }
 
@@ -1886,6 +1899,7 @@ pub mod testing {
     pub use crate::recent::RecentStore;
     pub use crate::state::{open_error, SCAN_EVENT, TAKEN_OVER_EVENT};
     pub use crate::thumbs::{PROGRESS_EVENT as THUMBS_PROGRESS, READY_EVENT as THUMBS_READY};
+    pub use crate::watch::CHANGED_EVENT;
     use std::{path::PathBuf, sync::Mutex};
 
     pub fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {

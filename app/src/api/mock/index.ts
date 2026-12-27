@@ -103,6 +103,7 @@ const TYPE_LABELS: Record<string, string> = {
  * - interrupted: opening a library finds an organize that didn't finish
  * - vanish: the next rescan finds most files gone (a drive not connected)
  * - unreadable: the next rescan can’t read a few files, and can’t look inside two others
+ * - changes: files change on disk 15 seconds after the app started
  * - away: the drive of the folders added in Settings is unplugged once they were scanned
  * - parked: the next rescan finds a file an interrupted organize left under a temporary name
  * - sync: libraries are in a sync folder (location warning)
@@ -189,6 +190,7 @@ interface Session {
 }
 let session: Session | null = null;
 let scanTimer: ReturnType<typeof setInterval> | null = null;
+let scanAuto = false;
 let lastScan: ScanProgress | null = null;
 let filingCancel = false;
 let filing = false;
@@ -549,6 +551,7 @@ function openSession(info: LibraryInfo, lib: MLibrary) {
       hiddenTypes: [...info.hiddenTypes],
       filingMode: "move",
       ignore: ["**/Scans in progress/**", "**/*.part"],
+      watch: true,
       keptFolders: [],
     },
     journals: seeded ? seedJournals() : [],
@@ -852,7 +855,8 @@ function emit<T>(set: Set<(p: T) => void>, p: T) {
   set.forEach((cb) => cb(p));
 }
 
-function emitScan(p: ScanProgress) {
+function emitScan(progress: ScanProgress) {
+  const p = scanAuto ? { ...progress, auto: true } : progress;
   lastScan = ["done", "cancelled", "error"].includes(p.phase) ? null : p;
   emit(scanListeners, p);
 }
@@ -1193,6 +1197,11 @@ export const mockBackend: Backend = {
     DEMO.delete("missing");
     return mockBackend.libraryOpen(root);
   },
+  async onFilesChanged(cb) {
+    // `?demo=changes`: files change on disk after a while.
+    const timer = DEMO.has("changes") ? setTimeout(() => session && cb({ session: session.info.session }), 15_000) : undefined;
+    return () => clearTimeout(timer);
+  },
   async onTakenOver() {
     // One computer in the browser.
     return () => undefined;
@@ -1253,7 +1262,8 @@ export const mockBackend: Backend = {
     return { all: lib.items.length, review, unsorted, duplicates, missing, searchable: lib.items.filter((i) => itemFormats(i.files).some((f) => f.format === "PDF" || f.format === "EPUB")).length, toOrganize, accepted };
   },
 
-  async scanStart() {
+  async scanStart(auto) {
+    scanAuto = !!auto;
     return runScan(false);
   },
   async scanConfirmMissing() {

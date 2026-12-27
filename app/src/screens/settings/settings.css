@@ -839,3 +839,8 @@
   font-size: var(--text-sm);
   overflow-wrap: anywhere;
 }
+.settings__switch {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}

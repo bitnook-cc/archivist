@@ -100,6 +100,7 @@ export const tauriBackend: Backend = {
   libraryOpen: (root, force) => invoke<OpenOutcome>("library_open", { root, force: force ?? null }),
   libraryRestoreBackup: (root, id, force) => invoke<OpenOutcome>("library_restore_backup", { root, id, force: force ?? null }),
   libraryNewCatalog: (root, force) => invoke<OpenOutcome>("library_new_catalog", { root, force: force ?? null }),
+  onFilesChanged: (cb) => listen<{ session: number }>("library://files-changed", (e) => cb(e.payload)),
   onTakenOver: (cb) => listen<TakenOver>("library://taken-over", (e) => cb(e.payload)),
   libraryClose: () => invoke<void>("library_close"),
   libraryDelete: () => invoke<LibraryDeleted>("library_delete"),
@@ -107,7 +108,7 @@ export const tauriBackend: Backend = {
   libraryRecentRemove: (root) => invoke<void>("library_recent_remove", { root }),
   libraryStats: () => invoke<LibraryStats>("library_stats"),
 
-  scanStart: () => invoke<void>("scan_start"),
+  scanStart: (auto) => invoke<void>("scan_start", { auto: auto ?? null }),
   scanCancel: () => invoke<void>("scan_cancel"),
   scanConfirmMissing: () => invoke<void>("scan_confirm_missing"),
   scanStatus: () => invoke<ScanProgress | null>("scan_status"),
