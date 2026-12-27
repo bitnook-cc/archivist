@@ -121,11 +121,13 @@ jobs:
           # pdfium / helper-target: what scripts/fetch-pdfium.sh and
           # scripts/build-render-helper.sh build for; the render config adds the
           # helper sidecar and PDFium to the bundle.
-          - platform: macos-latest
-            args: --target universal-apple-darwin --config src-tauri/tauri.render.macos.json
-            rust-targets: aarch64-apple-darwin,x86_64-apple-darwin
-            pdfium: mac-univ
-            helper-target: universal-apple-darwin
+          # macOS is off for now (runners are often unavailable), so releases have no .dmg.
+          # Turn it back on together with the one in ci.yml:
+          # - platform: macos-latest
+          #   args: --target universal-apple-darwin --config src-tauri/tauri.render.macos.json
+          #   rust-targets: aarch64-apple-darwin,x86_64-apple-darwin
+          #   pdfium: mac-univ
+          #   helper-target: universal-apple-darwin
           - platform: windows-latest
             args: --config src-tauri/tauri.render.windows.json
             rust-targets: ""
