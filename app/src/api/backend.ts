@@ -54,6 +54,8 @@ import type {
   RecentLibrary,
   ScanProgress,
   Lookups,
+  AiModel,
+  AiService,
   LookupDraft,
   LookupProgress,
   LookupScope,
@@ -256,6 +258,8 @@ export interface Backend {
   /** Open a look-up service's sign-up page in the system browser. */
   openServicePage(page: ServicePage): Promise<void>;
   /** Add an AI model or Open Library (still needs "Allow on this computer"). */
+  /** The models of an AI service, for a key just typed or (when empty) the one saved for it. */
+  providerModels(service: AiService, key: string): Promise<AiModel[]>;
   providerAdd(draft: LookupDraft): Promise<{ id: string; list: Lookups }>;
   providerRemove(id: string): Promise<Lookups>;
   /** Ask the allowed look-ups after each scan. */

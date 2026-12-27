@@ -29,7 +29,7 @@ mod watch;
 
 use archivist_core::{Library, PlanScope, Preset};
 use dto::{
-    BackupRef, BackupRestored, CloudPlan, CloudProgress, CloudScope, Facet, FacetCounts,
+    AiModel, BackupRef, BackupRestored, CloudPlan, CloudProgress, CloudScope, Facet, FacetCounts,
     FilingResult, HistoryEntry, Item, ItemPage, ItemQuery, ItemTag, LibraryDeleted, LibraryInfo,
     LibrarySettings, LookupAdded, LookupDraft, LookupProgress, Lookups, OntologyNode, OntologyTree,
     OpenOutcome, PlanPreview, PresetInfo, Proposals, ReaderBook, ReaderPosition, ReaderState,
@@ -1641,6 +1641,16 @@ fn provider_add<R: Runtime>(
     })
 }
 
+/// The models of an AI service, for the "Add an AI model" dialog.
+#[tauri::command(async)]
+fn provider_models<R: Runtime>(
+    app: AppHandle<R>,
+    service: String,
+    key: String,
+) -> CmdResult<Vec<AiModel>> {
+    lookups::models(&app, &service, &key)
+}
+
 /// Remove a look-up from `library.toml` (and its permission on this computer).
 #[tauri::command(async)]
 fn provider_remove<R: Runtime>(
@@ -1810,6 +1820,7 @@ fn with_commands<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
             provider_set_login,
             open_service_page,
             provider_add,
+            provider_models,
             provider_remove,
             providers_set_auto,
             providers_run,

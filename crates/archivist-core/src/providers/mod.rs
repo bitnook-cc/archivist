@@ -40,6 +40,7 @@ mod http;
 mod limit;
 mod llm;
 mod metron;
+mod models;
 mod openlibrary;
 mod run;
 pub mod secrets;
@@ -52,6 +53,7 @@ pub use config::{
 };
 pub use consent::{root_key, Approval, Approvals};
 pub use edit::{add, remove, set_auto, set_enabled, ProviderDraft};
+pub use models::{service_models, Model, ModelsError, Service};
 pub(crate) use run::run as run_providers;
 pub use run::{
     ProviderFailure, ProviderOptions, ProviderPhase, ProviderProgress, ProviderReport,

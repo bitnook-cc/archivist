@@ -22,7 +22,7 @@ mod evidence;
 pub(crate) use evidence::is_junk_folder;
 mod group;
 mod resolve;
-mod video;
+pub(crate) mod video;
 mod vocab;
 
 pub use resolve::Reason;
@@ -291,6 +291,17 @@ fn resolve_rounds(
 
 /// Most group → resolve → write rounds of one analysis.
 const MAX_ROUNDS: usize = 4;
+
+/// Group the files of a video library read so far, as [`analyze`] will: while a long scan
+/// runs, subtitles and pictures are not listed as items of their own.
+pub(crate) fn group_videos(tx: &Connection, shelf: Shelf) -> Result<()> {
+    for files in load_files(tx)?.values() {
+        for group in &video::plan(files, shelf) {
+            apply_group(tx, files, group)?;
+        }
+    }
+    name_videos(tx, shelf)
+}
 
 /// What one round of [`analyze`] did.
 struct Round {
@@ -676,7 +687,10 @@ fn load_files(conn: &Connection) -> Result<BTreeMap<String, Vec<group::FileRef>>
 /// named after its folder, unless its title is no longer the one a file name gave it.
 fn apply_group(conn: &Connection, files: &[group::FileRef], g: &group::Group) -> Result<usize> {
     if let Some(product) = g.part_of {
-        return apply_part(conn, files, g, product);
+        return apply_part(conn, files, g, Some(product));
+    }
+    if g.take_out {
+        return apply_part(conn, files, g, None);
     }
     let Some(&(main, _)) = g.members.first() else {
         return Ok(0);
@@ -753,12 +767,13 @@ fn apply_group(conn: &Connection, files: &[group::FileRef], g: &group::Group) ->
 /// own, linked to the product's item (`items.part_of`). A part an earlier analysis put
 /// into its undecided product's item is taken out again into a new item; its other
 /// files (the pictures of its folder) join that item. Decided items keep their files.
+/// Without a product: a movie or episode taken out of an item that holds another one.
 /// Returns how many files moved.
 fn apply_part(
     conn: &Connection,
     files: &[group::FileRef],
     g: &group::Group,
-    product: usize,
+    product: Option<usize>,
 ) -> Result<usize> {
     let Some(&(main_index, _)) = g.members.first() else {
         return Ok(0);
@@ -845,6 +860,9 @@ fn apply_part(
                  AND NOT EXISTS (SELECT 1 FROM blobs WHERE item_id = ?1 AND preferred = 1)",
                 [item],
             )?;
+            if product.is_none() {
+                reset_left(conn, item)?;
+            }
             crate::catalog::refresh_fts(conn, [item])?;
         }
     }
@@ -856,13 +874,40 @@ fn apply_part(
         name_after_folder(conn, target, dir)?;
     }
     // Linked to the product's item (whatever item that is now).
-    if let Some(product_item) = item_of(&files[product].hash)?.filter(|&p| p != target) {
+    let product_item = match product {
+        Some(product) => item_of(&files[product].hash)?,
+        None => None,
+    };
+    if let Some(product_item) = product_item.filter(|&p| p != target) {
         conn.execute(
             "UPDATE items SET part_of = ?2 WHERE id = ?1 AND part_of IS NOT ?2",
             params![target, product_item],
         )?;
     }
     Ok(moved)
+}
+
+/// The item another movie or episode was taken out of: its preferred file is its main
+/// file, and it is named after that again (its title came from the wrong grouping).
+fn reset_left(conn: &Connection, item: i64) -> Result<()> {
+    conn.execute(
+        "UPDATE blobs SET role = 'main' WHERE item_id = ?1 AND preferred = 1
+         AND NOT EXISTS (SELECT 1 FROM blobs WHERE item_id = ?1 AND role = 'main')",
+        [item],
+    )?;
+    let path: Option<String> = conn.query_row(
+        "SELECT min(l.path) FROM blobs b JOIN locations l ON l.hash = b.hash
+             WHERE b.item_id = ?1 AND b.preferred = 1 AND l.state = 'present'",
+        [item],
+        |r| r.get(0),
+    )?;
+    if let Some(path) = path {
+        conn.execute(
+            "UPDATE items SET title = ?2 WHERE id = ?1",
+            params![item, crate::scan::title_from_path(&path)],
+        )?;
+    }
+    Ok(())
 }
 
 /// Title the undecided item `item` after its folder `dir`, unless its title is not one
@@ -896,10 +941,15 @@ fn name_after_folder(conn: &Connection, item: i64, dir: &str) -> Result<()> {
 
 /// Title the undecided videos after the movie or episode their path (or `.nfo`) names,
 /// `Inception` instead of `Inception 2010 1080p BluRay x264-GRP`, also when organizing is
-/// off. A title that is not one of those a path gave is someone's choice and stays.
+/// off. Also over a title an earlier version read from the path. One someone chose (it is
+/// among the item's fields too: the user's, the assistant's, an accepted suggestion's)
+/// stays.
 fn name_videos(conn: &Connection, shelf: Shelf) -> Result<()> {
     let mut rename = conn.prepare_cached("UPDATE items SET title = ?2 WHERE id = ?1")?;
-    let mut current = conn.prepare_cached("SELECT title FROM items WHERE id = ?1")?;
+    let mut current = conn.prepare_cached(
+        "SELECT title, json_valid(fields) AND json_extract(fields, '$.title') IS NOT NULL
+         FROM items WHERE id = ?1",
+    )?;
     let mut best = conn.prepare_cached(
         "SELECT s.value FROM signals s JOIN blobs b ON b.hash = s.hash
          WHERE b.item_id = ?1 AND s.key = ?2 AND (s.source = 'nfo' OR s.source LIKE 'provider:%')
@@ -913,8 +963,9 @@ fn name_videos(conn: &Connection, shelf: Shelf) -> Result<()> {
         let Some(from_path) = crate::video::title(shelf, &item.path) else {
             continue;
         };
-        let title: String = current.query_row([item.id], |r| r.get(0))?;
-        if title != from_path && title != crate::scan::title_from_path(&item.path) {
+        let (title, chosen): (String, bool) =
+            current.query_row([item.id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        if chosen && title != from_path && title != crate::scan::title_from_path(&item.path) {
             continue;
         }
         let mut known = |key: &str| -> Result<Option<String>> {

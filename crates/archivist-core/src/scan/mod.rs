@@ -12,7 +12,8 @@ mod record;
 pub(crate) mod walk;
 
 use crate::{
-    catalog::Catalog, folders::Roots, hash::ContentHash, library::ScanConfig, Error, Result,
+    catalog::Catalog, folders::Roots, hash::ContentHash, library::ScanConfig, video::Shelf, Error,
+    Result,
 };
 use hasher::Hashed;
 use rayon::prelude::*;
@@ -23,6 +24,7 @@ use serde::Serialize;
 use std::{
     collections::{HashMap, HashSet},
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
+    time::Instant,
 };
 use walk::{FileEntry, Filter};
 
@@ -261,7 +263,8 @@ pub fn validate_config(config: &ScanConfig) -> Result<()> {
 /// Scan the library's folders into `catalog` using the `[scan]` rules from `library.toml`.
 ///
 /// `cancel` is polled throughout; share an `Arc<AtomicBool>` with the caller and set it
-/// to stop early. Usually called through [`crate::Library::scan`].
+/// to stop early. Usually called through [`crate::Library::scan`]. In a library of videos
+/// (`shelf`) what belongs to a video joins it as the scan goes.
 pub fn scan(
     catalog: &mut Catalog,
     roots: &Roots,
@@ -269,6 +272,7 @@ pub fn scan(
     progress: &dyn ProgressSink,
     cancel: &AtomicBool,
     allow_vanish: bool,
+    shelf: Option<Shelf>,
 ) -> Result<ScanReport> {
     let filter = Filter::new(config)?;
     let root = roots.main();
@@ -344,6 +348,8 @@ pub fn scan(
 
     let total = to_hash.len() as u64;
     let done = AtomicU64::new(0);
+    // Grouping looks at the whole library, so it may take a tenth of the time at most.
+    let mut group_after = Instant::now();
     for batch in to_hash.chunks(BATCH) {
         if cancel.load(Ordering::Relaxed) {
             break;
@@ -384,6 +390,11 @@ pub fn scan(
             }
         }
         recorder.flush_fts(&tx)?;
+        if let Some(shelf) = shelf.filter(|_| Instant::now() >= group_after) {
+            let started = Instant::now();
+            crate::analyze::group_videos(&tx, shelf)?;
+            group_after = Instant::now() + started.elapsed() * 10;
+        }
         tx.commit()?;
     }
 
@@ -406,6 +417,9 @@ pub fn scan(
         walk::excluded(roots, &filter, rel)
     })?;
     recorder.flush_fts(&tx)?;
+    if let Some(shelf) = shelf {
+        crate::analyze::group_videos(&tx, shelf)?;
+    }
     tx.commit()?;
     Ok(report)
 }

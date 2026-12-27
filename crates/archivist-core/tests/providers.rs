@@ -4,7 +4,7 @@
 
 use archivist_core::{
     providers::{self, Approvals, MemorySecrets, SecretStore},
-    Library, NoProgress, ProviderEnv, ProviderReport, ProviderScope, HIGH_CONFIDENCE,
+    Library, NoProgress, PlanScope, ProviderEnv, ProviderReport, ProviderScope, HIGH_CONFIDENCE,
 };
 use std::{
     fs,
@@ -549,6 +549,112 @@ fn llm_provider_retries_an_invalid_answer_once() {
         "{report:?}"
     );
     assert_eq!(bad.requests().len(), 2);
+}
+
+/// Newer models refuse `temperature`, some servers `response_format`: the request goes
+/// out again without the refused field, and the next file starts without it.
+#[test]
+fn llm_provider_drops_fields_the_model_refuses() {
+    archivist_core::home::isolate_for_tests();
+    let server = serve(|req| {
+        let body: serde_json::Value = serde_json::from_str(&req.body).unwrap();
+        let (status, reply) = if body.get("temperature").is_some() {
+            (
+                400,
+                r#"{"error":{"message":"Unsupported value: 'temperature'"}}"#.to_owned(),
+            )
+        } else {
+            chat(SAGA)
+        };
+        (status, Vec::new(), reply)
+    });
+    let mut f = fixture("comics", &comic());
+    llm_provider(&f, &server.origin, "");
+    f.approve("llm");
+    let report = f.run();
+    assert_eq!(report.providers[0].failed, 0, "{report:?}");
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2);
+    // Only the refused field is gone.
+    assert!(requests[1].body.contains("response_format"));
+
+    // Neither field is known, and the server doesn't say which it minds.
+    let server = serve(|req| {
+        let plain = !req.body.contains("temperature") && !req.body.contains("response_format");
+        let (status, reply) = if plain {
+            chat(SAGA)
+        } else {
+            (400, "bad request".into())
+        };
+        (status, Vec::new(), reply)
+    });
+    let mut f = fixture("comics", &comic());
+    llm_provider(&f, &server.origin, "");
+    f.approve("llm");
+    assert_eq!(f.run().providers[0].failed, 0);
+    assert_eq!(server.requests().len(), 3);
+
+    // A request that is wrong for another reason fails in the end.
+    let server = serve(|_| (400, Vec::new(), "no such thing".into()));
+    let mut f = fixture("comics", &comic());
+    llm_provider(&f, &server.origin, "");
+    f.approve("llm");
+    let report = f.run();
+    assert_eq!(report.providers[0].failed, 1);
+    assert!(report.failures[0].message.contains("no such thing"));
+}
+
+/// Claude is asked in its own format.
+#[test]
+fn llm_provider_speaks_claudes_format() {
+    archivist_core::home::isolate_for_tests();
+    let server = serve(|_| {
+        let body = serde_json::json!({
+            "stop_reason": "end_turn",
+            "content": [
+                { "type": "thinking", "thinking": "" },
+                { "type": "text", "text": SAGA }
+            ]
+        });
+        (200, Vec::new(), body.to_string())
+    });
+    let mut f = fixture("comics", &comic());
+    llm_provider(&f, &server.origin, "api = \"anthropic\"");
+    let endpoint = format!("{}/v1", server.origin);
+    providers::set_key_in(f.env.secrets.as_ref(), &endpoint, "sk-claude").unwrap();
+    f.approve("llm");
+    let report = f.run();
+    assert_eq!(report.providers[0].failed, 0, "{report:?}");
+    assert!(report.providers[0].tags > 0);
+    let request = &server.requests()[0];
+    assert_eq!(request.target, "/v1/messages");
+    let header = |name: &str| {
+        let found = request.headers.iter().find(|(n, _)| n == name);
+        found.map(|(_, v)| v.as_str())
+    };
+    assert_eq!(header("x-api-key"), Some("sk-claude"));
+    assert_eq!(header("authorization"), None);
+    assert!(header("anthropic-version").is_some());
+    let body: serde_json::Value = serde_json::from_str(&request.body).unwrap();
+    assert!(body["system"].is_string() && body["max_tokens"].is_number());
+    assert!(body.get("temperature").is_none());
+    assert_eq!(body["messages"].as_array().unwrap().len(), 1);
+
+    let server = serve(|_| {
+        (
+            200,
+            Vec::new(),
+            r#"{"stop_reason":"refusal","content":[]}"#.into(),
+        )
+    });
+    let mut f = fixture("comics", &comic());
+    llm_provider(&f, &server.origin, "api = \"anthropic\"");
+    f.approve("llm");
+    let report = f.run();
+    assert!(
+        report.failures[0].message.contains("declined"),
+        "{report:?}"
+    );
 }
 
 #[test]
@@ -2339,6 +2445,67 @@ fn tmdb_describes_a_movie_and_fetches_its_poster() {
     let before = server.requests().len();
     f.run();
     assert_eq!(server.requests().len(), before);
+}
+
+/// Asked about after it was filed, a movie gets its tags and poster and stays put.
+#[test]
+fn filed_items_get_tags_and_covers_but_keep_their_place() {
+    archivist_core::home::isolate_for_tests();
+    let server = tmdb_server();
+    let mut f = fixture("movies", &[("Heat.1995.1080p.mkv", b"heat".to_vec())]);
+    let cancel = AtomicBool::new(false);
+    f.library.analyze(&NoProgress, &cancel).unwrap();
+    f.library.catalog_mut().accept_all(HIGH_CONFIDENCE).unwrap();
+    let plan = f.library.plan(&PlanScope::All).unwrap();
+    assert_eq!(plan.moves.len(), 1, "{plan:?}");
+    let filed = f.dir.path().join(&plan.moves[0].to);
+    f.library.apply(&plan, &NoProgress, &cancel).unwrap();
+    assert!(filed.is_file());
+
+    tmdb_provider(&f, &server.origin);
+    providers::set_key_in(f.secrets.as_ref(), &server.origin, TMDB_KEY).unwrap();
+    f.approve("tmdb");
+    // Undecided items only: nothing to ask.
+    assert_eq!(f.run().items, 0);
+    let report = f
+        .library
+        .providers_run_with(&f.env, &ProviderScope::All, &NoProgress, &cancel)
+        .unwrap();
+    assert_eq!((report.items, report.answered), (1, 1), "{report:?}");
+    assert_eq!(report.providers[0].covers, 1, "{report:?}");
+    let tags = tags_of(&f, "Heat");
+    assert!(tags.iter().any(|t| t == "genre=Crime"), "{tags:?}");
+    // Not up for review again, and nothing to move.
+    assert_eq!(f.run().items, 0);
+    let again = f.library.plan(&PlanScope::All).unwrap();
+    assert!(again.moves.is_empty(), "{:?}", again.moves);
+    assert!(filed.is_file());
+}
+
+/// With organizing off nothing gets a place, but look-ups still give tags and posters.
+#[test]
+fn look_ups_work_with_organizing_off() {
+    archivist_core::home::isolate_for_tests();
+    let server = tmdb_server();
+    let mut f = fixture("movies", &[("Heat.1995.1080p.mkv", b"heat".to_vec())]);
+    let mut config = f.library.config().clone();
+    config.organize.enabled = false;
+    f.library.save_config(config).unwrap();
+    tmdb_provider(&f, &server.origin);
+    providers::set_key_in(f.secrets.as_ref(), &server.origin, TMDB_KEY).unwrap();
+    f.approve("tmdb");
+    let cancel = AtomicBool::new(false);
+    let report = f
+        .library
+        .providers_run_with(&f.env, &ProviderScope::All, &NoProgress, &cancel)
+        .unwrap();
+    assert_eq!(
+        (report.answered, report.providers[0].covers),
+        (1, 1),
+        "{report:?}"
+    );
+    let tags = tags_of(&f, "Heat");
+    assert!(tags.iter().any(|t| t == "genre=Crime"), "{tags:?}");
 }
 
 #[test]

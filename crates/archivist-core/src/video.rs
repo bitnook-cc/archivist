@@ -168,7 +168,7 @@ impl Episode {
     /// folder, else the file name.
     pub fn show(&self) -> Option<&str> {
         match (&self.folder_show, &self.file_show) {
-            (Some(folder), Some(file)) if self.season_folder || same_show(folder, file) => {
+            (Some(folder), Some(file)) if self.season_folder || agrees(file, folder) => {
                 Some(folder)
             }
             (_, Some(file)) => Some(file),
@@ -220,8 +220,76 @@ pub fn episode_title(show: &str, code: Option<&str>, title: Option<&str>) -> Str
 /// Whether two show names are the same show (a year only one of them has aside).
 pub(crate) fn same_show(a: &str, b: &str) -> bool {
     let ((a, year_a), (b, year_b)) = (split_place(a), split_place(b));
+    // `Battlestar Galactica 2004` is `Battlestar Galactica (2004)`.
+    let bare = |name: &str, year: Option<i64>| {
+        year.is_some_and(|y| normalize_name(name) == normalize_name(&format!("{a} {y}")))
+    };
+    if bare(&b, year_a) {
+        return true;
+    }
+    let bare = |name: &str, year: Option<i64>| {
+        year.is_some_and(|y| normalize_name(name) == normalize_name(&format!("{b} {y}")))
+    };
+    if bare(&a, year_b) {
+        return true;
+    }
     normalize_name(&a) == normalize_name(&b)
         && (year_a == year_b || year_a.is_none() || year_b.is_none())
+}
+
+/// The words of a show's name that tell it from others.
+fn words(name: &str) -> Vec<String> {
+    normalize_name(name)
+        .split_whitespace()
+        .filter(|w| !["the", "a", "of", "and", "tv"].contains(w))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Whether `short` is the first letters of words of `name` in a row (`ms` in "Mobile
+/// Suit Gundam", `ttol` in "The Trials of Life").
+fn initials_in(short: &str, name: &str) -> bool {
+    // Not from the normalized name, which has no "The" in front.
+    let initials: String = split_place(name)
+        .0
+        .split(|c: char| !c.is_alphanumeric() && c != '\'')
+        .filter_map(|w| w.chars().next())
+        .flat_map(char::to_lowercase)
+        .collect();
+    short.chars().count() >= 2 && short.chars().all(char::is_alphabetic) && initials.contains(short)
+}
+
+/// Whether the show a file name gives (`Avatar`, `MS ZETA Gundam`) is the one its folder
+/// names in full (`Avatar the last Airbender`, `Mobile Suit ZETA Gundam`): all its words
+/// are in the folder's name. A word more (`Stargate Atlantis` under `Stargate`) is
+/// another show.
+pub(crate) fn agrees(file: &str, folder: &str) -> bool {
+    if same_show(file, folder) {
+        return true;
+    }
+    let ((name, _), (place, year)) = (split_place(file), split_place(folder));
+    let squash = |s: &str| normalize_name(s).replace(' ', "");
+    if squash(&name) == squash(&place) {
+        return true;
+    }
+    let known = words(&place);
+    let fits = |name: &str| {
+        let own = words(name);
+        !own.is_empty()
+            && own.iter().all(|w| {
+                known.contains(w)
+                    || initials_in(w, &place)
+                    // Gundam's year 0079 is the show from 1979.
+                    || year.is_some_and(|y| {
+                        w.len() == 4 && w.starts_with("00") && w[2..] == format!("{:02}", y % 100)
+                    })
+            })
+    };
+    // `grp-the.show.s01e01`: a release group in front.
+    fits(&name)
+        || name
+            .split_once('-')
+            .is_some_and(|(group, rest)| !group.contains(' ') && fits(rest))
 }
 
 fn regex<'a>(cell: &'a OnceLock<Regex>, pattern: &str) -> &'a Regex {
@@ -252,6 +320,11 @@ fn extension(name: &str) -> String {
 /// Whether `path` is a video, by its extension.
 pub fn is_video(path: &str) -> bool {
     VIDEO_EXTENSIONS.contains(&extension(split_path(path).1).as_str())
+}
+
+/// Whether `path` is a subtitle, by its extension.
+pub(crate) fn is_subtitle(path: &str) -> bool {
+    SUBTITLE_EXTENSIONS.contains(&extension(split_path(path).1).as_str())
 }
 
 /// Folders of a movie or season whose files belong to it without being it.
@@ -306,9 +379,57 @@ pub(crate) fn is_extra(path: &str) -> bool {
             // `sample.mkv`, `foo-trailer.mkv`; not "The Interview.mkv".
             (rest.is_empty() && matches!(*suffix, "sample" | "trailer"))
                 || rest.ends_with('-')
-                || (*suffix == "sample" && rest.ends_with(['.', '_']))
+                || (matches!(*suffix, "sample" | "trailer") && rest.ends_with(['.', '_']))
+                || (*suffix == "sample" && rest.ends_with(' '))
         })
     })
+}
+
+/// Whether the folder `name` of a show holds extras: `Extras`, `S1 Extras`, `The Office -
+/// Extras`, `OP and ED`.
+fn is_extras_folder(name: &str) -> bool {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let name = normalize_name(name);
+    EXTRA_DIRS.contains(&name.as_str())
+        || regex(
+            &RE,
+            r"^(?:documentary|ops?(?: and)? eds?|.*\b(?:screenshots|screens)\b.*|.+ (?:extras|scenes|featurettes|special features|movies|ovas?))$",
+        )
+        .is_match(&name)
+}
+
+/// Whether the name of a file without an episode number says it is an extra of its show.
+fn names_extra(text: &str) -> bool {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    regex(
+        &RE,
+        r"(?ix)\b(?:
+            extras? | ova | nc(?:op|ed)\d* | movie\s\d | bloopers? | out-?takes? | gag\sreel | documentary
+          | behind\sthe\sscenes | making\sof | deleted\sscenes? | interviews? | photo\sgallery | slideshow
+          | special | video\sdiary | s\d+m\d+
+        )\b",
+    )
+    .is_match(text)
+}
+
+/// Whether the video at `path` in a library of shows is an extra.
+pub(crate) fn is_show_extra(path: &str) -> bool {
+    is_extra(path) || episode(path).is_some_and(|e| e.number == Number::Extra)
+}
+
+/// Folders between a show and its videos that say nothing.
+const PLAIN_DIRS: &[&str] = &["cover", "covers", "artwork", "episodes"];
+
+/// The number in the name of a folder for one episode (`Episode 01 - Currahee`, `EP05`,
+/// `Part 2`).
+pub(crate) fn episode_folder(name: &str) -> Option<u32> {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    regex(
+        &RE,
+        r"(?i)^(?:episode|folge|ep|e|part)[\s.]{0,2}(\d{1,3})(?:$|[\s.\-])",
+    )
+    .captures(name.trim())
+    .and_then(|c| c[1].parse().ok())
 }
 
 /// Folder names that name no movie or show.
@@ -347,7 +468,7 @@ const JUNK: &[&str] = &[
     "complete",
 ];
 
-fn is_junk(name: &str) -> bool {
+pub(crate) fn is_junk(name: &str) -> bool {
     JUNK.contains(&normalize_name(name).as_str()) || crate::analyze::is_junk_folder(name)
 }
 
@@ -422,7 +543,16 @@ fn spaced(stem: &str) -> String {
     )
     .replace_all(stem, " ");
     let text = regex(&SITE, r"(?i)^\s*\[?\s*www\.[^\s\]]+\s*\]?\s*-?\s*").replace(&text, "");
-    let text = regex(&GROUP, r"^\s*\[[^\]]*\]\s*(\S)").replace(&text, "$1");
+    static NUMBER: OnceLock<Regex> = OnceLock::new();
+    let numbered = regex(&NUMBER, r"(?i)^\s*\[(?:s\d+\s?e\d+|\d+x\d+)");
+    let text = if numbered.is_match(&text) {
+        text
+    } else {
+        regex(&GROUP, r"^\s*\[[^\]]*\]\s*(\S)")
+            .replace(&text, "$1")
+            .into_owned()
+            .into()
+    };
     let mut out = text.replace('_', " ");
     if !out.trim().contains(' ') || out.matches('.').count() > out.matches(' ').count() {
         out = out.replace('.', " ");
@@ -485,6 +615,19 @@ pub fn quality(path: &str) -> Quality {
             })
             .unwrap_or_default()
     };
+    // As Organize writes it ([`Quality::label`]): ` - DVD`, ` - 720p TV`. Elsewhere those
+    // words alone say too little.
+    static LABEL: OnceLock<Regex> = OnceLock::new();
+    let label = regex(
+        &LABEL,
+        r"\s-\s((?:\d{3,4}p )?(?:HDR )?(BluRay|WEB|DVD|TV))(?: - cd\d+)?$",
+    );
+    if let Some(c) = label.captures(stem(name)) {
+        return Quality {
+            source: Some(c[2].to_owned()),
+            ..quality_of(&c[1])
+        };
+    }
     let own = read(stem(name));
     if own != Quality::default() || is_extra(path) {
         return own;
@@ -615,6 +758,7 @@ pub fn movie(path: &str) -> Option<Movie> {
 
 /// `Season 1`, `S01`, `Specials` as a whole folder name, or a show's season
 /// (`The.Wire.S01.1080p`, `The Wire Season 1`): the show, if named, and the season.
+/// Several seasons (`Season 1-7`, `Series 1 + 2`) are the show's folder, not a season's.
 fn season_folder(name: &str) -> Option<(Option<String>, u32)> {
     static RE: OnceLock<Regex> = OnceLock::new();
     let text = spaced(name);
@@ -622,7 +766,8 @@ fn season_folder(name: &str) -> Option<(Option<String>, u32)> {
         &RE,
         r"(?i)^(.*?)[\s\-(\[]*\b(?:(?:season|series|staffel|saison|temporada|stagione|seizoen)\s*(\d{1,4})|s(\d{1,2}))\b",
     );
-    if ["specials", "special"].contains(&normalize_name(&text).as_str()) {
+    static SPECIAL: OnceLock<Regex> = OnceLock::new();
+    if regex(&SPECIAL, r"(?i)^specials?\s*(?:[(\[].*)?$").is_match(&text) {
         return Some((None, 0));
     }
     // `2. Staffel`, `1st season`.
@@ -635,41 +780,225 @@ fn season_folder(name: &str) -> Option<(Option<String>, u32)> {
         return Some((None, c[1].parse().ok()?));
     }
     let c = re.captures(&text)?;
+    static MORE: OnceLock<Regex> = OnceLock::new();
+    let more = regex(
+        &MORE,
+        r"(?i)^(?:\s*(?:[,&+\-–]|and|to|und|bis)\s*(?:s|season\s*)?\d{1,2}\b|(?:\s\d{1,2}\b){2})",
+    );
+    if more.is_match(&text[c.get(0)?.end()..]) {
+        return None;
+    }
     let season = c.get(2).or_else(|| c.get(3))?.as_str().parse().ok()?;
-    Some((show_name(&c[1]), season))
+    Some((show_name(&c[1], name), season))
 }
 
 /// A show's name as found before a number or as a folder: with its year in brackets
-/// (`Battlestar Galactica (2004)`), without technical words. `None`: nothing left.
-fn show_name(text: &str) -> Option<String> {
+/// (`Battlestar Galactica (2004)`), without technical words. `whole` is the name `text`
+/// is from. `None`: nothing left.
+fn show_name(text: &str, whole: &str) -> Option<String> {
     let text = spaced(text);
     let end = technical().find(&text).map_or(text.len(), |m| m.start());
     let text = &text[..end];
+    // Only release names have a bare year behind the title: "Sealab 2021" is a name.
+    let release = !whole.trim().contains(' ') && whole.contains(['.', '_'])
+        || technical().is_match(&spaced(whole));
     static YEAR: OnceLock<Regex> = OnceLock::new();
-    let re = regex(&YEAR, r"^(.+?)[\s\-]*[(\[]((?:19|20)\d\d)[^)\]]*[)\]]");
-    let name = match re.captures(text) {
-        Some(c) => place_name(&trim_title(&c[1]), c[2].parse().ok()),
+    let re = regex(
+        &YEAR,
+        r"^(.+?)[\s\-]*[(\[]((?:19|20)\d\d)(?:\s?[-–][^)\]]*)?[)\]]",
+    );
+    let (name, year) = match re.captures(text) {
+        Some(c) => (c[1].to_owned(), c[2].parse().ok()),
         // A year at the end of a release name: `Battlestar.Galactica.2004.S01E01`.
-        None => match year_in(text) {
-            Some((at, end, year)) if text[end..].trim().is_empty() => {
-                place_name(&trim_title(&text[..at]), Some(year))
+        None => {
+            let kept = without_packaging(text);
+            match year_in(&kept).filter(|_| release) {
+                Some((at, end, year)) if kept[end..].trim().is_empty() => {
+                    (kept[..at].to_owned(), Some(year))
+                }
+                _ => (kept, None),
             }
-            _ => trim_title(text),
-        },
+        }
     };
-    (!normalize_name(&name).is_empty()).then_some(name)
+    let name = trim_title(&without_packaging(&name));
+    (!normalize_name(&name).is_empty()).then(|| place_name(&name, year))
+}
+
+/// A show's name without what a release says about the package: `The Complete Series`,
+/// `(Seasons 1-6 + Commentary)`, `1-26 English Dub`, `[TV-1]`.
+fn without_packaging(name: &str) -> String {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = regex(
+        &RE,
+        r"(?ix)[\s\-(\[]+(?:
+            (?:the\s)?complete(?:\s(?:tv\s|animated\s|mini-?)?(?:series|seasons?|collection|box-?set|dual)\b.*)?$
+          | (?:the\s)?(?:\d+\spart\s)?mini[\s\-]?series$
+          | box-?set$ | dual\saudio.*$ | hd\sremaster(?:ed)?\b.*$ | bd$
+          | (?:seasons?|series|staffeln?)\s\d.*$ | s\d\d\s?-\s?s?\d\d\b.*$
+          | \d{1,3}\s?-\s?\d{1,3}(?:\s\w+)?(?:\s(?:dub|sub)(?:bed)?)?$
+          | (?:dvdrip|xvid)\b.*$
+          | \[[^\]]*\]?$ | \[[^\]]*\]\s.*$
+        )",
+    );
+    let mut name = name.trim().to_owned();
+    // The first cut may uncover another: `X - The Complete Season 1, 2 & 3`.
+    while let Some(m) = re.find(&name).filter(|m| m.start() > 0) {
+        name.truncate(m.start());
+    }
+    name
+}
+
+/// `S01E02`, `S01E02E03`, `S01E02-E03`, `S01E02-03`.
+fn sxe() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    regex(
+        &RE,
+        r"(?i)\bs(\d{1,4})[\s.\-]*e[p.]?\s?(\d{1,4})(?:(?:\s?-?\s?e(\d{1,4}))+|-(\d{1,3}))?\b",
+    )
+}
+
+/// `1x02`, `1x02-03`.
+fn nxn() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    regex(
+        &RE,
+        r"(?i)\b(\d{1,2})x(\d{2,3})(?:\s?-\s?(?:\d{1,2}x)?(\d{2,3}))?\b",
+    )
+}
+
+/// `Season 1 Episode 2`.
+fn season_episode() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    regex(
+        &RE,
+        r"(?i)\b(?:season|staffel|saison)\s*(\d{1,3})[\s,\-]*(?:episode|folge|épisode)\s*(\d{1,4})\b",
+    )
+}
+
+/// Whether the file at `path` spells out its season and episode (`S01E02`, `1x02`),
+/// so that two files saying the same are versions of one episode.
+pub(crate) fn spells_number(path: &str) -> bool {
+    let text = spaced(stem(split_path(path).1));
+    [sxe(), nxn(), season_episode()]
+        .iter()
+        .any(|re| re.is_match(&text))
+}
+
+/// An episode's title without the tags a release left at its end: `[Moonsong]`, `SD DVD`,
+/// `(1920x1080)`, `HC E-Subs`.
+fn episode_name(text: &str) -> Option<String> {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = regex(
+        &RE,
+        r"(?x)(?:^|\s*)(?:
+            \[[^\]]*\] | \{[^}]*\} | \(\d{3,4}\s?x\s?\d{3,4}\) | \([A-Z]{2,5}-[A-Z]{2,5}\)
+          | (?i:\((?:eng(?:lish)?|ger(?:man)?)\s?(?:dub|sub)(?:bed)?\)) | \(BD
+          | (?:^|\s)(?i:SD\s(?:DVD|TV)) | (?:DVDRip|HDTV|BluRay|WEBRip|WEB-DL)
+          | (?:^|\s)(?:HC\s)?(?:E|ENG|English)[\s\-]?S(?:UBS|ubs)
+          | (?:^|\s-\s)(?:TV|DVD|WEB) | (?:^|\s)(?:WS|TSV)
+        )\s*$",
+    );
+    let clean = |t: &str| {
+        t.trim_matches(|c: char| {
+            c.is_whitespace() || "-–—_,:([{])}".contains(c) && !")]".contains(c)
+        })
+        .trim_start_matches(|c: char| c.is_whitespace() || "])-–—_.,:".contains(c))
+        .to_owned()
+    };
+    let mut text = clean(text);
+    while let Some(m) = re.find(&text) {
+        text = clean(&text[..m.start()]);
+    }
+    let title = trim_title(&text);
+    (!normalize_name(&title).is_empty()).then_some(title)
+}
+
+/// An extra's title: its file name without technical words, release tags and the name of
+/// its show in front (`Justified Season 03 Extra - Interview TSV` → `Season 03 Extra -
+/// Interview`).
+fn extra_name(text: &str, show: Option<&str>) -> String {
+    let stop = technical().find(text).map_or(text.len(), |m| m.start());
+    let mut whole = episode_name(&text[..stop]).unwrap_or_else(|| trim_title(text));
+    // `Ending (ED - 720p)`.
+    if whole.matches('(').count() > whole.matches(')').count() {
+        whole.push(')');
+    }
+    let Some(show) = show else {
+        return whole;
+    };
+    // `The Office` under `The Office (UK)`.
+    let place = split_place(show).0;
+    let bare = place.split(" (").next().unwrap_or(&place);
+    let rest = whole
+        .match_indices(' ')
+        .map(|(at, _)| (&whole[..at], &whole[at..]))
+        .rfind(|(name, _)| same_show(name, show) || same_show(name, bare))
+        .map(|(_, rest)| rest.trim_start());
+    let Some(rest) = rest else {
+        return whole;
+    };
+    let title = trim_title(rest);
+    // Without a dash between them the name may go on: `Overlord 2 - Interview`, `Misfits
+    // in Conversation`.
+    let joined = rest.starts_with(|c: char| c.is_ascii_digit() || c.is_lowercase() || c == '&');
+    if joined || normalize_name(&title).is_empty() {
+        whole
+    } else {
+        title
+    }
+}
+
+/// `301` in season 3 is episode 1.
+fn in_season(number: u32, season: Option<u32>) -> u32 {
+    match season {
+        Some(s) if number > 100 && number / 100 == s && !number.is_multiple_of(100) => number % 100,
+        _ => number,
+    }
+}
+
+/// `IV` → 4.
+fn roman(text: &str) -> Option<u32> {
+    const NUMBERS: &[&str] = &[
+        "I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX", "X", "XI", "XII", "XIII", "XIV",
+        "XV", "XVI", "XVII", "XVIII", "XIX", "XX",
+    ];
+    let at = NUMBERS.iter().position(|n| n.eq_ignore_ascii_case(text))?;
+    u32::try_from(at + 1).ok()
+}
+
+/// A double episode whose second number stands in its title: `Wake Up E02 Escape From the
+/// Citadel` (1 before it), `& S01E02 - Rising`, `The Guru & 220 The Crossroads` (`raw`
+/// 219). The second number, and the title without it.
+fn second_number(title: &str, first: u32, raw: u32) -> Option<(u32, String)> {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = regex(
+        &RE,
+        r"(?i)(^|\s)(?:(?:&|\+|and)\s?(?:s\d{1,2})?\s?e?(\d{1,3})|e(\d{2,3}))(?:$|[\s\-]+)",
+    );
+    let c = re.captures(title)?;
+    let explicit = c.get(3).is_some() || c[0].to_lowercase().contains('e');
+    let n: u32 = c.get(2).or_else(|| c.get(3))?.as_str().parse().ok()?;
+    if !(n == raw + 1 && (explicit || raw > 100)) {
+        return None;
+    }
+    let all = c.get(0)?;
+    let parts = [&title[..all.start()], &title[all.end()..]]
+        .iter()
+        .filter_map(|t| episode_name(t))
+        .collect::<Vec<_>>();
+    Some((first + 1, parts.join(" & ")))
 }
 
 /// What a file name says about an episode: show, number, title, whether it was guessed.
 type Numbered = (Option<String>, Number, Option<String>, bool);
 
-fn numbered(name: &str, season: Option<u32>) -> Option<Numbered> {
-    static SXE: OnceLock<Regex> = OnceLock::new();
-    static NXN: OnceLock<Regex> = OnceLock::new();
-    static WORDS: OnceLock<Regex> = OnceLock::new();
+/// `folder_show` is the show by the folders around the file; numbers that need it to be
+/// told from the show's name or its title are only read with one.
+fn numbered(name: &str, season: Option<u32>, folder_show: Option<&str>) -> Option<Numbered> {
     static DATE: OnceLock<Regex> = OnceLock::new();
     static EP: OnceLock<Regex> = OnceLock::new();
     static LEAD: OnceLock<Regex> = OnceLock::new();
+    static DOTTED: OnceLock<Regex> = OnceLock::new();
     static TRAIL: OnceLock<Regex> = OnceLock::new();
     let text = spaced(name);
     let number = |c: &regex::Captures<'_>, i: usize| -> Option<u32> {
@@ -678,49 +1007,67 @@ fn numbered(name: &str, season: Option<u32>) -> Option<Numbered> {
     let after = |end: usize| -> Option<String> {
         let rest = &text[end..];
         let stop = technical().find(rest).map_or(rest.len(), |m| m.start());
-        let title = trim_title(&rest[..stop]);
-        (!normalize_name(&title).is_empty()).then_some(title)
+        episode_name(&rest[..stop])
     };
-    let found = |c: &regex::Captures<'_>, season: u32, first: u32, last: Option<u32>| {
-        let all = c.get(0).expect("whole match");
-        let last = last
+    // `hundreds`: the season `301` may be in; not where the number is spelled out.
+    let build = |start: usize,
+                 end: usize,
+                 season: u32,
+                 raw: u32,
+                 last: Option<u32>,
+                 hundreds: Option<u32>| {
+        let first = in_season(raw, hundreds);
+        let mut last = last
+            .map(|l| in_season(l, hundreds))
             .filter(|&l| l > first && l - first < 50)
             .unwrap_or(first);
+        let mut title = after(end);
+        if last == first {
+            if let Some((n, rest)) = title.as_deref().and_then(|t| second_number(t, first, raw)) {
+                last = n;
+                title = (!rest.is_empty()).then_some(rest);
+            }
+        }
         (
-            show_name(&text[..all.start()]),
+            show_name(&text[..start], name),
             Number::Episode {
                 season,
                 first,
                 last,
             },
-            after(all.end()),
+            title,
         )
+    };
+    let found = |c: &regex::Captures<'_>, season: u32, first: u32, last: Option<u32>| {
+        let all = c.get(0).expect("whole match");
+        build(all.start(), all.end(), season, first, last, None)
+    };
+    // Whether what stands before a number is the show, by its folder.
+    let is_show = |before: &str| {
+        let before = trim_title(before);
+        folder_show.is_some_and(|show| agrees(&before, show))
     };
 
     // Explicit: S01E02, S01E02E03, S01E02-E03, S01E02-03; 1x02; Season 1 Episode 2.
-    let sxe = regex(
-        &SXE,
-        r"(?i)\bs(\d{1,4})[\s.\-]*e[p.]?\s?(\d{1,4})(?:(?:\s?-?\s?e(\d{1,4}))+|-(\d{1,3}))?\b",
-    );
-    let nxn = regex(
-        &NXN,
-        r"(?i)\b(\d{1,2})x(\d{2,3})(?:\s?-\s?(?:\d{1,2}x)?(\d{2,3}))?\b",
-    );
-    let words = regex(
-        &WORDS,
-        r"(?i)\b(?:season|staffel|saison)\s*(\d{1,3})[\s,\-]*(?:episode|folge|épisode)\s*(\d{1,4})\b",
-    );
-    if let Some(c) = sxe.captures(&text) {
+    if let Some(c) = sxe().captures(&text) {
         let last = number(&c, 3).or_else(|| number(&c, 4));
         let (show, n, title) = found(&c, number(&c, 1)?, number(&c, 2)?, last);
         return Some((show, n, title, false));
     }
-    for re in [nxn, words] {
+    for re in [nxn(), season_episode()] {
         if let Some(c) = re.captures(&text) {
             let last = (re.captures_len() > 3).then(|| number(&c, 3)).flatten();
             let (show, n, title) = found(&c, number(&c, 1)?, number(&c, 2)?, last);
             return Some((show, n, title, false));
         }
+    }
+    // `S01E04Loves.Labours`: the title right behind the number.
+    static GLUED: OnceLock<Regex> = OnceLock::new();
+    let glued = regex(&GLUED, r"\b[Ss](\d{1,2})[Ee](\d{2})[A-Z][a-z]");
+    if let Some(c) = glued.captures(&text) {
+        let (start, end) = (c.get(0)?.start(), c.get(2)?.end());
+        let (show, n, title) = build(start, end, number(&c, 1)?, number(&c, 2)?, None, None);
+        return Some((show, n, title, false));
     }
     // A daily show.
     let date = regex(
@@ -730,34 +1077,113 @@ fn numbered(name: &str, season: Option<u32>) -> Option<Numbered> {
     if let Some(c) = date.captures(&text) {
         let all = c.get(0).expect("whole match");
         return Some((
-            show_name(&text[..all.start()]),
+            show_name(&text[..all.start()], name),
             Number::Date(format!("{}-{}-{}", &c[1], &c[2], &c[3])),
             after(all.end()),
             false,
         ));
     }
     // `Episode 5`, `Ep05`, `E05`: the season from the folder, else the first.
-    let ep = regex(&EP, r"(?i)\b(?:episode|folge|ep|e)[\s.]?(\d{1,4})\b");
+    let ep = regex(
+        &EP,
+        r"(?i)\b(?:episode|folge|session|ep|e)[\s.]{0,2}(\d{1,4})\b",
+    );
     if let Some(c) = ep.captures(&text) {
         let (show, n, title) = found(&c, season.unwrap_or(1), number(&c, 1)?, None);
         return Some((show, n, title, season.is_none()));
     }
+    // In a season folder, its number and the episode's: `02.01 - The Eyes`.
+    static DOTTED_NAME: OnceLock<Regex> = OnceLock::new();
+    if regex(&DOTTED_NAME, r"^\s*\d{1,2}\.\d{2,3}(?:$|\D)").is_match(name) {
+        let dotted = regex(&DOTTED, r"^(\d{1,2})[.\s](\d{2,3})(?:$|[\s.\-]+)");
+        if let (Some(season), Some(c)) = (season, dotted.captures(&text)) {
+            if number(&c, 1) == Some(season) {
+                let (_, n, title) = found(&c, season, number(&c, 2)?, None);
+                return Some((None, n, title, false));
+            }
+        }
+    }
+    if let Some(show) = folder_show {
+        // `The Office - 1.1 - Downsize`, `00.01 - Pilot`: season and episode.
+        static POINT: OnceLock<Regex> = OnceLock::new();
+        let point = regex(&POINT, r"^(?:(.+?)\s-\s)?(\d{1,2})\.(\d{1,2})\s-\s");
+        if let Some(c) = point.captures(&text) {
+            let before = c.get(1).map(|m| m.as_str());
+            if before.map_or(c[2].len() == 2 && c[3].len() == 2, is_show) {
+                let (_, n, title) = found(&c, number(&c, 2)?, number(&c, 3)?, None);
+                return Some((before.map(str::to_owned), n, title, before.is_none()));
+            }
+        }
+        // `Part 3`, `Cosmos, Part IV`, for a show in parts.
+        static PART: OnceLock<Regex> = OnceLock::new();
+        let part = regex(&PART, r"(?i)\bpart\s(\d{1,2}|[ivx]{1,5})\b");
+        if let Some(c) = part.captures(&text) {
+            let before = &text[..c.get(0)?.start()];
+            let n = c[1].parse().ok().or_else(|| roman(&c[1]));
+            if let Some(n) = n.filter(|_| trim_title(before).is_empty() || is_show(before)) {
+                let (_, n, title) = found(&c, season.unwrap_or(1), n, None);
+                return Some((None, n, title, season.is_none()));
+            }
+        }
+        // `Escaflowne 05`, `Avatar 310 - 311 The Day of Black Sun`, `Universe 01 of 10`: a
+        // number right behind the show's name, the longest one that is still its name. A
+        // movie of the show (`Ghost in the Shell 2 Innocence 2004`) has a year.
+        static BEHIND: OnceLock<Regex> = OnceLock::new();
+        let behind = regex(&BEHIND, r"[\s\-,]+(\d{1,3})(?:$|[\s.\-(\[])");
+        let mut at = 0;
+        let mut best = None;
+        while let Some(c) = behind.captures_at(&text, at) {
+            let m = c.get(1)?;
+            if is_show(&text[..c.get(0)?.start()]) {
+                best = Some((c.get(0)?.start(), m.start()));
+            }
+            at = m.end();
+        }
+        if let Some((start, from)) = best.filter(|_| season.is_some() || year_in(&text).is_none()) {
+            static RANGE: OnceLock<Regex> = OnceLock::new();
+            let range = regex(
+                &RANGE,
+                r"^(\d{1,3})(?:\s?[-&]\s?(\d{1,3})\b)?(?:\sof\s\d{1,3}\b)?",
+            );
+            let c = range.captures(&text[from..])?;
+            let raw = number(&c, 1)?;
+            let follows =
+                |l: u32| (raw + 1..raw + 4).contains(&l) || raw > 100 && l == raw % 100 + 1;
+            let last = number(&c, 2).filter(|&l| follows(l));
+            let end = from
+                + if last.is_some() || c.get(2).is_none() {
+                    c.get(0)?.end()
+                } else {
+                    c.get(1)?.end()
+                };
+            let (_, n, title) = build(start, end, season.unwrap_or(1), raw, last, season);
+            return Some((None, n, title, season.is_none()));
+        }
+        // `grp-loee01`: "Life on Earth", episode 1.
+        static SHORT: OnceLock<Regex> = OnceLock::new();
+        let short = regex(&SHORT, r"(?i)^(?:[a-z0-9]+-)?([a-z]{2,8})e(\d{2,3})\b");
+        if let Some(c) = short.captures(&text) {
+            if initials_in(&c[1].to_lowercase(), show) {
+                let (_, n, title) = found(&c, season.unwrap_or(1), number(&c, 2)?, None);
+                return Some((None, n, title, season.is_none()));
+            }
+        }
+    }
     // In a season folder, a number in front: `01 - Pilot`, `102 The Target`.
     let lead = regex(&LEAD, r"^(\d{1,3})(?:$|[\s.\-]+)");
     if let (Some(season), Some(c)) = (season, lead.captures(&text)) {
-        let n = number(&c, 1)?;
-        let n = if n > 100 && n / 100 == season && n % 100 > 0 {
-            n % 100
-        } else {
-            n
-        };
-        let (_, n, title) = found(&c, season, n, None);
+        let (_, n, title) = found(&c, season, in_season(number(&c, 1)?, Some(season)), None);
         return Some((None, n, title, false));
     }
     // `Show - 05`, `Show - 05v2`: numbered through, as anime is.
     let trail = regex(&TRAIL, r"(?i)\s-\s(\d{2,4})(?:v\d)?(?:$|\s)");
     if let Some(c) = trail.captures(&text) {
-        let (show, n, title) = found(&c, season.unwrap_or(1), number(&c, 1)?, None);
+        let (show, n, title) = found(
+            &c,
+            season.unwrap_or(1),
+            in_season(number(&c, 1)?, season),
+            None,
+        );
         return Some((show, n, title, season.is_none()));
     }
     None
@@ -767,47 +1193,81 @@ fn numbered(name: &str, season: Option<u32>) -> Option<Numbered> {
 pub fn episode(path: &str) -> Option<Episode> {
     let (dir, name) = split_path(path);
     let extra = is_extra(path);
-    // Folders from the file outwards: extras folders, the season, then the show.
+    // Folders from the file outwards: extras folders, the season, then the show. Folders
+    // inside one for extras or for a single episode name neither.
+    let mut extra = extra;
     let mut season = None;
     let mut season_seen = false;
     let mut folder_show = None;
     let mut from_folder: Option<Numbered> = None;
-    for folder in dir.split('/').rev().filter(|c| !c.is_empty()) {
-        if EXTRA_DIRS.contains(&normalize_name(folder).as_str()) {
+    let mut folders: Vec<&str> = dir.split('/').filter(|c| !c.is_empty()).collect();
+    // A folder right in the library is the show's, whatever it is called.
+    if let Some(at) = (1..folders.len()).find(|&i| is_extras_folder(folders[i])) {
+        extra = true;
+        folders.truncate(at);
+    } else if let Some(at) = (1..folders.len()).find(|&i| episode_folder(folders[i]).is_some()) {
+        folders.truncate(at);
+    }
+    while let Some(folder) = folders.pop() {
+        if is_extras_folder(folder) && EXTRA_DIRS.contains(&normalize_name(folder).as_str())
+            || PLAIN_DIRS.contains(&normalize_name(folder).as_str())
+        {
             continue;
         }
         // The folder of one episode (`The.Wire.S01E02.1080p-GRP/`).
-        if let Some(found) = numbered(folder, None).filter(|f| !f.3) {
+        if let Some(found) = numbered(folder, None, None).filter(|f| !f.3) {
             folder_show = folder_show.or_else(|| found.0.clone());
             from_folder = from_folder.or(Some(found));
             continue;
         }
-        if !season_seen {
-            if let Some((show, number)) = season_folder(folder) {
-                season = Some(number);
-                season_seen = true;
-                if show.is_some() {
-                    folder_show = show;
-                    break;
-                }
-                continue;
+        let above = folders
+            .last()
+            .filter(|f| !is_junk(f))
+            .and_then(|f| show_name(f, f));
+        let numbered_like_above = || {
+            // `Through the Wormhole 2/` in `Through the Wormhole/`.
+            static RE: OnceLock<Regex> = OnceLock::new();
+            let text = spaced(folder);
+            let c = regex(&RE, r"^(.+?)\s(\d{1,2})\s*(?:[(\[].*)?$").captures(&text)?;
+            let above = above.as_deref()?;
+            same_show(&c[1], above).then(|| Some((None, c[2].parse().ok()?)))?
+        };
+        if let Some((show, number)) = season_folder(folder).or_else(numbered_like_above) {
+            // The specials of a season (`Season 4/Specials/`) keep their own.
+            season = season.or(Some(number));
+            season_seen = true;
+            if show.is_some() {
+                // One name for all seasons: that of the folder around them.
+                folder_show = match (show, above) {
+                    (Some(show), Some(above)) if same_show(&show, &above) => Some(above),
+                    (show, _) => show,
+                };
+                break;
             }
+            continue;
         }
         if folder_show.is_none() && !is_junk(folder) {
-            folder_show = show_name(folder);
+            folder_show = show_name(folder, folder);
         }
         break;
     }
+    // `Californication [2x01].avi.avi`.
+    let own_name = Some(stem(name))
+        .filter(|s| is_video(s))
+        .map_or(stem(name), stem);
     let own = if extra {
         None
     } else {
-        numbered(stem(name), season)
+        numbered(own_name, season, folder_show.as_deref())
     };
+    if own.is_none() && from_folder.is_none() && folder_show.is_some() {
+        extra |= season == Some(0) || names_extra(&spaced(own_name));
+    }
     let (file_show, number, title, guessed) = match (own, from_folder) {
         _ if extra => (
             None,
             Number::Extra,
-            Some(trim_title(&spaced(stem(name)))),
+            Some(extra_name(&spaced(own_name), folder_show.as_deref())),
             false,
         ),
         (Some(own), Some(folder)) if own.3 => folder,
@@ -879,7 +1339,7 @@ fn show_folder_in(mut folder: &str) -> Option<String> {
         if name.is_empty() {
             return None;
         }
-        if season_folder(name).is_none() && !EXTRA_DIRS.contains(&normalize_name(name).as_str()) {
+        if season_folder(name).is_none() && !is_extras_folder(name) {
             return Some(folder.to_owned());
         }
         if above.is_empty() {
@@ -911,6 +1371,11 @@ pub(crate) fn show_poster(dir: &std::path::Path) -> Option<std::path::PathBuf> {
 /// What follows the video stem `stem` in the companion file name `name`: `.en.srt`,
 /// `-poster.jpg`. `None`: it is not named after the video.
 pub(crate) fn companion_suffix<'a>(stem: &str, name: &'a str) -> Option<&'a str> {
+    // `Show.S01E01_.mp4`, `Show.S01E01_eng.srt`.
+    let stem = stem.trim_end_matches(['_', '-', '.', ' ']);
+    if stem.is_empty() {
+        return None;
+    }
     let rest = name
         .get(..stem.len())
         .and_then(|head| head.eq_ignore_ascii_case(stem).then(|| &name[stem.len()..]))?;
@@ -918,6 +1383,56 @@ pub(crate) fn companion_suffix<'a>(stem: &str, name: &'a str) -> Option<&'a str>
         .next()
         .is_none_or(|c| !c.is_alphanumeric())
         .then_some(rest)
+}
+
+/// Whether `file` belongs to the episode `video` alone, and not to its whole season or
+/// show: it, or a folder it is in, is named after the video or has its number, or it is
+/// in the episode's own folder.
+pub(crate) fn belongs_to_episode(video: &str, file: &str) -> bool {
+    let (dir, name) = split_path(video);
+    let file = crate::folders::inner(file);
+    let own = dir
+        .split('/')
+        .enumerate()
+        .filter(|(i, f)| {
+            (*i > 0 && episode_folder(f).is_some()) || numbered(f, None, None).is_some_and(|n| !n.3)
+        })
+        .map(|(i, _)| dir.split('/').take(i + 1).collect::<Vec<_>>().join("/"))
+        .next();
+    if own.is_some_and(|own| file.strip_prefix(&own).is_some_and(|r| r.starts_with('/'))) {
+        return true;
+    }
+    let below = match dir {
+        "" => Some(file),
+        dir => file.strip_prefix(dir).and_then(|r| r.strip_prefix('/')),
+    };
+    let named = below.is_some_and(|below| {
+        below
+            .split('/')
+            .any(|part| companion_suffix(stem(name), part).is_some())
+    });
+    named || {
+        let number = companion_number(dir, split_path(file).1);
+        number.is_some() && number == episode(video).map(|e| e.number)
+    }
+}
+
+/// The episode a file is for by its name alone, read as if it lay beside the videos in
+/// `dir`: `Subtitles/English/Cosmos, Part 1.srt`.
+pub(crate) fn companion_number(dir: &str, name: &str) -> Option<Number> {
+    let path = format!("{dir}/{}.mkv", stem(name));
+    episode(&path)
+        .map(|e| e.number)
+        .filter(|n| *n != Number::Extra)
+}
+
+/// The season a path's folders name, to tell the extras of two seasons apart.
+pub(crate) fn season_hint(path: &str) -> Option<String> {
+    let (dir, _) = split_path(path);
+    dir.split('/')
+        .rev()
+        .find_map(season_folder)
+        .map(|(_, season)| season_name(season))
 }
 
 /// Pictures beside a video that show it, best first: its own (`<stem>-poster.jpg`,
@@ -950,7 +1465,7 @@ pub(crate) fn pictures(
         .to_vec();
     let here = list("");
     take("", &here, &own);
-    let season = numbered(&stem, None)
+    let season = numbered(&stem, None, None)
         .and_then(|n| match n.1 {
             Number::Episode { season, .. } if !n.3 => Some(season),
             _ => None,
@@ -1100,6 +1615,129 @@ mod tests {
         )
     }
 
+    /// Every way of numbering found in a real library.
+    #[test]
+    fn episodes_numbered_in_other_ways() {
+        for (path, show, code, title) in [
+            ("Mobile Suit Gundam ZZ (1986-87)/MS Gundam ZZ - Ep. 01 - Prelude ZZ (720p).mkv", "Mobile Suit Gundam ZZ (1986)", "S01E01", "Prelude ZZ"),
+            ("Dragonball GT/Dragonball GT 44 - 17 Times 2.mkv", "Dragonball GT", "S01E44", "17 Times 2"),
+            ("Dragon Ball Super/Dragon Ball Super - Season 4/Dragon Ball Super 47.mp4", "Dragon Ball Super", "S04E47", ""),
+            ("Dragonball/Dragonball - S01E101 - The Fallen.mkv", "Dragonball", "S01E101", "The Fallen"),
+            ("Avatar the last Airbender/Season 2/Avatar - The Last Airbender - 201 - The Avatar State.avi", "Avatar the last Airbender", "S02E01", "The Avatar State"),
+            ("Avatar the last Airbender/Season 3/Avatar 301 The Awakening.avi", "Avatar the last Airbender", "S03E01", "The Awakening"),
+            ("Avatar the last Airbender/Season 3/Avatar 310 - 311 The Day of Black Sun [Moonsong].avi", "Avatar the last Airbender", "S03E10-E11", "The Day of Black Sun"),
+            ("Avatar the last Airbender/Season 1/Avatar - The Last Airbender 101-02 The Avatar Returns.avi", "Avatar the last Airbender", "S01E01-E02", "The Avatar Returns"),
+            ("The Office (UK)/The Office - 1.1 - Downsize .avi", "The Office (UK)", "S01E01", "Downsize"),
+            ("Golden Boy/[S01E01] Computer Lesson.mkv", "Golden Boy", "S01E01", "Computer Lesson"),
+            ("Carl Sagan's Cosmos/Part 1 - The Shores of the Cosmic Ocean.avi", "Carl Sagan's Cosmos", "S01E01", "The Shores of the Cosmic Ocean"),
+            ("Roots (2016)/Season 1/Roots (2016) - Part 1.mkv", "Roots (2016)", "S01E01", ""),
+            ("Cowboy Bebop/[CBM]_Cowboy_Bebop_-_Session_01_-_Asteroid_Blues_[720p]_[ACFADD3A].mkv", "Cowboy Bebop", "S01E01", "Asteroid Blues"),
+            ("The Day The Universe Changed (1985)/The Day The Universe Changed 01 of 10 The Way We Are.avi", "The Day The Universe Changed (1985)", "S01E01", "The Way We Are"),
+            ("Life.On.Earth.1979.720p.BluRay.x264-GRP/grp-loee01.720p.mkv", "Life On Earth (1979)", "S01E01", ""),
+            ("Futurama/Futurama.S01E04Loves.Labours.Lost.DVDRip.mkv", "Futurama", "S01E04", "Loves Labours Lost"),
+            ("Adventure Time/00.01 - Pilot.mp4", "Adventure Time", "S00E01", "Pilot"),
+            ("Adventure Time/Adventure.Time.S06E01.Wake.Up.E02.Escape.From.The.Citadel.HDTV.x264-GRP.mp4", "Adventure Time", "S06E01-E02", "Wake Up & Escape From The Citadel"),
+            ("Stargate/Stargate Atlantis/Stargate Atlantis S01E01 & S01E02 - Rising .avi", "Stargate Atlantis", "S01E01-E02", "Rising"),
+            // Names of shows.
+            ("Sealab 2021/Season 1/Sealab 2021 - S01E02 - Radio Free Sealab.mp4", "Sealab 2021", "S01E02", "Radio Free Sealab"),
+            ("Barry/Barry (2018) Season 3 S03 (1080p)/Barry (2018) - S03E01 - forgiving jeff.mkv", "Barry", "S03E01", "forgiving jeff"),
+            ("The Venture Bros. (Seasons 1-6 +Commentary) [480p]/Season 1/The Venture Bros - S01E01 - Dia de los Dangerous.mkv", "The Venture Bros", "S01E01", "Dia de los Dangerous"),
+            ("Garth.Marenghi's.Darkplace.DVDrip.XviD/EP01 - Once Upon A Beginning/EP01 - Once Upon A Beginning.avi", "Garth Marenghi's Darkplace", "S01E01", "Once Upon A Beginning"),
+            ("The Trials of Life/ttol_e01_Arriving.avi", "The Trials of Life", "S01E01", "Arriving"),
+            ("Unsere Muetter, unsere Vaeter/itn-unsere.muetter.unsere.vaeter.s01e01.720p.mkv", "Unsere Muetter, unsere Vaeter", "S01E01", ""),
+            // Tags behind the title.
+            ("Star Trek Voyager/Star Trek Voyager - 1x03 - Parallax [snake_eyes].avi", "Star Trek Voyager", "S01E03", "Parallax"),
+            ("The A-Team/The A-Team - [1x01-1x02] - Mexican Slayride - DvdRip-GRP.avi", "The A-Team", "S01E01-E02", "Mexican Slayride"),
+            ("Californication/Californication [2x01].avi.avi", "Californication", "S02E01", ""),
+        ] {
+            let title = Some(title.to_owned()).filter(|t| !t.is_empty());
+            assert_eq!(e(path), (show.to_owned(), code.to_owned(), title), "{path}");
+        }
+    }
+
+    #[test]
+    fn extras_are_their_shows() {
+        for (path, show) in [
+            (
+                "Misfits/Extras/Online Misfits/Online Films - I Spy.avi",
+                "Misfits",
+            ),
+            (
+                "Six Feet Under/Cover/Extras/In Memoriam Part 1.avi",
+                "Six Feet Under",
+            ),
+            (
+                "Overlord/Overlord - S1/S1 Extras/Overlord - S01S08.mkv",
+                "Overlord",
+            ),
+            (
+                "Overlord/Overlord - Movies/Overlord - Movie 1.mkv",
+                "Overlord",
+            ),
+            (
+                "Outrageous Fortune/Season 3/Outrageous Fortune Season 3 Extra - Photo Gallery.mkv",
+                "Outrageous Fortune",
+            ),
+        ] {
+            let found = episode(path).unwrap();
+            assert_eq!(
+                (found.show(), &found.number),
+                (Some(show), &Number::Extra),
+                "{path}"
+            );
+        }
+        let special =
+            episode("Ghosts/Season 4/Specials/Ghosts (2019) - S00E12 - Gone.mkv").unwrap();
+        assert_eq!(special.show(), Some("Ghosts"));
+        // Another show in the folder of the first stays another show.
+        assert!(!agrees("Stargate Atlantis", "Stargate"));
+        assert!(agrees("MS ZETA Gundam", "Mobile Suit ZETA Gundam (1985)"));
+    }
+
+    #[test]
+    fn extras_do_not_repeat_their_show() {
+        for (file, title) in [
+            (
+                "Justified/Extras/Justified Season 03 Extra - Walton Goggins Interview TSV.mkv",
+                "Season 03 Extra - Walton Goggins Interview",
+            ),
+            (
+                "The Office (UK)/Extras/The Office - Closed For Business.avi",
+                "Closed For Business",
+            ),
+            (
+                "Roots (1977)/Extras/Roots (1977) - Crossing Over (720p).mkv",
+                "Crossing Over",
+            ),
+            ("Sealab 2021/Extras/Sealab 2021 - Quinnmas.avi", "Quinnmas"),
+            (
+                "Overlord/Extras/[Judas] Overlord - S01 NCOP.mkv",
+                "S01 NCOP",
+            ),
+            (
+                "Overlord/Extras/Overlord - Ending, 1 of 2 (ED - 720p).mkv",
+                "Ending, 1 of 2 (ED)",
+            ),
+            // The name goes on, or is all there is.
+            (
+                "Overlord/Extras/Overlord 2 - At Anime Expo.mkv",
+                "Overlord 2 - At Anime Expo",
+            ),
+            (
+                "Misfits/Extras/Misfits in Conversation.avi",
+                "Misfits in Conversation",
+            ),
+            ("Misfits/Extras/Misfits.avi", "Misfits"),
+            (
+                "Misfits/Extras/The Making Of Misfits.avi",
+                "The Making Of Misfits",
+            ),
+            ("Misfits/Extras/1080p.mkv", "1080p"),
+        ] {
+            assert_eq!(e(file).2.as_deref(), Some(title), "{file}");
+        }
+    }
+
     #[test]
     fn episodes_by_name() {
         for (path, show, code, title) in [
@@ -1144,6 +1782,24 @@ mod tests {
                 "Dark",
                 "S02E03",
                 Some("Gespenster"),
+            ),
+            (
+                "Adventure Time/Season 2/02.01 - It Came from the Nightosphere.mp4",
+                "Adventure Time",
+                "S02E01",
+                Some("It Came from the Nightosphere"),
+            ),
+            (
+                "Adventure Time/Season 2/02.26.Heat.Signature.mp4",
+                "Adventure Time",
+                "S02E26",
+                Some("Heat Signature"),
+            ),
+            (
+                "Dark/Season 1/02 10 Kleine Lügen.mkv",
+                "Dark",
+                "S01E02",
+                Some("10 Kleine Lügen"),
             ),
             (
                 "Dark/S01/105 Wahrheiten.mkv",
@@ -1215,6 +1871,8 @@ mod tests {
         assert!(is_extra("Heat (1995)/sample.mkv"));
         assert!(!is_extra("The Interview (2014).mkv"));
         assert!(!is_extra("The Trailer.mkv"));
+        assert!(is_extra("Baise Moi/Baise.Moi.Theatrical.Trailer.mp4"));
+        assert!(is_extra("Heat/Heat [1995] 1080p sample.mp4"));
         let extra = episode("The Wire/Extras/Making of.mkv").unwrap();
         assert_eq!(extra.season(), EXTRAS);
         assert_eq!(extra.code(), None);
@@ -1238,6 +1896,13 @@ mod tests {
             (first.place(), first.cut, first.quality),
             (again.place(), again.cut, again.quality)
         );
+        for (name, label) in [
+            ("Funny Games (1997) - DVD.avi", "DVD"),
+            ("Event Horizon (1997) - 720p TV.mkv", "720p TV"),
+            ("Der Knochenmann (2009) - DVD - cd2.avi", "DVD"),
+        ] {
+            assert_eq!(quality(name).label().as_deref(), Some(label), "{name}");
+        }
         let first = episode("The.Wire.S01E02.The.Detail.1080p.WEB-DL.mkv").unwrap();
         let again =
             episode("The Wire/Season 01/The Wire - S01E02 - The Detail - 1080p WEB.mkv").unwrap();
@@ -1245,6 +1910,18 @@ mod tests {
         assert_eq!(first.title, again.title);
         assert_eq!(first.quality, again.quality);
         assert_eq!(first.show(), again.show());
+        // The source alone is no title.
+        for (name, title) in [
+            ("Heroes/Season 01/Heroes - S01E09 - TV.avi", None),
+            (
+                "Futurama/Season 02/Futurama - S02E05 - I Second That Emotion - DVD.mkv",
+                Some("I Second That Emotion"),
+            ),
+        ] {
+            let again = episode(name).unwrap();
+            assert_eq!(again.title.as_deref(), title, "{name}");
+            assert!(again.quality.source.is_some(), "{name}");
+        }
     }
 
     #[test]

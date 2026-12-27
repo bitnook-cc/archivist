@@ -122,6 +122,12 @@ impl Query {
                         (show, year) = (name, folder_year);
                     }
                 }
+                // One the file name has: `Ghosts/Season 1/Ghosts.2019.S01E01.mkv`.
+                let file = e
+                    .file_show
+                    .as_deref()
+                    .filter(|f| video::same_show(f, &show));
+                year = year.or(file.and_then(|f| video::split_place(f).1));
                 Some(Query::Episode {
                     show,
                     year,

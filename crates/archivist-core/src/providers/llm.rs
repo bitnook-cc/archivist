@@ -1,5 +1,7 @@
 //! The built-in LLM provider: any OpenAI-compatible `/v1/chat/completions` endpoint
-//! (Ollama, LM Studio, OpenAI, OpenRouter, a gateway). The system prompt describes
+//! (Ollama, LM Studio, OpenAI, Gemini, OpenRouter, a gateway), or Claude's own Messages
+//! API ([`Api`]; plain HTTP, as the official Rust SDK is async only and needs a newer
+//! Rust than this crate). The system prompt describes
 //! the library and the expected JSON; the user message is the [`TagRequest`] itself
 //! (relative path, metadata, optional text, known names). The answer is validated as a
 //! [`TagResponse`]; an invalid one is retried once with the validation error, then
@@ -13,14 +15,74 @@ use std::{
     time::Duration,
 };
 
+/// The Claude API version requests are written for.
+const ANTHROPIC_VERSION: &str = "2026-10-21";
+/// Room for an answer of Claude's, its thinking included (the field is required there).
+const ANTHROPIC_MAX_TOKENS: u32 = 16_000;
+
+/// The request format of an endpoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Api {
+    /// `POST /chat/completions`.
+    OpenAi,
+    /// `POST /messages`.
+    Anthropic,
+}
+
+impl Api {
+    /// `api = "…"` when given, else what the endpoint's host speaks.
+    pub fn of(endpoint: &str, api: Option<&str>) -> Result<Api> {
+        match api {
+            Some("openai") => Ok(Api::OpenAi),
+            Some("anthropic") => Ok(Api::Anthropic),
+            Some(other) => Err(Error::Provider(format!(
+                "unknown api '{other}' (openai or anthropic)"
+            ))),
+            None if secrets::origin(endpoint)? == "https://api.anthropic.com" => Ok(Api::Anthropic),
+            None => Ok(Api::OpenAi),
+        }
+    }
+
+    fn path(self) -> &'static str {
+        match self {
+            Api::OpenAi => "/chat/completions",
+            Api::Anthropic => "/messages",
+        }
+    }
+
+    /// The headers of a request: who is asking, and in which version.
+    pub fn headers(self, key: Option<&str>) -> Vec<(&'static str, String)> {
+        let mut headers = Vec::new();
+        match self {
+            Api::OpenAi => {
+                if let Some(key) = key {
+                    headers.push(("Authorization", format!("Bearer {key}")));
+                }
+            }
+            Api::Anthropic => {
+                headers.push(("anthropic-version", ANTHROPIC_VERSION.to_owned()));
+                if let Some(key) = key {
+                    headers.push(("x-api-key", key.to_owned()));
+                }
+            }
+        }
+        headers
+    }
+}
+
 pub(crate) struct LlmProvider {
     id: String,
     version: String,
+    api: Api,
     url: String,
     model: String,
     system: String,
     /// Ask for `response_format: json_object`; switched off when the server refuses it.
     json_mode: AtomicBool,
+    /// Send `temperature: 0`, or to Claude `effort: low` (sorting files needs no long
+    /// thinking); switched off when the model refuses it (newer ones take no
+    /// temperature, older ones no effort).
+    tuned: AtomicBool,
     agent: ureq::Agent,
     /// The key saved for this endpoint, if any (never one over plain HTTP to another
     /// computer).
@@ -41,10 +103,11 @@ impl LlmProvider {
         let endpoint = parsed.endpoint().unwrap_or_default();
         let origin = secrets::origin(&endpoint)?;
         let base = endpoint.trim().trim_end_matches('/');
-        let url = if base.ends_with("/chat/completions") {
+        let api = Api::of(&endpoint, parsed.def.api.as_deref())?;
+        let url = if base.ends_with(api.path()) {
             base.to_owned()
         } else {
-            format!("{base}/chat/completions")
+            format!("{base}{}", api.path())
         };
         // The request goes exactly to the origin the key was looked up for.
         debug_assert_eq!(secrets::origin(&url)?, origin);
@@ -57,10 +120,13 @@ impl LlmProvider {
         Ok(LlmProvider {
             id: id.to_owned(),
             version,
+            api,
             url,
             model: parsed.def.model.clone().unwrap_or_default(),
             system,
-            json_mode: AtomicBool::new(parsed.def.json_mode.unwrap_or(true)),
+            // Claude has no such mode: the prompt asks for JSON.
+            json_mode: AtomicBool::new(api == Api::OpenAi && parsed.def.json_mode.unwrap_or(true)),
+            tuned: AtomicBool::new(true),
             agent: http::agent(&origin, Duration::from_secs(parsed.timeout_secs())),
             key,
             media_types: parsed.def.media_types.clone(),
@@ -68,29 +134,61 @@ impl LlmProvider {
         })
     }
 
-    /// One chat completion; returns the assistant's message text.
-    fn complete(&self, messages: &[Value]) -> Result<String> {
-        loop {
-            let json_mode = self.json_mode.load(Ordering::Relaxed);
-            let mut body = json!({
-                "model": self.model,
-                "messages": messages,
-                "temperature": 0,
-                "stream": false,
-            });
-            if json_mode {
-                body["response_format"] = json!({ "type": "json_object" });
+    /// The request body for `messages` (user and assistant turns).
+    fn body(&self, messages: &[Value], json_mode: bool, tuned: bool) -> Value {
+        match self.api {
+            Api::OpenAi => {
+                let mut all = vec![json!({ "role": "system", "content": self.system })];
+                all.extend_from_slice(messages);
+                let mut body = json!({
+                    "model": self.model,
+                    "messages": all,
+                    "stream": false,
+                });
+                if tuned {
+                    body["temperature"] = json!(0);
+                }
+                if json_mode {
+                    body["response_format"] = json!({ "type": "json_object" });
+                }
+                body
             }
+            Api::Anthropic => {
+                let mut body = json!({
+                    "model": self.model,
+                    "max_tokens": ANTHROPIC_MAX_TOKENS,
+                    "system": self.system,
+                    "messages": messages,
+                });
+                if tuned {
+                    body["output_config"] = json!({ "effort": "low" });
+                }
+                body
+            }
+        }
+    }
+
+    /// One completion; returns the assistant's message text.
+    fn complete(&self, messages: &[Value]) -> Result<String> {
+        let mut json_mode = self.json_mode.load(Ordering::Relaxed);
+        let mut tuned = self.tuned.load(Ordering::Relaxed);
+        loop {
             let reply = http::post_json(
                 &self.agent,
                 &self.url,
-                &body.to_string(),
-                self.key.as_deref(),
+                &self.body(messages, json_mode, tuned).to_string(),
+                &self.api.headers(self.key.as_deref()),
             )?;
-            if reply.status == 400 && json_mode {
-                // Servers without JSON mode refuse the field: ask again without it.
-                tracing::debug!(provider = %self.id, "endpoint refused response_format");
-                self.json_mode.store(false, Ordering::Relaxed);
+            if reply.status == 400 && (json_mode || tuned) {
+                // Optional fields the server or model doesn't know are refused: ask again
+                // without the one it names, else without one after the other.
+                let named = reply.body.contains("temperature") || reply.body.contains("effort");
+                if tuned && (named || !json_mode) {
+                    tuned = false;
+                } else {
+                    json_mode = false;
+                }
+                tracing::debug!(provider = %self.id, json_mode, tuned, "endpoint refused a field");
                 continue;
             }
             if !(200..300).contains(&reply.status) {
@@ -101,12 +199,46 @@ impl LlmProvider {
                     http::excerpt(&reply.body, 300)
                 )));
             }
+            // It works like this: remember it for the next file.
+            self.json_mode.store(json_mode, Ordering::Relaxed);
+            self.tuned.store(tuned, Ordering::Relaxed);
             let value: Value = serde_json::from_str(&reply.body)
-                .map_err(|e| Error::Provider(format!("not a chat completion response: {e}")))?;
-            return value["choices"][0]["message"]["content"]
+                .map_err(|e| Error::Provider(format!("not a model's response: {e}")))?;
+            return self.text_of(&value);
+        }
+    }
+
+    /// The text of a response.
+    fn text_of(&self, value: &Value) -> Result<String> {
+        let none = || Error::Provider("the response has no message content".into());
+        match self.api {
+            Api::OpenAi => value["choices"][0]["message"]["content"]
                 .as_str()
                 .map(str::to_owned)
-                .ok_or_else(|| Error::Provider("the response has no message content".into()));
+                .ok_or_else(none),
+            Api::Anthropic => {
+                match value["stop_reason"].as_str() {
+                    Some("refusal") => {
+                        return Err(Error::Provider("the model declined to answer".into()))
+                    }
+                    Some("max_tokens") => {
+                        return Err(Error::Provider("the model's answer was cut off".into()))
+                    }
+                    _ => {}
+                }
+                // Thinking comes in blocks of its own.
+                let text: String = value["content"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|block| block["type"] == "text")
+                    .filter_map(|block| block["text"].as_str())
+                    .collect();
+                if text.trim().is_empty() {
+                    return Err(none());
+                }
+                Ok(text)
+            }
         }
     }
 }
@@ -140,10 +272,7 @@ impl TagProvider for LlmProvider {
 
     fn tag(&self, req: &TagRequest) -> Result<TagResponse> {
         let request = serde_json::to_string_pretty(req).expect("request serializes");
-        let mut messages = vec![
-            json!({ "role": "system", "content": self.system }),
-            json!({ "role": "user", "content": request }),
-        ];
+        let mut messages = vec![json!({ "role": "user", "content": request })];
         let content = self.complete(&messages)?;
         let error = match TagResponse::from_json(json_part(&content)) {
             Ok(response) => return Ok(response),

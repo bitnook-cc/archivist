@@ -2105,6 +2105,17 @@ export const mockBackend: Backend = {
     savedKeys.delete(keyFor);
     return lookupList();
   },
+  async providerModels(service, key) {
+    await delay(400);
+    if (service === "ollama") return [{ id: "qwen2.5:14b", name: null }, { id: "llama3.3", name: null }];
+    if (service === "lmstudio") throw new Error("LM Studio doesn't seem to be running on this computer. Start it and try again.");
+    if (key.trim() === "wrong") throw new Error("The service didn't accept this key. Please check that you copied all of it.");
+    // Made-up names: the real lists come from the services.
+    return [
+      { id: `${service}-large`, name: "Large" },
+      { id: `${service}-small`, name: "Small" },
+    ];
+  },
   async providerAdd(draft) {
     await delay(250);
     needNoLookupRun();

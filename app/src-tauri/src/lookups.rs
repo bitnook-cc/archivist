@@ -23,12 +23,14 @@
 //! [`service_page`] (the webview has no opener permission).
 
 use crate::{
-    dto::{Lookup, LookupDraft, LookupFailure, LookupProgress, LookupResult, LookupSkipped},
+    dto::{
+        AiModel, Lookup, LookupDraft, LookupFailure, LookupProgress, LookupResult, LookupSkipped,
+    },
     state::lock,
 };
 use archivist_core::{
     library::CONFIG_FILE,
-    providers::{self, Credential, ProviderDraft, MAX_TEXT_CHARS},
+    providers::{self, Credential, ModelsError, ProviderDraft, Service, MAX_TEXT_CHARS},
     Library, ProviderEnv, ProviderInfo, ProviderPhase, ProviderProgress, ProviderReport,
     ProviderScope, META_DIR,
 };
@@ -662,8 +664,43 @@ pub fn service_page(page: &str) -> Res<&'static str> {
         "metron-signup" => Ok("https://metron.cloud/accounts/signup/"),
         "comicvine-api" => Ok("https://comicvine.gamespot.com/api/"),
         "tmdb-api" => Ok("https://www.themoviedb.org/settings/api"),
+        "openai-keys" => Ok("https://platform.openai.com/api-keys"),
+        "claude-keys" => Ok("https://platform.claude.com/settings/keys"),
+        "gemini-keys" => Ok("https://aistudio.google.com/apikey"),
+        "openrouter-keys" => Ok("https://openrouter.ai/settings/keys"),
         _ => Err("That page can't be opened from here.".into()),
     }
+}
+
+/// The models of an AI service (by name, never a URL from the webview), for the key just
+/// typed or, when that is empty, the one saved for the service. Nothing is saved.
+pub fn models<R: Runtime>(app: &AppHandle<R>, service: &str, key: &str) -> Res<Vec<AiModel>> {
+    let service = Service::from_id(service).ok_or("Archivist doesn't know that AI service.")?;
+    let env = env(app)?;
+    let key = Some(key.trim()).filter(|k| !k.is_empty());
+    let name = service.name();
+    let models =
+        providers::service_models(service, key, env.secrets.as_ref()).map_err(|e| match e {
+            ModelsError::Unreachable(_) if service.local() => {
+                format!(
+                    "{name} doesn't seem to be running on this computer. Start it and try again."
+                )
+            }
+            ModelsError::Unreachable(why) => {
+                format!("Couldn't reach {name}. Please check your internet connection ({why}).")
+            }
+            ModelsError::KeyRefused => {
+                format!("{name} didn't accept this key. Please check that you copied all of it.")
+            }
+            ModelsError::Other(why) => format!("{name} didn't send its list of models ({why})."),
+        })?;
+    Ok(models
+        .into_iter()
+        .map(|m| AiModel {
+            id: m.id,
+            name: m.name,
+        })
+        .collect())
 }
 
 /// Add a look-up to `library.toml` (enabled, not allowed yet). Returns its id.

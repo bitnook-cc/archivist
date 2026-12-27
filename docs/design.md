@@ -578,7 +578,8 @@ one of them; the other copy is a *duplicate*: it stays where it is when its prod
 filed, and the plan preview names it ("Duplicates left in place", with the path of the
 copy that is filed). This is accepted for v1 (review D4). Zero-length files are the
 degenerate case (they would all be one blob) and are skipped by the scan
-(`ScanReport::skipped_empty`).
+(`ScanReport::skipped_empty`). Files beside videos are the exception (§6.7, "Files many
+releases share").
 
 **Roles.** Each blob has a role in its item: `main` (the file that stands for the item;
 one of them is `preferred`), `alt-format` (the same work in another file type),
@@ -1683,13 +1684,34 @@ ones for books.
 - **Names.** `Inception.2010.1080p.BluRay.x264-GRP` is a title, a year and release words
   (resolution, HDR and source are kept as the quality; the rest is dropped). Episodes are
   numbered `S01E02`, `S01E01-E02`, `1x02`, by date (`2024-03-01`), or by a number alone
-  below a show's folder, which is a guess and never accepted in bulk. The show comes from
-  the folder above a season's folder, else from the file name.
+  below a show's folder, which is a guess and never accepted in bulk. In a season's folder
+  `02.01 - The Eyes` is season 2, episode 1, and `201` is episode 1. Below a show's folder
+  a number right behind the show's name counts too (`Avatar 310 - 311`, `Universe 01 of
+  10`), as do `Part 3`, `Session 03` and `1.3 -`. The show comes from
+  the folder above a season's folder, else from the file name. A folder names the show for
+  all its seasons: `Barry (2018)` in the files below `Barry/` is `Barry` (the year still
+  goes to TMDB), and so is a shorter or abbreviated name (`video::agrees`: `MS ZETA Gundam`
+  below `Mobile Suit ZETA Gundam`), but a name with a word more is another show
+  (`Stargate Atlantis` below `Stargate`). Folders of one episode (`EP01 - Title/`), for
+  extras and what is in them never name a show.
 - **Items.** One per movie, holding its versions (`1080p`, `2160p`, a director's cut) and
-  parts (`cd1`, `cd2`); one per episode; one per extra of a show. A file belongs to the
+  parts (`cd1`, `cd2`); one per episode; one per extra of a show. Files of one folder that
+  only seem to have the same episode number (nothing spells out `S01E02`) are versions
+  only when their titles agree. An undecided item that holds several movies or episodes
+  (joined by an older version) is taken apart by the next scan (`Group::take_out`). A file belongs to the
   video it is named after (`Heat.en.srt`, `Heat-poster.jpg`), else to the movie whose own
-  folder it is in (`Subs/`, `Sample/`, `poster.jpg`). Loose movies in one folder take only
-  what is named after them.
+  folder it is in (`Subs/`, `Sample/`, `poster.jpg`): one named after the movie, or with no
+  other movie in it or below. A subtitle, picture or `.nfo` for an episode's number belongs
+  to that episode (`Subtitles/English/Part 1.srt`); pictures and notes about a season or
+  show belong to its first episode and are not moved with it
+  (`video::belongs_to_episode`). Several movies in one folder take only what is named after
+  them. A scan groups as it goes (`analyze::group_videos`), so subtitles are not listed as
+  items while it runs.
+- **Files many releases share** (the same advert or subtitles). The content belongs to one
+  movie (§4), but every folder has its own copy: movies are never joined through one, the
+  copies are no duplicates and put no movie in another one's folder
+  (`bulk::SHARED_SQL`), and filing takes each copy along with the movie it lies beside
+  (`plan::share_files`). The other movies' Details don't list it.
 - **Show-level files** (`poster.jpg`, `tvshow.nfo`, `season01-poster.jpg`) belong to no
   episode: the TV preset ignores them, so they are neither catalogued nor moved. They
   still serve as covers.
@@ -1700,7 +1722,9 @@ ones for books.
 - **Filing** renders the template once per video, with the quality, cut and part of that
   file. What belongs to a video goes with it: named after it keeps its ending on the new
   name, everything else keeps its place in the movie's folder; beside an episode, which
-  shares its folder, it is put behind the episode's name (`plan::companion_target`).
+  shares its folder, it is put behind the episode's name (`plan::companion_target`). Extras of two seasons with one name get their season in
+  front (`plan::tell_extras_apart`). An extra's title is its file name without the
+  show's name in front and release words (`video::extra_name`); its file keeps its name.
 - **Covers** are the pictures beside a video, `<name>-poster`, `poster`, `folder`, `cover`
   first, then the season's and the show's. The video itself is never opened. "No picture"
   is remembered for 10 minutes only, since one can be added without the video changing.
@@ -1787,7 +1811,7 @@ built-in evidence (a file name, a folder) still adds up.
 | Kind | How it runs | Status |
 |------|-------------|--------|
 | **command** | `command = [argv…]`, no shell, in a fresh empty folder outside the library (relative arguments naming library files or folders are passed absolute; `ARCHIVIST_LIBRARY` names the library; `PYTHONDONTWRITEBYTECODE=1`, `NODE_PATH` unset; `PYTHONSAFEPATH=1` only for a script at the top of the library, so a script in a folder of its own, all of which is approved, can import its siblings). **The program** (review P2): a bare name (`python`) is the system's `PATH` search; a path inside the library is resolved by Archivist to the exact file that runs, Windows' rule included (`tools/tag` → `tools\tag.exe` when that exists; `run.bat` → `run.bat.exe` if there is one), must exist, is part of the approval hash, and is passed as a full path so the system adds nothing; an absolute path elsewhere must exist when it runs; a relative path climbing out of the library is invalid. Optional `files = [...]`: more library files or folders it loads (part of the approval, see §7.3). `TagRequest` JSON on stdin, `TagResponse` JSON on stdout. Timeout (default 60 s, at most 600 s, then the command and everything it started are killed: a Windows Job Object with kill-on-close that the process joins before it runs (created suspended, assigned, resumed), a Unix process group; leftovers are also killed when the command exits, and cancelling a run stops a running command at once), stdout ≤ 4 MiB, a non-zero exit is an error with an excerpt of stderr. No console window on Windows. | done |
-| **llm** | OpenAI-compatible `POST {endpoint}/chat/completions` (`endpoint` usually ends in `/v1`), `model`, temperature 0, `response_format: json_object` (dropped automatically when the server answers 400; `json_mode = false` turns it off). System prompt: a built-in one per library type (comics, ttrpg, books, generic) or `prompt = "…"` (`{type}`, `{levels}` expand); the user message is the `TagRequest` JSON. The answer's JSON object is taken out of code fences/chatter and validated; an invalid one is retried once with the validation error, then reported. Default timeout 120 s, concurrency 1. | done |
+| **llm** | OpenAI-compatible `POST {endpoint}/chat/completions` (`endpoint` usually ends in `/v1`), `model`, temperature 0, `response_format: json_object` (each dropped automatically when the server answers 400, as newer models take no temperature; `json_mode = false` turns the latter off). Claude is asked through its own Messages API (`POST {endpoint}/messages`, low effort), chosen by the host `api.anthropic.com` or `api = "anthropic"`: its OpenAI-compatible layer is meant for testing only. A refusal or a cut-off answer counts as a failed file. The app's "Add an AI model" offers OpenAI, Claude, Gemini, OpenRouter, Ollama and LM Studio by name (`providers::Service`: address, list of models) and any other address by hand. System prompt: a built-in one per library type (comics, ttrpg, books, generic) or `prompt = "…"` (`{type}`, `{levels}` expand); the user message is the `TagRequest` JSON. The answer's JSON object is taken out of code fences/chatter and validated; an invalid one is retried once with the validation error, then reported. Default timeout 120 s, concurrency 1. | done |
 | **openlibrary** (built-in, books) | ISBN (10/13) from the signals → `GET {endpoint}/api/books?bibkeys=ISBN:…&format=json&jscmd=details` (default endpoint `https://openlibrary.org`, injectable for tests) → author, series (+ index), title, year, publisher, and the edition's first cover id (`details.covers`; `-1` means none). No key; files without an ISBN make no request. Can be enabled by id alone (`enabled = ["openlibrary"]`). **Covers** (§3, Thumbnails: only for files without a cover of their own): `GET https://covers.openlibrary.org/b/id/<id>-L.jpg?default=false` — by id, because Open Library rate-limits cover requests by ISBN (about 100 per 5 minutes per IP) but not by id; `default=false` makes a missing cover a 404 instead of a placeholder image. That host answers with a redirect to the Internet Archive (`archive.org/download/…`, then `ia<n>.us.archive.org/view_archive.php?…`), so the provider follows up to 4 redirects itself, each only over HTTPS to exactly `covers.openlibrary.org`, `archive.org` or a `*.archive.org` host without a port; anything else fails that cover with a plain error. The provider's own agent still follows no redirects, and the books API origin check is unchanged. With another endpoint (a mirror, the tests' mock) covers come from `<endpoint>/b/id/…` and may redirect only within its own origin. Cover downloads are spaced by a limiter (250 ms apart, at most 100 a minute; none for endpoints on this machine), a `429` holds it for `Retry-After`. Provider version `ol2-…` (answers cached before lack the cover id and are asked once more). | done |
 | **metron** (built-in, comics) | Login (§7.3). `GET {endpoint}/api/series/?name=<series>` (≤ 3 pages, `next` followed only on the same origin) → `GET /api/issue/?series_id=<id>&number=<n>` → `GET /api/issue/<id>/` (title, credits, arcs, characters, teams, universes, imprint, series genres). Default endpoint `https://metron.cloud`. | done (mock-tested; not run against the live service) |
 | **comicvine** (built-in, comics) | API key (§7.3), sent as `api_key=` with `format=json` and a `field_list`: `GET {endpoint}/api/volumes/?filter=name:<series>` → `GET /api/issues/?filter=volume:<id>,issue_number:<n>` → `GET /api/issue/4000-<id>/` (tags; `details = false` leaves it out); publisher and series start year from the volume. Default endpoint `https://comicvine.gamespot.com`. | done (mock-tested; not run against the live service) |
@@ -2404,6 +2428,11 @@ Screens:
    hint), the toolbar no Organize button or review nudge, and Details no suggested place,
    "Choose a place…", look-up button or "Why here?" (a place an item already has stays
    shown, read-only).
+   **Look-ups for filed items.** All items (and Shows) offers
+   "Ask TMDB…" for the whole library, after a confirmation that names the count and any
+   model that may charge for it; selected items and a single item in Details can be asked
+   about too. Filed items get tags, details and a missing cover, but keep their place:
+   only undecided items get suggestions (§5).
    **Missing files.** An item whose file is gone from disk shows "Not in the library
    folder any more" in Details with **Remove from library…**; its right-click menu has the
    same entry, and the Missing list has **Remove all…**. After a confirmation, the core

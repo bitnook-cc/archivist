@@ -884,6 +884,7 @@ impl Library {
             progress,
             cancel,
             false,
+            crate::video::Shelf::of_schema(&self.config.schema),
         )
     }
 
@@ -903,6 +904,7 @@ impl Library {
             progress,
             cancel,
             true,
+            crate::video::Shelf::of_schema(&self.config.schema),
         )
     }
 

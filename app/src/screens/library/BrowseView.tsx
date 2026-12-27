@@ -11,7 +11,7 @@ import { ItemGrid } from "./ItemGrid";
 import { ItemTable } from "./ItemTable";
 import { ScanBanner } from "./ScanBanner";
 import { SelectionBar } from "./CloudActions";
-import { AskLookupsButton } from "./AskLookups";
+import { AskAllButton, AskLookupsButton } from "./AskLookups";
 import { LookupHint } from "./LookupBanner";
 import { AssistantHint } from "./AssistantHint";
 import { useItemList, useOnShows, useSearchScope } from "./useItemList";
@@ -204,6 +204,8 @@ export const BrowseView = forwardRef<HTMLInputElement>(function BrowseView(_prop
             <AskLookupsButton scope={{ kind: "inbox" }} count={(stats.data?.unsorted ?? 0) + (stats.data?.review ?? 0)} />
           )
         )}
+        {/* The whole library, filed items too. Some of them: select them. */}
+        {!search && !inside && !filters.length && (view.kind === "shows" || (view.kind === "list" && view.list === "all")) && <AskAllButton count={stats.data?.all ?? 0} />}
         {view.kind === "folder" && <FolderTagMenu path={view.path} />}
         {/* Missing files: forget them all at once (each one is also in its right-click menu). */}
         {missingList && (

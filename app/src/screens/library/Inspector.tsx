@@ -130,12 +130,13 @@ function InspectorBody({ item }: { item: Item }) {
             </Button>
           </>
         )}
-        {(item.status === "inbox" || item.status === "proposed") && !item.onlineOnly && organize && (
-          <div className="insp__ask">
-            <AskLookupsButton scope={{ kind: "items", uids: [item.uid] }} count={1} single size="sm" />
-          </div>
-        )}
       </section>
+      )}
+      {/* Filed items too: they keep their place, and can get tags and a cover. */}
+      {!item.onlineOnly && !item.missing && (
+        <div className="insp__ask">
+          <AskLookupsButton scope={{ kind: "items", uids: [item.uid] }} count={1} single size="sm" />
+        </div>
       )}
       <HierarchyPicker
         open={picking}

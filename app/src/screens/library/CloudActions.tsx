@@ -12,6 +12,7 @@ import { askCloud, useCloud } from "../../state/cloud";
 import { askTagging } from "../../state/tagging";
 import { useUI } from "../../state/store";
 import { Button, Dialog, DropdownMenu, IconButton, Loading, ProgressBar, toast } from "../../ui";
+import { AskLookupsButton } from "./AskLookups";
 import { areVideos, markEntries } from "./ReadMark";
 
 /** What a request would do (for a button's size, or its confirmation). */
@@ -72,6 +73,7 @@ export function SelectionActions({ uids, stretch }: { uids: string[]; stretch?: 
       <Button size="sm" variant={stretch ? "secondary" : "ghost"} icon={<X size={14} />} onClick={() => askTagging({ kind: "remove", uids })}>
         Remove tag…
       </Button>
+      <AskLookupsButton scope={{ kind: "items", uids }} count={uids.length} size="sm" />
       {!running && !!download.data?.files && (
         <Button size="sm" variant="secondary" icon={<CloudDownload size={14} />} onClick={() => askCloud("download", scope)}>
           {downloadSomeLabel(download.data.files, download.data.bytes)}

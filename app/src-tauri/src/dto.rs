@@ -987,6 +987,15 @@ pub enum LookupDraft {
     Tmdb,
 }
 
+/// A model an AI service offers (`provider_models`).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiModel {
+    pub id: String,
+    /// Its plain name ("Claude Opus 5.6"), when the service gives one.
+    pub name: Option<String>,
+}
+
 /// A look-up skipped by a run because its login or key isn't saved.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]

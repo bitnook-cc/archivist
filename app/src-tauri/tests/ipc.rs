@@ -1714,6 +1714,12 @@ fn lookups_need_consent_and_run_in_the_background() {
         "{text}"
     );
 
+    // Models are listed for a service by name, never for an address from the page.
+    for service in ["https://elsewhere.example/v1", "nobody"] {
+        let args = json!({ "service": service, "key": "sk-secret" });
+        assert!(h.call("provider_models", args).is_err());
+    }
+
     // Keys: only for the address the user was shown; never sent back.
     let wrong = h.call(
         "provider_set_key",

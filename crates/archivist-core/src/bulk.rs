@@ -21,19 +21,34 @@ use crate::{
 };
 use rusqlite::{params, Connection};
 use serde::Serialize;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    sync::LazyLock,
+};
 
 /// Tag source of folder rules.
 pub const SOURCE_FOLDER: &str = "folder";
 
+/// SQL condition on a location `l` of a blob `b`: in a library of videos, one of several
+/// copies of a file that belongs to a video. Every release has the same advert, so where
+/// its copies lie says nothing about the movie that has it, and they are no duplicates.
+pub(crate) const SHARED_SQL: &str = "(b.role = 'extra'
+  AND EXISTS (SELECT 1 FROM node_types WHERE id IN ('movie', 'show') AND hierarchical = 1)
+  AND EXISTS (SELECT 1 FROM locations o
+              WHERE o.hash = b.hash AND o.path <> l.path AND o.state <> 'excluded'))";
+
 /// Every item's file paths (`item_id`, `path`): its content's locations and its
-/// online-only files never read, missing ones included.
-pub(crate) const ITEM_PATHS_SQL: &str = "
+/// online-only files never read, missing ones included; without the places of shared files ([`SHARED_SQL`]).
+pub(crate) static ITEM_PATHS_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "
 SELECT b.item_id AS item_id, l.path AS path FROM locations l JOIN blobs b ON b.hash = l.hash
-WHERE b.item_id IS NOT NULL AND l.state <> 'excluded'
+WHERE b.item_id IS NOT NULL AND l.state <> 'excluded' AND NOT {SHARED_SQL}
 UNION ALL
 SELECT l.item_id AS item_id, l.path AS path FROM locations l
-WHERE l.hash IS NULL AND l.item_id IS NOT NULL AND l.state <> 'excluded'";
+WHERE l.hash IS NULL AND l.item_id IS NOT NULL AND l.state <> 'excluded'"
+    )
+});
 
 /// SQL condition: `path` is under folder parameter `?{n}` (`''` = the whole library).
 pub(crate) fn under_sql(n: usize) -> String {
@@ -54,7 +69,8 @@ pub fn folder_key(folder: &str) -> String {
 pub(crate) fn items_under(conn: &Connection, folder: &str) -> Result<Vec<i64>> {
     let folder = folder_key(folder);
     let sql = format!(
-        "SELECT DISTINCT item_id FROM ({ITEM_PATHS_SQL}) WHERE {} ORDER BY item_id",
+        "SELECT DISTINCT item_id FROM ({}) WHERE {} ORDER BY item_id",
+        *ITEM_PATHS_SQL,
         under_sql(1)
     );
     let ids = conn
@@ -142,7 +158,7 @@ impl Catalog {
     /// under it, by path.
     pub fn folders(&self) -> Result<Vec<FolderInfo>> {
         let mut under: HashMap<String, HashSet<i64>> = HashMap::new();
-        let mut stmt = self.conn().prepare_cached(ITEM_PATHS_SQL)?;
+        let mut stmt = self.conn().prepare_cached(&ITEM_PATHS_SQL)?;
         let mut rows = stmt.query([])?;
         while let Some(r) = rows.next()? {
             let item: i64 = r.get(0)?;

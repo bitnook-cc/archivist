@@ -13,10 +13,11 @@ use crate::{
     video::{self, Shelf, MOVIE, SEASON, SHOW},
 };
 use serde_json::{Map, Value};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
-/// Files with this key in one folder are versions (or parts) of one movie or episode.
-type Key = (String, String);
+/// Files with this key in one folder are versions (or parts) of one movie or episode:
+/// title and year, or show, episode, and its title when the number is only guessed at.
+type Key = (String, String, String);
 
 /// What a video in a video library is, for grouping.
 struct Main {
@@ -33,7 +34,7 @@ fn split_path(path: &str) -> (&str, &str) {
 }
 
 fn main_of(shelf: Shelf, index: usize, path: &str) -> Option<Main> {
-    if !video::is_video(path) || video::is_extra(path) {
+    if !video::is_video(path) || shelf == Shelf::Movies && video::is_extra(path) {
         return None;
     }
     let (key, part, cut) = match shelf {
@@ -41,11 +42,22 @@ fn main_of(shelf: Shelf, index: usize, path: &str) -> Option<Main> {
             let m = video::movie(path)?;
             let (title, year) = m.key();
             let year = year.map(|y| y.to_string()).unwrap_or_default();
-            ((title, year), m.part.unwrap_or(0), m.cut.is_some())
+            (
+                (title, year, String::new()),
+                m.part.unwrap_or(0),
+                m.cut.is_some(),
+            )
         }
         Shelf::Shows => {
+            // An extra has no code.
             let e = video::episode(path)?;
-            ((normalize_name(e.show()?), e.code()?), 0, false)
+            // `02 - The Eyes` and `02 - Slow Love` can't be versions of one episode: the
+            // number means something else. Only a spelled-out S01E02 is trusted alone.
+            let title = match &e.title {
+                Some(title) if !video::spells_number(path) => normalize_name(title),
+                _ => String::new(),
+            };
+            ((normalize_name(e.show()?), e.code()?, title), 0, false)
         }
     };
     let lines = video::quality(path)
@@ -65,7 +77,10 @@ fn main_of(shelf: Shelf, index: usize, path: &str) -> Option<Main> {
 /// one folder, and everything beside them that is theirs: subtitles, `.nfo` files,
 /// posters, trailers. Theirs are files named after the video (`Heat.en.srt`,
 /// `Subs/Heat/2_English.srt`), and everything in a folder that is the movie's (or one
-/// episode's) own.
+/// episode's) own: named after it, or for movies, with no other movie in it.
+///
+/// A file whose content also lies beside another video (the same advert in every release)
+/// stays with the video that has it: two movies are never joined through it.
 pub(super) fn plan(files: &[FileRef], shelf: Shelf) -> Vec<Group> {
     // Folder → its movies or episodes.
     let mut folders: BTreeMap<&str, BTreeMap<Key, Vec<Main>>> = BTreeMap::new();
@@ -85,9 +100,27 @@ pub(super) fn plan(files: &[FileRef], shelf: Shelf) -> Vec<Group> {
     // Stems of the videos per folder, longest first, and the folders with one owner.
     let mut stems: HashMap<&str, Vec<(&str, usize)>> = HashMap::new();
     let mut owned: HashMap<&str, usize> = HashMap::new();
+    // The episodes per folder by number; `None`: two with the same.
+    let mut codes: HashMap<(&str, &str), Option<usize>> = HashMap::new();
+    // Every folder of one show → its first episode.
+    let mut firsts: HashMap<&str, Option<(usize, &str)>> = HashMap::new();
+    // Folders with movies in folders below them.
+    let mut deeper: HashSet<&str> = HashSet::new();
+    for dir in folders.keys() {
+        let mut dir = *dir;
+        while !dir.is_empty() {
+            dir = split_path(dir).0;
+            if !deeper.insert(dir) {
+                break;
+            }
+        }
+    }
+    // The items that have a video already, and whose it is. `None`: several movies' or
+    // episodes', joined by an older version; they are taken apart.
+    let mut holders: HashMap<i64, Option<usize>> = HashMap::new();
     for (dir, by_key) in &mut folders {
         let alone = by_key.len() == 1;
-        for ((title, code), mains) in by_key {
+        for ((title, code, _), mains) in by_key {
             // The first part of the plain cut in the best picture stands for the item.
             mains.sort_by(|a, b| {
                 (a.part > 1, a.cut, std::cmp::Reverse(a.lines), a.part)
@@ -107,13 +140,40 @@ pub(super) fn plan(files: &[FileRef], shelf: Shelf) -> Vec<Group> {
                 })
                 .collect();
             for m in mains.iter() {
+                if let Some(item) = files[m.index].item {
+                    let group = groups.len();
+                    holders
+                        .entry(item)
+                        .and_modify(|g| *g = g.filter(|&g| g == group))
+                        .or_insert(Some(group));
+                }
                 let name = split_path(&files[m.index].path).1;
                 stems
                     .entry(dir)
                     .or_default()
                     .push((video::stem(name), groups.len()));
             }
-            if alone && is_own_folder(shelf, split_path(dir).1, title, code) {
+            if shelf == Shelf::Shows {
+                let group = groups.len();
+                codes
+                    .entry((dir, code))
+                    .and_modify(|g| *g = None)
+                    .or_insert(Some(group));
+                let mut around = *dir;
+                while !around.is_empty() {
+                    firsts
+                        .entry(around)
+                        .and_modify(|first| *first = first.filter(|(_, show)| show == title))
+                        .or_insert(Some((group, title)));
+                    around = split_path(around).0;
+                }
+            }
+            let name = split_path(dir).1;
+            let only = shelf == Shelf::Movies
+                && !name.is_empty()
+                && !video::is_junk(name)
+                && !deeper.contains(dir);
+            if alone && (only || is_own_folder(shelf, name, title, code)) {
                 owned.insert(dir, groups.len());
             }
             groups.push(Group::of(members));
@@ -122,16 +182,100 @@ pub(super) fn plan(files: &[FileRef], shelf: Shelf) -> Vec<Group> {
     for list in stems.values_mut() {
         list.sort_by_key(|(stem, _)| std::cmp::Reverse(stem.len()));
     }
+    let join = |groups: &mut Vec<Group>, i: usize, group: usize| {
+        let holder = files[i].item.and_then(|item| holders.get(&item));
+        if holder.is_none_or(|h| h.is_none_or(|h| h == group)) {
+            groups[group].members.push((i, "extra"));
+        }
+    };
+    let mut rest: Vec<usize> = Vec::new();
+    // A show's extras are items of their own, with what is named after them.
+    let mut extras: HashMap<&str, Vec<(&str, usize)>> = HashMap::new();
     for (i, file) in files.iter().enumerate() {
         if taken[i] {
             continue;
         }
-        if let Some(group) = owner(&file.path, &stems, &owned) {
-            groups[group].members.push((i, "extra"));
+        let is_video = video::is_video(&file.path);
+        let numbers = (!is_video).then_some(&codes);
+        if let Some(group) = owner(&file.path, &stems, &owned, numbers) {
+            join(&mut groups, i, group);
+        } else if shelf == Shelf::Shows && is_video && video::is_show_extra(&file.path) {
+            let (dir, name) = split_path(&file.path);
+            let list = extras.entry(dir).or_default();
+            list.push((video::stem(name), groups.len()));
+            groups.push(Group::of(vec![(i, "main")]));
+        } else if !is_video {
+            rest.push(i);
         }
     }
-    groups.retain(|g| g.members.len() > 1);
+    for i in rest {
+        let path = files[i].path.as_str();
+        let (dir, name) = split_path(path);
+        let named = extras.get(dir).and_then(|list| {
+            list.iter()
+                .filter(|(stem, _)| video::companion_suffix(stem, name).is_some())
+                .max_by_key(|(stem, _)| stem.len())
+        });
+        if let Some(&(_, group)) = named {
+            join(&mut groups, i, group);
+            continue;
+        }
+        // Pictures and notes about a season or the whole show go with its first episode
+        // (and stay where they are when it is filed). A subtitle for no episode is shown.
+        if shelf != Shelf::Shows || video::is_subtitle(path) {
+            continue;
+        }
+        // What the `.nfo` of an episode that is not there says is not about the first one.
+        if path.to_lowercase().ends_with(".nfo") && video::companion_number(dir, name).is_some() {
+            continue;
+        }
+        let mut around = dir;
+        while !around.is_empty() {
+            if let Some(first) = firsts.get(around) {
+                if let Some((group, _)) = first {
+                    join(&mut groups, i, *group);
+                }
+                break;
+            }
+            around = split_path(around).0;
+        }
+    }
+    // The first keeps the item, every other gets one of its own.
+    let mut kept: HashSet<i64> = HashSet::new();
+    for group in &mut groups {
+        let shared = group.members.iter().find_map(|&(i, _)| {
+            let item = files[i].item.filter(|_| taken[i] && files[i].groupable)?;
+            holders
+                .get(&item)
+                .is_some_and(Option::is_none)
+                .then_some(item)
+        });
+        group.take_out = shared.is_some_and(|item| !kept.insert(item));
+    }
+    groups.retain(|g| g.members.len() > 1 || g.take_out);
     groups
+}
+
+/// Which video each file of `paths` belongs to, copies included: path → its video's path.
+pub(crate) fn companions(paths: &[String], shelf: Shelf) -> HashMap<String, String> {
+    let files: Vec<FileRef> = paths
+        .iter()
+        .map(|path| FileRef {
+            hash: crate::hash::ContentHash([0; 32]),
+            path: path.clone(),
+            groupable: true,
+            attachable: true,
+            item: None,
+        })
+        .collect();
+    let mut out = HashMap::new();
+    for group in plan(&files, shelf) {
+        let main = &files[group.members[0].0].path;
+        for (i, _) in &group.members[1..] {
+            out.insert(files[*i].path.clone(), main.clone());
+        }
+    }
+    out
 }
 
 /// Whether the folder `name` is there for this one movie or episode, so everything in
@@ -145,17 +289,23 @@ fn is_own_folder(shelf: Shelf, name: &str, title: &str, code: &str) -> bool {
             folder == title && year.is_none_or(|y| code.is_empty() || y == code)
         }),
         // `The.Wire.S01E02.1080p-GRP/`, never a season or show folder.
-        Shelf::Shows => video::episode(&format!("{name}.mkv"))
-            .is_some_and(|e| e.code().as_deref() == Some(code)),
+        Shelf::Shows => {
+            video::episode(&format!("{name}.mkv"))
+                .is_some_and(|e| e.code().as_deref() == Some(code))
+                || video::episode_folder(name)
+                    .is_some_and(|n| code.ends_with(&format!("E{n:02}")) && !code.contains("-E"))
+        }
     }
 }
 
 /// The group a file beside videos belongs to: the video it is named after, looking
-/// outwards from its folder, else the one its folder is for.
+/// outwards from its folder, else the one its folder is for, else (`codes`) the episode
+/// whose number it has.
 fn owner(
     path: &str,
     stems: &HashMap<&str, Vec<(&str, usize)>>,
     owned: &HashMap<&str, usize>,
+    codes: Option<&HashMap<(&str, &str), Option<usize>>>,
 ) -> Option<usize> {
     let mut dir = split_path(path).0;
     loop {
@@ -173,6 +323,12 @@ fn owner(
         }
         if let Some(&group) = owned.get(dir) {
             return Some(group);
+        }
+        if let Some(codes) = codes.filter(|c| !c.is_empty() && stems.contains_key(dir)) {
+            let number = video::companion_number(dir, split_path(path).1).and_then(|n| n.code());
+            if let Some(Some(group)) = number.as_deref().and_then(|code| codes.get(&(dir, code))) {
+                return Some(*group);
+            }
         }
         // Another movie's or episode's folder between: not a companion of one above.
         if dir.is_empty() || stems.contains_key(dir) {
@@ -332,7 +488,7 @@ pub(super) fn build(vocab: &Vocab, shelf: Shelf, input: &ItemInput<'_>) -> Evide
             if let Some(e) = &named {
                 // The show's folder, unless the file name knows better (a genre folder).
                 let agree = match (&e.folder_show, &e.file_show) {
-                    (Some(a), Some(b)) => video::same_show(a, b),
+                    (Some(folder), Some(file)) => video::agrees(file, folder),
                     _ => false,
                 };
                 sure |= agree || e.season_folder || e.folder_show.is_none();
@@ -495,6 +651,34 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_with_one_movie_is_its_own_whatever_its_name() {
+        let groups = grouped(
+            Shelf::Movies,
+            &[
+                "Audition 1999 720p/Audition [Odishon] (1999).mp4",
+                "Audition 1999 720p/Subtitles/Greek.srt",
+                "Audition 1999 720p/read me.nfo",
+                "Box/Alien (1979).mkv",
+                "Box/Aliens (1986)/Aliens (1986).mkv",
+                "Box/box.jpg",
+                "Movies/Heat (1995).mkv",
+                "Movies/scan.jpg",
+                "Two/A (2001).mkv",
+                "Two/B (2002).mkv",
+                "Two/both.jpg",
+            ],
+        );
+        assert_eq!(
+            groups,
+            [[
+                "main:Audition 1999 720p/Audition [Odishon] (1999).mp4",
+                "extra:Audition 1999 720p/Subtitles/Greek.srt",
+                "extra:Audition 1999 720p/read me.nfo",
+            ]]
+        );
+    }
+
+    #[test]
     fn episodes_take_their_subtitles_and_stay_apart() {
         let groups = grouped(
             Shelf::Shows,
@@ -506,6 +690,8 @@ mod tests {
                 "Dark/Season 1/Dark S01E03.mkv",
                 "Dark/Season 1/Subs/Dark S01E03/2_English.srt",
                 "Dark/Season 1/notes.nfo",
+                "Dark/Season 1/Dark S01E09.nfo",
+                "Dark/Season 1/Dark S01E09.de.srt",
                 "Dark.S01E04.720p-GRP/dark.104.mkv",
                 "Dark.S01E04.720p-GRP/grp.nfo",
             ],
@@ -519,7 +705,8 @@ mod tests {
                 ],
                 vec![
                     "main:Dark/Season 1/Dark S01E01.mkv",
-                    "extra:Dark/Season 1/Dark S01E01.de.srt"
+                    "extra:Dark/Season 1/Dark S01E01.de.srt",
+                    "extra:Dark/Season 1/notes.nfo"
                 ],
                 vec![
                     "main:Dark/Season 1/Dark S01E02.mkv",

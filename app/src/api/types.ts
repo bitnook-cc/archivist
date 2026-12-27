@@ -992,7 +992,17 @@ export interface Lookups {
 export type LookupDraft = { kind: "llm"; address: string; model: string; textChars: number } | { kind: "openlibrary" } | { kind: "metron" } | { kind: "comicvine" } | { kind: "tmdb" };
 
 /** Sign-up pages the app can open in the system browser (by name; the shell knows the URLs). */
-export type ServicePage = "metron-signup" | "comicvine-api" | "tmdb-api";
+export type ServicePage = "metron-signup" | "comicvine-api" | "tmdb-api" | "openai-keys" | "claude-keys" | "gemini-keys" | "openrouter-keys";
+
+/** AI services whose models can be listed (by name; the shell knows their addresses). */
+export type AiService = "openai" | "claude" | "gemini" | "openrouter" | "ollama" | "lmstudio";
+
+/** A model an AI service offers. */
+export interface AiModel {
+  id: string;
+  /** Its plain name ("Claude Opus 5.6"), when the service gives one. */
+  name: string | null;
+}
 
 export type LookupScope = { kind: "inbox" } | { kind: "items"; uids: string[] } | { kind: "all" };
 
