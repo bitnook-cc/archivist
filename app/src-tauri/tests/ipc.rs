@@ -1693,7 +1693,7 @@ fn lookups_need_consent_and_run_in_the_background() {
     assert_eq!(ol["name"], "Open Library");
     assert_eq!(
         ol["summary"],
-        "Looks up books by their ISBN at https://openlibrary.org."
+        "Looks up books by their ISBN, or their title and author, at https://openlibrary.org."
     );
     let added = h.ok(
         "provider_add",
@@ -3716,5 +3716,109 @@ fn missing_items_can_be_removed() {
     assert_eq!(
         (stats["missing"].clone(), stats["all"].as_u64().unwrap()),
         (json!(0), all - 2)
+    );
+}
+
+/// Posters a look-up downloads reach the page as they arrive (`thumbs://ready`), before
+/// the run is over.
+#[test]
+fn a_look_up_announces_posters_as_they_arrive() {
+    use archivist_core::providers::{set_key_in, Approvals, MemorySecrets};
+    use std::io::{BufRead, BufReader, Write};
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("Movies");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(root.join("Heat (1995).mkv"), b"heat").unwrap();
+
+    // TMDB, as far as one film needs it.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut lines = BufReader::new(stream.try_clone().unwrap()).lines();
+            let first = lines.next().unwrap().unwrap();
+            for line in lines {
+                if line.unwrap().is_empty() {
+                    break;
+                }
+            }
+            let (kind, body) = if first.contains("/images/heat.jpg") {
+                let mut png = std::io::Cursor::new(Vec::new());
+                image::DynamicImage::new_rgb8(40, 60)
+                    .write_to(&mut png, image::ImageFormat::Png)
+                    .unwrap();
+                ("image/png", png.into_inner())
+            } else if first.contains("/3/search/movie") {
+                let found = json!({ "results": [{ "id": 949, "title": "Heat", "release_date": "1995-12-15", "popularity": 60.0 }] });
+                ("application/json", found.to_string().into_bytes())
+            } else {
+                let film = json!({ "title": "Heat", "release_date": "1995-12-15", "poster_path": "/heat.jpg" });
+                ("application/json", film.to_string().into_bytes())
+            };
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(head.as_bytes());
+            let _ = stream.write_all(&body);
+        }
+    });
+
+    let h = Harness::new(&tmp.path().join("config"));
+    // Never this user's approval file or keychain.
+    let env = archivist_core::ProviderEnv::new(
+        Approvals::at(tmp.path().join("approvals.json")),
+        Arc::new(MemorySecrets::new()),
+    );
+    set_key_in(
+        env.secrets.as_ref(),
+        &origin,
+        "0123456789abcdef0123456789abcdef",
+    )
+    .unwrap();
+    provider_env(&h.app, env);
+    h.create(&root, "movies");
+    let path = root.join(".archivist").join("library.toml");
+    let text = fs::read_to_string(&path).unwrap();
+    let base = text.split("\n[providers]").next().unwrap();
+    fs::write(
+        &path,
+        format!("{base}\n[providers]\nenabled = [\"tmdb\"]\n\n[providers.tmdb]\nkind = \"tmdb\"\nendpoint = \"{origin}\"\n"),
+    )
+    .unwrap();
+    confirm_lookups(&h.app, true);
+    let list = h.ok("providers_list", json!({}));
+    let hash = lookup(&list, "tmdb")["configHash"].clone();
+    h.ok(
+        "provider_allow",
+        json!({ "id": "tmdb", "configHash": hash }),
+    );
+
+    h.ok("providers_run", json!({ "scope": { "kind": "all" } }));
+    let events = h.wait_providers();
+    let done = events.last().unwrap();
+    assert_eq!(done["phase"], "done", "{events:?}");
+    assert_eq!(done["result"]["covers"], 1, "{done}");
+    // Sent before the terminal event, so it is already here.
+    let ready: Vec<Value> = h
+        .thumb_events
+        .try_iter()
+        .flat_map(|e| e["items"].as_array().unwrap().clone())
+        .collect();
+    assert_eq!(ready.len(), 1, "{ready:?}");
+    let poster = std::path::PathBuf::from(ready[0]["thumb"].as_str().unwrap());
+    assert!(poster.is_file(), "{ready:?}");
+    assert!(ready[0]["thumbLarge"].is_string(), "{ready:?}");
+    // The same item and picture the list shows.
+    let page = h.ok(
+        "items_query",
+        json!({ "query": { "list": "all", "limit": 10 } }),
+    );
+    let item = &page["items"][0];
+    assert_eq!(
+        (&item["uid"], &item["thumb"]),
+        (&ready[0]["uid"], &ready[0]["thumb"]),
+        "{page}"
     );
 }

@@ -270,6 +270,10 @@ impl TagProvider for LlmProvider {
         self.wants
     }
 
+    fn is_model(&self) -> bool {
+        true
+    }
+
     fn tag(&self, req: &TagRequest) -> Result<TagResponse> {
         let request = serde_json::to_string_pretty(req).expect("request serializes");
         let mut messages = vec![json!({ "role": "user", "content": request })];
@@ -333,7 +337,7 @@ not know it. Never invent ISBNs or years.\n\n",
     pub const GENERIC: &str = with_common!("");
     pub const COMICS: &str = with_common!(
         "Comics: publisher is the company (Marvel, DC, Image); series is the series name \
-without volume or issue numbers. Fields: volume, issue, year, title (story title)."
+without volume or issue numbers, as comic databases list it. Fields: volume, issue, year, title (story title)."
     );
     pub const TTRPG: &str = with_common!(
         "Tabletop RPGs: system is the game (D&D, Pathfinder), edition its edition (5e, 2e) \
@@ -341,17 +345,19 @@ with the system as parent, category the kind of book (Core Rulebook, Adventure, 
 Supplement, Setting). Fields: product (the book's title without system and edition), year."
     );
     pub const BOOKS: &str = with_common!(
-        "Books: author as \"First Last\"; series only when the book belongs to one. Fields: \
+        "Books: author as \"First Last\", also when the name is in another order; series only when the book belongs to one. Fields: \
 title, series_index, year, isbn (only if it appears in the input)."
     );
     pub const MOVIES: &str = with_common!(
-        "Movies: movie is the title with its release year in brackets, \"Inception (2010)\", \
+        "Movies: movie is the title as movie databases list it, abbreviations written out, with its \
+original release year in brackets when you know it, \"Inception (2010)\", \
 without resolution, source or release group. Fields: title (without the year), year. Other tag \
 types: genre, director, cast."
     );
     pub const TV: &str = with_common!(
-        "TV shows: show is the show's name without season or episode; season is \"Season 01\", or \
-\"Specials\". Fields: episode_title. Other tag types: genre, network."
+        "TV shows: show is the show's name as TV databases list it, abbreviations written out, \
+without season or episode; season is \"Season 01\", or \
+\"Specials\". Fields: episode_title, episode (its number in the season). Other tag types: genre, network."
     );
 }
 

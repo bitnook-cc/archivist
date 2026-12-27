@@ -35,6 +35,24 @@ export function listNames(names: string[]): string {
   return `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}`;
 }
 
+/** The services that know what a library of this kind holds (nobody does for game books). */
+const KNOWS: Partial<Record<Lookup["kind"], string[]>> = {
+  tmdb: ["movies", "tv"],
+  metron: ["comics"],
+  comicvine: ["comics"],
+  openlibrary: ["books"],
+};
+
+/** Models are asked last: "Your AI model is only asked about what TMDB doesn’t know. That may be charged to your account." */
+export function modelsNote(ready: Pick<Lookup, "name" | "kind" | "local">[], libraryKind: string | undefined): string | null {
+  const models = ready.filter((l) => l.kind === "llm");
+  if (!models.length) return null;
+  const services = ready.filter((l) => KNOWS[l.kind]?.includes(libraryKind ?? ""));
+  const about = services.length ? `what ${listNames(services.map((l) => l.name))} ${services.length > 1 ? "don’t" : "doesn’t"} know` : "items Archivist isn’t sure about";
+  const paid = models.some((l) => !l.local);
+  return `${listNames(models.map((l) => l.name))} ${models.length > 1 ? "are" : "is"} only asked about ${about}.${paid ? " That may be charged to your account." : ""}`;
+}
+
 /** "login" / "API key": what a look-up needs from the keychain, in words. */
 export const credentialNoun = (c: Lookup["credential"]) => (c === "login" ? "login" : "API key");
 

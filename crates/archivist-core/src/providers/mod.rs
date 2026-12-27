@@ -45,6 +45,7 @@ mod openlibrary;
 mod run;
 pub mod secrets;
 mod text;
+mod titles;
 mod tmdb;
 
 pub use config::{
@@ -329,6 +330,37 @@ pub(crate) fn field_text(field: &str, wants: Wants) -> Option<String> {
     })
 }
 
+/// The source of what a model said a file is, in the second request to a service. Only in
+/// requests, never stored.
+pub(crate) const SOURCE_HINT: &str = "model";
+
+/// What a file is one of: the files of one show or comic series need one answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Subject {
+    pub key: String,
+    /// The tag types and fields of a model's answer that hold for all its files.
+    pub shared: &'static [&'static str],
+}
+
+impl Subject {
+    /// A file of its own.
+    pub(crate) fn only(req: &TagRequest) -> Subject {
+        Subject {
+            key: req.hash.clone(),
+            shared: &[],
+        }
+    }
+}
+
+/// The value a request's `source` gives `key`.
+pub(crate) fn signal<'a>(req: &'a TagRequest, source: &str, key: &str) -> Option<&'a str> {
+    req.signals
+        .iter()
+        .find(|s| s.source == source && s.key == key)
+        .map(|s| s.value.trim())
+        .filter(|v| !v.is_empty())
+}
+
 /// A tag provider (design §7.1).
 pub trait TagProvider: Send + Sync {
     /// `openlibrary`, `llm-local`, …
@@ -350,6 +382,29 @@ pub trait TagProvider: Send + Sync {
     fn cache_input(&self, req: &TagRequest) -> Option<String> {
         let _ = req;
         None
+    }
+    /// What a "don't know" depends on besides [`TagProvider::cache_input`]: when it
+    /// changes (a provider learned to recognize more), those files are asked about again
+    /// and the answers already there stay (default: nothing).
+    fn unknown_key(&self, req: &TagRequest) -> String {
+        let _ = req;
+        String::new()
+    }
+    /// Whether this is a service that knows what the items of a library with these levels
+    /// are (a movie database for movies). Models are asked only about what those don't
+    /// know (design §7.3, Running).
+    fn identifies(&self, levels: &[String]) -> bool {
+        let _ = levels;
+        false
+    }
+    /// What the service would look this file up as, so a model can be asked who it is;
+    /// `None`: nothing the service lists (a trailer).
+    fn subject(&self, req: &TagRequest) -> Option<Subject> {
+        Some(Subject::only(req))
+    }
+    /// A model that guesses: asked last, and only about what is still unknown.
+    fn is_model(&self) -> bool {
+        false
     }
     /// Whether [`TagProvider::cover`] can download covers (default: no).
     fn fetches_covers(&self) -> bool {

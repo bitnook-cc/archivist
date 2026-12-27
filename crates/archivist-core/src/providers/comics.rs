@@ -28,7 +28,7 @@
 use super::{
     http::{self, Reply},
     limit::{human, RateLimiter},
-    Tag, TagRequest, TagResponse,
+    signal, Subject, Tag, TagRequest, TagResponse, SOURCE_HINT,
 };
 use crate::{ontology::normalize::normalize_name, Error, Result};
 use std::{
@@ -88,7 +88,12 @@ pub(crate) fn year_of(text: &str) -> Option<i32> {
 
 /// The query of a request (`None`: no series, nothing to ask).
 pub(crate) fn query(req: &TagRequest) -> Option<Query> {
-    let series = best(req, "series")?.to_owned();
+    // What a model said comes first, but numbers from the file count more.
+    let hint = |key: &str| signal(req, SOURCE_HINT, key);
+    let series = match hint("series") {
+        Some(name) => split_year(name).0,
+        None => best(req, "series")?.to_owned(),
+    };
     let (number, number_key) = match best(req, "issue").and_then(issue_number) {
         Some(n) => (Some(n), "issue"),
         // A filename's volume (`Saga v03`) is a collected edition's number; ComicInfo's
@@ -100,16 +105,41 @@ pub(crate) fn query(req: &TagRequest) -> Option<Query> {
             .and_then(|s| issue_number(&s.value))
         {
             Some(n) => (Some(n), "volume"),
-            None => (None, "issue"),
+            None => match hint("volume").and_then(issue_number) {
+                Some(n) if hint("issue").is_none() => (Some(n), "volume"),
+                _ => (hint("issue").and_then(issue_number), "issue"),
+            },
         },
     };
     Some(Query {
         series,
         number,
         number_key,
-        year: best(req, "year").and_then(year_of),
-        publisher: best(req, "publisher").map(str::to_owned),
+        year: best(req, "year").or(hint("year")).and_then(year_of),
+        publisher: hint("publisher")
+            .or(best(req, "publisher"))
+            .map(str::to_owned),
     })
+}
+
+/// The issues of a series are one question to a model.
+pub(crate) fn subject(req: &TagRequest) -> Subject {
+    match query(req) {
+        Some(q) => Subject {
+            key: format!(
+                "{}\0{}",
+                normalize_name(&q.series),
+                normalize_name(&q.publisher.unwrap_or_default())
+            ),
+            shared: &["publisher", "series"],
+        },
+        None => Subject::only(req),
+    }
+}
+
+/// Whether the comic databases know what a library with these levels holds.
+pub(crate) fn identifies(levels: &[String]) -> bool {
+    levels.iter().any(|l| l == "series") && !levels.iter().any(|l| l == "author")
 }
 
 /// What an answer of a comic database depends on (review P9): the query, so a corrected

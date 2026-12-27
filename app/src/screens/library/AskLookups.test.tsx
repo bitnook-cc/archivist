@@ -36,16 +36,16 @@ describe("AskAllButton", () => {
     const run = show([tmdb]);
     fireEvent.click(await screen.findByRole("button", { name: "Ask TMDB…" }));
     await screen.findByRole("heading", { name: "Ask TMDB about 1,467 items?" });
-    expect(screen.queryByText(/may charge/)).toBeNull();
+    expect(screen.queryByText(/charged to your account/)).toBeNull();
     expect(run).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole("button", { name: "Ask" }));
     await waitFor(() => expect(run).toHaveBeenCalledWith({ kind: "all" }));
   });
 
-  it("warns when an online AI model would be asked", async () => {
+  it("says when an AI model is asked, and that it may cost something", async () => {
     show([tmdb, model]);
     fireEvent.click(await screen.findByRole("button", { name: /^Ask TMDB and your AI model/ }));
-    await screen.findByText(/^Your AI model may charge your account/);
+    await screen.findByText("Your AI model is only asked about what TMDB doesn’t know. That may be charged to your account.");
   });
 
   it("isn't there while no look-up is ready", async () => {

@@ -1,4 +1,4 @@
-// Covers rendered in the background after a scan (`thumbs://ready`). Rows fetched before a
+// Covers rendered in the background after a scan, or downloaded by a look-up (`thumbs://ready`). Rows fetched before a
 // cover existed have `thumb: null`; this map lets them swap the cover in without refetching.
 import { useEffect } from "react";
 import { create } from "zustand";
@@ -28,7 +28,10 @@ useUI.subscribe((s, prev) => {
   if (s.library?.root !== prev.library?.root) useCovers.getState().clear();
 });
 
-/** Listen for generated covers. Mount once, at the root. */
+/** While covers keep coming in, the list of shows is asked for again at most this often. */
+const SHOWS_EVERY = 1500;
+
+/** Listen for new covers. Mount once, at the root. */
 export function useThumbEvents() {
   useEffect(() => {
     let off: (() => void) | undefined;
@@ -37,11 +40,14 @@ export function useThumbEvents() {
     api
       .onThumbsReady((items) => {
         useCovers.getState().add(items);
-        // Shows carry their own posters: look again once covers stop coming in.
+        // Shows carry their own posters: look again now and then, also while covers keep coming in
+        // (a look-up brings them for minutes).
         const library = useUI.getState().library;
         if (library?.kind !== "tv") return;
-        clearTimeout(timer);
-        timer = setTimeout(() => void queryClient.invalidateQueries({ queryKey: keys.shows(library.root) }), 400);
+        timer ??= setTimeout(() => {
+          timer = undefined;
+          void queryClient.invalidateQueries({ queryKey: keys.shows(library.root) });
+        }, SHOWS_EVERY);
       })
       .then((u) => (cancelled ? u() : (off = u)))
       .catch(() => undefined);

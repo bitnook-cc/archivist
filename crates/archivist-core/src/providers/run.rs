@@ -12,10 +12,14 @@
 //! is not asked again in that run. Cancel stops a running command at once. Afterwards
 //! analysis runs again, so the new signals reach the suggestions; nothing is assigned
 //! directly.
+//!
+//! **Models last.** An AI model is asked only about what is still unknown when everyone
+//! else was asked ([`Run::ask_models`]), and what it says is taken back to the services: a
+//! match there replaces the model's answer.
 
 use super::{
-    build, entries, text, LibraryHint, ProviderEnv, RequestSignal, TagProvider, TagRequest,
-    TagResponse, Wants,
+    build, entries, text, LibraryHint, ProviderEnv, RequestSignal, Subject, TagProvider,
+    TagRequest, TagResponse, Wants, SOURCE_HINT,
 };
 use crate::{
     analyze::{AnalysisProgress, AnalysisSink, AnalyzeReport},
@@ -29,11 +33,12 @@ use crate::{
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
+    panic::{catch_unwind, AssertUnwindSafe},
     path::PathBuf,
     sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
-        mpsc,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        mpsc, Arc, Mutex, OnceLock,
     },
 };
 
@@ -72,8 +77,9 @@ pub enum ProviderPhase {
     Asking,
     /// Re-running analysis with the new signals.
     Analyzing,
-    /// Downloading covers from `provider` for books without one of their own;
-    /// `done`/`total` count the candidates.
+    /// Every file was asked about; the rest of the covers from `provider` (for files
+    /// without one of their own) are still being downloaded. `done`/`total` count the
+    /// candidates, those downloaded while asking included.
     Covers,
 }
 
@@ -92,6 +98,11 @@ pub struct ProviderProgress {
 /// Receives provider progress. Called from worker threads, hence `Sync`.
 pub trait ProviderSink: Sync {
     fn progress(&self, update: ProviderProgress);
+    /// The file with this content has a cover now, downloaded or its own (default:
+    /// ignored). Comes while other files are still being asked about.
+    fn cover(&self, hash: &ContentHash) {
+        let _ = hash;
+    }
 }
 
 impl<F: Fn(ProviderProgress) + Sync> ProviderSink for F {
@@ -164,6 +175,7 @@ pub struct ProviderReport {
 }
 
 /// An item's main file.
+#[derive(Debug, Clone)]
 pub(crate) struct Target {
     hash: ContentHash,
     media_type: String,
@@ -183,6 +195,11 @@ const MAX_SIGNAL_CHARS: usize = 500;
 /// are capped again during resolution unless they name a known node).
 const FIELD_CONFIDENCE: f64 = 0.6;
 const MAX_TAG_CONFIDENCE: f64 = 0.95;
+/// What a model is less sure of is no name to ask a service about.
+const MIN_HINT_CONFIDENCE: f64 = 0.5;
+/// The highest confidence of a service's answer about what a model named: the service has
+/// such a thing, but whether the file is it is the model's guess.
+const HINTED_CONFIDENCE: f64 = 0.7;
 
 struct AnalysisAdapter<'a>(&'a dyn ProviderSink);
 
@@ -222,7 +239,7 @@ pub(crate) fn run(
 
     // Approved, enabled, valid providers, in order. Only the approval store grants
     // permission; `enabled` alone never does.
-    let mut providers: Vec<(Box<dyn TagProvider>, String, usize)> = Vec::new();
+    let mut providers: Vec<Approved> = Vec::new();
     for entry in all.iter().filter(|e| e.enabled) {
         let parsed = match &entry.parsed {
             Ok(parsed) => parsed,
@@ -242,11 +259,11 @@ pub(crate) fn run(
             report.missing_credential.push((entry.id.clone(), reason));
             continue;
         }
-        providers.push((
-            build(&root, &kind, &levels, env, entry, parsed)?,
-            entry.config_hash.clone(),
-            parsed.concurrency(),
-        ));
+        providers.push(Approved {
+            provider: build(&root, &kind, &levels, env, entry, parsed)?,
+            config_hash: entry.config_hash.clone(),
+            limit: parsed.concurrency(),
+        });
     }
     if providers.is_empty() {
         return Ok(report);
@@ -274,46 +291,32 @@ pub(crate) fn run(
     };
 
     let thumbs = library.thumbs();
-    let mut touched: HashSet<ContentHash> = HashSet::new();
-    let mut answered: HashSet<ContentHash> = HashSet::new();
-    for (provider, config_hash, limit) in &providers {
+    let mut run = Run {
+        renderer: renderer.as_ref(),
+        thumbs: &thumbs,
+        hint: &hint,
+        levels: &levels,
+        refresh: options.refresh,
+        sink,
+        cancel,
+        report: &mut report,
+        found: Found::default(),
+    };
+    let (models, services): (Vec<Approved>, Vec<Approved>) =
+        providers.into_iter().partition(|p| p.provider.is_model());
+    let conn = library.catalog_mut().conn_mut();
+    for service in &services {
         if cancel.load(Ordering::Relaxed) {
-            report.cancelled = true;
             break;
         }
-        let mut covers: Vec<(ContentHash, String)> = Vec::new();
-        let mut stats = run_one(
-            library.catalog_mut().conn_mut(),
-            renderer.as_ref(),
-            provider.as_ref(),
-            config_hash,
-            *limit,
-            &targets,
-            &hint,
-            &levels,
-            options.refresh,
-            sink,
-            cancel,
-            &mut report.failures,
-            &mut touched,
-            &mut answered,
-            &mut covers,
-        )?;
-        if !covers.is_empty() && !cancel.load(Ordering::Relaxed) {
-            fetch_covers(
-                provider.as_ref(),
-                &thumbs,
-                &targets,
-                &covers,
-                options.refresh,
-                sink,
-                cancel,
-                &mut stats,
-                &mut report.failures,
-            );
-        }
-        report.providers.push(stats);
+        run.ask(conn, service, &targets, None)?;
     }
+    if !models.is_empty() && !cancel.load(Ordering::Relaxed) {
+        run.ask_models(conn, &services, &models, &targets, scope)?;
+    }
+    let Found {
+        touched, answered, ..
+    } = run.found;
     report.touched = touched.len();
     report.answered = targets
         .iter()
@@ -333,6 +336,282 @@ pub(crate) fn run(
         library.tags_refresh()?;
     }
     Ok(report)
+}
+
+/// A provider that may run, how its answers are cached and how many files it takes at once.
+struct Approved {
+    provider: Box<dyn TagProvider>,
+    config_hash: String,
+    limit: usize,
+}
+
+/// What a run learned about the files so far.
+#[derive(Default)]
+struct Found {
+    /// Whose signals changed.
+    touched: HashSet<ContentHash>,
+    /// Someone had an answer.
+    answered: HashSet<ContentHash>,
+    /// The library's levels a service named, for the files it knows.
+    matched: HashMap<ContentHash, BTreeSet<String>>,
+    /// Not answered by a service it was asked (an error): unknown whether it knows them.
+    open: HashSet<ContentHash>,
+}
+
+struct Run<'a> {
+    renderer: Option<&'a RenderConfig>,
+    thumbs: &'a Thumbs,
+    hint: &'a LibraryHint,
+    levels: &'a [String],
+    refresh: bool,
+    sink: &'a dyn ProviderSink,
+    cancel: &'a AtomicBool,
+    report: &'a mut ProviderReport,
+    found: Found,
+}
+
+/// Files that are one question to a model.
+struct Group<'a> {
+    targets: Vec<&'a Target>,
+    subject: Subject,
+    /// Who answered, and what.
+    answer: Option<(&'a str, TagResponse)>,
+}
+
+impl Group<'_> {
+    /// The model's answer for the `n`th file: all of it for the one it was asked about.
+    fn answer_for(&self, n: usize) -> Option<TagResponse> {
+        let (_, answer) = self.answer.as_ref()?;
+        let mut answer = answer.clone();
+        if n > 0 {
+            let shared = self.subject.shared;
+            answer.tags.retain(|t| shared.contains(&t.kind.as_str()));
+            answer.fields.retain(|k, _| shared.contains(&k.as_str()));
+        }
+        Some(answer)
+    }
+}
+
+impl Run<'_> {
+    /// Ask one provider about `targets`. With `answers`, what it says is put there
+    /// instead of into the catalog's signals.
+    fn ask(
+        &mut self,
+        conn: &mut Connection,
+        asked: &Approved,
+        targets: &[Target],
+        answers: Option<&mut HashMap<ContentHash, TagResponse>>,
+    ) -> Result<()> {
+        let provider = asked.provider.as_ref();
+        let by_hash: HashMap<ContentHash, &Target> = targets.iter().map(|t| (t.hash, t)).collect();
+        // Covers are downloaded alongside the questions, by threads of their own.
+        let fetcher = CoverFetcher::new(provider, self.thumbs, self.sink, self.cancel);
+        let (queue, waiting) = mpsc::channel::<(&Target, String)>();
+        let waiting = Mutex::new(waiting);
+        let mut stats = std::thread::scope(|scope| {
+            if provider.fetches_covers() {
+                for _ in 0..asked.limit.max(1) {
+                    scope.spawn(|| fetcher.work(&waiting));
+                }
+            }
+            let mut note_cover = |hash: ContentHash, reference: &str| {
+                let kept =
+                    !self.refresh && self.thumbs.lookup_online(&hash, ThumbSize::Small).is_some();
+                if let Some(target) = by_hash.get(&hash).filter(|_| !kept) {
+                    fetcher.queued.fetch_add(1, Ordering::Relaxed);
+                    let _ = queue.send((*target, reference.to_owned()));
+                }
+            };
+            let stats = run_one(
+                conn,
+                self.renderer,
+                provider,
+                &asked.config_hash,
+                asked.limit,
+                targets,
+                self.hint,
+                self.levels,
+                self.refresh,
+                self.sink,
+                self.cancel,
+                &mut self.report.failures,
+                &mut self.found,
+                answers,
+                &mut note_cover,
+            );
+            fetcher.asked.store(true, Ordering::Relaxed);
+            fetcher.abandoned.store(stats.is_err(), Ordering::Relaxed);
+            // The workers finish what is queued, then stop.
+            drop(queue);
+            stats
+        })?;
+        stats.covers = fetcher.stored.load(Ordering::Relaxed);
+        let failed = fetcher
+            .failures
+            .into_inner()
+            .unwrap_or_else(|e| e.into_inner());
+        let room = MAX_REPORTED_FAILURES.saturating_sub(self.report.failures.len());
+        self.report.failures.extend(failed.into_iter().take(room));
+        match self.report.providers.iter_mut().find(|p| p.id == stats.id) {
+            // Asked a second time, with what a model said.
+            Some(first) => {
+                first.asked += stats.asked;
+                first.cached += stats.cached;
+                first.failed += stats.failed;
+                first.tags += stats.tags;
+                first.covers += stats.covers;
+                first.stopped = first.stopped.take().or(stats.stopped);
+            }
+            None => self.report.providers.push(stats),
+        }
+        Ok(())
+    }
+
+    /// Ask the models about what the services don't know, then the services once more
+    /// about what the models say it is. A match is saved as the service's answer, so the
+    /// model isn't needed again; without one the model's answer is what there is.
+    ///
+    /// In a library no service knows (game books), "don't know" means that Archivist
+    /// itself is not sure where the item belongs, unless the user picked the items.
+    fn ask_models(
+        &mut self,
+        conn: &mut Connection,
+        services: &[Approved],
+        models: &[Approved],
+        targets: &[Target],
+        scope: &ProviderScope,
+    ) -> Result<()> {
+        let services: Vec<&Approved> = services
+            .iter()
+            .filter(|s| s.provider.identifies(self.levels))
+            .collect();
+        let settled = if services.is_empty() && !matches!(scope, ProviderScope::Items(_)) {
+            settled(conn)?
+        } else {
+            HashSet::new()
+        };
+        let mut groups: Vec<Group> = Vec::new();
+        let mut by_key: HashMap<String, usize> = HashMap::new();
+        let mut seen = HashSet::new();
+        for target in targets {
+            let known = self.found.matched.contains_key(&target.hash)
+                || self.found.open.contains(&target.hash)
+                || settled.contains(&target.hash);
+            if known || !seen.insert(target.hash) {
+                continue;
+            }
+            let request = request_for(target, self.hint, Wants::default());
+            let subject = if services.is_empty() {
+                Subject::only(&request)
+            } else {
+                match services.iter().find_map(|s| s.provider.subject(&request)) {
+                    Some(subject) => subject,
+                    None => continue,
+                }
+            };
+            match by_key.get(&subject.key) {
+                Some(&at) => groups[at].targets.push(target),
+                None => {
+                    by_key.insert(subject.key.clone(), groups.len());
+                    groups.push(Group {
+                        targets: vec![target],
+                        subject,
+                        answer: None,
+                    });
+                }
+            }
+        }
+        for model in models {
+            let asked: Vec<Target> = groups
+                .iter()
+                .filter(|g| g.answer.is_none())
+                .map(|g| g.targets[0].clone())
+                .collect();
+            if asked.is_empty() || self.cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            let mut answers = HashMap::new();
+            self.ask(conn, model, &asked, Some(&mut answers))?;
+            for group in groups.iter_mut().filter(|g| g.answer.is_none()) {
+                if let Some(answer) = answers.remove(&group.targets[0].hash) {
+                    group.answer = Some((model.provider.id(), answer));
+                }
+            }
+        }
+
+        let hinted: Vec<Target> = groups
+            .iter()
+            .flat_map(|g| g.targets.iter().enumerate().map(move |(n, t)| (g, n, t)))
+            .filter_map(|(group, n, target)| {
+                let mut answer = group.answer_for(n)?;
+                answer.tags.retain(|t| t.confidence >= MIN_HINT_CONFIDENCE);
+                let said = signals_of(SOURCE_HINT, &answer, self.levels);
+                if said.is_empty() {
+                    return None;
+                }
+                let mut target = (*target).clone();
+                target
+                    .signals
+                    .extend(said.into_iter().map(|s| RequestSignal {
+                        key: s.key,
+                        value: s.value,
+                        source: s.source,
+                    }));
+                Some(target)
+            })
+            .collect();
+        for service in services {
+            let stopped = self
+                .report
+                .providers
+                .iter()
+                .any(|p| p.id == service.provider.id() && p.stopped.is_some());
+            if !hinted.is_empty() && !stopped && !self.cancel.load(Ordering::Relaxed) {
+                self.ask(conn, service, &hinted, None)?;
+            }
+        }
+
+        for group in &groups {
+            for (n, target) in group.targets.iter().enumerate() {
+                let (Some((model, _)), Some(mut answer)) = (&group.answer, group.answer_for(n))
+                else {
+                    continue;
+                };
+                if let Some(named) = self.found.matched.get(&target.hash) {
+                    // The service knows better; the model fills in the levels it left out.
+                    answer
+                        .tags
+                        .retain(|t| self.levels.contains(&t.kind) && !named.contains(&t.kind));
+                    for tag in &mut answer.tags {
+                        tag.parent = None;
+                    }
+                    answer.fields.clear();
+                }
+                if has_answer(&answer) {
+                    self.found.answered.insert(target.hash);
+                }
+                let source = format!("{}{model}", crate::analyze::PROVIDER_PREFIX);
+                if apply(conn, target.hash, &source, &answer, self.levels)? {
+                    self.found.touched.insert(target.hash);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Files whose item is filed, or that Archivist is sure about.
+fn settled(conn: &Connection) -> Result<HashSet<ContentHash>> {
+    let hashes = conn
+        .prepare(
+            "SELECT b.hash FROM blobs b
+             JOIN items i ON i.id = b.item_id
+             LEFT JOIN suggestions s ON s.item_id = i.id
+             WHERE i.assigned_by IS NOT NULL OR (s.confidence >= ?1 AND s.missing IS NULL)",
+        )?
+        .query_map([crate::analyze::HIGH_CONFIDENCE], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(hashes)
 }
 
 /// Whether an answer says anything (an empty one is "don't know").
@@ -402,14 +681,14 @@ fn run_one(
     sink: &dyn ProviderSink,
     cancel: &AtomicBool,
     failures: &mut Vec<ProviderFailure>,
-    touched: &mut HashSet<ContentHash>,
-    answered: &mut HashSet<ContentHash>,
-    covers: &mut Vec<(ContentHash, String)>,
+    found: &mut Found,
+    mut answers: Option<&mut HashMap<ContentHash, TagResponse>>,
+    on_cover: &mut dyn FnMut(ContentHash, &str),
 ) -> Result<ProviderRunStats> {
     let fetches_covers = provider.fetches_covers();
     let mut note_cover = |hash: ContentHash, response: &TagResponse| {
         if let Some(reference) = response.cover.as_ref().filter(|_| fetches_covers) {
-            covers.push((hash, reference.clone()));
+            on_cover(hash, reference);
         }
     };
     let id = provider.id().to_owned();
@@ -419,8 +698,43 @@ fn run_one(
     };
     let source = format!("{}{id}", crate::analyze::PROVIDER_PREFIX);
     let wants = provider.wants();
-    // (target, request without text, cache key)
-    let mut todo: Vec<(&Target, TagRequest, String)> = Vec::new();
+    let identifies = provider.identifies(levels);
+    // An answer arrived, asked now or saved.
+    let mut take =
+        |conn: &Connection, hash: ContentHash, keys: &Keys, response: TagResponse| -> Result<()> {
+            note_cover(hash, &response);
+            if has_answer(&response) {
+                found.answered.insert(hash);
+            }
+            let named: BTreeSet<String> = response
+                .tags
+                .iter()
+                .filter(|t| identifies && levels.contains(&t.kind))
+                .map(|t| t.kind.clone())
+                .collect();
+            if !named.is_empty() {
+                if let Some(plain) = &keys.plain {
+                    save(conn, hash, &id, provider.version(), plain, &response)?;
+                }
+                found.matched.entry(hash).or_default().extend(named);
+            }
+            match &mut answers {
+                Some(answers) => {
+                    if has_answer(&response) {
+                        answers.insert(hash, response);
+                    }
+                }
+                None => {
+                    if apply(conn, hash, &source, &response, levels)? {
+                        found.touched.insert(hash);
+                    }
+                }
+            }
+            Ok(())
+        };
+    // (target, request without text, cache keys)
+    let mut todo: Vec<(&Target, TagRequest, Keys)> = Vec::new();
+    let mut unanswered: HashSet<ContentHash> = HashSet::new();
     // Duplicate content is asked once.
     let mut seen: HashSet<ContentHash> = HashSet::new();
     for target in targets {
@@ -432,28 +746,37 @@ fn run_one(
             continue;
         }
         let request = request_for(target, hint, wants);
-        let key = format!(
-            "{config_hash}|{}",
-            request_key(provider, &request, &target.path)
-        );
+        let key_of = |request: &TagRequest| {
+            let request = request_key(provider, request, &target.path);
+            format!("{config_hash}|{request}")
+        };
+        let key = key_of(&request);
+        let hinted = request.signals.iter().any(|s| s.source == SOURCE_HINT);
+        let unknown = provider.unknown_key(&request);
+        let keys = Keys {
+            unknown: (!unknown.is_empty()).then(|| format!("{key}|{unknown}")),
+            plain: hinted.then(|| {
+                let mut plain = request.clone();
+                plain.signals.retain(|s| s.source != SOURCE_HINT);
+                key_of(&plain)
+            }),
+            answer: key,
+        };
         let hit = if refresh {
             None
         } else {
-            cached(conn, target.hash, &id, provider.version(), &key)?
+            cached(conn, target.hash, &id, provider.version(), &keys)?
         };
         match hit {
             Some(response) => {
                 stats.cached += 1;
                 stats.tags += response.tags.len();
-                note_cover(target.hash, &response);
-                if has_answer(&response) {
-                    answered.insert(target.hash);
-                }
-                if apply(conn, target.hash, &source, &response, levels)? {
-                    touched.insert(target.hash);
-                }
+                take(conn, target.hash, &keys, response)?;
             }
-            None => todo.push((target, request, key)),
+            None => {
+                unanswered.insert(target.hash);
+                todo.push((target, request, keys));
+            }
         }
     }
     let total = todo.len() as u64;
@@ -506,7 +829,7 @@ fn run_one(
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
             };
             done += 1;
-            let (target, _, key) = &todo[index];
+            let (target, _, keys) = &todo[index];
             sink.progress(ProviderProgress {
                 phase: ProviderPhase::Asking,
                 provider: id.clone(),
@@ -515,18 +838,18 @@ fn run_one(
                 current_path: Some(target.path.clone()),
             });
             match result {
-                Ok(response) => {
+                Ok(mut response) => {
                     timeouts_in_a_row = 0;
                     stats.asked += 1;
                     stats.tags += response.tags.len();
-                    if has_answer(&response) {
-                        answered.insert(target.hash);
+                    if keys.plain.is_some() {
+                        for tag in &mut response.tags {
+                            tag.confidence = tag.confidence.min(HINTED_CONFIDENCE);
+                        }
                     }
-                    store(conn, target.hash, &id, provider.version(), key, &response)?;
-                    note_cover(target.hash, &response);
-                    if apply(conn, target.hash, &source, &response, levels)? {
-                        touched.insert(target.hash);
-                    }
+                    store(conn, target.hash, &id, provider.version(), keys, &response)?;
+                    unanswered.remove(&target.hash);
+                    take(conn, target.hash, keys, response)?;
                 }
                 // Stopped on purpose (cancel, or after repeated timeouts): not a failure
                 // of this file, which is simply asked next time.
@@ -569,61 +892,96 @@ fn run_one(
         }
         Ok(())
     })?;
+    if identifies {
+        found.open.extend(unanswered);
+    }
     Ok(stats)
 }
 
-/// Download online covers for the answered files that have no cover of their own
-/// (design §3, Thumbnails): the file's thumbnail is generated first when it is not
-/// known yet, and only a `.none` result ("no readable cover") asks the provider. A
-/// cached online cover is kept unless `refresh`. Failures are reported per file and
-/// never stop the run; the answers themselves are already saved.
-#[allow(clippy::too_many_arguments)]
-fn fetch_covers(
-    provider: &dyn TagProvider,
-    thumbs: &Thumbs,
-    targets: &[Target],
-    covers: &[(ContentHash, String)],
-    refresh: bool,
-    sink: &dyn ProviderSink,
-    cancel: &AtomicBool,
-    stats: &mut ProviderRunStats,
-    failures: &mut Vec<ProviderFailure>,
-) {
-    let id = provider.id().to_owned();
-    let mut seen: HashSet<ContentHash> = HashSet::new();
-    let todo: Vec<(&Target, &str)> = covers
-        .iter()
-        .filter(|(hash, _)| seen.insert(*hash))
-        .filter(|(hash, _)| refresh || thumbs.lookup_online(hash, ThumbSize::Small).is_none())
-        .filter_map(|(hash, reference)| {
-            let target = targets.iter().find(|t| t.hash == *hash)?;
-            Some((target, reference.as_str()))
-        })
-        .collect();
-    let total = todo.len() as u64;
-    for (done, (target, reference)) in todo.into_iter().enumerate() {
-        if cancel.load(Ordering::Relaxed) {
-            return;
+/// Cover images kept while a run downloads them: the episodes of a season share a poster.
+const SHARED_IMAGES: usize = 32;
+
+/// One downloaded image (or why there is none), fetched once by whoever asks first.
+type SharedImage = Arc<OnceLock<std::result::Result<Option<Vec<u8>>, String>>>;
+
+/// Downloads online covers while the provider is still being asked, so they show up as
+/// they arrive (design §3, Thumbnails). Only for answered files that have no cover of
+/// their own: the file's thumbnail is generated first when it is not known yet, and only
+/// a `.none` result ("no readable cover") asks the provider. A cached online cover is
+/// kept unless the run refreshes. Failures are reported per file and never stop the run;
+/// the answers themselves are already saved.
+struct CoverFetcher<'a> {
+    provider: &'a dyn TagProvider,
+    thumbs: &'a Thumbs,
+    sink: &'a dyn ProviderSink,
+    cancel: &'a AtomicBool,
+    /// The run failed: take no further cover.
+    abandoned: AtomicBool,
+    /// Every question is answered: covers are what the run waits for, so they report
+    /// the progress (until then the questions do).
+    asked: AtomicBool,
+    queued: AtomicU64,
+    done: AtomicU64,
+    stored: AtomicUsize,
+    images: Mutex<VecDeque<(String, SharedImage)>>,
+    failures: Mutex<Vec<ProviderFailure>>,
+}
+
+impl<'a> CoverFetcher<'a> {
+    fn new(
+        provider: &'a dyn TagProvider,
+        thumbs: &'a Thumbs,
+        sink: &'a dyn ProviderSink,
+        cancel: &'a AtomicBool,
+    ) -> CoverFetcher<'a> {
+        CoverFetcher {
+            provider,
+            thumbs,
+            sink,
+            cancel,
+            abandoned: AtomicBool::new(false),
+            asked: AtomicBool::new(false),
+            queued: AtomicU64::new(0),
+            done: AtomicU64::new(0),
+            stored: AtomicUsize::new(0),
+            images: Mutex::new(VecDeque::new()),
+            failures: Mutex::new(Vec::new()),
         }
-        sink.progress(ProviderProgress {
-            phase: ProviderPhase::Covers,
-            provider: id.clone(),
-            done: done as u64,
-            total,
-            current_path: Some(target.path.clone()),
-        });
-        let mut fail = |message: String| {
-            tracing::debug!(provider = %id, path = %target.path, %message, "cover not fetched");
-            if failures.len() < MAX_REPORTED_FAILURES {
-                failures.push(ProviderFailure {
-                    provider: id.clone(),
-                    path: target.path.clone(),
-                    message,
+    }
+
+    /// Take covers from `queue` until it is closed and empty (one worker thread).
+    fn work(&self, queue: &Mutex<mpsc::Receiver<(&Target, String)>>) {
+        loop {
+            let next = queue.lock().unwrap_or_else(|e| e.into_inner()).recv();
+            let Ok((target, reference)) = next else {
+                return;
+            };
+            if self.cancel.load(Ordering::Relaxed) || self.abandoned.load(Ordering::Relaxed) {
+                return;
+            }
+            // A panic (an image decoder) costs this cover, not the run.
+            let shown =
+                catch_unwind(AssertUnwindSafe(|| self.fetch(target, &reference))).unwrap_or(false);
+            let done = self.done.fetch_add(1, Ordering::Relaxed) + 1;
+            if shown {
+                self.sink.cover(&target.hash);
+            }
+            if self.asked.load(Ordering::Relaxed) {
+                self.sink.progress(ProviderProgress {
+                    phase: ProviderPhase::Covers,
+                    provider: self.provider.id().to_owned(),
+                    done,
+                    total: self.queued.load(Ordering::Relaxed),
+                    current_path: Some(target.path.clone()),
                 });
             }
-        };
+        }
+    }
+
+    /// Whether `target` has a cover now that it did not have before.
+    fn fetch(&self, target: &Target, reference: &str) -> bool {
         // Fallback only: the file's own cover always wins.
-        let own = match thumbs.lookup(&target.hash, ThumbSize::Small) {
+        match self.thumbs.lookup(&target.hash, ThumbSize::Small) {
             Cached::Unknown => {
                 let source = ThumbSource {
                     hash: target.hash,
@@ -631,33 +989,92 @@ fn fetch_covers(
                     size: std::fs::metadata(&target.abs).map_or(0, |m| m.len()),
                     path: target.abs.clone(),
                 };
-                match thumbs.generate(&source) {
-                    Ok(Generated::Written) => true,
-                    Ok(Generated::NoCover) => false,
+                match self.thumbs.generate(&source) {
+                    Ok(Generated::Written) => return true,
+                    Ok(Generated::NoCover) => {}
                     // Unreadable right now: whether it has a cover is unknown.
-                    Err(_) => continue,
+                    Err(_) => return false,
                 }
             }
-            Cached::Hit(_) => true,
-            Cached::NoCover => false,
+            Cached::Hit(_) => return false,
+            Cached::NoCover => {}
+        }
+        let image = self.image(reference);
+        let image = image.get_or_init(|| self.provider.cover(reference).map_err(|e| e.to_string()));
+        let stored = match image {
+            Ok(Some(bytes)) => self
+                .thumbs
+                .store_online(&target.hash, bytes)
+                .map_err(|e| e.to_string()),
+            Ok(None) => return false,
+            Err(e) => Err(e.clone()),
         };
-        if own {
-            continue;
+        match stored {
+            Ok(()) => {
+                self.stored.fetch_add(1, Ordering::Relaxed);
+                true
+            }
+            Err(message) => {
+                tracing::debug!(provider = %self.provider.id(), path = %target.path, %message, "cover not fetched");
+                let mut failures = self.failures.lock().unwrap_or_else(|e| e.into_inner());
+                if failures.len() < MAX_REPORTED_FAILURES {
+                    failures.push(ProviderFailure {
+                        provider: self.provider.id().to_owned(),
+                        path: target.path.clone(),
+                        message: format!("cover: {message}"),
+                    });
+                }
+                false
+            }
         }
-        match provider.cover(reference) {
-            Ok(Some(bytes)) => match thumbs.store_online(&target.hash, &bytes) {
-                Ok(()) => stats.covers += 1,
-                Err(e) => fail(format!("cover: {e}")),
-            },
-            Ok(None) => {}
-            Err(e) => fail(format!("cover: {e}")),
+    }
+
+    /// The slot of the image `reference` names, among the last [`SHARED_IMAGES`].
+    fn image(&self, reference: &str) -> SharedImage {
+        let mut images = self.images.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, image)) = images.iter().find(|(name, _)| name == reference) {
+            return image.clone();
         }
+        if images.len() >= SHARED_IMAGES {
+            images.pop_front();
+        }
+        let image = SharedImage::default();
+        images.push_back((reference.to_owned(), image.clone()));
+        image
     }
 }
 
-/// A saved answer for the cache key `key`; a "don't know" answer older than
-/// [`EMPTY_ANSWER_DAYS`] counts as none (asked again).
+/// Where answers about one request are cached.
+struct Keys {
+    answer: String,
+    /// For a file a model named: the key of the question without that, which a match
+    /// answers too.
+    plain: Option<String>,
+    /// For "don't know" answers, when they depend on more ([`TagProvider::unknown_key`]).
+    unknown: Option<String>,
+}
+
+/// The saved answer for `keys`: one that says something, else a "don't know" that still
+/// counts.
 fn cached(
+    conn: &Connection,
+    hash: ContentHash,
+    provider: &str,
+    version: &str,
+    keys: &Keys,
+) -> Result<Option<TagResponse>> {
+    let answer = cached_at(conn, hash, provider, version, &keys.answer)?;
+    match &keys.unknown {
+        Some(unknown) if !answer.as_ref().is_some_and(has_answer) => {
+            cached_at(conn, hash, provider, version, unknown)
+        }
+        _ => Ok(answer),
+    }
+}
+
+/// The answer saved under the cache key `key`; a "don't know" answer older than
+/// [`EMPTY_ANSWER_DAYS`] counts as none (asked again).
+fn cached_at(
     conn: &Connection,
     hash: ContentHash,
     provider: &str,
@@ -687,9 +1104,32 @@ fn cached(
     Ok(Some(response))
 }
 
-/// Save an answer under the cache key `key` (config hash and request inputs, stored in
-/// the `config` column).
+/// Save an answer under its cache key (config hash and request inputs, stored in the
+/// `config` column).
 fn store(
+    conn: &Connection,
+    hash: ContentHash,
+    provider: &str,
+    version: &str,
+    keys: &Keys,
+    response: &TagResponse,
+) -> Result<()> {
+    let key = match &keys.unknown {
+        Some(unknown) if !has_answer(response) => {
+            // It replaces what was known before (a refresh).
+            conn.prepare_cached(
+                "DELETE FROM provider_cache
+                 WHERE hash = ?1 AND provider = ?2 AND version = ?3 AND config = ?4",
+            )?
+            .execute(params![hash, provider, version, keys.answer])?;
+            unknown
+        }
+        _ => &keys.answer,
+    };
+    save(conn, hash, provider, version, key, response)
+}
+
+fn save(
     conn: &Connection,
     hash: ContentHash,
     provider: &str,

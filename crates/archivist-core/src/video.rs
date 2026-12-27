@@ -553,7 +553,15 @@ fn spaced(stem: &str) -> String {
             .into_owned()
             .into()
     };
-    let mut out = text.replace('_', " ");
+    let masked = masked_word(&text);
+    let mut out: String = text
+        .split(' ')
+        .map(|word| match masked {
+            Some(m) if m == word => word.to_owned(),
+            _ => word.replace('_', " "),
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
     if !out.trim().contains(' ') || out.matches('.').count() > out.matches(' ').count() {
         out = out.replace('.', " ");
     }
@@ -1497,6 +1505,21 @@ pub(crate) fn pictures(
     out
 }
 
+/// The one word whose `_` stands for a letter: `Kevin Can F_ck Himself` (a `*` can't be in
+/// a file name). Elsewhere an underscore is a space.
+fn masked_word(text: &str) -> Option<&str> {
+    if !text.trim().contains(' ') {
+        return None;
+    }
+    let mut with = text.split(' ').filter(|word| word.contains('_'));
+    let word = with.next().filter(|_| with.next().is_none())?;
+    let (before, after) = word.split_once('_')?;
+    let short =
+        (1..=2).contains(&before.chars().count()) && (1..=3).contains(&after.chars().count());
+    (short && before.chars().all(char::is_alphabetic) && after.chars().all(char::is_lowercase))
+        .then_some(word)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1504,6 +1527,24 @@ mod tests {
     fn m(path: &str) -> (String, Option<i64>) {
         let m = movie(path).unwrap_or_else(|| panic!("{path}: nothing found"));
         (m.title, m.year)
+    }
+
+    #[test]
+    fn an_underscore_can_mask_a_letter() {
+        assert_eq!(masked_word("Kevin Can F_ck Himself"), Some("F_ck"));
+        assert_eq!(masked_word("Bull Sh_t"), Some("Sh_t"));
+        for text in [
+            "Es_war_einmal",
+            "Gundam ZZ_OP",
+            "A_B C_d",
+            "Lost_and found",
+            "Part 1_2",
+        ] {
+            assert_eq!(masked_word(text), None, "{text}");
+        }
+        let e =
+            episode("Kevin Can F_ck Himself/Season 2/Kevin.Can.Fuck.Himself.S02E01.mkv").unwrap();
+        assert_eq!(e.folder_show.as_deref(), Some("Kevin Can F_ck Himself"));
     }
 
     #[test]

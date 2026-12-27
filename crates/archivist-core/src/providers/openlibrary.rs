@@ -1,7 +1,10 @@
 //! The built-in Open Library provider (books): the ISBN from a file's signals is looked
 //! up with `GET /api/books?bibkeys=ISBN:<isbn>&format=json&jscmd=details` (no key, no
 //! redirect) and gives author, title, series and year, and the edition's first cover id
-//! (`details.covers`). Files without an ISBN are answered with no tags and no request.
+//! (`details.covers`). Without an ISBN, or when Open Library has none of that number, the
+//! book is searched for by title and author (`GET /search.json`), from its own metadata or
+//! as a model named it ([`SOURCE_HINT`]); both have to match. Files with neither are
+//! answered with no tags and no request.
 //!
 //! **Covers** ([`TagProvider::cover`]): for a book whose file has no cover of its own,
 //! the run downloads `GET https://covers.openlibrary.org/b/id/<cover id>-L.jpg?default=false`
@@ -19,15 +22,20 @@ use super::{
     config::Parsed,
     http,
     limit::{self, RateLimiter, Window},
-    secrets, Tag, TagProvider, TagRequest, TagResponse, Wants,
+    secrets, signal, titles, Tag, TagProvider, TagRequest, TagResponse, Wants, SOURCE_HINT,
 };
-use crate::{thumbs::MAX_ONLINE_COVER_BYTES, Error, Result};
+use crate::{
+    extract::{SOURCE_OPF, SOURCE_USER},
+    ontology::normalize::normalize_name,
+    thumbs::MAX_ONLINE_COVER_BYTES,
+    Error, Result,
+};
 use serde_json::Value;
 use std::time::Duration;
 
 /// What the consent text says Open Library receives (review P7); covers are part of
 /// the same look-up and send nothing more.
-pub(crate) const SENDS: &str = "the ISBN of books that have one (for books without a cover of their own, the cover image is downloaded from Open Library)";
+pub(crate) const SENDS: &str = "the ISBN of books that have one, else their title and author (for books without a cover of their own, the cover image is downloaded from Open Library)";
 
 /// The public service, whose covers live on [`COVERS_ORIGIN`].
 const PUBLIC_ORIGIN: &str = "https://openlibrary.org";
@@ -72,6 +80,77 @@ pub(crate) struct OpenLibrary {
     cover_hosts: CoverHosts,
     cover_agent: ureq::Agent,
     cover_limit: RateLimiter,
+    limit: RateLimiter,
+}
+
+/// The title and author to search for: as a model named them, else as the user or the
+/// file's own metadata does (a PDF's is too often junk).
+fn named(req: &TagRequest) -> Option<(String, String)> {
+    [SOURCE_HINT, SOURCE_USER, SOURCE_OPF]
+        .into_iter()
+        .find_map(|source| {
+            let get = |key: &str| signal(req, source, key).map(str::to_owned);
+            Some((get("title")?, get("author")?))
+        })
+}
+
+/// Whether two names are one author's: `Pratchett, Terry`, `T. Pratchett`.
+fn same_author(a: &str, b: &str) -> bool {
+    let words = |name: &str| -> Vec<String> {
+        let name = match name.split_once(',') {
+            Some((last, first)) => format!("{first} {last}"),
+            None => name.to_owned(),
+        };
+        normalize_name(&name)
+            .split_whitespace()
+            .map(str::to_owned)
+            .collect()
+    };
+    let (a, b) = (words(a), words(b));
+    let (Some(x), Some(y)) = (a.last(), b.last()) else {
+        return false;
+    };
+    x == y && a[0].chars().next() == b[0].chars().next()
+}
+
+/// Whether a book listed as `found` is the one called `wanted` (perhaps with a subtitle).
+fn same_title(wanted: &str, found: &str) -> bool {
+    let main = |title: &str| title.split(':').next().unwrap_or(title).trim().to_owned();
+    titles::alike(wanted, found)
+        || (wanted.contains(':') != found.contains(':')
+            && titles::alike(&main(wanted), &main(found)))
+}
+
+/// The first of a search's results that is `title` by `author`.
+fn from_search(list: &Value, title: &str, author: &str) -> TagResponse {
+    let mut response = TagResponse::default();
+    let found = list["docs"].as_array().into_iter().flatten().find_map(|d| {
+        let name = d["title"].as_str().filter(|t| same_title(title, t))?;
+        let by = d["author_name"]
+            .as_array()?
+            .iter()
+            .filter_map(Value::as_str)
+            .find(|a| same_author(author, a))?;
+        Some((d, name, by))
+    });
+    let Some((book, name, by)) = found else {
+        return response;
+    };
+    response.tags.push(Tag {
+        kind: "author".into(),
+        value: by.to_owned(),
+        parent: None,
+        confidence: 0.8,
+    });
+    response.fields.insert("title".into(), name.to_owned());
+    if let Some(year) = book["first_publish_year"].as_i64() {
+        response.fields.insert("year".into(), year.to_string());
+    }
+    response.cover = book["cover_i"]
+        .as_i64()
+        .filter(|id| *id > 0)
+        .map(|id| id.to_string());
+    response
 }
 
 impl OpenLibrary {
@@ -109,7 +188,69 @@ impl OpenLibrary {
             covers_base,
             cover_hosts,
             cover_limit,
+            limit: if secrets::is_loopback(&origin) {
+                RateLimiter::unlimited()
+            } else {
+                // One request a second for programs that give no contact address.
+                RateLimiter::new(
+                    vec![Window {
+                        limit: 60,
+                        per: Duration::from_secs(60),
+                    }],
+                    Duration::from_secs(1),
+                    Duration::from_secs(120),
+                )
+            },
         })
+    }
+
+    fn get(&self, url: &str) -> Result<Value> {
+        self.limit.acquire().map_err(|wait| {
+            Error::Provider(format!(
+                "Open Library's request limit is used up for now; try again in {}",
+                limit::human(wait)
+            ))
+        })?;
+        let reply = http::get(&self.agent, url)?;
+        if !(200..300).contains(&reply.status) {
+            if reply.status == 429 {
+                self.limit
+                    .hold(reply.retry_after().unwrap_or(Duration::from_secs(60)));
+            }
+            return Err(Error::Provider(format!(
+                "Open Library answered HTTP {}: {}",
+                reply.status,
+                http::excerpt(&reply.body, 200)
+            )));
+        }
+        serde_json::from_str(&reply.body)
+            .map_err(|e| Error::Provider(format!("Open Library sent invalid JSON: {e}")))
+    }
+
+    fn by_isbn(&self, isbn: String) -> Result<TagResponse> {
+        let url = format!(
+            "{}/api/books?bibkeys=ISBN:{isbn}&format=json&jscmd=details",
+            self.base
+        );
+        let value = self.get(&url)?;
+        let details = &value[format!("ISBN:{isbn}")]["details"];
+        if details.is_null() {
+            return Ok(TagResponse::default()); // not in Open Library
+        }
+        let mut response = parse_details(details);
+        response.fields.insert("isbn".into(), isbn);
+        response.cover = cover_id(details);
+        Ok(response)
+    }
+
+    fn by_name(&self, title: &str, author: &str) -> Result<TagResponse> {
+        let list = self.get(&format!(
+            "{}/search.json?title={}&author={}&fields=key,title,author_name,first_publish_year,cover_i&limit=10",
+            self.base,
+            http::encode(title),
+            http::encode(author)
+        ))?;
+        Ok(from_search(&list, title, author))
     }
 
     /// Download one image, following allowed redirects. `Ok(None)`: none (404).
@@ -332,7 +473,7 @@ impl TagProvider for OpenLibrary {
     }
 
     fn accepts(&self, _media_type: &str) -> bool {
-        true // gated by the ISBN instead
+        true // gated by the ISBN, or title and author, instead
     }
 
     fn wants(&self) -> Wants {
@@ -340,7 +481,15 @@ impl TagProvider for OpenLibrary {
     }
 
     fn cache_input(&self, req: &TagRequest) -> Option<String> {
-        Some(isbn(req).unwrap_or_default())
+        let isbn = isbn(req).unwrap_or_default();
+        Some(match named(req) {
+            Some((title, author)) => format!("{isbn}\0{title}\0{author}"),
+            None => isbn,
+        })
+    }
+
+    fn identifies(&self, levels: &[String]) -> bool {
+        levels.iter().any(|l| l == "author")
     }
 
     fn fetches_covers(&self) -> bool {
@@ -358,30 +507,17 @@ impl TagProvider for OpenLibrary {
     }
 
     fn tag(&self, req: &TagRequest) -> Result<TagResponse> {
-        let Some(isbn) = isbn(req) else {
-            return Ok(TagResponse::default());
+        // A model names a book the number didn't lead to.
+        let isbn = isbn(req).filter(|_| signal(req, SOURCE_HINT, "title").is_none());
+        let mut response = match isbn {
+            Some(isbn) => self.by_isbn(isbn)?,
+            None => TagResponse::default(),
         };
-        let url = format!(
-            "{}/api/books?bibkeys=ISBN:{isbn}&format=json&jscmd=details",
-            self.base
-        );
-        let reply = http::get(&self.agent, &url)?;
-        if !(200..300).contains(&reply.status) {
-            return Err(Error::Provider(format!(
-                "Open Library answered HTTP {}: {}",
-                reply.status,
-                http::excerpt(&reply.body, 200)
-            )));
+        if response.tags.is_empty() && response.fields.is_empty() {
+            if let Some((title, author)) = named(req) {
+                response = self.by_name(&title, &author)?;
+            }
         }
-        let value: Value = serde_json::from_str(&reply.body)
-            .map_err(|e| Error::Provider(format!("Open Library sent invalid JSON: {e}")))?;
-        let details = &value[format!("ISBN:{isbn}")]["details"];
-        if details.is_null() {
-            return Ok(TagResponse::default()); // not in Open Library
-        }
-        let mut response = parse_details(details);
-        response.fields.insert("isbn".into(), isbn);
-        response.cover = cover_id(details);
         response
             .validated()
             .map_err(|e| Error::Provider(format!("Open Library: {e}")))
@@ -391,6 +527,25 @@ impl TagProvider for OpenLibrary {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_search_result_needs_the_title_and_the_author() {
+        let list = serde_json::json!({ "docs": [
+            { "title": "Mort", "author_name": ["Somebody Else"], "cover_i": 1 },
+            { "title": "Mort: A Discworld Novel", "author_name": ["Terry Pratchett"],
+              "first_publish_year": 1987, "cover_i": 42 },
+        ]});
+        let found = from_search(&list, "Mort", "Pratchett, Terry");
+        assert_eq!(found.tags[0].value, "Terry Pratchett");
+        assert_eq!(found.fields["year"], "1987");
+        assert_eq!(found.cover.as_deref(), Some("42"));
+        assert!(from_search(&list, "Mort", "Stephen King").tags.is_empty());
+        assert!(from_search(&list, "Morte", "Terry Pratchett")
+            .tags
+            .is_empty());
+        assert!(same_author("T. Pratchett", "Terry Pratchett"));
+        assert!(!same_author("", "Terry Pratchett"));
+    }
 
     #[test]
     fn series_and_years_are_parsed() {

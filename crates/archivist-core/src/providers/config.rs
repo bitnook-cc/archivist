@@ -349,6 +349,10 @@ pub(crate) fn config_hash(
         check_module_flags(root, &parsed.def)?;
         hash_code(root, &parsed.def, &mut hasher)?;
     }
+    if parsed.is_some_and(|p| p.kind == Kind::OpenLibrary) {
+        // It once got nothing but the ISBN: more needs a new permission.
+        hasher.update(b"\0sends title and author");
+    }
     Ok(format!("b3:{}", hasher.finalize().to_hex()))
 }
 

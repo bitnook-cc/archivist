@@ -31,7 +31,7 @@ use super::{
     config::Parsed,
     http,
     limit::{RateLimiter, Window},
-    secrets, TagProvider, TagRequest, TagResponse, Wants,
+    secrets, Subject, TagProvider, TagRequest, TagResponse, Wants,
 };
 use crate::{Error, Result};
 use serde_json::Value;
@@ -291,6 +291,14 @@ impl TagProvider for ComicVine {
 
     fn cache_input(&self, req: &TagRequest) -> Option<String> {
         Some(comics::cache_input(req))
+    }
+
+    fn identifies(&self, levels: &[String]) -> bool {
+        comics::identifies(levels)
+    }
+
+    fn subject(&self, req: &TagRequest) -> Option<Subject> {
+        Some(comics::subject(req))
     }
 
     fn tag(&self, req: &TagRequest) -> Result<TagResponse> {

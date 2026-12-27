@@ -343,7 +343,7 @@ function makeLookup(id: string, kind: Lookup["kind"], opts: { address?: string; 
     kind === "llm"
       ? ["The file's path inside the library", ...common, ...(opts.textChars ? [`Up to ${thousands(opts.textChars)} characters of the file's text`] : [])]
       : kind === "openlibrary"
-        ? ["The ISBN of books that have one"]
+        ? ["The ISBN of books that have one, else their title and author"]
         : comic
           ? [kind === "tmdb" ? TMDB_SENDS : "The series name and the issue (or volume) number"]
           : ["The file's full path on this computer (the command can read the whole file)", ...common];
@@ -435,7 +435,8 @@ function startLookups(scope: LookupScope, automatic: boolean) {
   if (filing) throw new Error("Archivist is organizing your files right now. Please wait until it's finished.");
   if (scanTimer) throw new Error("Archivist is still looking through your files. You can ask as soon as it's done.");
   if (lookupTimer) return;
-  const ready = named(lookups).filter((l) => l.ready);
+  // Models last, and only about what the others don’t know.
+  const ready = named(lookups).filter((l) => l.ready).sort((a, b) => Number(a.kind === "llm") - Number(b.kind === "llm"));
   if (!ready.length) {
     if (named(lookups).some((l) => l.status === "allowed" && l.enabled))
       throw new Error("The allowed look-ups still need your login or API key. You can add it in Settings › Look-ups.");
@@ -472,7 +473,10 @@ function startLookups(scope: LookupScope, automatic: boolean) {
       const lookup = ready[Math.floor(step / Math.ceil(total / per))];
       const from = (step % Math.ceil(total / per)) * per;
       const batch = targets.slice(from, from + per);
+      // Covers show up while the look-up is still asking.
+      const arrived: ThumbReady[] = [];
       for (const it of batch) {
+        if (lookup.kind === "llm" && answered.has(it.uid)) continue;
         result.asked++;
         // A few files can't be checked (e.g. the model took too long).
         if (result.failed < 3 && total > 8 && r.chance(0.08)) {
@@ -480,9 +484,11 @@ function startLookups(scope: LookupScope, automatic: boolean) {
           result.failures.push({ lookup: lookup.name, path: it.files[0]?.path ?? it.title, message: "No answer within 120 seconds" });
           continue;
         }
-        // Open Library: books without a cover of their own get one (by the ISBN's cover id).
-        if (lookup.kind === "openlibrary" && !hasCover(it.uid) && !onlineCovers.has(it.uid) && r.chance(0.7)) {
-          onlineCovers.set(it.uid, onlineArtFor(s.lib, it));
+        // Books without a cover of their own get one from Open Library, films and episodes a poster from TMDB.
+        if ((lookup.kind === "openlibrary" || lookup.kind === "tmdb") && !hasCover(it.uid) && !onlineCovers.has(it.uid) && r.chance(0.7)) {
+          const url = onlineArtFor(s.lib, it);
+          onlineCovers.set(it.uid, url);
+          arrived.push({ uid: it.uid, thumb: url, thumbLarge: url });
           result.covers++;
         }
         // Asked before: the answer comes from the cache and changes nothing.
@@ -510,6 +516,7 @@ function startLookups(scope: LookupScope, automatic: boolean) {
         result.touched++;
         answered.add(it.uid);
       }
+      if (arrived.length) emit(thumbListeners, arrived);
       emitLookup({ phase: "asking", lookup: lookup.name, done: Math.min(total, from + per), total, currentPath: batch[batch.length - 1]?.files[0]?.path ?? null, automatic });
     } else if (step < ticks + 6) {
       emitLookup({ phase: "analyzing", lookup: null, done: step - ticks, total: 6, currentPath: null, automatic });

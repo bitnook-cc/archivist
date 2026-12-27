@@ -123,7 +123,8 @@ Archivist can ask other sources about items it couldn't place on its own:
 - **[TMDB](https://www.themoviedb.org)** for movies and TV shows: years, genres, cast, episode
   titles and posters. (This product uses the TMDB API but is not endorsed or certified by TMDB.)
 - **An AI model**: OpenAI, Claude, Gemini or OpenRouter with your own API key, Ollama or
-  LM Studio on your computer, or any other service that uses the OpenAI format.
+  LM Studio on your computer, or any other service that uses the OpenAI format. It is asked
+  last, only about what the others don't know, and they then look up what it says.
 - **Your own script**, for any other source.
 
 **AI assistants plug in just as easily.** Archivist includes an

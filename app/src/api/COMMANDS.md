@@ -571,7 +571,7 @@ Event **`providers://progress`**, payload `LookupProgress` (at most ~10/s, one t
 
 ```jsonc
 { "phase": "asking" | "covers" | "analyzing" | "done" | "cancelled" | "error",
-  "lookup": "Open Library" | null,      // while asking or getting covers
+  "lookup": "Open Library" | null,      // while asking or getting covers ("covers": every question is answered, the rest of the covers are still coming)
   "done": 12, "total": 34, "currentPath": "…" | null,
   "automatic": false,                   // started by itself after a scan ([providers] auto)
   "result": { "items": 34, "answered": 21 /* items a look-up had an answer for, cached ones included */,
@@ -886,9 +886,10 @@ After every finished scan + analysis (and on open when the first scan is held ba
 thread renders the missing covers with `Thumbs::generate_all`, off the library lock, a few files at
 a time. Closing or switching libraries cancels it (no events afterwards).
 
-**Online covers.** A look-up run with Open Library downloads a cover (by the edition's cover id) for
-books whose file has no readable cover of its own (`phase: "covers"` in `providers://progress`,
-`result.covers`); it is cached as `<hash>-online-256.jpg` / `-512.jpg`. `thumb` / `thumbLarge` are
+**Online covers.** A look-up run with Open Library or TMDB downloads a cover (by the edition's cover
+id, or the poster the answer names) for items whose file has no readable cover of its own
+(`result.covers`), while other items are still being asked about; each one is announced with
+`thumbs://ready` as it arrives; it is cached as `<hash>-online-256.jpg` / `-512.jpg`. `thumb` / `thumbLarge` are
 the cover the item shows: by default the file's own, else the online one. `item_get` adds
 `cover: { file, online, choice: "auto" | "file" | "online", shown: "file" | "online" | null } | null`
 (`null`: no file on this computer); Details offers "Use online cover" / "Use the file's cover"

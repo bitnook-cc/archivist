@@ -138,7 +138,7 @@ export function LookupsPane() {
             <Bot size={18} aria-hidden />
             <span>
               <strong>AI model</strong>
-              <span className="muted">OpenAI, Claude, Gemini and others with your API key, or a model on this computer.</span>
+              <span className="muted">Asked last, about what is still unknown. OpenAI, Claude, Gemini and others with your API key, or a model on this computer.</span>
             </span>
             <Plus size={15} aria-hidden />
           </button>
@@ -151,7 +151,7 @@ export function LookupsPane() {
             <BookOpen size={18} aria-hidden />
             <span>
               <strong>Book details from Open Library</strong>
-              <span className="muted">{has("openlibrary") ? "Already added." : "Author, series and year for books with an ISBN. Free, no account needed."}</span>
+              <span className="muted">{has("openlibrary") ? "Already added." : "Author, title and year by ISBN, or by title and author. Free, no account needed."}</span>
             </span>
             {!has("openlibrary") && <Plus size={15} aria-hidden />}
           </button>}

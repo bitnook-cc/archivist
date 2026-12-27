@@ -111,7 +111,7 @@ function AddAiForm({ lookups, onClose, onAdded }: { lookups: Lookup[]; onClose: 
       open
       onOpenChange={(o) => !o && onClose()}
       title="Add an AI model"
-      description="Archivist asks it where your files belong."
+      description="Archivist asks it about files that nothing else could identify."
       size="md"
       footer={
         <>

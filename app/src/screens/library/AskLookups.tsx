@@ -2,8 +2,7 @@ import { Sparkles } from "lucide-react";
 import { useEffect, useState } from "react";
 import { api, type LookupScope } from "../../api";
 import { useProviders } from "../../api/queries";
-import { plural } from "../../lib/format";
-import { askLabel, listNames, whoIsAsked } from "../../lib/lookups";
+import { askLabel, modelsNote, whoIsAsked } from "../../lib/lookups";
 import { useBusy, useUI } from "../../state/store";
 import { Button, Dialog, IconButton, toast, Tooltip } from "../../ui";
 
@@ -68,13 +67,13 @@ export function AskAllButton({ count }: { count: number }) {
   const providers = useProviders();
   const busy = useBusy();
   const running = useUI((s) => !!s.lookup);
+  const kind = useUI((s) => s.library?.kind);
   const narrow = useNarrowToolbar(FULL);
   const [open, setOpen] = useState(false);
   const ready = providers.data?.lookups.filter((l) => l.ready) ?? [];
   if (!ready.length || count <= 0) return null;
   const label = `Ask ${whoIsAsked(ready)}`;
-  // A model on this computer costs nothing; one elsewhere usually does.
-  const paid = ready.filter((l) => l.kind === "llm" && !l.local);
+  const models = modelsNote(ready, kind);
   return (
     <>
       {narrow ? (
@@ -115,7 +114,7 @@ export function AskAllButton({ count }: { count: number }) {
       >
         <p>Items that are already filed stay where they are. They can get tags, details and a cover if they have none.</p>
         <p className="muted">Answers Archivist already has are used again. A large library can take a while; you can stop at any time.</p>
-        {paid.length > 0 && <p>{`${listNames(paid.map((l) => l.name))} may charge your account for each of the ${plural(count, "item")}.`}</p>}
+        {models && <p>{models}</p>}
       </Dialog>
     </>
   );

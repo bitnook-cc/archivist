@@ -496,8 +496,11 @@ not synced: the folder is disposable (`Thumbs::clear`, CLI `archivist thumbs --c
   (§7.3), never otherwise in the background. It is part of the Open Library look-up the
   user already approved and sends nothing more than the ISBN; its consent text says
   covers are downloaded. The books answer carries the edition's first cover id
-  (`details.covers`), cached with the answer (`TagResponse.cover`, not a signal); after
-  the provider has run, each answered file whose own cover is not known yet is rendered
+  (`details.covers`), cached with the answer (`TagResponse.cover`, not a signal);
+  while the provider is still being asked about other files, threads of their own take
+  the answered ones (`ProviderSink::cover` announces each cover, so the app shows it at
+  once; an image several files share, like a season's poster, is downloaded once). A
+  file whose own cover is not known yet is rendered
   first, and only a "no cover" result downloads `https://covers.openlibrary.org/b/id/<id>-L.jpg?default=false`
   (§7.2). The download is checked (at most 5 MB, `MAX_ONLINE_COVER_BYTES`; an `image/*`
   content type; JPEG, PNG, GIF or WebP by its magic bytes), decoded under the same pixel
@@ -1812,7 +1815,7 @@ built-in evidence (a file name, a folder) still adds up.
 |------|-------------|--------|
 | **command** | `command = [argv…]`, no shell, in a fresh empty folder outside the library (relative arguments naming library files or folders are passed absolute; `ARCHIVIST_LIBRARY` names the library; `PYTHONDONTWRITEBYTECODE=1`, `NODE_PATH` unset; `PYTHONSAFEPATH=1` only for a script at the top of the library, so a script in a folder of its own, all of which is approved, can import its siblings). **The program** (review P2): a bare name (`python`) is the system's `PATH` search; a path inside the library is resolved by Archivist to the exact file that runs, Windows' rule included (`tools/tag` → `tools\tag.exe` when that exists; `run.bat` → `run.bat.exe` if there is one), must exist, is part of the approval hash, and is passed as a full path so the system adds nothing; an absolute path elsewhere must exist when it runs; a relative path climbing out of the library is invalid. Optional `files = [...]`: more library files or folders it loads (part of the approval, see §7.3). `TagRequest` JSON on stdin, `TagResponse` JSON on stdout. Timeout (default 60 s, at most 600 s, then the command and everything it started are killed: a Windows Job Object with kill-on-close that the process joins before it runs (created suspended, assigned, resumed), a Unix process group; leftovers are also killed when the command exits, and cancelling a run stops a running command at once), stdout ≤ 4 MiB, a non-zero exit is an error with an excerpt of stderr. No console window on Windows. | done |
 | **llm** | OpenAI-compatible `POST {endpoint}/chat/completions` (`endpoint` usually ends in `/v1`), `model`, temperature 0, `response_format: json_object` (each dropped automatically when the server answers 400, as newer models take no temperature; `json_mode = false` turns the latter off). Claude is asked through its own Messages API (`POST {endpoint}/messages`, low effort), chosen by the host `api.anthropic.com` or `api = "anthropic"`: its OpenAI-compatible layer is meant for testing only. A refusal or a cut-off answer counts as a failed file. The app's "Add an AI model" offers OpenAI, Claude, Gemini, OpenRouter, Ollama and LM Studio by name (`providers::Service`: address, list of models) and any other address by hand. System prompt: a built-in one per library type (comics, ttrpg, books, generic) or `prompt = "…"` (`{type}`, `{levels}` expand); the user message is the `TagRequest` JSON. The answer's JSON object is taken out of code fences/chatter and validated; an invalid one is retried once with the validation error, then reported. Default timeout 120 s, concurrency 1. | done |
-| **openlibrary** (built-in, books) | ISBN (10/13) from the signals → `GET {endpoint}/api/books?bibkeys=ISBN:…&format=json&jscmd=details` (default endpoint `https://openlibrary.org`, injectable for tests) → author, series (+ index), title, year, publisher, and the edition's first cover id (`details.covers`; `-1` means none). No key; files without an ISBN make no request. Can be enabled by id alone (`enabled = ["openlibrary"]`). **Covers** (§3, Thumbnails: only for files without a cover of their own): `GET https://covers.openlibrary.org/b/id/<id>-L.jpg?default=false` — by id, because Open Library rate-limits cover requests by ISBN (about 100 per 5 minutes per IP) but not by id; `default=false` makes a missing cover a 404 instead of a placeholder image. That host answers with a redirect to the Internet Archive (`archive.org/download/…`, then `ia<n>.us.archive.org/view_archive.php?…`), so the provider follows up to 4 redirects itself, each only over HTTPS to exactly `covers.openlibrary.org`, `archive.org` or a `*.archive.org` host without a port; anything else fails that cover with a plain error. The provider's own agent still follows no redirects, and the books API origin check is unchanged. With another endpoint (a mirror, the tests' mock) covers come from `<endpoint>/b/id/…` and may redirect only within its own origin. Cover downloads are spaced by a limiter (250 ms apart, at most 100 a minute; none for endpoints on this machine), a `429` holds it for `Retry-After`. Provider version `ol2-…` (answers cached before lack the cover id and are asked once more). | done |
+| **openlibrary** (built-in, books) | ISBN (10/13) from the signals → `GET {endpoint}/api/books?bibkeys=ISBN:…&format=json&jscmd=details` (default endpoint `https://openlibrary.org`, injectable for tests) → author, series (+ index), title, year, publisher, and the edition's first cover id (`details.covers`; `-1` means none). No key. Without an ISBN, or when the number is unknown there: `GET {endpoint}/search.json?title=…&author=…` with the title and author of the OPF, the user or a model (not a PDF's own, often junk); a result needs both the same (last name and first initial) → author, title, first year, cover. Files with neither make no request. One request a second. Sending title and author is part of the approval, so approvals from before that ask again. Can be enabled by id alone (`enabled = ["openlibrary"]`). **Covers** (§3, Thumbnails: only for files without a cover of their own): `GET https://covers.openlibrary.org/b/id/<id>-L.jpg?default=false` — by id, because Open Library rate-limits cover requests by ISBN (about 100 per 5 minutes per IP) but not by id; `default=false` makes a missing cover a 404 instead of a placeholder image. That host answers with a redirect to the Internet Archive (`archive.org/download/…`, then `ia<n>.us.archive.org/view_archive.php?…`), so the provider follows up to 4 redirects itself, each only over HTTPS to exactly `covers.openlibrary.org`, `archive.org` or a `*.archive.org` host without a port; anything else fails that cover with a plain error. The provider's own agent still follows no redirects, and the books API origin check is unchanged. With another endpoint (a mirror, the tests' mock) covers come from `<endpoint>/b/id/…` and may redirect only within its own origin. Cover downloads are spaced by a limiter (250 ms apart, at most 100 a minute; none for endpoints on this machine), a `429` holds it for `Retry-After`. Provider version `ol2-…` (answers cached before lack the cover id and are asked once more). | done |
 | **metron** (built-in, comics) | Login (§7.3). `GET {endpoint}/api/series/?name=<series>` (≤ 3 pages, `next` followed only on the same origin) → `GET /api/issue/?series_id=<id>&number=<n>` → `GET /api/issue/<id>/` (title, credits, arcs, characters, teams, universes, imprint, series genres). Default endpoint `https://metron.cloud`. | done (mock-tested; not run against the live service) |
 | **comicvine** (built-in, comics) | API key (§7.3), sent as `api_key=` with `format=json` and a `field_list`: `GET {endpoint}/api/volumes/?filter=name:<series>` → `GET /api/issues/?filter=volume:<id>,issue_number:<n>` → `GET /api/issue/4000-<id>/` (tags; `details = false` leaves it out); publisher and series start year from the volume. Default endpoint `https://comicvine.gamespot.com`. | done (mock-tested; not run against the live service) |
 | Google Books | needs a key | TODO |
@@ -1868,9 +1871,21 @@ machine (tests, mirrors) are not throttled. ComicVine's `status_code` 100 (bad k
 `/3/tv/<id>/season/<n>`. Needs a free key: an API key travels in the URL and is redacted
 like ComicVine's, an API read access token goes in the `Authorization` header. It is
 asked with the title and year, or the show, season and episode, from the user's own
-place, else the `.nfo` (whose TMDB or IMDb number is used directly), else the name. Only
-an equal title counts, with a year at most one off: 0.9 for the same year, 0.8 one off,
-0.8 / 0.6 without a year (one or several of that name). Answers carry the year, running
+place, else the `.nfo` (whose TMDB or IMDb number is used directly), else the name. A
+result counts when it is called that, with a year at most one off: 0.9 for the same year,
+0.8 one off, 0.8 / 0.6 without a year (one or several of that name). Called that means
+(`providers/titles.rs`): an equal title or original title; else (at most 0.8) the same in
+another spelling (word breaks, `ue` for `ü`, masked letters: `F_ck` = `F**k`), a show of
+the country named (`The Office (UK)`), or another title TMDB lists for one of the first 5
+results (`alternative_titles,translations`; `A (B)` and `A - B` need both).
+A movie may carry the name of its TMDB collection and a number
+(`James Bond 007 Dr. No`, `Resident Evil 2 - Apocalypse`): it is searched for without up
+to 4 words in front, and what is left without them has to be its title. When
+the show isn't found, the other of the folder's and the file's name is tried, but a really
+different one only when the year is known, since it could be another show. A show found in any of these ways
+keeps the library's name for it, so it stays one show. "Don't know" answers carry the
+matching's version in their cache key (`TagProvider::unknown_key`): when it learns
+something, only those files are asked about again. Answers carry the year, running
 time, episode title and air date as fields and genres, director, 10 cast members,
 collection, studios or network, age rating and language as tags. The poster is fetched
 from `image.tmdb.org` for videos without a picture of their own. A show and a season are
@@ -1982,8 +1997,8 @@ text_chars, known }` (`known` = include the library's names, default true).
   `providers::auto`, `set_auto_here`; the app's switch and `archivist providers auto
   on|off` set both; the CLI `scan` honours it). A synced `library.toml` that flips
   `auto` starts nothing by itself.
-- **Running.** Approved, enabled, valid providers run in `enabled` order on each item's
-  main file (preferred, else role `main`; duplicate content once), after bringing
+- **Running.** Approved, enabled, valid providers run in `enabled` order (models last,
+  see below) on each item's main file (preferred, else role `main`; duplicate content once), after bringing
   extracted signals up to date. Workers per provider = `concurrency`; each request has
   the provider's timeout. Failures are counted and listed (first 50), never abort the
   run, and are not cached. Answers replace the blob's `provider:<id>` signals; if any
@@ -1995,6 +2010,21 @@ text_chars, known }` (`known` = include the library's names, default true).
   once (HTTP requests run to their timeout) and asks nothing more; after 3 timeouts in a
   row a provider is not asked about the rest of the run (`ProviderRunStats.stopped`, and
   a failure line saying so).
+- **Models last** (`Run::ask_models`). An AI model says what a file is; the facts come
+  from a service. The services that know what the library holds (`TagProvider::identifies`:
+  TMDB for movies and TV, Metron and ComicVine for comics, Open Library for books) and
+  scripts are asked first. A model is asked only about files none of those services
+  matched, and not when one of them failed (it may know them) or when the file is nothing
+  they list (a trailer: `TagProvider::subject`). The files of one show or comic series are
+  one question; only the show's or series' name then counts for the others. The services
+  are asked again with what the model said (signals of source `model`, in the request
+  only; tags below 0.5 confidence are left out). A match is capped at 0.7, replaces the
+  model's answer except for levels the service leaves out, and is also saved under the
+  first question's cache key, so the model is not needed for that file again. Without a
+  match the model's own answer is kept. In a library no such service covers (game books,
+  custom ones) a model is asked about items that are neither filed nor suggested with high
+  confidence, or about the ones the user picked. A second model is asked only where the
+  first one had no answer.
 - **Caching.** By `(hash, provider id, provider version, config hash + request
   inputs)` (review P9), so a changed model, prompt or endpoint never reuses old answers,
   and neither does a changed request: the request inputs are a hash of the request
