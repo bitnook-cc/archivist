@@ -2238,6 +2238,37 @@ moved until downloaded: Windows Files On-Demand attributes, macOS dataless files
 in review by name, but Organize skips their files ("Online only. Make it available
 offline to organize it.").
 
+### Leftovers
+
+**Subtitles left behind.** A subtitle that is still where its video was before an earlier
+Organize run (by the journals) is moved to that video and named after it, as if it had moved
+with it. It never blocks the video: a taken name gets a number (`Heat (1995).2.srt`), and an
+identical file already there leaves it where it is.
+
+**Folders left behind** (`leftovers.rs`). Organize itself removes only folders it emptied
+completely. "Clean up folders…" (History, and after a run) offers the rest. Only folders a
+journal says files were moved out of, their direct subfolders, and folders without any file are
+looked at, and one can go only when *every* file under it is
+
+- the operating system's (`Thumbs.db`), or a picture or detail file whose identical copy lies
+  with an item and stays (compared by content when cleaning up): ticked; or
+- a small file of a type downloads come with (`.txt`, `.url`, `.torrent`, …): shown by name,
+  not ticked.
+
+A video, a subtitle (even one with an identical copy elsewhere), an item's own file, an
+online-only file, a link or anything unknown keeps its folder, which is only listed. The library
+folders, the inbox, kept and ignored folders are never offered.
+
+The user looks through all of it before anything goes: each file with its text or picture,
+where the identical copy stays, and the notes grouped by content, so that one judged once ticks
+every folder it is in. In a folder that stays, single files can be ticked, except an item's own
+file, an online-only one or a link.
+
+What was ticked goes to the system's Recycle Bin or Trash (`trash.rs`), never into nothing: where
+Windows would delete instead (no bin on that drive, or too large for it), the file or folder stays
+and is reported. Each one is compared with what was shown right before it goes. Windows takes up to
+a second for each, so there is progress and a stop.
+
 ### 8.1 Implementation notes (M3)
 
 Modules `schema` (templates, sanitizer), `plan`, `journal`, `filing` (apply, undo,

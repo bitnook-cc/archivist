@@ -48,7 +48,7 @@ const OPENABLE: &[&str] = &[
     "mp3", "m4a", "m4b", "aac", "ogg", "oga", "opus", "flac", "wav", "mp4", "m4v", "mkv", "avi",
     "mov", "webm", "wmv", "mpg", "mpeg", "ts", "m2ts", "mts", "vob", "flv", "ogv", "divx", "3gp",
     // What belongs to a video
-    "srt", "ass", "ssa", "vtt", "sub", "idx", "sup", "nfo", // 3D models
+    "srt", "ass", "ssa", "vtt", "sub", "idx", "sup", "smi", "nfo", // 3D models
     "stl", "obj", "3mf",
 ];
 

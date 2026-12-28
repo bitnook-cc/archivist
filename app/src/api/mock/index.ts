@@ -14,6 +14,8 @@ import type {
   ItemProposal,
   ItemQuery,
   ItemSummary,
+  Leftovers,
+  LeftoversReport,
   LibraryInfo,
   LibrarySettings,
   Lookup,
@@ -130,6 +132,43 @@ const TYPE_LABELS: Record<string, string> = {
  *   Without them, every PDF has made-up rulebook text (try "grapple", "dragon lair", the typo
  *   "grappel", or "xyz" for nothing found), and one PDF went online-only after it was indexed.
  */
+const NOTE = { size: 900, kind: "clutter", bound: null, copyOf: null, same: "read-me" } as const;
+/** Folders Organize left behind. */
+const leftovers: Leftovers = {
+  folders: [
+    { path: "Downloads/Empty", kind: null, bytes: 0, files: [] },
+    {
+      path: "Downloads/Heat (1995) [1080p]",
+      kind: "copy",
+      bytes: 53_200,
+      files: [{ path: "www.example.com.png", size: 53_200, kind: "copy", bound: null, copyOf: "Movies/Heat (1995)/www.example.com.png", same: null }],
+    },
+    { path: "Downloads/Alien.1979", kind: "system", bytes: 8_192, files: [{ path: "Thumbs.db", size: 8_192, kind: "system", bound: null, copyOf: null, same: null }] },
+    ...Array.from({ length: 40 }, (_, i) => ({
+      path: `Downloads/Film ${i + 1} (2021) [2160p]`,
+      kind: "clutter" as const,
+      bytes: i % 8 ? 900 : 1_250,
+      files: [
+        { path: "Read me.txt", ...NOTE },
+        ...(i % 8 ? [] : [{ path: "Release notes.txt", ...NOTE, size: 350, same: "release" }]),
+      ],
+    })),
+  ],
+  kept: [
+    {
+      path: "Downloads/Arrival (2016)",
+      kind: "other",
+      bytes: 995_000_900,
+      files: [
+        { path: "Arrival.2016.mkv", size: 900_000_000, kind: "other", bound: "item", copyOf: null, same: null },
+        { path: "Read me.txt", ...NOTE, same: null },
+        { path: "Soundtrack.m4a", size: 95_000_000, kind: "other", bound: null, copyOf: null, same: null },
+      ],
+    },
+  ],
+};
+const leftoverListeners = new Set<(p: { done: number; total: number }) => void>();
+
 const DEMO = new Set(
   (typeof location !== "undefined" ? new URLSearchParams(location.search).get("demo") ?? "" : "")
     .split(",")
@@ -2027,6 +2066,52 @@ export const mockBackend: Backend = {
   async journalAdopt() {
     await delay(80);
     needIdle();
+  },
+  async leftoversFind() {
+    await delay(300);
+    needIdle();
+    return structuredClone(leftovers);
+  },
+  async leftoversClean(folders, files) {
+    needIdle();
+    filingCancel = false;
+    const report: LeftoversReport = { folders: 0, files: 0, bytes: 0, stopped: false, skipped: [] };
+    const total = folders.length + files.length;
+    for (const [done, path] of [...folders, ...files].entries()) {
+      if (filingCancel) {
+        report.stopped = true;
+        break;
+      }
+      for (const cb of leftoverListeners) cb({ done, total });
+      await delay(60);
+      const folder = leftovers.folders.find((f) => f.path === path);
+      if (folder) {
+        leftovers.folders = leftovers.folders.filter((f) => f !== folder);
+        report.folders++;
+        report.bytes += folder.bytes;
+        continue;
+      }
+      for (const k of leftovers.kept) {
+        const file = k.files.find((f) => `${k.path}/${f.path}` === path && !f.bound);
+        if (!file) continue;
+        k.files = k.files.filter((f) => f !== file);
+        k.bytes -= file.size;
+        report.files++;
+        report.bytes += file.size;
+      }
+    }
+    return report;
+  },
+  async onLeftoversProgress(cb): Promise<Unlisten> {
+    leftoverListeners.add(cb);
+    return () => leftoverListeners.delete(cb);
+  },
+  async leftoversPreview(path) {
+    await delay(60);
+    if (path.endsWith("Read me.txt")) return { kind: "text", text: "Thank you for downloading.\n\nPlease visit www.example.com for more.", cut: false };
+    if (path.endsWith(".txt")) return { kind: "text", text: "Video: 2160p\nAudio: English, German\nSubtitles: none", cut: false };
+    if (path.endsWith(".png")) return { kind: "image", url: "data:image/svg+xml," + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="320" height="180"><rect width="320" height="180" fill="#3b5bd0"/><text x="60" y="98" fill="white" font-size="22">www.example.com</text></svg>') };
+    return { kind: "none" };
   },
   async journalStrays() {
     await delay(60);

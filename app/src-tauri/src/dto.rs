@@ -1183,3 +1183,99 @@ pub struct Show {
     /// Cover of the next episode, for "Next up".
     pub next_thumb: Option<String>,
 }
+
+/// A folder Organize left behind (`archivist_core::leftovers`).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LeftoverFolder {
+    /// Library-relative.
+    pub path: String,
+    /// The most doubtful of its files: `system` | `copy` | `clutter` | `other`; `null`
+    /// without files.
+    pub kind: Option<archivist_core::leftovers::LeftoverFile>,
+    pub bytes: u64,
+    pub files: Vec<LeftoverFile>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LeftoverFile {
+    /// Below the folder.
+    pub path: String,
+    pub size: u64,
+    pub kind: archivist_core::leftovers::LeftoverFile,
+    /// Why it can't be thrown away here: `item` | `online` | `link`; `null`: it can.
+    pub bound: Option<archivist_core::leftovers::Bound>,
+    /// Of a `copy`: where an identical file stays.
+    pub copy_of: Option<String>,
+    /// Of a `clutter`: the same for the same content.
+    pub same: Option<String>,
+}
+
+impl From<&archivist_core::leftovers::LeftoverFolder> for LeftoverFolder {
+    fn from(f: &archivist_core::leftovers::LeftoverFolder) -> Self {
+        LeftoverFolder {
+            path: f.path.clone(),
+            kind: f.kind(),
+            bytes: f.bytes(),
+            files: f
+                .files
+                .iter()
+                .map(|x| LeftoverFile {
+                    path: x.path.clone(),
+                    size: x.size,
+                    kind: x.kind,
+                    bound: x.bound,
+                    copy_of: x.copy_of.clone(),
+                    same: x.hash.map(|h| h.to_hex()),
+                })
+                .collect(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Leftovers {
+    /// Folders that can be cleaned up.
+    pub folders: Vec<LeftoverFolder>,
+    /// Emptied folders that hold something else: they stay, but single files can go.
+    pub kept: Vec<LeftoverFolder>,
+}
+
+/// `leftovers://progress`: before each folder or file.
+#[derive(Debug, Clone, Serialize)]
+pub struct LeftoversProgress {
+    pub done: usize,
+    pub total: usize,
+}
+
+/// What a clean-up did.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LeftoversReport {
+    pub folders: u64,
+    /// Files picked one by one.
+    pub files: u64,
+    pub bytes: u64,
+    /// Stopped before the end.
+    pub stopped: bool,
+    /// Left as they were, and why.
+    pub skipped: Vec<FailedMove>,
+}
+
+impl From<archivist_core::leftovers::LeftoverReport> for LeftoversReport {
+    fn from(r: archivist_core::leftovers::LeftoverReport) -> Self {
+        LeftoversReport {
+            folders: r.folders as u64,
+            files: r.files as u64,
+            stopped: r.stopped,
+            bytes: r.bytes,
+            skipped: r
+                .skipped
+                .into_iter()
+                .map(|(path, message)| FailedMove { path, message })
+                .collect(),
+        }
+    }
+}

@@ -18,7 +18,7 @@ pub const VIDEO_EXTENSIONS: &[&str] = &[
     "divx",
 ];
 /// File extensions of subtitles.
-pub const SUBTITLE_EXTENSIONS: &[&str] = &["srt", "ass", "ssa", "sub", "idx", "vtt", "sup"];
+pub const SUBTITLE_EXTENSIONS: &[&str] = &["srt", "ass", "ssa", "sub", "idx", "vtt", "sup", "smi"];
 
 /// The level of a movie library ([`Shelf::Movies`]).
 pub const MOVIE: &str = "movie";

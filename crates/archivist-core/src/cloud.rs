@@ -30,6 +30,8 @@
 
 #[cfg(windows)]
 mod dropbox;
+#[cfg(windows)]
+pub(crate) use dropbox::shell_path;
 
 use serde::{Deserialize, Serialize};
 use std::{

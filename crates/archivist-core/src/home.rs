@@ -92,6 +92,7 @@ pub fn isolate_for_tests() {
         ));
         // Set before any other test thread reads the environment: every caller waits
         // on `ONCE` first.
-        std::env::set_var(HOME_ENV, dir);
+        std::env::set_var(HOME_ENV, &dir);
+        crate::trash::divert_for_tests(&dir.join("trash"));
     });
 }

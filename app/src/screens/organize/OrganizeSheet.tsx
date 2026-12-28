@@ -1,4 +1,4 @@
-import { ArrowRight, CheckCircle2, ChevronRight, CircleSlash, Copy, Folder, FolderCheck, FolderPlus, PauseCircle, TriangleAlert, Undo2 } from "lucide-react";
+import { ArrowRight, Eraser, CheckCircle2, ChevronRight, CircleSlash, Copy, Folder, FolderCheck, FolderPlus, PauseCircle, TriangleAlert, Undo2 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { api, type FilingResult, type PlanPreview, type PlanProgress } from "../../api";
 import { invalidateLibrary } from "../../api/queries";
@@ -38,6 +38,22 @@ export function OrganizeSheet() {
   const [attempt, setAttempt] = useState(0);
   const [stopping, setStopping] = useState(false);
   const running = useRef(false);
+  /** How many folders were left behind that can be cleaned up. */
+  const [leftBehind, setLeftBehind] = useState(0);
+
+  useEffect(() => {
+    setLeftBehind(0);
+    if (!open || phase !== "done" || result?.entry.catalogOnly !== false) return;
+    let alive = true;
+    // Only an offer: a failure says nothing.
+    api
+      .leftoversFind()
+      .then((l) => alive && setLeftBehind(l.folders.length))
+      .catch(() => undefined);
+    return () => {
+      alive = false;
+    };
+  }, [open, phase, result]);
 
   useEffect(() => {
     if (!open) return;
@@ -252,6 +268,11 @@ export function OrganizeSheet() {
           <h3>{result.entry.catalogOnly ? `${plural(result.entry.items, "item")} organized` : `${plural(result.entry.moves, "file")} organized`}</h3>
           <p className="muted">{result.entry.summary}. You can undo this any time from History.</p>
           <Failed result={result} />
+          {leftBehind > 0 && (
+            <Button variant="secondary" icon={<Eraser size={15} />} onClick={() => openSheet("leftovers")}>
+              Clean up {plural(leftBehind, "left-behind folder")}…
+            </Button>
+          )}
         </div>
       )}
       {phase === "stopped" && result && (

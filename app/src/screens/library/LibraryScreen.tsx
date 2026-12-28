@@ -2,6 +2,7 @@ import { useEffect, useRef, useSyncExternalStore } from "react";
 import { useUI } from "../../state/store";
 import { SplitView } from "../../ui";
 import { HistoryScreen } from "../history/HistoryScreen";
+import { LeftoversSheet } from "../organize/LeftoversSheet";
 import { OrganizeSheet } from "../organize/OrganizeSheet";
 import { ReviewScreen } from "../review/ReviewScreen";
 import { SettingsSheet } from "../settings/SettingsSheet";
@@ -88,6 +89,7 @@ export function LibraryScreen() {
         {view.kind === "history" ? <HistoryScreen /> : isBrowse ? <BrowseView ref={searchRef} /> : <ReviewScreen />}
       </SplitView>
       <OrganizeSheet />
+      <LeftoversSheet />
       <SettingsSheet />
       <QuickPreview />
       <PendingPrompt />

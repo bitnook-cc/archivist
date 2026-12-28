@@ -22,6 +22,9 @@ import type {
   ItemPage,
   ItemQuery,
   ItemTag,
+  LeftoverPreview,
+  Leftovers,
+  LeftoversReport,
   LibraryInfo,
   LibrarySettings,
   LibraryDeleted,
@@ -236,6 +239,13 @@ export interface Backend {
   journalAdopt(id: string): Promise<void>;
   /** Copies of Organize records under another name (a sync service's conflict copies). */
   journalStrays(): Promise<string[]>;
+  /** The folders Organize left behind. */
+  leftoversFind(): Promise<Leftovers>;
+  /** Move folders of the last `leftoversFind`, and single files (full paths) of its kept folders, to the Recycle Bin. `planCancel` stops it. */
+  leftoversClean(folders: string[], files: string[]): Promise<LeftoversReport>;
+  onLeftoversProgress(cb: (p: { done: number; total: number }) => void): Promise<Unlisten>;
+  /** Show a file of the last `leftoversFind`. */
+  leftoversPreview(path: string): Promise<LeftoverPreview>;
 
   settingsGet(): Promise<LibrarySettings>;
   settingsSave(settings: LibrarySettings): Promise<LibraryInfo>;

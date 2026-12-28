@@ -128,6 +128,8 @@ pub struct OpenLibrary {
     filing: Arc<FilingFlag>,
     /// The plan last shown in the preview; `plan_apply` must name it.
     pub plan: Option<Plan>,
+    /// The left-behind folders the user was shown last; a clean-up takes only these.
+    pub leftovers: Option<archivist_core::leftovers::Leftovers>,
     /// Renders cover thumbnails in the background after scans.
     thumbs: Arc<ThumbWorker>,
     /// The scan on open was held back because a journal was interrupted; it starts once
@@ -507,6 +509,7 @@ impl OpenLibrary {
             scan: None,
             filing: Arc::default(),
             plan: None,
+            leftovers: None,
             thumbs: Arc::default(),
             scan_deferred: false,
             lookups: Arc::default(),

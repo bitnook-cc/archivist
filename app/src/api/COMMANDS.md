@@ -417,6 +417,9 @@ first, then by item count.
 | `journal_rollback` | `{ id: string }` | `FilingResult` — put back what an interrupted run did | ✅ |
 | `journal_adopt` | `{ id: string }` | `null` — take over an interrupted run another computer (or an older version) started. `journal_resume` / `journal_rollback` refuse such a run with "This organize was started on <host>. Finish it here?"; the UI asks exactly that and, on yes, adopts and tries again | ✅ |
 | `journal_strays` | – | `string[]` — copies of Organize records under another name (a sync service's conflict copies), ignored; History mentions them quietly. Empty while the library is busy | ✅ |
+| `leftovers_find` | – | `Leftovers` `{ folders, kept }` — folders Organize left behind that can go, and those that hold something else. Refused while the library is busy or an organize was interrupted | ✅ |
+| `leftovers_preview` | `{ path }` | `LeftoverPreview` — `text` (first 64 KB), `image` (a `data:` URL) or `none`, for a file of the last `leftovers_find`; never downloads | ✅ |
+| `leftovers_clean` | `{ folders: string[], files: string[] }` | `LeftoversReport` `{ folders, files, bytes, stopped, skipped }` — move folders of the last `leftovers_find`, and single files of its `kept` folders, to the Recycle Bin; what changed since, or would be deleted for good instead, stays (`skipped`). Event **`leftovers://progress`** `{ done, total }`; `plan_cancel` stops it | ✅ |
 
 ```jsonc
 // PlanPreview

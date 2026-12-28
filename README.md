@@ -107,7 +107,8 @@ Nothing is guessed silently. Your own tags always win, and a tag you removed sta
   works out a place for every item. What a look-up service or the file itself names for sure
   is placed by itself; you check the rest, a whole show or series at a time.
 - Organizing shows every move before it happens. Files are never overwritten, an
-  interrupted run can be finished or put back, and every run can be undone.
+  interrupted run can be finished or put back, and every run can be undone. Folders left
+  behind can be looked through and moved to the Recycle Bin.
 - Files are recognized by their content: renames, moves, duplicates and cloud placeholders
   (Dropbox, OneDrive, iCloud) are handled, and rescans take seconds.
 

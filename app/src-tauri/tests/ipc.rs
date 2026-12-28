@@ -3883,3 +3883,36 @@ fn a_look_up_announces_posters_as_they_arrive() {
         "{page}"
     );
 }
+
+/// Cleaning up what Organize left behind: find, look, clean.
+#[test]
+fn leftover_folders() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("lib");
+    fs::create_dir_all(root.join("Nothing/here")).unwrap();
+    fs::write(root.join("Nothing/Thumbs.db"), b"thumbs").unwrap();
+    fs::create_dir_all(root.join("Mine")).unwrap();
+    fs::write(root.join("Mine/song.m4a"), b"song").unwrap();
+    let h = Harness::new(&tmp.path().join("config"));
+    h.create(&root, "movies");
+
+    let clean = json!({ "folders": ["Nothing", "Mine"], "files": ["Mine/song.m4a"] });
+    assert!(h.call("leftovers_clean", clean.clone()).is_err());
+    let found = h.ok("leftovers_find", json!({}));
+    assert_eq!(found["folders"].as_array().unwrap().len(), 1, "{found}");
+    assert_eq!(found["folders"][0]["path"], "Nothing");
+    assert_eq!(found["folders"][0]["kind"], "system");
+
+    // Only files that were found are shown.
+    let look = |path: &str| h.call("leftovers_preview", json!({ "path": path }));
+    assert_eq!(look("Nothing/Thumbs.db").unwrap()["text"], "thumbs");
+    assert!(look("Mine/song.m4a").is_err());
+
+    // And only they go, whatever is asked for.
+    let done = h.ok("leftovers_clean", clean);
+    assert_eq!((&done["folders"], &done["files"]), (&json!(1), &json!(0)));
+    assert!(!root.join("Nothing").exists());
+    assert!(root.join("Mine/song.m4a").is_file());
+    let found = h.ok("leftovers_find", json!({}));
+    assert_eq!(found["folders"], json!([]));
+}

@@ -677,7 +677,10 @@ fn open_folder<R: Runtime>(
             .folders()
             .map_err(items::db_err)?
             .iter()
-            .any(|f| f.path == path);
+            .any(|f| f.path == path)
+            || (open.leftovers.iter())
+                .flat_map(|l| l.folders.iter().chain(&l.kept))
+                .any(|f| f.path == path);
         if !known {
             return Err("That folder isn't part of this library.".into());
         }
@@ -1497,6 +1500,78 @@ fn journal_strays(state: State<'_, AppState>) -> CmdResult<Vec<String>> {
     state.with(|open| Ok(open.journal_strays()))
 }
 
+// ---- Folders Organize left behind (design §8, "Leftovers") ------------------------
+
+/// Find the folders Organize left behind, and remember them for `leftovers_clean`.
+#[tauri::command(async)]
+fn leftovers_find(state: State<'_, AppState>, session: Option<u64>) -> CmdResult<dto::Leftovers> {
+    state.with_session(session, |open| {
+        let found = open.with_library(|lib| lib.leftovers().map_err(organize::leftovers_err))?;
+        let out = dto::Leftovers {
+            folders: found.folders.iter().map(Into::into).collect(),
+            kept: found.kept.iter().map(Into::into).collect(),
+        };
+        open.leftovers = Some(found);
+        Ok(out)
+    })
+}
+
+/// Move `folders` of the last `leftovers_find`, and single `files` of its kept folders, to
+/// the Recycle Bin. Runs like an Organize: outside the state mutex, with scans and other
+/// changes held off; `plan_cancel` stops it after the folder it is at.
+#[tauri::command(async)]
+fn leftovers_clean<R: Runtime>(
+    app: AppHandle<R>,
+    state: State<'_, AppState>,
+    session: Option<u64>,
+    folders: Vec<String>,
+    files: Vec<String>,
+) -> CmdResult<dto::LeftoversReport> {
+    let (run, seen) = state.with_session(session, |open| {
+        let seen = open.leftovers.clone().ok_or(organize::STALE)?;
+        Ok((open.begin_filing()?, seen))
+    })?;
+    let report: dto::LeftoversReport = run.run(|lib, cancel| {
+        let progress = |done, total| {
+            let _ = tauri::Emitter::emit(
+                &app,
+                "leftovers://progress",
+                dto::LeftoversProgress { done, total },
+            );
+        };
+        lib.leftovers_clean(&seen, &folders, &files, &progress, cancel)
+            .map(Into::into)
+            .map_err(organize::leftovers_err)
+    })?;
+    if report.files > 0 {
+        // The catalog may know them.
+        let _ = state.with_session(session, |open| open.start_scan_as(&app, false, true));
+    }
+    Ok(report)
+}
+
+/// Show a file of the last `leftovers_find`.
+#[tauri::command(async)]
+fn leftovers_preview(
+    state: State<'_, AppState>,
+    session: Option<u64>,
+    path: String,
+) -> CmdResult<archivist_core::leftovers::Preview> {
+    state.with_session(session, |open| {
+        let seen = open
+            .leftovers
+            .iter()
+            .flat_map(|l| l.folders.iter().chain(&l.kept));
+        let known = seen
+            .filter_map(|f| Some((f, path.strip_prefix(&f.path)?.strip_prefix('/')?)))
+            .any(|(folder, below)| folder.files.iter().any(|x| x.path == below));
+        if !known {
+            return Err(organize::STALE.into());
+        }
+        open.with_library(|lib| Ok(lib.leftovers_preview(&path)))
+    })
+}
+
 /// Put back what an interrupted run did.
 #[tauri::command(async)]
 fn journal_rollback<R: Runtime>(
@@ -1800,6 +1875,9 @@ fn with_commands<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
             journal_rollback,
             journal_adopt,
             journal_strays,
+            leftovers_find,
+            leftovers_clean,
+            leftovers_preview,
             settings_get,
             settings_save,
             backups_list,

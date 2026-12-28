@@ -427,6 +427,16 @@ pub(crate) fn read_config(root: &Path) -> Result<LibraryConfig> {
     if table.get("organize").and_then(|o| o.get("enabled")) == Some(&toml::Value::Boolean(false)) {
         config.filing.mode = FilingMode::CatalogOnly;
     }
+    // A video library from before 0.4 lacks a type of subtitles.
+    let extensions = &mut config.scan.extensions;
+    let has = |ext: &str| {
+        extensions
+            .iter()
+            .any(|e| e.trim_start_matches('.').eq_ignore_ascii_case(ext))
+    };
+    if matches!(config.kind.as_str(), "movies" | "tv") && has("sup") && !has("smi") {
+        extensions.push("smi".into());
+    }
     // A library from before item types (no `[types]` section) has its preset's types.
     let has_types = table.contains_key("types");
     if !has_types {

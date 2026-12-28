@@ -860,6 +860,51 @@ export interface HistoryEntry {
   summary: string;
 }
 
+/** Why a file in a left-behind folder doesn't matter; "other": it may. */
+export type LeftoverKind = "system" | "copy" | "clutter" | "other";
+
+/** A folder Organize left behind. */
+export interface LeftoverFolder {
+  path: string;
+  /** The most doubtful of its files; null without files. */
+  kind: LeftoverKind | null;
+  bytes: number;
+  files: LeftoverFile[];
+}
+
+export interface LeftoverFile {
+  /** Below the folder. */
+  path: string;
+  size: number;
+  kind: LeftoverKind;
+  /** Why it can't be thrown away here: an item's own file, only in the cloud, or a link. */
+  bound: "item" | "online" | "link" | null;
+  /** Of a copy: where an identical file stays. */
+  copyOf: string | null;
+  /** Of a download note: the same for the same content. */
+  same: string | null;
+}
+
+/** What a left-behind file looks like. */
+export type LeftoverPreview = { kind: "text"; text: string; cut: boolean } | { kind: "image"; url: string } | { kind: "none" };
+
+export interface Leftovers {
+  /** Can be cleaned up. */
+  folders: LeftoverFolder[];
+  /** Hold something else: they stay, but single files can go. */
+  kept: LeftoverFolder[];
+}
+
+export interface LeftoversReport {
+  folders: number;
+  /** Files picked one by one. */
+  files: number;
+  bytes: number;
+  /** Stopped before the end. */
+  stopped: boolean;
+  skipped: { path: string; message: string }[];
+}
+
 /** What an organize, undo, finish or put-back did. */
 export interface FilingResult {
   entry: HistoryEntry;

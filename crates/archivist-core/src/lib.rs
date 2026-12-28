@@ -40,6 +40,7 @@ pub mod home;
 pub mod index;
 pub mod interrupt;
 pub mod journal;
+pub mod leftovers;
 pub mod library;
 pub mod lock;
 pub mod mcp;
@@ -57,6 +58,7 @@ pub mod schema;
 pub mod stamp;
 pub mod tags;
 pub mod thumbs;
+pub mod trash;
 pub mod video;
 
 pub use analyze::{

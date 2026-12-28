@@ -116,7 +116,7 @@ impl Filter {
         })
     }
 
-    fn ignored(&self, rel: &str, name: &str) -> bool {
+    pub(crate) fn ignored(&self, rel: &str, name: &str) -> bool {
         self.name_globs.is_match(name) || self.path_globs.is_match(rel)
     }
 
