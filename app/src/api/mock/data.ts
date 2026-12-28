@@ -43,6 +43,8 @@ export interface MItem {
   fields: Record<string, string>;
   files: FileEntry[];
   signals: Signal[];
+  /** Placed by itself (see `Item.matched`). */
+  matched?: boolean;
   /** Genre node ids the builders pick (turned into `itags` by `decorate`). */
   tags: number[];
   /** Tags with their source, all groups (see mock/tags.ts). */

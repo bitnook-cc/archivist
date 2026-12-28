@@ -245,6 +245,75 @@ impl ThumbJob {
     }
 }
 
+/// The covers a look-up run brings, as `thumbs://ready` batches: which items a file's
+/// cover stands for, and what is waiting to be sent.
+pub struct CoverFeed {
+    thumbs: Thumbs,
+    items: HashMap<ContentHash, Vec<(String, CoverChoice)>>,
+    waiting: Mutex<Emitted>,
+}
+
+impl CoverFeed {
+    pub fn new(library: &Library) -> Result<CoverFeed, String> {
+        let catalog = library.catalog();
+        let uid_of: HashMap<i64, String> =
+            crate::items::collect_all(catalog, &ItemFilter::default())?
+                .into_iter()
+                .map(|s| (s.id, s.uid))
+                .collect();
+        let ids: Vec<i64> = uid_of.keys().copied().collect();
+        let mut items: HashMap<ContentHash, Vec<(String, CoverChoice)>> = HashMap::new();
+        for (id, hash, choice) in catalog.cover_picks(&ids).map_err(db_err)? {
+            if let Some(uid) = uid_of.get(&id) {
+                items.entry(hash).or_default().push((uid.clone(), choice));
+            }
+        }
+        Ok(CoverFeed {
+            thumbs: library.thumbs(),
+            items,
+            waiting: Mutex::new(Emitted {
+                at: None,
+                ready: Vec::new(),
+            }),
+        })
+    }
+
+    /// The file `hash` has a cover now: its items show it, unless they chose not to.
+    pub fn add(&self, hash: &ContentHash) {
+        let mut ready = Vec::new();
+        for (uid, choice) in self.items.get(hash).into_iter().flatten() {
+            let Some((small, _)) = self.thumbs.cover(hash, ThumbSize::Small, *choice) else {
+                continue;
+            };
+            let large = self.thumbs.cover(hash, ThumbSize::Large, *choice);
+            ready.push(ThumbReady {
+                uid: uid.clone(),
+                thumb: text(small),
+                thumb_large: large.map(|(path, _)| text(path)),
+            });
+        }
+        crate::state::lock(&self.waiting).ready.append(&mut ready);
+    }
+
+    /// What is waiting, when it is time for a batch (else nothing).
+    pub fn due(&self) -> Vec<ThumbReady> {
+        let waiting = crate::state::lock(&self.waiting);
+        let due = waiting.at.is_none_or(|t| t.elapsed() >= EMIT_EVERY);
+        if waiting.ready.is_empty() || !(due || waiting.ready.len() >= BATCH) {
+            return Vec::new();
+        }
+        drop(waiting);
+        self.take()
+    }
+
+    /// Everything that is waiting.
+    pub fn take(&self) -> Vec<ThumbReady> {
+        let mut waiting = crate::state::lock(&self.waiting);
+        waiting.at = Some(Instant::now());
+        std::mem::take(&mut waiting.ready)
+    }
+}
+
 /// Background thumbnail generation for one open library. A new job cancels the one
 /// running; [`ThumbWorker::stop`] (on close) cancels and waits, so no event of a
 /// closed library goes out afterwards.

@@ -2,11 +2,14 @@
 //! everything that belongs to them, and settled afterwards.
 
 use archivist_core::{
-    analyze::HIGH_CONFIDENCE, catalog::ItemDetail, ItemFilter, Library, NoProgress, PlanScope,
-    ThumbSize,
+    catalog::ItemDetail, ItemFilter, Library, NoProgress, PlanScope, ThumbSize, HIGH_CONFIDENCE,
 };
 use std::{collections::BTreeMap, fs, sync::atomic::AtomicBool};
 use tempfile::TempDir;
+
+/// What a movie or episode clearly named in the usual form gets: sure enough for a person to
+/// accept in bulk after a look, never "sure" by itself.
+const CLEAR_NAME: f64 = 0.79;
 
 /// Write each file with its own path as content (every file a different one).
 fn library(preset: &str, files: &[(&str, &str)]) -> (TempDir, Library) {
@@ -48,7 +51,7 @@ fn titles(library: &Library) -> Vec<String> {
 /// Accept what is sure, organize, and return where every file went. Then nothing may be
 /// left to do, before and after another analysis.
 fn organize(library: &mut Library) -> BTreeMap<String, String> {
-    library.catalog_mut().accept_all(HIGH_CONFIDENCE).unwrap();
+    library.catalog_mut().accept_all(CLEAR_NAME).unwrap();
     let plan = library.plan(&PlanScope::All).unwrap();
     assert!(plan.collisions.is_empty(), "{:?}", plan.collisions);
     assert!(plan.skipped.is_empty(), "{:?}", plan.skipped);
@@ -234,14 +237,14 @@ fn episodes_are_recognized_and_filed_by_show_and_season() {
 }
 
 #[test]
-fn without_organizing_videos_still_get_their_names() {
+fn videos_get_their_names_where_files_stay() {
     let (_dir, mut library) = library("movies", &[("Heat.1995.1080p.BluRay.x264-GRP.mkv", "")]);
     let mut config = library.config().clone();
-    config.organize.enabled = false;
+    config.filing.mode = archivist_core::FilingMode::CatalogOnly;
     library.save_config(config).unwrap();
     analyze(&mut library);
     assert_eq!(titles(&library), ["Heat"]);
-    assert_eq!(items(&library)[0].item.status, "inbox");
+    assert_eq!(items(&library)[0].item.status, "proposed");
 }
 
 #[test]
@@ -271,7 +274,7 @@ fn a_picture_beside_a_video_is_its_cover() {
 
 fn catalog_only(library: &mut Library) {
     let mut config = library.config().clone();
-    config.organize.enabled = false;
+    config.filing.mode = archivist_core::FilingMode::CatalogOnly;
     library.save_config(config).unwrap();
     analyze(library);
 }
@@ -283,6 +286,7 @@ fn shows_with_counts_and_what_comes_next() {
         ("The Wire/Season 1/The Wire - S01E10 - The Cost.mkv", ""),
         ("The Wire/Season 1/The Wire - S01E01 - The Target.mkv", ""),
         ("The Wire/Specials/The Wire - S00E01 - Prequel.mkv", ""),
+        ("The Wire/Season 1/Extras/Making of.mkv", ""),
         ("Fargo/Fargo.S01E01.1080p.WEB.x264-GRP.mkv", ""),
         ("holiday.mp4", ""),
     ];
@@ -298,14 +302,15 @@ fn shows_with_counts_and_what_comes_next() {
             .iter()
             .map(|s| (s.name.as_str(), s.episodes))
             .collect();
-        assert_eq!(names, [("Fargo", 1), ("The Wire", 4), ("", 1)]);
+        assert_eq!(names, [("Fargo", 1), ("The Wire", 5), ("", 1)]);
         let wire = &shows[1];
         let seasons: Vec<_> = wire
             .seasons
             .iter()
             .map(|s| (s.name.as_str(), s.episodes))
             .collect();
-        assert_eq!(seasons, [("Season 01", 3), ("Specials", 1)]);
+        // Extras are a season of their own, after all others.
+        assert_eq!(seasons, [("Season 01", 3), ("Specials", 1), ("Extras", 1)]);
         assert_eq!(wire.next, None, "not begun");
 
         let episodes = catalog.show_episodes(&wire.key, None).unwrap();
@@ -315,7 +320,8 @@ fn shows_with_counts_and_what_comes_next() {
                 let detail = catalog.item_get(uid).unwrap().unwrap();
                 let f = archivist_core::catalog::shows::facts(&detail, catalog.shelf().unwrap());
                 assert_eq!(f["show"], "The Wire");
-                format!("{} {} {}", f["season"], f["code"], f["episode_title"])
+                let code = f.get("code").map_or("-", String::as_str);
+                format!("{} {code} {}", f["season"], f["episode_title"])
             })
             .collect();
         assert_eq!(
@@ -324,7 +330,8 @@ fn shows_with_counts_and_what_comes_next() {
                 "Season 01 S01E01 The Target",
                 "Season 01 S01E02 The Detail",
                 "Season 01 S01E10 The Cost",
-                "Specials S00E01 Prequel"
+                "Specials S00E01 Prequel",
+                "Extras - Making of"
             ]
         );
         catalog.reading_set(&episodes[0], "read").unwrap();
@@ -354,7 +361,7 @@ fn shows_with_counts_and_what_comes_next() {
             .iter()
             .map(|v| (v.name.as_str(), v.count))
             .collect();
-        assert_eq!(counts, [("unmarked", 3), ("read", 3)]);
+        assert_eq!(counts, [("unmarked", 4), ("read", 3)]);
     }
 }
 
@@ -399,5 +406,302 @@ fn movies_sort_by_year_with_organizing_off() {
     assert_eq!(
         (facts["quality"].as_str(), facts["year"].as_str()),
         ("1080p", "1995")
+    );
+}
+
+/// What each item holds: title → its files.
+fn contents(library: &Library) -> BTreeMap<String, Vec<String>> {
+    items(library)
+        .into_iter()
+        .map(|i| {
+            let mut paths: Vec<String> = i
+                .blobs
+                .iter()
+                .flat_map(|b| b.locations.iter().map(|l| l.path.clone()))
+                .collect();
+            paths.sort();
+            (i.item.title, paths)
+        })
+        .collect()
+}
+
+#[test]
+fn a_file_in_many_releases_stays_apart_and_moves_with_each() {
+    let ad = "the same advert";
+    let (dir, mut library) = library(
+        "movies",
+        &[
+            ("Heat.1995.1080p-X/Heat.1995.1080p-X.mkv", ""),
+            ("Heat.1995.1080p-X/www.X.jpg", ad),
+            ("Heat.1995.1080p-X/Heat.1995.1080p-X.srt", "words"),
+            ("Heat.1995.1080p-X/Subs/English.srt", "words"),
+            ("Speed.1994.1080p-X/Speed.1994.1080p-X.mkv", ""),
+            ("Speed.1994.1080p-X/www.X.jpg", ad),
+        ],
+    );
+    assert_eq!(titles(&library), ["Heat", "Speed"]);
+
+    // A movie that sorts first brings the same file: no movie swallows another.
+    let new = dir.path().join("Alien.1979.1080p-X");
+    fs::create_dir(&new).unwrap();
+    fs::write(new.join("Alien.1979.1080p-X.mkv"), "alien").unwrap();
+    fs::write(new.join("www.X.jpg"), ad).unwrap();
+    analyze(&mut library);
+    assert_eq!(titles(&library), ["Alien", "Heat", "Speed"]);
+
+    // Its copies are no duplicates, and put no movie in another one's folder.
+    let all = items(&library);
+    assert!(all.iter().all(|i| !i.item.has_duplicates));
+    assert!(library.catalog().duplicates().unwrap().is_empty());
+    assert_eq!(library.catalog().stats().unwrap().duplicate_groups, 0);
+    let filter = ItemFilter {
+        folder: Some("Speed.1994.1080p-X".into()),
+        ..ItemFilter::default()
+    };
+    let page = library.catalog().items_query(&filter, None, 10).unwrap();
+    let found: Vec<&str> = page.items.iter().map(|i| i.title.as_str()).collect();
+    assert_eq!(found, ["Speed"]);
+    assert_eq!(contents(&library)["Speed"].len(), 1);
+
+    // Each movie takes its own copy along, and gets it back.
+    let moves = organize(&mut library);
+    assert_eq!(
+        moves["Speed.1994.1080p-X/www.X.jpg"],
+        "Speed (1994)/www.X.jpg"
+    );
+    assert_eq!(
+        moves["Alien.1979.1080p-X/www.X.jpg"],
+        "Alien (1979)/www.X.jpg"
+    );
+    assert!(dir.path().join("Heat (1995)/www.X.jpg").is_file());
+    assert!(dir.path().join("Heat (1995)/Subs/English.srt").is_file());
+    assert!(!dir.path().join("Heat.1995.1080p-X").exists());
+    assert!(!dir.path().join("Speed.1994.1080p-X/www.X.jpg").exists());
+    analyze(&mut library);
+    assert_eq!(titles(&library), ["Alien", "Heat", "Speed"]);
+    assert!(organize(&mut library).is_empty());
+}
+
+#[test]
+fn a_scan_groups_as_it_goes() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir(dir.path().join("Audition")).unwrap();
+    for name in ["Audition (1999).mkv", "Greek.srt", "shot.jpg"] {
+        fs::write(dir.path().join("Audition").join(name), name).unwrap();
+    }
+    let mut library = Library::create(dir.path(), "Videos", "movies").unwrap();
+    library.scan(&NoProgress, &AtomicBool::new(false)).unwrap();
+    assert_eq!(titles(&library), ["Audition"]);
+    assert_eq!(items(&library)[0].blobs.len(), 3);
+}
+
+/// `02.01 - …` is season 2, episode 1. An older version read "episode 2" from every
+/// file of the season and joined them; they come apart again, with their subtitles.
+#[test]
+fn episodes_joined_by_mistake_come_apart() {
+    for organizing in [true, false] {
+        let files = [
+            ("Adventure Time/Season 2/02.01 - The Nightosphere.mp4", ""),
+            ("Adventure Time/Season 2/02.02 - The Eyes.en.srt", ""),
+            ("Adventure Time/Season 2/02.02 - The Eyes.mp4", ""),
+            (
+                "Adventure Time/Season 2/02.03 - Loyalty to the King.mp4",
+                "",
+            ),
+        ];
+        let (dir, mut library) = library("tv", &files);
+        if !organizing {
+            catalog_only(&mut library);
+        }
+        let expected = [
+            "Adventure Time S02E01 - The Nightosphere",
+            "Adventure Time S02E02 - The Eyes",
+            "Adventure Time S02E03 - Loyalty to the King",
+        ];
+        assert_eq!(titles(&library), expected);
+        drop(library);
+
+        let conn =
+            rusqlite::Connection::open(dir.path().join(".archivist/catalog.sqlite3")).unwrap();
+        conn.execute_batch(
+            "UPDATE blobs SET item_id = (SELECT min(id) FROM items),
+                 role = CASE WHEN role = 'main' THEN 'alt-format' ELSE role END, preferred = 0;
+             UPDATE blobs SET role = 'main', preferred = 1 WHERE hash =
+                 (SELECT hash FROM locations WHERE path LIKE '%02.01%');
+             DELETE FROM items WHERE id <> (SELECT min(id) FROM items);
+             UPDATE items SET title = 'Adventure Time S02E02 - 01 - The Nightosphere';",
+        )
+        .unwrap();
+        drop(conn);
+
+        let mut library = Library::open(dir.path()).unwrap();
+        assert_eq!(items(&library).len(), 1);
+        analyze(&mut library);
+        assert_eq!(titles(&library), expected, "organizing: {organizing}");
+        for item in items(&library) {
+            let subtitles = usize::from(item.item.title.contains("The Eyes"));
+            assert_eq!(item.blobs.len(), 1 + subtitles, "{}", item.item.title);
+        }
+        analyze(&mut library);
+        assert_eq!(titles(&library), expected);
+    }
+}
+
+/// Without a spelled-out S01E02, files with different titles are never one episode.
+#[test]
+fn guessed_numbers_never_join_different_titles() {
+    let (_dir, library) = library(
+        "tv",
+        &[
+            ("Show/Season 1/03 - One Thing.mkv", ""),
+            ("Show/Season 1/03 - Another Thing.mkv", ""),
+            ("Show/Season 1/04 - Same.mkv", ""),
+            ("Show/Season 1/04 - Same.avi", ""),
+            ("Show/Season 1/Show S01E05 - Original Name.mkv", ""),
+            ("Show/Season 1/Show S01E05 - Translated Name.mkv", ""),
+        ],
+    );
+    assert_eq!(items(&library).len(), 4, "{:?}", titles(&library));
+}
+
+#[test]
+fn subtitles_and_artwork_of_shows_find_their_episode() {
+    let (_dir, mut library) = library(
+        "tv",
+        &[
+            ("Roots (2016)/Season 1/Roots (2016) - Part 1.mkv", ""),
+            ("Roots (2016)/Season 1/Roots (2016) - Part 2.mkv", ""),
+            (
+                "Roots (2016)/Season 1/subs/Roots (2016) - Part 2_en.srt",
+                "two",
+            ),
+            ("Roots (2016)/Season 1/wallpaper.png", "season"),
+            ("Deadwood/Season 1/Deadwood.S01E01.720p.anoXmous_.mp4", ""),
+            (
+                "Deadwood/Season 1/Deadwood.S01E01.720p.anoXmous_eng.srt",
+                "one",
+            ),
+        ],
+    );
+    analyze(&mut library);
+    assert_eq!(items(&library).len(), 3, "{:?}", titles(&library));
+    let filed = organize(&mut library);
+    let has = |end: &str| filed.values().any(|to| to.ends_with(end));
+    assert!(has("Roots (2016) - S01E02_en.srt"), "{filed:?}");
+    assert!(has("Deadwood - S01E01 - 720p_eng.srt"), "{filed:?}");
+    // About the season, not the episode: left where it is.
+    assert!(
+        !has("wallpaper.png") || has("Roots (2016)/Season 1/wallpaper.png"),
+        "{filed:?}"
+    );
+}
+
+#[test]
+fn extras_of_two_seasons_with_one_name_are_both_filed() {
+    let (_dir, mut library) = library(
+        "tv",
+        &[
+            (
+                "Black Books/Series 1/Black Books - S01E01 - Cooking.avi",
+                "",
+            ),
+            ("Black Books/Series 1/Extras/Out-Takes.avi", "first"),
+            ("Black Books/Series 2/Extras/Out-Takes.avi", "second"),
+        ],
+    );
+    analyze(&mut library);
+    let filed = organize(&mut library);
+    for name in ["Season 01 - Out-Takes.avi", "Season 02 - Out-Takes.avi"] {
+        let to = format!("Black Books/Extras/{name}");
+        assert!(filed.values().any(|t| *t == to), "{to}: {filed:?}");
+    }
+    // Filed once, they stay.
+    analyze(&mut library);
+    assert!(organize(&mut library).iter().all(|(from, to)| from == to));
+}
+
+#[test]
+fn titles_an_earlier_version_read_are_corrected_and_chosen_ones_stay() {
+    let (dir, mut library) = library(
+        "tv",
+        &[
+            (
+                "Peppa Pig/Season 1/Peppa Pig - S01E01 - Snow SD DVD.mkv",
+                "",
+            ),
+            (
+                "Peppa Pig/Season 1/Peppa Pig - S01E02 - Lunch SD DVD.mkv",
+                "",
+            ),
+        ],
+    );
+    catalog_only(&mut library);
+    let good = ["Peppa Pig S01E01 - Snow", "Peppa Pig S01E02 - Lunch"];
+    assert_eq!(titles(&library), good);
+    let conn = rusqlite::Connection::open(dir.path().join(".archivist/catalog.sqlite3")).unwrap();
+    conn.execute_batch(
+        r#"UPDATE items SET title = title || ' SD DVD';
+           UPDATE items SET title = 'Winter', fields = '{"title":"Winter"}'
+           WHERE title LIKE '%Snow%';"#,
+    )
+    .unwrap();
+    let sorted = |library: &Library| {
+        let mut titles = titles(library);
+        titles.sort();
+        titles
+    };
+    // A scan alone does it.
+    let report = library.scan(&NoProgress, &AtomicBool::new(false)).unwrap();
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert_eq!(sorted(&library), [good[1], "Winter"]);
+    analyze(&mut library);
+    assert_eq!(sorted(&library), [good[1], "Winter"]);
+}
+
+/// However clearly a file is named, that alone is no sure match; what an `.nfo` says is.
+#[test]
+fn a_name_alone_is_never_sure() {
+    let (_dir, mut library) = library(
+        "tv",
+        &[
+            ("Dark/Season 1/Dark - S01E01 - Secrets.mkv", ""),
+            ("Dark/Season 1/Dark - S01E02 - Lies.mkv", ""),
+            ("The Wire/Season 1/The Wire - S01E01 - The Target.mkv", ""),
+        ],
+    );
+    assert_eq!(
+        library.catalog_mut().accept_all(HIGH_CONFIDENCE).unwrap(),
+        0
+    );
+    // Nor once the show is in the library, or another show has a first season too.
+    let dark = items(&library).remove(0).item.uid;
+    library.catalog_mut().suggestion_accept(&dark).unwrap();
+    analyze(&mut library);
+    assert_eq!(
+        library.catalog_mut().accept_all(HIGH_CONFIDENCE).unwrap(),
+        0
+    );
+
+    let (_dir, library) = self::library(
+        "movies",
+        &[
+            ("Alien (1979).mkv", ""),
+            (
+                "Alien (1979).nfo",
+                "<movie><title>Alien</title><year>1979</year></movie>",
+            ),
+            ("Heat (1995).mkv", ""),
+        ],
+    );
+    let status: Vec<_> = items(&library)
+        .into_iter()
+        .map(|d| (d.item.title, d.item.status))
+        .collect();
+    assert_eq!(
+        status,
+        [
+            ("Alien".to_owned(), "accepted".to_owned()),
+            ("Heat".to_owned(), "proposed".to_owned())
+        ]
     );
 }

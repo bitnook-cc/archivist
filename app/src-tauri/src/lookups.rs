@@ -23,14 +23,18 @@
 //! [`service_page`] (the webview has no opener permission).
 
 use crate::{
-    dto::{Lookup, LookupDraft, LookupFailure, LookupProgress, LookupResult, LookupSkipped},
+    dto::{
+        AiModel, Lookup, LookupDraft, LookupFailure, LookupProgress, LookupResult, LookupSkipped,
+        ThumbReady, ThumbsReady,
+    },
     state::lock,
+    thumbs::{CoverFeed, READY_EVENT},
 };
 use archivist_core::{
     library::CONFIG_FILE,
-    providers::{self, Credential, ProviderDraft, MAX_TEXT_CHARS},
-    Library, ProviderEnv, ProviderInfo, ProviderPhase, ProviderProgress, ProviderReport,
-    ProviderScope, META_DIR,
+    providers::{self, Credential, ModelsError, ProviderDraft, Service, MAX_TEXT_CHARS},
+    ContentHash, Library, ProviderEnv, ProviderInfo, ProviderPhase, ProviderProgress,
+    ProviderReport, ProviderScope, ProviderSink, META_DIR,
 };
 use std::{
     collections::{BTreeMap, HashMap},
@@ -314,7 +318,9 @@ fn lookup_of(info: &ProviderInfo, defs: &Defs, names: &Names) -> Lookup {
             };
             format!("Sends file names, folders, details read from the files{text} to {place}.")
         }
-        (None, "openlibrary") => format!("Looks up books by their ISBN at {place}."),
+        (None, "openlibrary") => {
+            format!("Looks up books by their ISBN, or their title and author, at {place}.")
+        }
         (None, "command") => format!(
             "Runs {} for each file, in a temporary folder of its own.",
             info.runs.as_deref().unwrap_or_default()
@@ -662,8 +668,43 @@ pub fn service_page(page: &str) -> Res<&'static str> {
         "metron-signup" => Ok("https://metron.cloud/accounts/signup/"),
         "comicvine-api" => Ok("https://comicvine.gamespot.com/api/"),
         "tmdb-api" => Ok("https://www.themoviedb.org/settings/api"),
+        "openai-keys" => Ok("https://platform.openai.com/api-keys"),
+        "claude-keys" => Ok("https://platform.claude.com/settings/keys"),
+        "gemini-keys" => Ok("https://aistudio.google.com/apikey"),
+        "openrouter-keys" => Ok("https://openrouter.ai/settings/keys"),
         _ => Err("That page can't be opened from here.".into()),
     }
+}
+
+/// The models of an AI service (by name, never a URL from the webview), for the key just
+/// typed or, when that is empty, the one saved for the service. Nothing is saved.
+pub fn models<R: Runtime>(app: &AppHandle<R>, service: &str, key: &str) -> Res<Vec<AiModel>> {
+    let service = Service::from_id(service).ok_or("Archivist doesn't know that AI service.")?;
+    let env = env(app)?;
+    let key = Some(key.trim()).filter(|k| !k.is_empty());
+    let name = service.name();
+    let models =
+        providers::service_models(service, key, env.secrets.as_ref()).map_err(|e| match e {
+            ModelsError::Unreachable(_) if service.local() => {
+                format!(
+                    "{name} doesn't seem to be running on this computer. Start it and try again."
+                )
+            }
+            ModelsError::Unreachable(why) => {
+                format!("Couldn't reach {name}. Please check your internet connection ({why}).")
+            }
+            ModelsError::KeyRefused => {
+                format!("{name} didn't accept this key. Please check that you copied all of it.")
+            }
+            ModelsError::Other(why) => format!("{name} didn't send its list of models ({why})."),
+        })?;
+    Ok(models
+        .into_iter()
+        .map(|m| AiModel {
+            id: m.id,
+            name: m.name,
+        })
+        .collect())
 }
 
 /// Add a look-up to `library.toml` (enabled, not allowed yet). Returns its id.
@@ -802,6 +843,44 @@ impl<R: Runtime> Throttle<'_, R> {
     }
 }
 
+/// Passes a run's progress on, and its covers as they arrive (`thumbs://ready`).
+struct Sink<'a, R: Runtime> {
+    throttle: &'a Throttle<'a, R>,
+    names: &'a Names,
+    covers: Option<CoverFeed>,
+}
+
+impl<R: Runtime> Sink<'_, R> {
+    fn send(&self, items: Vec<ThumbReady>) {
+        if !items.is_empty() && !self.throttle.task.detached.load(Ordering::Acquire) {
+            let _ = self.throttle.app.emit(READY_EVENT, ThumbsReady { items });
+        }
+    }
+
+    /// The covers of the last moments.
+    fn flush(&self) {
+        if let Some(covers) = &self.covers {
+            self.send(covers.take());
+        }
+    }
+}
+
+impl<R: Runtime> ProviderSink for Sink<'_, R> {
+    fn progress(&self, update: ProviderProgress) {
+        self.throttle.progress(update, self.names);
+        if let Some(covers) = &self.covers {
+            self.send(covers.due());
+        }
+    }
+
+    fn cover(&self, hash: &ContentHash) {
+        if let Some(covers) = &self.covers {
+            covers.add(hash);
+            self.send(covers.due());
+        }
+    }
+}
+
 fn result_of(report: &ProviderReport, names: &Names) -> LookupResult {
     let sum = |f: fn(&archivist_core::providers::ProviderRunStats) -> usize| {
         report.providers.iter().map(f).sum::<usize>() as u64
@@ -892,10 +971,16 @@ fn run<R: Runtime>(
         let env = env(app)?;
         let mut library = lock(library);
         let names = names_at(library.root());
-        let sink = |p: ProviderProgress| throttle.progress(p, &names);
-        let report = library
-            .providers_run_with(&env, scope, &sink, &task.cancel)
-            .map_err(|e| format!("The look-up stopped because of an error ({e})."))?;
+        let sink = Sink {
+            throttle: &throttle,
+            names: &names,
+            // Covers are a nicety: without the feed they show when the run is over.
+            covers: CoverFeed::new(&library).ok(),
+        };
+        let report = library.providers_run_with(&env, scope, &sink, &task.cancel);
+        sink.flush();
+        let report =
+            report.map_err(|e| format!("The look-up stopped because of an error ({e})."))?;
         Ok((result_of(&report, &names), report.cancelled))
     }))
     .unwrap_or_else(|_| Err(PANIC.into()));

@@ -5,11 +5,8 @@ import { useLookupChange, useProviders, useTagSources, useTagsRemoveSource } fro
 import { isVideoLibrary } from "../../lib/format";
 import { inSentence, nextStep } from "../../lib/lookups";
 import { useUI } from "../../state/store";
-import { Badge, Button, Dialog, Loading, Segmented, Switch, TextField, toast } from "../../ui";
-
-/** Text excerpt choices of the "Add an AI model" form. */
-const EXCERPTS = { off: 0, short: 4000, longer: 12000 } as const;
-type Excerpt = keyof typeof EXCERPTS;
+import { Badge, Button, Dialog, Loading, Switch, TextField, toast } from "../../ui";
+import { AddAiDialog } from "./AddAiDialog";
 
 const ICON: Record<Lookup["kind"], typeof Bot> = {
   llm: Bot,
@@ -141,7 +138,7 @@ export function LookupsPane() {
             <Bot size={18} aria-hidden />
             <span>
               <strong>AI model</strong>
-              <span className="muted">Works with Ollama, LM Studio, OpenAI and other services that use the OpenAI format.</span>
+              <span className="muted">Asked last, about what is still unknown. OpenAI, Claude, Gemini and others with your API key, or a model on this computer.</span>
             </span>
             <Plus size={15} aria-hidden />
           </button>
@@ -154,7 +151,7 @@ export function LookupsPane() {
             <BookOpen size={18} aria-hidden />
             <span>
               <strong>Book details from Open Library</strong>
-              <span className="muted">{has("openlibrary") ? "Already added." : "Author, series and year for books with an ISBN. Free, no account needed."}</span>
+              <span className="muted">{has("openlibrary") ? "Already added." : "Author, title and year by ISBN, or by title and author. Free, no account needed."}</span>
             </span>
             {!has("openlibrary") && <Plus size={15} aria-hidden />}
           </button>}
@@ -189,7 +186,7 @@ export function LookupsPane() {
 
       <AllowDialog lookup={find(allowing)} onClose={() => setAllowing(null)} />
       <CredentialDialog lookup={find(keyFor)} onClose={() => setKeyFor(null)} onSaved={onCredentialSaved} />
-      <AddAiDialog open={addingAi} onClose={() => setAddingAi(false)} onAdded={(id) => setAllowing(id)} />
+      <AddAiDialog open={addingAi} lookups={list} onClose={() => setAddingAi(false)} onAdded={(id) => setAllowing(id)} />
     </div>
   );
 }
@@ -586,78 +583,6 @@ function CredentialDialog({ lookup, onClose, onSaved }: { lookup: Lookup | null;
           </p>
         </form>
       )}
-    </Dialog>
-  );
-}
-
-function AddAiDialog({ open, onClose, onAdded }: { open: boolean; onClose: () => void; onAdded: (id: string) => void }) {
-  const [address, setAddress] = useState("http://localhost:11434/v1");
-  const [model, setModel] = useState("");
-  const [excerpt, setExcerpt] = useState<Excerpt>("off");
-  const add = useLookupChange(async (draft: LookupDraft) => {
-    const { id, list } = await api.providerAdd(draft);
-    onAdded(id);
-    return list;
-  });
-  const submit = () =>
-    add.mutate(
-      { kind: "llm", address, model, textChars: EXCERPTS[excerpt] },
-      {
-        onSuccess: () => {
-          setModel("");
-          onClose();
-        },
-        onError: failed("Couldn’t add the AI model"),
-      },
-    );
-  const hint =
-    excerpt === "off"
-      ? "Only file names and details like the title are sent."
-      : `Also the first ${EXCERPTS[excerpt].toLocaleString()} characters of text from PDFs and text files.`;
-  return (
-    <Dialog
-      open={open}
-      onOpenChange={(o) => !o && onClose()}
-      title="Add an AI model"
-      description="Works with services that use the OpenAI format, such as Ollama, LM Studio or OpenAI itself."
-      size="md"
-      footer={
-        <>
-          <div className="spacer" />
-          <Button variant="secondary" onClick={onClose}>
-            Cancel
-          </Button>
-          <Button variant="primary" disabled={!address.trim() || !model.trim()} loading={add.isPending} onClick={submit}>
-            Add
-          </Button>
-        </>
-      }
-    >
-      <form
-        className="allow"
-        onSubmit={(e) => {
-          e.preventDefault();
-          if (address.trim() && model.trim()) submit();
-        }}
-      >
-        <TextField label="Address" mono value={address} onChange={(e) => setAddress(e.target.value)} hint="Usually ends in /v1. http://localhost:… means a model on this computer." />
-        <TextField label="Model" mono value={model} onChange={(e) => setModel(e.target.value)} placeholder="qwen2.5:14b" data-autofocus />
-        <div className="field">
-          <span className="field__label">Text from the file</span>
-          <Segmented
-            label="Text from the file"
-            value={excerpt}
-            onChange={setExcerpt}
-            options={[
-              { value: "off", label: "Off" },
-              { value: "short", label: "Short" },
-              { value: "longer", label: "Longer" },
-            ]}
-          />
-          <p className="field__hint">{hint}</p>
-        </div>
-        <p className="field__hint">After adding it, you’ll see exactly what is sent and can allow it on this computer.</p>
-      </form>
     </Dialog>
   );
 }

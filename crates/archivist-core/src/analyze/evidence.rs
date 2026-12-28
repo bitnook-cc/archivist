@@ -120,7 +120,8 @@ pub(crate) struct Evidence {
     /// no level of the library (a series-only comics library).
     pub parents: BTreeMap<(String, String), String>,
     /// The name spells the whole place out in a fixed form (`Inception (2010)`, `The
-    /// Wire S01E02`), so it is sure without a known value in it ([`super::video`]).
+    /// Wire S01E02`): sure without a known value in it once a service knows the title
+    /// too ([`super::video`]).
     pub clear: bool,
 }
 

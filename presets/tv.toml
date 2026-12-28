@@ -3,7 +3,7 @@ label = "TV shows"
 description = "Show › Season › Episode"
 extensions = [
   "mkv", "mp4", "m4v", "avi", "mov", "webm", "wmv", "mpg", "mpeg", "ts", "m2ts", "flv", "ogv", "divx",
-  "srt", "ass", "ssa", "sub", "idx", "vtt", "sup",
+  "srt", "ass", "ssa", "sub", "idx", "vtt", "sup", "smi",
   "nfo", "jpg", "jpeg", "png", "webp",
 ]
 # Pictures and details of a whole show or season belong to no episode: they stay out of

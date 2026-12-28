@@ -14,8 +14,8 @@ export interface LibraryInfo {
   tagLevels: string[];
   template: string;
   /**
-   * Archivist suggests places and organizes files. Off (the default for new libraries), the
-   * library is a searchable catalog of its files and the organizing views stay hidden.
+   * Files are moved into folders when the user organizes. Off (the default for new libraries),
+   * they stay where they are, and places exist only in Archivist: nothing about moving is shown.
    */
   organize: boolean;
   /** The kinds of item this library holds (`[types]`, a closed list; design §4.2), in order. */
@@ -442,6 +442,8 @@ export interface Item extends ItemSummary {
    * "year" (release year), "series_year" (series start year), "pages", "issue", "volume", "isbn", "subtitle".
    */
   details: Record<string, string>;
+  /** Placed by itself because the match was sure, and not moved yet: `itemsUnplace` takes it back for good. */
+  matched: boolean;
   /** The product this item is a part of (a map of an adventure; design §6.5). */
   partOf: ItemLink | null;
   /** Its parts: the maps, tokens and handouts of a product. */
@@ -652,7 +654,7 @@ export interface FacetValue {
   count: number;
 }
 
-export type SmartList = "all" | "recent" | "review" | "unsorted" | "duplicates" | "missing";
+export type SmartList = "all" | "recent" | "review" | "unsorted" | "matched" | "duplicates" | "missing";
 
 export type ItemSort = "title" | "added" | "size" | "year" | "aired";
 
@@ -690,6 +692,8 @@ export interface LibraryStats {
   review: number;
   unsorted: number;
   duplicates: number;
+  /** Items placed by themselves, because the match was sure. */
+  matched: number;
   missing: number;
   /** Items with a PDF or EPUB: "Inside files" can search them. */
   searchable: number;
@@ -856,6 +860,51 @@ export interface HistoryEntry {
   summary: string;
 }
 
+/** Why a file in a left-behind folder doesn't matter; "other": it may. */
+export type LeftoverKind = "system" | "copy" | "clutter" | "other";
+
+/** A folder Organize left behind. */
+export interface LeftoverFolder {
+  path: string;
+  /** The most doubtful of its files; null without files. */
+  kind: LeftoverKind | null;
+  bytes: number;
+  files: LeftoverFile[];
+}
+
+export interface LeftoverFile {
+  /** Below the folder. */
+  path: string;
+  size: number;
+  kind: LeftoverKind;
+  /** Why it can't be thrown away here: an item's own file, only in the cloud, or a link. */
+  bound: "item" | "online" | "link" | null;
+  /** Of a copy: where an identical file stays. */
+  copyOf: string | null;
+  /** Of a download note: the same for the same content. */
+  same: string | null;
+}
+
+/** What a left-behind file looks like. */
+export type LeftoverPreview = { kind: "text"; text: string; cut: boolean } | { kind: "image"; url: string } | { kind: "none" };
+
+export interface Leftovers {
+  /** Can be cleaned up. */
+  folders: LeftoverFolder[];
+  /** Hold something else: they stay, but single files can go. */
+  kept: LeftoverFolder[];
+}
+
+export interface LeftoversReport {
+  folders: number;
+  /** Files picked one by one. */
+  files: number;
+  bytes: number;
+  /** Stopped before the end. */
+  stopped: boolean;
+  skipped: { path: string; message: string }[];
+}
+
 /** What an organize, undo, finish or put-back did. */
 export interface FilingResult {
   entry: HistoryEntry;
@@ -917,11 +966,10 @@ export interface LibrarySettings {
   tagLevels: string[];
   template: string;
   fallback: string;
-  /** Suggest places and organize files (see `LibraryInfo.organize`). */
-  organize: boolean;
   /** Item types, in order, and the hidden ones. */
   types: string[];
   hiddenTypes: string[];
+  /** `catalog-only`: files stay where they are (see `LibraryInfo.organize`). */
   filingMode: "move" | "catalog-only";
   ignore: string[];
   /** Folders left as they are: their items get no place and never move (status `kept`). */
@@ -992,7 +1040,17 @@ export interface Lookups {
 export type LookupDraft = { kind: "llm"; address: string; model: string; textChars: number } | { kind: "openlibrary" } | { kind: "metron" } | { kind: "comicvine" } | { kind: "tmdb" };
 
 /** Sign-up pages the app can open in the system browser (by name; the shell knows the URLs). */
-export type ServicePage = "metron-signup" | "comicvine-api" | "tmdb-api";
+export type ServicePage = "metron-signup" | "comicvine-api" | "tmdb-api" | "openai-keys" | "claude-keys" | "gemini-keys" | "openrouter-keys";
+
+/** AI services whose models can be listed (by name; the shell knows their addresses). */
+export type AiService = "openai" | "claude" | "gemini" | "openrouter" | "ollama" | "lmstudio";
+
+/** A model an AI service offers. */
+export interface AiModel {
+  id: string;
+  /** Its plain name ("Claude Opus 5.6"), when the service gives one. */
+  name: string | null;
+}
 
 export type LookupScope = { kind: "inbox" } | { kind: "items"; uids: string[] } | { kind: "all" };
 

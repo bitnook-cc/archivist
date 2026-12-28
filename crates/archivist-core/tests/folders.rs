@@ -2,8 +2,8 @@
 //! each organized on its own, and nothing lost while one of them is away.
 
 use archivist_core::{
-    analyze::HIGH_CONFIDENCE, catalog::ItemDetail, home, scan::changes::Changes, Error, ItemFilter,
-    Library, NoProgress, PlanScope, ScanReport,
+    catalog::ItemDetail, home, scan::changes::Changes, Error, ItemFilter, Library, NoProgress,
+    PlanScope, ScanReport,
 };
 use std::{
     collections::BTreeSet,
@@ -12,6 +12,10 @@ use std::{
     sync::atomic::AtomicBool,
 };
 use tempfile::TempDir;
+
+/// What a movie or episode clearly named in the usual form gets: sure enough for a person to
+/// accept in bulk after a look, never "sure" by itself.
+const CLEAR_NAME: f64 = 0.79;
 
 fn put(root: &Path, files: &[&str]) {
     for rel in files {
@@ -70,7 +74,7 @@ fn files(library: &Library, state: &str) -> BTreeSet<String> {
 }
 
 fn organize(library: &mut Library) -> BTreeSet<String> {
-    library.catalog_mut().accept_all(HIGH_CONFIDENCE).unwrap();
+    library.catalog_mut().accept_all(CLEAR_NAME).unwrap();
     let plan = library.plan(&PlanScope::All).unwrap();
     assert!(plan.collisions.is_empty(), "{:?}", plan.collisions);
     let report = library
@@ -168,7 +172,7 @@ fn a_folder_emptied_by_organizing_stays() {
 #[test]
 fn a_folder_that_is_away_loses_nothing() {
     let (dir, mut library, extra) = two_folders(&["Heat (1995).mkv"], &["Alien (1979).mkv"]);
-    library.catalog_mut().accept_all(HIGH_CONFIDENCE).unwrap();
+    library.catalog_mut().accept_all(CLEAR_NAME).unwrap();
     let away = dir.path().join("unplugged");
     fs::rename(&extra, &away).unwrap();
 
@@ -307,7 +311,7 @@ fn moves_wait_for_a_folder_that_went_away() {
     let (dir, mut library, extra) = two_folders(&["Heat.1995.mkv"], &["dl/Alien.1979.mkv"]);
     let away = dir.path().join("unplugged");
     let run = AtomicBool::new(false);
-    library.catalog_mut().accept_all(HIGH_CONFIDENCE).unwrap();
+    library.catalog_mut().accept_all(CLEAR_NAME).unwrap();
     let plan = library.plan(&PlanScope::All).unwrap();
     assert_eq!(plan.moves.len(), 2);
 

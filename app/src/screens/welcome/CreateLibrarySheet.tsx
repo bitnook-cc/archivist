@@ -37,7 +37,7 @@ export function CreateLibrarySheet({ open, onOpenChange }: { open: boolean; onOp
   /** The user chose: a guess that comes in later doesn’t change it. */
   const chosen = useRef(false);
   const [name, setName] = useState("");
-  // Organizing is opt-in: off, the library is a searchable list of the files, left where they are.
+  // Moving files is opt-in: off, Archivist sorts them only in its own lists.
   const [organize, setOrganize] = useState(false);
   const picking = useRef(false);
   /** Tells the answer for this folder from one for a folder picked before. */
@@ -203,12 +203,12 @@ export function CreateLibrarySheet({ open, onOpenChange }: { open: boolean; onOp
         </div>
         <div className="create__organize">
           <div>
-            <span className="field__label">Suggest folders and organize</span>
+            <span className="field__label">Move files into folders</span>
             <p className="field__hint">
-              Archivist suggests a place for every file, and moves files into tidy folders when you say so. You can turn this on or off later in Library settings.
+              Off, your files stay where they are and Archivist sorts them only in its own lists. On, it can also move them into tidy folders when you say so. You can change this later in Library settings.
             </p>
           </div>
-          <Switch label="Suggest folders and organize" checked={organize} onChange={setOrganize} />
+          <Switch label="Move files into folders" checked={organize} onChange={setOrganize} />
         </div>
         <button type="submit" hidden />
       </form>

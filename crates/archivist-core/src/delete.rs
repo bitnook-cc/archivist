@@ -164,14 +164,14 @@ fn move_aside(root: &Path, meta: &Path) -> Result<PathBuf> {
 /// Whether `meta` describes a link (symbolic link, or on Windows any reparse point such
 /// as a junction): removed itself, never followed.
 #[cfg(windows)]
-fn is_link(meta: &fs::Metadata) -> bool {
+pub(crate) fn is_link(meta: &fs::Metadata) -> bool {
     use std::os::windows::fs::MetadataExt;
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
     meta.file_type().is_symlink() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
 }
 
 #[cfg(not(windows))]
-fn is_link(meta: &fs::Metadata) -> bool {
+pub(crate) fn is_link(meta: &fs::Metadata) -> bool {
     meta.file_type().is_symlink()
 }
 

@@ -17,6 +17,7 @@ import { useCloudEvents } from "./state/cloud";
 import { useIndexEvents } from "./state/indexing";
 import { useScanEvents } from "./state/useScanEvents";
 import { useAssistantEvents } from "./state/useAssistantEvents";
+import { useSuggested } from "./state/useSuggested";
 import { useRecentDocuments } from "./state/recentDocuments";
 import { useAutoScan } from "./state/useAutoScan";
 import { useTakenOver } from "./state/useTakenOver";
@@ -53,6 +54,7 @@ export function App() {
   useNavigationInput();
   useScanEvents();
   useAssistantEvents();
+  useSuggested();
   useRecentDocuments();
   useTakenOver();
   useAutoScan();

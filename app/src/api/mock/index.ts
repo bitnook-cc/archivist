@@ -14,6 +14,8 @@ import type {
   ItemProposal,
   ItemQuery,
   ItemSummary,
+  Leftovers,
+  LeftoversReport,
   LibraryInfo,
   LibrarySettings,
   Lookup,
@@ -125,11 +127,48 @@ const TYPE_LABELS: Record<string, string> = {
  * - searchoff: "Inside files" says search inside files is off (with the way to Settings)
  * - indexing: "Inside files" results come with "Still reading the text of your books"
  * - slowsearch: "Inside files" takes a moment to answer
- * - catalog: opened libraries have organizing off (a searchable catalog: no suggestions, no
- *   Review or Organize), like a new library; Settings › General turns it on
+ * - catalog: the files of opened libraries stay where they are, like a new library's: sure
+ *   matches are made by themselves and nothing offers to move files; Settings › General changes it
  *   Without them, every PDF has made-up rulebook text (try "grapple", "dragon lair", the typo
  *   "grappel", or "xyz" for nothing found), and one PDF went online-only after it was indexed.
  */
+const NOTE = { size: 900, kind: "clutter", bound: null, copyOf: null, same: "read-me" } as const;
+/** Folders Organize left behind. */
+const leftovers: Leftovers = {
+  folders: [
+    { path: "Downloads/Empty", kind: null, bytes: 0, files: [] },
+    {
+      path: "Downloads/Heat (1995) [1080p]",
+      kind: "copy",
+      bytes: 53_200,
+      files: [{ path: "www.example.com.png", size: 53_200, kind: "copy", bound: null, copyOf: "Movies/Heat (1995)/www.example.com.png", same: null }],
+    },
+    { path: "Downloads/Alien.1979", kind: "system", bytes: 8_192, files: [{ path: "Thumbs.db", size: 8_192, kind: "system", bound: null, copyOf: null, same: null }] },
+    ...Array.from({ length: 40 }, (_, i) => ({
+      path: `Downloads/Film ${i + 1} (2021) [2160p]`,
+      kind: "clutter" as const,
+      bytes: i % 8 ? 900 : 1_250,
+      files: [
+        { path: "Read me.txt", ...NOTE },
+        ...(i % 8 ? [] : [{ path: "Release notes.txt", ...NOTE, size: 350, same: "release" }]),
+      ],
+    })),
+  ],
+  kept: [
+    {
+      path: "Downloads/Arrival (2016)",
+      kind: "other",
+      bytes: 995_000_900,
+      files: [
+        { path: "Arrival.2016.mkv", size: 900_000_000, kind: "other", bound: "item", copyOf: null, same: null },
+        { path: "Read me.txt", ...NOTE, same: null },
+        { path: "Soundtrack.m4a", size: 95_000_000, kind: "other", bound: null, copyOf: null, same: null },
+      ],
+    },
+  ],
+};
+const leftoverListeners = new Set<(p: { done: number; total: number }) => void>();
+
 const DEMO = new Set(
   (typeof location !== "undefined" ? new URLSearchParams(location.search).get("demo") ?? "" : "")
     .split(",")
@@ -343,7 +382,7 @@ function makeLookup(id: string, kind: Lookup["kind"], opts: { address?: string; 
     kind === "llm"
       ? ["The file's path inside the library", ...common, ...(opts.textChars ? [`Up to ${thousands(opts.textChars)} characters of the file's text`] : [])]
       : kind === "openlibrary"
-        ? ["The ISBN of books that have one"]
+        ? ["The ISBN of books that have one, else their title and author"]
         : comic
           ? [kind === "tmdb" ? TMDB_SENDS : "The series name and the issue (or volume) number"]
           : ["The file's full path on this computer (the command can read the whole file)", ...common];
@@ -435,7 +474,8 @@ function startLookups(scope: LookupScope, automatic: boolean) {
   if (filing) throw new Error("Archivist is organizing your files right now. Please wait until it's finished.");
   if (scanTimer) throw new Error("Archivist is still looking through your files. You can ask as soon as it's done.");
   if (lookupTimer) return;
-  const ready = named(lookups).filter((l) => l.ready);
+  // Models last, and only about what the others don’t know.
+  const ready = named(lookups).filter((l) => l.ready).sort((a, b) => Number(a.kind === "llm") - Number(b.kind === "llm"));
   if (!ready.length) {
     if (named(lookups).some((l) => l.status === "allowed" && l.enabled))
       throw new Error("The allowed look-ups still need your login or API key. You can add it in Settings › Look-ups.");
@@ -472,7 +512,10 @@ function startLookups(scope: LookupScope, automatic: boolean) {
       const lookup = ready[Math.floor(step / Math.ceil(total / per))];
       const from = (step % Math.ceil(total / per)) * per;
       const batch = targets.slice(from, from + per);
+      // Covers show up while the look-up is still asking.
+      const arrived: ThumbReady[] = [];
       for (const it of batch) {
+        if (lookup.kind === "llm" && answered.has(it.uid)) continue;
         result.asked++;
         // A few files can't be checked (e.g. the model took too long).
         if (result.failed < 3 && total > 8 && r.chance(0.08)) {
@@ -480,9 +523,11 @@ function startLookups(scope: LookupScope, automatic: boolean) {
           result.failures.push({ lookup: lookup.name, path: it.files[0]?.path ?? it.title, message: "No answer within 120 seconds" });
           continue;
         }
-        // Open Library: books without a cover of their own get one (by the ISBN's cover id).
-        if (lookup.kind === "openlibrary" && !hasCover(it.uid) && !onlineCovers.has(it.uid) && r.chance(0.7)) {
-          onlineCovers.set(it.uid, onlineArtFor(s.lib, it));
+        // Books without a cover of their own get one from Open Library, films and episodes a poster from TMDB.
+        if ((lookup.kind === "openlibrary" || lookup.kind === "tmdb") && !hasCover(it.uid) && !onlineCovers.has(it.uid) && r.chance(0.7)) {
+          const url = onlineArtFor(s.lib, it);
+          onlineCovers.set(it.uid, url);
+          arrived.push({ uid: it.uid, thumb: url, thumbLarge: url });
           result.covers++;
         }
         // Asked before: the answer comes from the cache and changes nothing.
@@ -510,6 +555,7 @@ function startLookups(scope: LookupScope, automatic: boolean) {
         result.touched++;
         answered.add(it.uid);
       }
+      if (arrived.length) emit(thumbListeners, arrived);
       emitLookup({ phase: "asking", lookup: lookup.name, done: Math.min(total, from + per), total, currentPath: batch[batch.length - 1]?.files[0]?.path ?? null, automatic });
     } else if (step < ticks + 6) {
       emitLookup({ phase: "analyzing", lookup: null, done: step - ticks, total: 6, currentPath: null, automatic });
@@ -534,7 +580,7 @@ function openSession(info: LibraryInfo, lib: MLibrary) {
     lib.items.filter((it, i) => info.kind !== "comics" && !it.onlineOnly && !hasCover(it.uid) && i % 2 === 0).map((it) => [it.uid, onlineArtFor(lib, it)]),
   );
   coverChoices = new Map();
-  if (!info.organize) dropProposals(lib);
+  if (!info.organize) matchSure(lib);
   session = {
     info,
     lib,
@@ -546,10 +592,9 @@ function openSession(info: LibraryInfo, lib: MLibrary) {
       tagLevels: [...info.tagLevels],
       template: info.template,
       fallback: "_Unsorted/{original_path}",
-      organize: info.organize,
       types: [...info.types],
       hiddenTypes: [...info.hiddenTypes],
-      filingMode: "move",
+      filingMode: info.organize ? "move" : "catalog-only",
       ignore: ["**/Scans in progress/**", "**/*.part"],
       watch: true,
       keptFolders: [],
@@ -578,12 +623,14 @@ export function keepFolders(lib: MLibrary, folders: string[]) {
   }
 }
 
-/** Organizing is off: no item keeps a suggested place (like the core's analysis). */
-function dropProposals(lib: MLibrary) {
+/** Sure matches get their place by themselves (like the core's analysis; here only for places already in use, in libraries whose files stay). */
+function matchSure(lib: MLibrary) {
   for (const it of lib.items) {
-    if (it.status !== "proposed") continue;
-    it.status = "inbox";
+    if (it.status !== "proposed" || !it.proposal || it.proposal.confidence < HIGH_CONFIDENCE || it.proposal.place.some((id) => lib.nodes.get(id)?.status !== "confirmed")) continue;
+    it.status = "accepted";
+    it.place = it.proposal.place;
     it.proposal = null;
+    it.matched = true;
   }
 }
 
@@ -697,6 +744,7 @@ function baseList(lib: MLibrary, q: ItemQuery): MItem[] {
   switch (q.list ?? "all") {
     case "review": list = list.filter((i) => i.status === "proposed"); break;
     case "unsorted": list = list.filter((i) => i.status === "inbox"); break;
+    case "matched": list = list.filter((i) => i.matched); break;
     case "duplicates": list = list.filter((i) => i.duplicate); break;
     case "missing": list = list.filter((i) => i.missing); break;
   }
@@ -946,7 +994,7 @@ async function runScan(confirm: boolean) {
           added = r.chance(0.5) ? 12 : 0;
           if (!added) s.lib.items.splice(-12);
         }
-        if (!s.info.organize) dropProposals(s.lib);
+        if (!s.info.organize) matchSure(s.lib);
         const needsReview = s.lib.items.filter((i) => i.status === "proposed").length;
         const extra: Partial<ScanProgress> = {};
         if (confirm) {
@@ -1250,16 +1298,17 @@ export const mockBackend: Backend = {
   async libraryStats() {
     await delay(60);
     const { lib } = need();
-    let review = 0, unsorted = 0, duplicates = 0, missing = 0, toOrganize = 0, accepted = 0;
+    let review = 0, unsorted = 0, duplicates = 0, matched = 0, missing = 0, toOrganize = 0, accepted = 0;
     for (const it of lib.items) {
       if (it.status === "proposed") review++;
       if (it.status === "inbox") unsorted++;
       if (it.status === "accepted") accepted++;
       if (it.duplicate) duplicates++;
+      if (it.matched) matched++;
       if (it.missing) missing++;
       if (it.status === "filed" && !it.placed) toOrganize++;
     }
-    return { all: lib.items.length, review, unsorted, duplicates, missing, searchable: lib.items.filter((i) => itemFormats(i.files).some((f) => f.format === "PDF" || f.format === "EPUB")).length, toOrganize, accepted };
+    return { all: lib.items.length, review, unsorted, duplicates, matched, missing, searchable: lib.items.filter((i) => itemFormats(i.files).some((f) => f.format === "PDF" || f.format === "EPUB")).length, toOrganize, accepted };
   },
 
   async scanStart(auto) {
@@ -1329,6 +1378,7 @@ export const mockBackend: Backend = {
         .filter((x) => !!x.n)
         .map(({ t, n }) => ({ id: n!.id, facet: n!.type, name: n!.name, source: t.source })),
       details: { ...(it.details ?? {}) },
+      matched: !!it.matched && it.status === "accepted",
       partOf: null,
       parts: [],
       cloud: itemCloud(need(), it),
@@ -1596,6 +1646,9 @@ export const mockBackend: Backend = {
   async onAssistantImported() {
     return () => undefined;
   },
+  async onSuggested() {
+    return () => undefined;
+  },
 
   async itemsForgetMissing(uids) {
     await delay(150);
@@ -1608,16 +1661,20 @@ export const mockBackend: Backend = {
     return { items: gone.length, files: gone.reduce((n, it) => n + it.files.length, 0) };
   },
 
-  async itemUnplace(uid) {
+  async itemsUnplace(uids) {
     await delay();
     const s = needIdle();
     refuseWhileInterrupted(s);
-    const it = s.lib.items.find((i) => i.uid === uid);
-    if (!it) throw new Error("This item no longer exists. Try refreshing.");
-    if (it.status !== "accepted" || !it.place.length) throw new Error("This item is not waiting to be organized.");
-    it.proposal = { id: s.lib.nextProposalId++, place: it.place, confidence: 0.9 };
-    it.status = "proposed";
-    it.place = [];
+    for (const uid of uids) {
+      const it = s.lib.items.find((i) => i.uid === uid);
+      if (!it) throw new Error("This item no longer exists. Try refreshing.");
+      if (it.status !== "accepted" || !it.place.length) throw new Error("This item is not waiting to be organized.");
+      // A match that was wrong isn't suggested again.
+      it.proposal = it.matched ? null : { id: s.lib.nextProposalId++, place: it.place, confidence: 0.9 };
+      it.status = it.matched ? "inbox" : "proposed";
+      it.matched = false;
+      it.place = [];
+    }
   },
 
   async facetsList() {
@@ -2010,6 +2067,52 @@ export const mockBackend: Backend = {
     await delay(80);
     needIdle();
   },
+  async leftoversFind() {
+    await delay(300);
+    needIdle();
+    return structuredClone(leftovers);
+  },
+  async leftoversClean(folders, files) {
+    needIdle();
+    filingCancel = false;
+    const report: LeftoversReport = { folders: 0, files: 0, bytes: 0, stopped: false, skipped: [] };
+    const total = folders.length + files.length;
+    for (const [done, path] of [...folders, ...files].entries()) {
+      if (filingCancel) {
+        report.stopped = true;
+        break;
+      }
+      for (const cb of leftoverListeners) cb({ done, total });
+      await delay(60);
+      const folder = leftovers.folders.find((f) => f.path === path);
+      if (folder) {
+        leftovers.folders = leftovers.folders.filter((f) => f !== folder);
+        report.folders++;
+        report.bytes += folder.bytes;
+        continue;
+      }
+      for (const k of leftovers.kept) {
+        const file = k.files.find((f) => `${k.path}/${f.path}` === path && !f.bound);
+        if (!file) continue;
+        k.files = k.files.filter((f) => f !== file);
+        k.bytes -= file.size;
+        report.files++;
+        report.bytes += file.size;
+      }
+    }
+    return report;
+  },
+  async onLeftoversProgress(cb): Promise<Unlisten> {
+    leftoverListeners.add(cb);
+    return () => leftoverListeners.delete(cb);
+  },
+  async leftoversPreview(path) {
+    await delay(60);
+    if (path.endsWith("Read me.txt")) return { kind: "text", text: "Thank you for downloading.\n\nPlease visit www.example.com for more.", cut: false };
+    if (path.endsWith(".txt")) return { kind: "text", text: "Video: 2160p\nAudio: English, German\nSubtitles: none", cut: false };
+    if (path.endsWith(".png")) return { kind: "image", url: "data:image/svg+xml," + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="320" height="180"><rect width="320" height="180" fill="#3b5bd0"/><text x="60" y="98" fill="white" font-size="22">www.example.com</text></svg>') };
+    return { kind: "none" };
+  },
   async journalStrays() {
     await delay(60);
     need();
@@ -2045,9 +2148,8 @@ export const mockBackend: Backend = {
     await delay(200);
     const s = need();
     s.settings = JSON.parse(JSON.stringify(settings)) as LibrarySettings;
-    s.info = { ...s.info, name: settings.name, levels: settings.levels, tagLevels: settings.tagLevels ?? [], template: settings.template, organize: settings.organize, types: settings.types, hiddenTypes: settings.hiddenTypes };
-    if (!settings.organize) dropProposals(s.lib);
-    keepFolders(s.lib, settings.organize ? settings.keptFolders : []);
+    s.info = { ...s.info, name: settings.name, levels: settings.levels, tagLevels: settings.tagLevels ?? [], template: settings.template, organize: settings.filingMode === "move", types: settings.types, hiddenTypes: settings.hiddenTypes };
+    keepFolders(s.lib, settings.keptFolders);
     const r = recent.find((x) => x.root === s.info.root);
     if (r) r.name = settings.name;
     return s.info;
@@ -2104,6 +2206,17 @@ export const mockBackend: Backend = {
     if (findLookup(id).keyFor !== keyFor) throw new Error("The address of this look-up changed. Please check it again before saving a key.");
     savedKeys.delete(keyFor);
     return lookupList();
+  },
+  async providerModels(service, key) {
+    await delay(400);
+    if (service === "ollama") return [{ id: "qwen2.5:14b", name: null }, { id: "llama3.3", name: null }];
+    if (service === "lmstudio") throw new Error("LM Studio doesn't seem to be running on this computer. Start it and try again.");
+    if (key.trim() === "wrong") throw new Error("The service didn't accept this key. Please check that you copied all of it.");
+    // Made-up names: the real lists come from the services.
+    return [
+      { id: `${service}-large`, name: "Large" },
+      { id: `${service}-small`, name: "Small" },
+    ];
   },
   async providerAdd(draft) {
     await delay(250);

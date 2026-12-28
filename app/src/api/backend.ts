@@ -22,6 +22,9 @@ import type {
   ItemPage,
   ItemQuery,
   ItemTag,
+  LeftoverPreview,
+  Leftovers,
+  LeftoversReport,
   LibraryInfo,
   LibrarySettings,
   LibraryDeleted,
@@ -54,6 +57,8 @@ import type {
   RecentLibrary,
   ScanProgress,
   Lookups,
+  AiModel,
+  AiService,
   LookupDraft,
   LookupProgress,
   LookupScope,
@@ -144,7 +149,7 @@ export interface Backend {
   /** Place an item under a path of names (outermost first), creating missing values. Resolves to the place's values. */
   itemAssignPath(uid: string, names: string[], teach?: string[]): Promise<number[]>;
   /** Take back a placement that waits for Organize; the item gets a suggestion again. */
-  itemUnplace(uid: string): Promise<void>;
+  itemsUnplace(uids: string[]): Promise<void>;
   /**
    * "Remove from library": forget the missing files of these items (of every item with one when
    * omitted) and delete the items left without a file. Files on disk are never touched.
@@ -163,6 +168,8 @@ export interface Backend {
   assistantReset(): Promise<number>;
   /** The assistant's answers were applied. */
   onAssistantImported(cb: (e: AssistantImported) => void): Promise<Unlisten>;
+  /** Suggestions followed the last placements (a moment after them). */
+  onSuggested(cb: (e: { session: number }) => void): Promise<Unlisten>;
   /** Keep a late file in (or add it to) its item, or make it an item of its own. Resolves to the item it belongs to. */
   attachmentDecide(hash: string, keep: boolean): Promise<string>;
 
@@ -232,6 +239,13 @@ export interface Backend {
   journalAdopt(id: string): Promise<void>;
   /** Copies of Organize records under another name (a sync service's conflict copies). */
   journalStrays(): Promise<string[]>;
+  /** The folders Organize left behind. */
+  leftoversFind(): Promise<Leftovers>;
+  /** Move folders of the last `leftoversFind`, and single files (full paths) of its kept folders, to the Recycle Bin. `planCancel` stops it. */
+  leftoversClean(folders: string[], files: string[]): Promise<LeftoversReport>;
+  onLeftoversProgress(cb: (p: { done: number; total: number }) => void): Promise<Unlisten>;
+  /** Show a file of the last `leftoversFind`. */
+  leftoversPreview(path: string): Promise<LeftoverPreview>;
 
   settingsGet(): Promise<LibrarySettings>;
   settingsSave(settings: LibrarySettings): Promise<LibraryInfo>;
@@ -256,6 +270,8 @@ export interface Backend {
   /** Open a look-up service's sign-up page in the system browser. */
   openServicePage(page: ServicePage): Promise<void>;
   /** Add an AI model or Open Library (still needs "Allow on this computer"). */
+  /** The models of an AI service, for a key just typed or (when empty) the one saved for it. */
+  providerModels(service: AiService, key: string): Promise<AiModel[]>;
   providerAdd(draft: LookupDraft): Promise<{ id: string; list: Lookups }>;
   providerRemove(id: string): Promise<Lookups>;
   /** Ask the allowed look-ups after each scan. */

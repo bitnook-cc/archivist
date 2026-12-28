@@ -358,6 +358,217 @@ fn load(catalog: &Catalog, scope: &PlanScope) -> Result<Vec<Loaded>> {
         .collect())
 }
 
+/// In a library of videos, give every movie or episode its own copy of the files several of
+/// them have (the same subtitles or advert in many releases). The catalog knows such a file
+/// once, as one movie's; on disk every folder has its own, which goes with its video.
+fn share_files(catalog: &Catalog, shelf: video::Shelf, loaded: &mut [Loaded]) -> Result<()> {
+    struct Copy {
+        hash: ContentHash,
+        item: Option<i64>,
+        loc: Loc,
+    }
+    let conn = catalog.conn();
+    let mut stmt = conn.prepare(
+        "SELECT b.hash, b.item_id, l.path, l.disk_path, l.state
+         FROM locations l JOIN blobs b ON b.hash = l.hash
+         WHERE l.state = 'present' ORDER BY l.path",
+    )?;
+    let copies: Vec<Copy> = stmt
+        .query_map([], |r| {
+            Ok(Copy {
+                hash: r.get(0)?,
+                item: r.get(1)?,
+                loc: Loc {
+                    path: r.get(2)?,
+                    disk: r.get(3)?,
+                    state: r.get(4)?,
+                },
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut count: HashMap<ContentHash, usize> = HashMap::new();
+    for copy in copies.iter().filter(|c| !video::is_video(&c.loc.path)) {
+        *count.entry(copy.hash).or_default() += 1;
+    }
+    let shared = |hash: &ContentHash| count.get(hash).is_some_and(|n| *n > 1);
+    if !count.values().any(|n| *n > 1) {
+        return Ok(());
+    }
+    // Which video each file lies beside, folder of the library by folder.
+    let mut folders: HashMap<&str, Vec<String>> = HashMap::new();
+    for copy in &copies {
+        let (prefix, inside) = folders::split(&copy.loc.path);
+        folders.entry(prefix).or_default().push(inside.to_owned());
+    }
+    let mut beside: HashMap<String, String> = HashMap::new();
+    for (prefix, paths) in &folders {
+        for (file, video) in crate::analyze::video::companions(paths, shelf) {
+            beside.insert(folders::join(prefix, &file), folders::join(prefix, &video));
+        }
+    }
+    let videos: HashMap<&str, i64> = copies
+        .iter()
+        .filter(|c| is_main_video(Some(shelf), &c.loc.path))
+        .filter_map(|c| Some((c.loc.path.as_str(), c.item?)))
+        .collect();
+    let holders: HashSet<i64> = videos.values().copied().collect();
+    // The movies' own copies: item → content and where.
+    let mut own: HashMap<i64, Vec<(ContentHash, Loc)>> = HashMap::new();
+    let mut owned: HashSet<&str> = HashSet::new();
+    for copy in copies.iter().filter(|c| shared(&c.hash)) {
+        let item = beside
+            .get(&copy.loc.path)
+            .and_then(|video| videos.get(video.as_str()));
+        // A file with an item of its own (grouped by hand) stays that item's.
+        if let Some(item) = item.filter(|_| copy.item.is_some_and(|i| holders.contains(&i))) {
+            owned.insert(&copy.loc.path);
+            own.entry(*item)
+                .or_default()
+                .push((copy.hash, copy.loc.clone()));
+        }
+    }
+    for (item, blobs, _) in loaded {
+        for blob in blobs.iter_mut().filter(|b| shared(&b.hash)) {
+            blob.locations.retain(|l| !owned.contains(l.path.as_str()));
+        }
+        blobs.retain(|b| !b.locations.is_empty());
+        // Each is a file of its own, also two alike in one movie's folder (`Heat.srt` and
+        // `Subs/English.srt`).
+        for (hash, loc) in own.remove(&item.id).unwrap_or_default() {
+            blobs.push(BlobRow {
+                hash,
+                role: "extra".into(),
+                locations: vec![loc],
+            });
+        }
+    }
+    Ok(())
+}
+
+/// A subtitle still where its video was before Organize moved it.
+struct Straggler {
+    item: i64,
+    hash: ContentHash,
+    loc: Loc,
+    /// Where the video was, inside its folder of the library.
+    former: String,
+    /// Where it is now (catalog path).
+    video: String,
+}
+
+/// The subtitles an Organize run left behind, by its journals: versions before 0.4 moved only
+/// one copy of a file several videos have, and none of a type they did not know. They are
+/// taken out of `loaded`, where another video's copy may stand for them.
+fn stragglers(
+    catalog: &Catalog,
+    shelf: video::Shelf,
+    meta: &std::path::Path,
+    loaded: &mut [Loaded],
+) -> Result<Vec<Straggler>> {
+    // Where each file was, any number of runs ago → where it is.
+    let mut now: HashMap<String, String> = HashMap::new();
+    // Where a file is → where it was.
+    let mut before: HashMap<String, Vec<String>> = HashMap::new();
+    for journal in crate::journal::load_all(meta)? {
+        for e in journal.entries {
+            if e.state == crate::journal::EntryState::Done && is_main_video(Some(shelf), &e.from) {
+                let mut names = before.remove(&e.from).unwrap_or_default();
+                names.push(e.from);
+                for name in &names {
+                    now.insert(name.clone(), e.to.clone());
+                }
+                before.insert(e.to, names);
+            }
+        }
+    }
+    if now.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut stmt = catalog.conn().prepare(
+        "SELECT l.path, l.disk_path, l.state, b.hash, b.item_id,
+                i.grouping = 'auto' AND (b.role = 'extra' OR i.assigned_by IS NULL)
+         FROM locations l JOIN blobs b ON b.hash = l.hash JOIN items i ON i.id = b.item_id
+         WHERE l.state = 'present'",
+    )?;
+    let files: Vec<(Loc, ContentHash, i64, bool)> = stmt
+        .query_map([], |r| {
+            let loc = Loc {
+                path: r.get(0)?,
+                disk: r.get(1)?,
+                state: r.get(2)?,
+            };
+            Ok((loc, r.get(3)?, r.get(4)?, r.get(5)?))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    let present: HashMap<&str, i64> = files
+        .iter()
+        .map(|(loc, _, item, _)| (loc.path.as_str(), *item))
+        .collect();
+    now.retain(|from, to| {
+        !present.contains_key(from.as_str()) && present.contains_key(to.as_str())
+    });
+    // The folders as they were, for the same question as ever: whose is this file?
+    let mut folders: HashMap<&str, Vec<String>> = HashMap::new();
+    for path in present
+        .keys()
+        .copied()
+        .chain(now.keys().map(String::as_str))
+    {
+        let (prefix, inside) = folders::split(path);
+        folders.entry(prefix).or_default().push(inside.to_owned());
+    }
+    let mut was_beside: HashMap<String, String> = HashMap::new();
+    for (prefix, paths) in &folders {
+        for (file, video) in crate::analyze::video::companions(paths, shelf) {
+            was_beside.insert(folders::join(prefix, &file), folders::join(prefix, &video));
+        }
+    }
+    let mut out = Vec::new();
+    for (loc, hash, _, free) in &files {
+        if !*free || !video::is_subtitle(&loc.path) {
+            continue;
+        }
+        let Some(former) = was_beside.get(&loc.path) else {
+            continue;
+        };
+        let Some(video) = now.get(former) else {
+            continue;
+        };
+        out.push(Straggler {
+            item: present[video.as_str()],
+            hash: *hash,
+            loc: loc.clone(),
+            former: folders::inner(former).to_owned(),
+            video: video.clone(),
+        });
+    }
+    let paths: HashSet<&str> = out.iter().map(|s| s.loc.path.as_str()).collect();
+    for (_, blobs, _) in loaded {
+        for blob in blobs.iter_mut() {
+            // The only copy of a video's own file is no straggler of another's.
+            blob.locations.retain(|l| !paths.contains(l.path.as_str()));
+        }
+        blobs.retain(|b| !b.locations.is_empty());
+    }
+    Ok(out)
+}
+
+/// Whether the file at `path` is known to have the content `hash`.
+fn holds(catalog: &Catalog, path: &str, hash: &ContentHash) -> Result<bool> {
+    Ok(catalog
+        .conn()
+        .prepare_cached(
+            "SELECT 1 FROM locations WHERE path = ?1 AND hash = ?2 AND state = 'present'",
+        )?
+        .exists(rusqlite::params![path, hash])?)
+}
+
+/// `path` with a number before its extension: `Heat.en.srt` → `Heat.en.2.srt`.
+fn numbered(path: &str, n: usize) -> String {
+    let stem = target_stem(path);
+    format!("{stem}.{n}{}", &path[stem.len()..])
+}
+
 /// Whether the relative path `path` lies inside the folder `folder` (`""`: the root),
 /// compared by whole path components.
 fn under(folder: &str, path: &str) -> bool {
@@ -473,8 +684,36 @@ fn image_folder(
 }
 
 /// Whether the file at `path` is a movie or episode itself, not a trailer or sample.
-fn is_main_video(path: &str) -> bool {
-    video::is_video(path) && !video::is_extra(path)
+fn is_main_video(shelf: Option<video::Shelf>, path: &str) -> bool {
+    video::is_video(path)
+        && match shelf {
+            Some(video::Shelf::Shows) => !video::is_show_extra(path),
+            _ => !video::is_extra(path),
+        }
+}
+
+/// Extras of several seasons with one name (`Series 1/Extras/Out-Takes.avi`, `Series
+/// 2/Extras/…`) would land on each other in the show's `Extras`: they get their season
+/// (or else their folder) in front.
+fn tell_extras_apart(candidates: &mut [Candidate]) {
+    let mut same: HashMap<String, Vec<usize>> = HashMap::new();
+    for (i, c) in candidates.iter().enumerate() {
+        if video::is_video(&c.mv.from) && video::is_show_extra(&c.mv.from) {
+            same.entry(path_key(&c.mv.to)).or_default().push(i);
+        }
+    }
+    for list in same.into_values().filter(|list| list.len() > 1) {
+        for i in list {
+            let mv = &mut candidates[i].mv;
+            let hint = video::season_hint(&mv.from)
+                .unwrap_or_else(|| file_name(parent_of(&mv.from)).to_owned());
+            let name = file_name(&mv.to);
+            let dir = &mv.to[..mv.to.len() - name.len()];
+            if !hint.is_empty() {
+                mv.to = format!("{dir}{} - {name}", sanitize_component(&hint));
+            }
+        }
+    }
 }
 
 /// What the template of a video library says about one file rather than the whole item:
@@ -626,7 +865,19 @@ pub fn plan_build(
         prefix.is_empty() || (!away.contains(prefix) && root.base(prefix).is_ok())
     };
 
-    for (item, blobs, cloud) in load(catalog, scope)? {
+    let mut loaded = load(catalog, scope)?;
+    if let Some(shelf) = shelf {
+        share_files(catalog, shelf, &mut loaded)?;
+    }
+    let left_behind = match shelf {
+        Some(shelf) => {
+            let meta = root.main().join(crate::META_DIR);
+            stragglers(catalog, shelf, &meta, &mut loaded)?
+        }
+        None => Vec::new(),
+    };
+    let mut late: Vec<Move> = Vec::new();
+    for (item, blobs, cloud) in loaded {
         let path = paths.get(catalog.conn(), crate::ontology::PathOf::Item, item.id)?;
         let values = Values {
             item: &item,
@@ -709,7 +960,7 @@ pub fn plan_build(
             };
             template.render(&|name| {
                 shelf
-                    .filter(|_| is_main_video(&loc.path))
+                    .filter(|_| is_main_video(shelf, &loc.path))
                     .and_then(|_| video_value(name, &loc.path))
                     .or_else(|| values.get(name, &file, &original))
             })
@@ -749,7 +1000,7 @@ pub fn plan_build(
             chosen
                 .iter()
                 .map(|(_, locs)| locs[0])
-                .filter(|loc| is_main_video(&loc.path))
+                .filter(|loc| is_main_video(shelf, &loc.path))
                 .filter_map(|loc| Some((loc.inside(), render(active, loc).ok()?)))
                 .collect()
         } else {
@@ -757,7 +1008,17 @@ pub fn plan_build(
         };
         let own_folder = active.parent_field() == Some(video::MOVIE);
         let target_of = |loc: &Loc| match &folder {
-            None if !videos.is_empty() && !is_main_video(&loc.path) => {
+            // About the whole season or show: it stays where it is.
+            None if !videos.is_empty()
+                && !own_folder
+                && !video::is_video(&loc.path)
+                && !videos
+                    .iter()
+                    .any(|(video, _)| video::belongs_to_episode(video, loc.inside())) =>
+            {
+                Ok(loc.inside().to_owned())
+            }
+            None if !videos.is_empty() && !is_main_video(shelf, &loc.path) => {
                 companion_target(loc.inside(), &videos, own_folder).ok_or_else(Vec::new)
             }
             Some(dir) => {
@@ -841,6 +1102,25 @@ pub fn plan_build(
             plan.duplicates.retain(|p| p.item_uid != item.uid);
             continue;
         }
+        for s in left_behind.iter().filter(|s| s.item == item.id) {
+            let video = chosen.iter().map(|(_, l)| l[0]).find(|l| l.path == s.video);
+            let Some(video) = video.filter(|_| reachable(&s.loc.path)) else {
+                continue;
+            };
+            let Ok(target) = target_of(video) else {
+                continue;
+            };
+            let videos = [(s.former.as_str(), target)];
+            if let Some(to) = companion_target(s.loc.inside(), &videos, own_folder) {
+                late.push(Move {
+                    item_uid: item.uid.clone(),
+                    hash: s.hash,
+                    from: s.loc.path.clone(),
+                    from_disk: s.loc.disk.clone(),
+                    to: spelling.resolve(&folders::join(video.folder(), &to)),
+                });
+            }
+        }
         for mv in item_moves {
             let exists_on_disk = path_taken(root, &mv.to);
             candidates.push(Candidate { mv, exists_on_disk });
@@ -852,6 +1132,33 @@ pub fn plan_build(
             fallback: use_fallback,
             complete,
             blocked: false,
+        });
+    }
+
+    if shelf == Some(video::Shelf::Shows) {
+        tell_extras_apart(&mut candidates);
+    }
+    // A movie there is twice brings the same advert twice: one is enough, and the other
+    // stays where it is instead of blocking the movie.
+    let mut coming: HashMap<String, ContentHash> = plan
+        .unchanged
+        .iter()
+        .map(|p| (path_key(&p.path), p.hash))
+        .collect();
+    if shelf.is_some() {
+        candidates.retain(|c| {
+            let same = !is_main_video(shelf, &c.mv.from)
+                && coming.get(&path_key(&c.mv.to)) == Some(&c.mv.hash);
+            if same {
+                plan.duplicates.push(Placed {
+                    item_uid: c.mv.item_uid.clone(),
+                    hash: c.mv.hash,
+                    path: c.mv.from.clone(),
+                });
+            } else {
+                coming.entry(path_key(&c.mv.to)).or_insert(c.mv.hash);
+            }
+            !same
         });
     }
 
@@ -868,6 +1175,36 @@ pub fn plan_build(
                 to: c.mv.to.clone(),
                 items: vec![c.mv.item_uid.clone()],
                 reason,
+            });
+        }
+    }
+    // What was left behind never stands in its movie's way: it takes the next free name,
+    // or stays when there is no place for it.
+    for mut mv in late {
+        let wanted = mv.to.clone();
+        let mut n = 1;
+        let same = loop {
+            let there = coming.get(&path_key(&mv.to)).copied();
+            if there == Some(mv.hash) || (there.is_none() && holds(catalog, &mv.to, &mv.hash)?) {
+                break true;
+            }
+            if there.is_none() && !path_taken(root, &mv.to) {
+                break false;
+            }
+            n += 1;
+            mv.to = numbered(&wanted, n);
+        };
+        if same {
+            plan.duplicates.push(Placed {
+                item_uid: mv.item_uid,
+                hash: mv.hash,
+                path: mv.from,
+            });
+        } else if unsafe_targets.problem(&mv.to).is_none() {
+            coming.insert(path_key(&mv.to), mv.hash);
+            candidates.push(Candidate {
+                mv,
+                exists_on_disk: false,
             });
         }
     }
@@ -1138,7 +1475,7 @@ fn find_collisions(
 }
 
 /// `20261121-153012-1a2b3c4d`: sortable by creation time, unique.
-fn new_plan_id() -> String {
+pub(crate) fn new_plan_id() -> String {
     let now = crate::journal::unix_now();
     let (date, time) = crate::journal::utc_parts(now);
     let random = uuid::Uuid::new_v4().simple().to_string();

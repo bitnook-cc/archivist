@@ -52,6 +52,8 @@ pub(crate) struct Group {
     /// A part of a product (a map, tokens, a handout): the product's main file. The
     /// group is an item of its own, linked to the product's item, never joined into it.
     pub part_of: Option<usize>,
+    /// Its files are in an item with another movie or episode: they get their own.
+    pub take_out: bool,
 }
 
 impl Group {
@@ -61,6 +63,7 @@ impl Group {
             anchor: None,
             images: false,
             part_of: None,
+            take_out: false,
         }
     }
 
@@ -687,6 +690,7 @@ fn gather_images(files: &[FileRef], claimed: &HashSet<usize>) -> Vec<Group> {
             anchor: anchor.filter(|&a| files[a].item != files[main].item),
             images: true,
             part_of: None,
+            take_out: false,
         });
     }
     groups

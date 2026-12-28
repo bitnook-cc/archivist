@@ -188,41 +188,22 @@ function General({ draft, update }: PaneProps) {
         </p>
       </div>
       <div className="field">
-        <span className="field__label">Organizing</span>
+        <span className="field__label">Your files</span>
         <Segmented
-          label="Organizing"
-          value={draft.organize ? "on" : "off"}
-          onChange={(v) => update({ organize: v === "on" })}
+          label="Your files"
+          value={draft.filingMode}
+          onChange={(v) => update({ filingMode: v })}
           options={[
-            { value: "off", label: "Off" },
-            { value: "on", label: "Suggest folders and organize" },
+            { value: "catalog-only", label: "Leave them where they are" },
+            { value: "move", label: "Move them into folders" },
           ]}
         />
         <p className="field__hint">
-          {draft.organize
-            ? "Archivist suggests a place for every item. You review the suggestions, then organize when you’re ready."
-            : "Archivist keeps a searchable list of your files and leaves them where they are. Turn this on whenever you want help sorting them."}
+          {draft.filingMode === "move"
+            ? "Archivist sorts your items. When you choose Organize, it moves their files to match your folder structure, after a preview. Everything can be undone."
+            : "Archivist sorts your items in its own lists. Files never move."}
         </p>
       </div>
-      {draft.organize && (
-        <div className="field">
-          <span className="field__label">When you organize</span>
-          <Segmented
-            label="When you organize"
-            value={draft.filingMode}
-            onChange={(v) => update({ filingMode: v })}
-            options={[
-              { value: "move", label: "Move files into folders" },
-              { value: "catalog-only", label: "Only sort inside Archivist" },
-            ]}
-          />
-          <p className="field__hint">
-            {draft.filingMode === "move"
-              ? "Files are moved on disk to match your folder structure. Everything can be undone."
-              : "Files never move. The folders exist only inside Archivist."}
-          </p>
-        </div>
-      )}
       <div className="field settings__delete">
         <span className="field__label">Delete library</span>
         <p className="field__hint">Archivist forgets this library and everything it knows about it. Your files and folders stay where they are.</p>

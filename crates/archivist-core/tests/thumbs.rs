@@ -207,6 +207,10 @@ fn cbr_and_cb7_covers_and_comicinfo_by_their_real_container() {
         .map(|(fixture, rel, _)| write(dir.path(), rel, &fs::read(fixtures.join(fixture)).unwrap()))
         .collect();
     let mut library = Library::create(dir.path(), "T", "comics").unwrap();
+    // Every match waits for the user here.
+    let mut config = library.config().clone();
+    config.organize.automatic = false;
+    library.save_config(config).unwrap();
     library.scan(&NoProgress, &AtomicBool::new(false)).unwrap();
     let sources = library.thumb_sources(&hashes).unwrap();
     for ((fixture, _, media_type), hash) in cases.iter().zip(&hashes) {

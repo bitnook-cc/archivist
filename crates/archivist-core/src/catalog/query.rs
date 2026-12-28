@@ -64,6 +64,8 @@ pub enum ItemList {
     Unsorted,
     /// Some content is present at more than one path.
     Duplicates,
+    /// Placed by analysis itself ([`crate::review::AUTOMATIC`]).
+    Matched,
     /// Some content vanished: only missing locations, no present or pending one.
     Missing,
 }
@@ -446,11 +448,13 @@ istat AS (
          max(b.role = 'page') AS folder,
          COALESCE(sum(CASE WHEN s.hash IS NOT NULL THEN b.size END), 0) AS size,
          min(b.first_seen) AS added,
-         max(COALESCE(s.present, 0) > 1) AS dup,
+         max(COALESCE(s.present, 0) > 1 AND NOT (b.role = 'extra' AND v.videos)) AS dup,
          max(COALESCE(s.gone > 0 AND s.live = 0, 0)) AS missing,
          max(COALESCE(s.here, 0) > 0) AS here,
          max(COALESCE(s.cloud, 0) > 0) AS cloud
   FROM blobs b LEFT JOIN bstat s ON s.hash = b.hash
+  -- Files beside videos are the same in many releases: no duplicates.
+  CROSS JOIN (SELECT EXISTS (SELECT 1 FROM node_types WHERE id IN ('movie', 'show') AND hierarchical = 1) AS videos) v
   WHERE b.item_id IS NOT NULL GROUP BY b.item_id),
 rows AS (
   SELECT i.id, i.uid, i.title, i.status, i.reading,
@@ -623,7 +627,7 @@ fn filter_sql(conn: &Connection, filter: &ItemFilter, args: &mut Vec<Value>) -> 
         args.push(Value::Text(folder));
         sql += &format!(
             " AND r.id IN (SELECT item_id FROM ({}) WHERE {})",
-            crate::bulk::ITEM_PATHS_SQL,
+            *crate::bulk::ITEM_PATHS_SQL,
             crate::bulk::under_sql(args.len())
         );
     }
@@ -684,6 +688,9 @@ fn filter_sql(conn: &Connection, filter: &ItemFilter, args: &mut Vec<Value>) -> 
         ItemList::Inbox => " AND r.status IN ('inbox', 'proposed')",
         ItemList::Unsorted => " AND NOT r.placed",
         ItemList::Duplicates => " AND r.dup",
+        ItemList::Matched => {
+            " AND EXISTS (SELECT 1 FROM items a WHERE a.id = r.id AND a.assigned_by = 'auto')"
+        }
         ItemList::Missing => " AND r.missing",
     };
     Ok(sql)
@@ -1093,9 +1100,26 @@ impl Catalog {
              ORDER BY source, key, confidence DESC, value",
         )?;
         let mut signals = Vec::new();
+        // The folder of the item's video: a file many movies share is shown there.
+        let mut home: Option<String> = None;
         for blob in &mut blobs {
             let hash = blob.hash;
             blob.locations = self.blob_locations(&hash, Some(&item.uid))?;
+            if blob.role != "extra" {
+                let first = blob.locations.first().map(|l| l.path.as_str());
+                if let Some(path) = first.filter(|p| home.is_none() && crate::video::is_video(p)) {
+                    home = Some(path.rsplit_once('/').map_or("", |(dir, _)| dir).to_owned());
+                }
+            } else if let Some(home) = home.as_ref().filter(|_| blob.locations.len() > 1) {
+                let inside = |l: &LocationInfo| {
+                    l.path
+                        .strip_prefix(home.as_str())
+                        .is_some_and(|rest| home.is_empty() || rest.starts_with('/'))
+                };
+                if blob.locations.iter().any(inside) {
+                    blob.locations.retain(inside);
+                }
+            }
             for signal in signal_stmt.query_map([hash], |r| {
                 Ok(SignalInfo {
                     hash,
@@ -1392,7 +1416,7 @@ impl Catalog {
 
     /// Blobs present at more than one path, largest first.
     pub fn duplicates(&self) -> Result<Vec<DuplicateGroup>> {
-        let mut stmt = self.conn().prepare(
+        let mut stmt = self.conn().prepare(&format!(
             "SELECT l.hash, b.size, b.media_type, i.uid, i.title, l.path
              FROM locations l
              JOIN blobs b ON b.hash = l.hash
@@ -1401,8 +1425,10 @@ impl Catalog {
                SELECT hash FROM locations
                WHERE state = 'present' AND hash IS NOT NULL
                GROUP BY hash HAVING count(DISTINCT COALESCE(file_key, path)) > 1)
+               AND NOT {}
              ORDER BY b.size DESC, l.hash, l.path",
-        )?;
+            crate::bulk::SHARED_SQL
+        ))?;
         let mut rows = stmt.query([])?;
         let mut groups: Vec<DuplicateGroup> = Vec::new();
         while let Some(r) = rows.next()? {
@@ -1453,9 +1479,9 @@ impl Catalog {
                    (SELECT hash FROM locations WHERE state = 'present')",
             )?,
             duplicate_groups: count(
-                "SELECT count(*) FROM (SELECT hash FROM locations
-                   WHERE state = 'present' AND hash IS NOT NULL
-                   GROUP BY hash HAVING count(DISTINCT COALESCE(file_key, path)) > 1)",
+                "SELECT count(*) FROM (SELECT l.hash FROM locations l JOIN blobs b ON b.hash = l.hash
+                   WHERE state = 'present' AND NOT (b.role = 'extra' AND EXISTS (SELECT 1 FROM node_types WHERE id IN ('movie', 'show') AND hierarchical = 1))
+                   GROUP BY l.hash HAVING count(DISTINCT COALESCE(file_key, path)) > 1)",
             )?,
         })
     }

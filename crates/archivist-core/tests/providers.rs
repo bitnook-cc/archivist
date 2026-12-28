@@ -4,7 +4,7 @@
 
 use archivist_core::{
     providers::{self, Approvals, MemorySecrets, SecretStore},
-    Library, NoProgress, ProviderEnv, ProviderReport, ProviderScope, HIGH_CONFIDENCE,
+    Library, NoProgress, PlanScope, ProviderEnv, ProviderReport, ProviderScope, HIGH_CONFIDENCE,
 };
 use std::{
     fs,
@@ -549,6 +549,112 @@ fn llm_provider_retries_an_invalid_answer_once() {
         "{report:?}"
     );
     assert_eq!(bad.requests().len(), 2);
+}
+
+/// Newer models refuse `temperature`, some servers `response_format`: the request goes
+/// out again without the refused field, and the next file starts without it.
+#[test]
+fn llm_provider_drops_fields_the_model_refuses() {
+    archivist_core::home::isolate_for_tests();
+    let server = serve(|req| {
+        let body: serde_json::Value = serde_json::from_str(&req.body).unwrap();
+        let (status, reply) = if body.get("temperature").is_some() {
+            (
+                400,
+                r#"{"error":{"message":"Unsupported value: 'temperature'"}}"#.to_owned(),
+            )
+        } else {
+            chat(SAGA)
+        };
+        (status, Vec::new(), reply)
+    });
+    let mut f = fixture("comics", &comic());
+    llm_provider(&f, &server.origin, "");
+    f.approve("llm");
+    let report = f.run();
+    assert_eq!(report.providers[0].failed, 0, "{report:?}");
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2);
+    // Only the refused field is gone.
+    assert!(requests[1].body.contains("response_format"));
+
+    // Neither field is known, and the server doesn't say which it minds.
+    let server = serve(|req| {
+        let plain = !req.body.contains("temperature") && !req.body.contains("response_format");
+        let (status, reply) = if plain {
+            chat(SAGA)
+        } else {
+            (400, "bad request".into())
+        };
+        (status, Vec::new(), reply)
+    });
+    let mut f = fixture("comics", &comic());
+    llm_provider(&f, &server.origin, "");
+    f.approve("llm");
+    assert_eq!(f.run().providers[0].failed, 0);
+    assert_eq!(server.requests().len(), 3);
+
+    // A request that is wrong for another reason fails in the end.
+    let server = serve(|_| (400, Vec::new(), "no such thing".into()));
+    let mut f = fixture("comics", &comic());
+    llm_provider(&f, &server.origin, "");
+    f.approve("llm");
+    let report = f.run();
+    assert_eq!(report.providers[0].failed, 1);
+    assert!(report.failures[0].message.contains("no such thing"));
+}
+
+/// Claude is asked in its own format.
+#[test]
+fn llm_provider_speaks_claudes_format() {
+    archivist_core::home::isolate_for_tests();
+    let server = serve(|_| {
+        let body = serde_json::json!({
+            "stop_reason": "end_turn",
+            "content": [
+                { "type": "thinking", "thinking": "" },
+                { "type": "text", "text": SAGA }
+            ]
+        });
+        (200, Vec::new(), body.to_string())
+    });
+    let mut f = fixture("comics", &comic());
+    llm_provider(&f, &server.origin, "api = \"anthropic\"");
+    let endpoint = format!("{}/v1", server.origin);
+    providers::set_key_in(f.env.secrets.as_ref(), &endpoint, "sk-claude").unwrap();
+    f.approve("llm");
+    let report = f.run();
+    assert_eq!(report.providers[0].failed, 0, "{report:?}");
+    assert!(report.providers[0].tags > 0);
+    let request = &server.requests()[0];
+    assert_eq!(request.target, "/v1/messages");
+    let header = |name: &str| {
+        let found = request.headers.iter().find(|(n, _)| n == name);
+        found.map(|(_, v)| v.as_str())
+    };
+    assert_eq!(header("x-api-key"), Some("sk-claude"));
+    assert_eq!(header("authorization"), None);
+    assert!(header("anthropic-version").is_some());
+    let body: serde_json::Value = serde_json::from_str(&request.body).unwrap();
+    assert!(body["system"].is_string() && body["max_tokens"].is_number());
+    assert!(body.get("temperature").is_none());
+    assert_eq!(body["messages"].as_array().unwrap().len(), 1);
+
+    let server = serve(|_| {
+        (
+            200,
+            Vec::new(),
+            r#"{"stop_reason":"refusal","content":[]}"#.into(),
+        )
+    });
+    let mut f = fixture("comics", &comic());
+    llm_provider(&f, &server.origin, "api = \"anthropic\"");
+    f.approve("llm");
+    let report = f.run();
+    assert!(
+        report.failures[0].message.contains("declined"),
+        "{report:?}"
+    );
 }
 
 #[test]
@@ -2341,6 +2447,181 @@ fn tmdb_describes_a_movie_and_fetches_its_poster() {
     assert_eq!(server.requests().len(), before);
 }
 
+/// Posters are announced while other files are still being asked about, and episodes of
+/// a season share one download.
+#[test]
+fn posters_arrive_while_asking_and_are_downloaded_once() {
+    use archivist_core::{ContentHash, ProviderPhase, ProviderProgress, ProviderSink};
+    use std::sync::mpsc;
+    archivist_core::home::isolate_for_tests();
+
+    struct Covers {
+        hashes: Mutex<Vec<ContentHash>>,
+        phases: Mutex<Vec<ProviderPhase>>,
+        first: Mutex<Option<mpsc::Sender<()>>>,
+        announced: Mutex<mpsc::Receiver<()>>,
+    }
+    impl ProviderSink for Covers {
+        fn progress(&self, update: ProviderProgress) {
+            // The last question is not done before a poster was announced.
+            let path = update.current_path.as_deref().unwrap_or_default();
+            if update.phase == ProviderPhase::Asking && path.starts_with("Slow/") {
+                self.announced
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(std::time::Duration::from_secs(10))
+                    .expect("a poster arrives while files are still being asked about");
+            }
+            self.phases.lock().unwrap().push(update.phase);
+        }
+        fn cover(&self, hash: &ContentHash) {
+            self.hashes.lock().unwrap().push(*hash);
+            if let Some(first) = self.first.lock().unwrap().take() {
+                first.send(()).unwrap();
+            }
+        }
+    }
+
+    let server = serve_bytes(move |req| {
+        let query = param(&req.target, "query").unwrap_or_default();
+        let body = match path_of(&req.target) {
+            "/images/dark1.jpg" => {
+                return (
+                    200,
+                    vec![("content-type", "image/png".to_owned())],
+                    poster_png(),
+                )
+            }
+            "/3/search/tv" if query == "Dark" => serde_json::json!({"results": [
+                {"id": 7, "name": "Dark", "first_air_date": "2017-12-01", "popularity": 50.0}
+            ]}),
+            "/3/tv/7" => serde_json::json!({"name": "Dark"}),
+            "/3/tv/7/season/1" => serde_json::json!({
+                "poster_path": "/dark1.jpg",
+                "episodes": [
+                    {"episode_number": 1, "name": "Secrets"},
+                    {"episode_number": 2, "name": "Lies"},
+                    {"episode_number": 3, "name": "Past and Present"}
+                ]
+            }),
+            _ => serde_json::json!({"results": []}),
+        };
+        (200, Vec::new(), json(body).into_bytes())
+    });
+    let mut f = fixture(
+        "tv",
+        &[
+            ("Dark/Season 1/Dark S01E01.mkv", b"one".to_vec()),
+            ("Dark/Season 1/Dark S01E02.mkv", b"two".to_vec()),
+            ("Dark/Season 1/Dark S01E03.mkv", b"three".to_vec()),
+            ("Slow/Season 1/Slow S01E01.mkv", b"slow".to_vec()),
+        ],
+    );
+    // One question at a time, so "Slow" is the last one.
+    f.set_providers(&format!(
+        "enabled = [\"tmdb\"]\n\n[providers.tmdb]\nkind = \"tmdb\"\nendpoint = \"{}\"\nconcurrency = 1\n",
+        server.origin
+    ));
+    providers::set_key_in(f.secrets.as_ref(), &server.origin, TMDB_KEY).unwrap();
+    f.approve("tmdb");
+    let (first, announced) = mpsc::channel();
+    let sink = Covers {
+        hashes: Mutex::default(),
+        phases: Mutex::default(),
+        first: Mutex::new(Some(first)),
+        announced: Mutex::new(announced),
+    };
+    let report = f
+        .library
+        .providers_run_with(&f.env, &ProviderScope::All, &sink, &AtomicBool::new(false))
+        .unwrap();
+    assert!(report.failures.is_empty(), "{report:?}");
+    assert_eq!(report.providers[0].covers, 3, "{report:?}");
+    let hashes = sink.hashes.into_inner().unwrap();
+    let distinct: std::collections::HashSet<_> = hashes.iter().collect();
+    assert_eq!((hashes.len(), distinct.len()), (3, 3));
+    let downloads = server
+        .requests()
+        .iter()
+        .filter(|r| r.target.starts_with("/images/"))
+        .count();
+    assert_eq!(downloads, 1, "the season's poster is downloaded once");
+    // The questions report the progress first, covers only after them.
+    let phases = sink.phases.into_inner().unwrap();
+    let last_question = phases.iter().rposition(|p| *p == ProviderPhase::Asking);
+    let first_cover = phases.iter().position(|p| *p == ProviderPhase::Covers);
+    assert!(
+        first_cover.is_none_or(|c| Some(c) > last_question),
+        "{phases:?}"
+    );
+}
+
+/// Asked about after it was filed, a movie gets its tags and poster and stays put.
+#[test]
+fn filed_items_get_tags_and_covers_but_keep_their_place() {
+    archivist_core::home::isolate_for_tests();
+    let server = tmdb_server();
+    let mut f = fixture("movies", &[("Heat.1995.1080p.mkv", b"heat".to_vec())]);
+    let cancel = AtomicBool::new(false);
+    f.library.analyze(&NoProgress, &cancel).unwrap();
+    // Named by its file alone: not sure, until the user says so.
+    assert_eq!(
+        f.library.catalog_mut().accept_all(HIGH_CONFIDENCE).unwrap(),
+        0
+    );
+    assert_eq!(f.library.catalog_mut().accept_all(0.79).unwrap(), 1);
+    let plan = f.library.plan(&PlanScope::All).unwrap();
+    assert_eq!(plan.moves.len(), 1, "{plan:?}");
+    let filed = f.dir.path().join(&plan.moves[0].to);
+    f.library.apply(&plan, &NoProgress, &cancel).unwrap();
+    assert!(filed.is_file());
+
+    tmdb_provider(&f, &server.origin);
+    providers::set_key_in(f.secrets.as_ref(), &server.origin, TMDB_KEY).unwrap();
+    f.approve("tmdb");
+    // Undecided items only: nothing to ask.
+    assert_eq!(f.run().items, 0);
+    let report = f
+        .library
+        .providers_run_with(&f.env, &ProviderScope::All, &NoProgress, &cancel)
+        .unwrap();
+    assert_eq!((report.items, report.answered), (1, 1), "{report:?}");
+    assert_eq!(report.providers[0].covers, 1, "{report:?}");
+    let tags = tags_of(&f, "Heat");
+    assert!(tags.iter().any(|t| t == "genre=Crime"), "{tags:?}");
+    // Not up for review again, and nothing to move.
+    assert_eq!(f.run().items, 0);
+    let again = f.library.plan(&PlanScope::All).unwrap();
+    assert!(again.moves.is_empty(), "{:?}", again.moves);
+    assert!(filed.is_file());
+}
+
+/// Look-ups do the same where files stay where they are.
+#[test]
+fn look_ups_work_where_files_stay() {
+    archivist_core::home::isolate_for_tests();
+    let server = tmdb_server();
+    let mut f = fixture("movies", &[("Heat.1995.1080p.mkv", b"heat".to_vec())]);
+    let mut config = f.library.config().clone();
+    config.filing.mode = archivist_core::FilingMode::CatalogOnly;
+    f.library.save_config(config).unwrap();
+    tmdb_provider(&f, &server.origin);
+    providers::set_key_in(f.secrets.as_ref(), &server.origin, TMDB_KEY).unwrap();
+    f.approve("tmdb");
+    let cancel = AtomicBool::new(false);
+    let report = f
+        .library
+        .providers_run_with(&f.env, &ProviderScope::All, &NoProgress, &cancel)
+        .unwrap();
+    assert_eq!(
+        (report.answered, report.providers[0].covers),
+        (1, 1),
+        "{report:?}"
+    );
+    let tags = tags_of(&f, "Heat");
+    assert!(tags.iter().any(|t| t == "genre=Crime"), "{tags:?}");
+}
+
 #[test]
 fn tmdb_names_episodes_and_asks_about_the_show_once() {
     archivist_core::home::isolate_for_tests();
@@ -2378,4 +2659,391 @@ fn tmdb_keys_never_appear_in_errors() {
     let report = f.run();
     assert_eq!(report.providers[0].failed, 1, "{report:?}");
     assert!(!format!("{report:?}").contains(TMDB_KEY), "{report:?}");
+}
+
+/// Shows whose folder doesn't spell the title like TMDB: another spelling, another
+/// title or a country finds them, a different show of a similar name doesn't.
+#[test]
+fn tmdb_finds_shows_by_other_spellings_and_titles() {
+    archivist_core::home::isolate_for_tests();
+    let server = serve_bytes(|req| {
+        let query = param(&req.target, "query").unwrap_or_default();
+        let show = |id: u32, name: &str, country: &str, popularity: f64| {
+            serde_json::json!({"id": id, "name": name, "original_name": name,
+                "origin_country": [country], "first_air_date": "2005-01-01", "popularity": popularity})
+        };
+        let found = |shows: Vec<serde_json::Value>| serde_json::json!({ "results": shows });
+        let path = path_of(&req.target);
+        let body = match path {
+            "/3/search/tv" => match query.as_str() {
+                // Not found the way the folder has it.
+                "Kevin Can Fuck Himself" => {
+                    found(vec![show(1, "Kevin Can F**K Himself", "US", 9.0)])
+                }
+                "Wickie" => found(vec![show(2, "Vicky the Viking", "JP", 9.0)]),
+                "The Office" => found(vec![
+                    show(3, "The Office", "US", 99.0),
+                    show(4, "The Office", "GB", 9.0),
+                ]),
+                q if q.contains("Angels of Death") => {
+                    found(vec![show(5, "Angels of Death", "JP", 9.0)])
+                }
+                _ => found(vec![]),
+            },
+            "/3/tv/2" if req.target.contains("alternative_titles") => serde_json::json!({
+                "name": "Vicky the Viking",
+                "alternative_titles": {"results": [{"iso_3166_1": "DE", "title": "Wickie"}]}
+            }),
+            _ => match path
+                .strip_prefix("/3/tv/")
+                .map(|p| p.split('/').collect::<Vec<_>>())
+            {
+                Some(p) if p.len() == 1 => serde_json::json!({
+                    "name": format!("TMDB show {}", p[0]), "networks": [{"name": format!("Network {}", p[0])}]
+                }),
+                Some(_) => {
+                    serde_json::json!({"episodes": [{"episode_number": 1, "name": "Pilot"}]})
+                }
+                None => serde_json::json!({}),
+            },
+        };
+        (200, Vec::new(), json(body).into_bytes())
+    });
+    let mut f = fixture(
+        "tv",
+        &[
+            (
+                "Kevin Can F_ck Himself/Kevin.Can.Fuck.Himself.S01.1080p.WEBRip.x264-LESS/Kevin.Can.Fuck.Himself.S01E01.1080p.WEBRip.x264-LESS.mkv",
+                b"kevin".to_vec(),
+            ),
+            (
+                "Kevin Can F_ck Himself/Season 2/Kevin.Can.Fuck.Himself.S02E01.mkv",
+                b"folder".to_vec(),
+            ),
+            ("Wickie/Wickie - S01E01.mp4", b"wickie".to_vec()),
+            ("The Office (UK)/Season 1/The Office S01E01.mkv", b"office".to_vec()),
+            (
+                "Warhammer 40K Angels of Death/Season 1/Angels of Death - S01E01.mkv",
+                b"warhammer".to_vec(),
+            ),
+        ],
+    );
+    tmdb_provider(&f, &server.origin);
+    providers::set_key_in(f.secrets.as_ref(), &server.origin, TMDB_KEY).unwrap();
+    f.approve("tmdb");
+    let report = f.run();
+    assert!(report.failures.is_empty(), "{report:?}");
+    assert_eq!((report.items, report.answered), (5, 4), "{report:?}");
+    let answer = |f: &Fixture, bytes: &[u8]| -> String {
+        catalog_of(f)
+            .query_row(
+                "SELECT response FROM provider_cache WHERE hash = ?1",
+                [archivist_core::ContentHash::parse(&blake3::hash(bytes).to_hex()).unwrap()],
+                |r| r.get(0),
+            )
+            .unwrap()
+    };
+    // The right show each time, under the name the library has for it.
+    for (bytes, name, id) in [
+        (&b"kevin"[..], "Kevin Can Fuck Himself", 1),
+        (b"folder", "Kevin Can F_ck Himself", 1),
+        (b"wickie", "Wickie", 2),
+        (b"office", "The Office (UK)", 4),
+    ] {
+        let answer = answer(&f, bytes);
+        assert!(answer.contains(&format!("\"{name}\"")), "{answer}");
+        assert!(answer.contains(&format!("Network {id}")), "{answer}");
+        assert!(
+            answer.contains("Pilot") && !answer.contains("TMDB show"),
+            "{answer}"
+        );
+    }
+    assert!(!answer(&f, b"warhammer").contains("Network"));
+
+    // Nothing new to ask: the "don't know" is remembered too.
+    let asked = |f: &mut Fixture| f.run().providers[0].asked;
+    assert_eq!(asked(&mut f), 0);
+    // A "don't know" an earlier version saved is asked again, an answer isn't.
+    let changed = catalog_of(&f)
+        .execute(
+            "UPDATE provider_cache SET config = substr(config, 1, instr(config, '|m') - 1)
+             WHERE config LIKE '%|m%'",
+            [],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+    assert_eq!(asked(&mut f), 1);
+}
+
+/// The library's catalog file, opened beside it.
+fn catalog_of(f: &Fixture) -> rusqlite::Connection {
+    rusqlite::Connection::open(f.dir.path().join(".archivist/catalog.sqlite3")).unwrap()
+}
+
+/// `James Bond GoldenEye` is GoldenEye, because TMDB has it in that collection.
+#[test]
+fn tmdb_finds_a_movie_named_with_its_series() {
+    archivist_core::home::isolate_for_tests();
+    let server = serve_bytes(|req| {
+        let query = param(&req.target, "query").unwrap_or_default();
+        let movie = |id: u32, title: &str| serde_json::json!({"id": id, "title": title, "release_date": "1995-11-16", "popularity": 9.0});
+        let body = match path_of(&req.target) {
+            "/3/search/movie" if query == "GoldenEye" => serde_json::json!({
+                "results": [movie(9, "The Goldeneye Story"), movie(710, "GoldenEye")]
+            }),
+            "/3/search/movie" if query == "Heat" => {
+                serde_json::json!({ "results": [movie(949, "Heat")] })
+            }
+            "/3/movie/710" => serde_json::json!({
+                "title": "GoldenEye", "release_date": "1995-11-16",
+                "belongs_to_collection": {"name": "James Bond Collection"}
+            }),
+            "/3/movie/949" => serde_json::json!({"title": "Heat", "release_date": "1995-12-15"}),
+            _ => serde_json::json!({ "results": [] }),
+        };
+        (200, Vec::new(), json(body).into_bytes())
+    });
+    let mut f = fixture(
+        "movies",
+        &[
+            ("James Bond GoldenEye (1995).mkv", b"bond".to_vec()),
+            // In no collection: "Miami" stays unexplained.
+            ("Miami Heat (1995).mkv", b"miami".to_vec()),
+        ],
+    );
+    tmdb_provider(&f, &server.origin);
+    providers::set_key_in(f.secrets.as_ref(), &server.origin, TMDB_KEY).unwrap();
+    f.approve("tmdb");
+    let report = f.run();
+    assert!(report.failures.is_empty(), "{report:?}");
+    assert_eq!((report.items, report.answered), (2, 1), "{report:?}");
+    let answer: String = catalog_of(&f)
+        .query_row(
+            "SELECT response FROM provider_cache WHERE response LIKE '%James Bond Collection%'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(answer.contains("\"GoldenEye (1995)\""), "{answer}");
+}
+
+// --- Models are asked last ----------------------------------------------------------
+
+/// A model that knows files by a part of their path: `(part, answer)`.
+fn model_server(answers: &'static [(&'static str, &'static str)]) -> Mock {
+    serve(move |req| {
+        let body: serde_json::Value = serde_json::from_str(&req.body).unwrap();
+        let request: serde_json::Value =
+            serde_json::from_str(body["messages"][1]["content"].as_str().unwrap()).unwrap();
+        let path = request["path"].as_str().unwrap();
+        let answer = answers.iter().find(|(part, _)| path.contains(part));
+        let (status, body) = chat(answer.map_or("{\"tags\": []}", |(_, a)| a));
+        (status, Vec::new(), body)
+    })
+}
+
+/// `service` and a model, both allowed; the model is listed first, which must not matter.
+fn with_model(f: &Fixture, service: &str, origin: &str, model: &Mock) {
+    f.set_providers(&format!(
+        "enabled = [\"llm\", \"{service}\"]\n\n[providers.{service}]\nkind = \"{service}\"\nendpoint = \"{origin}\"\n\n[providers.llm]\nkind = \"llm\"\nendpoint = \"{}/v1\"\nmodel = \"m\"\n",
+        model.origin
+    ));
+    f.approve(service);
+    f.approve("llm");
+}
+
+/// Values `source` gives `key`, over all files.
+fn said(f: &Fixture, source: &str, key: &str) -> Vec<String> {
+    catalog_of(f)
+        .prepare("SELECT value FROM signals WHERE source = ?1 AND key = ?2 ORDER BY value")
+        .unwrap()
+        .query_map([source, key], |r| r.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+}
+
+#[test]
+fn a_model_names_the_movies_tmdb_does_not_know() {
+    archivist_core::home::isolate_for_tests();
+    let tmdb = tmdb_server();
+    let model = model_server(&[
+        (
+            "Hitze",
+            r#"{"tags": [{"type": "movie", "value": "Heat (1995)", "confidence": 0.9},
+                         {"type": "genre", "value": "Invented", "confidence": 0.9}]}"#,
+        ),
+        (
+            "Home Video",
+            r#"{"tags": [{"type": "movie", "value": "Our Holidays (2001)", "confidence": 0.8}]}"#,
+        ),
+    ]);
+    let mut f = fixture(
+        "movies",
+        &[
+            ("Heat (1995).mkv", b"heat".to_vec()),
+            ("Hitze in LA (1995).mkv", b"hitze".to_vec()),
+            ("Home Video 7.mkv", b"home".to_vec()),
+        ],
+    );
+    providers::set_key_in(f.secrets.as_ref(), &tmdb.origin, TMDB_KEY).unwrap();
+    with_model(&f, "tmdb", &tmdb.origin, &model);
+    let report = f.run();
+    assert!(report.failures.is_empty(), "{report:?}");
+    assert_eq!((report.items, report.answered), (3, 3), "{report:?}");
+    // One entry per look-up, and Heat was no question for the model.
+    assert_eq!(report.providers.len(), 2, "{report:?}");
+    let asked: Vec<String> = model.requests().iter().map(|r| r.body.clone()).collect();
+    assert_eq!(asked.len(), 2, "{asked:?}");
+    assert!(!asked.iter().any(|b| b.contains("Heat (1995).mkv")));
+
+    // TMDB's facts for both Heats, none of the model's; its own word where TMDB has none.
+    assert_eq!(said(&f, "provider:tmdb", "director").len(), 2);
+    assert_eq!(said(&f, "provider:llm", "movie"), ["Our Holidays (2001)"]);
+    assert!(said(&f, "provider:llm", "genre").is_empty());
+
+    // The movie TMDB knows by the name of its file needs no review; the one a model had to
+    // name first does.
+    let analysis = report.analysis.as_ref().unwrap();
+    assert_eq!((analysis.matched, analysis.suggestions), (1, 2));
+
+    // Saved as TMDB's answer: neither is asked again.
+    let before = (tmdb.requests().len(), model.requests().len());
+    let again = f.run();
+    assert_eq!((again.answered, again.touched), (2, 0), "{again:?}");
+    assert_eq!((tmdb.requests().len(), model.requests().len()), before);
+    assert_eq!(said(&f, "provider:tmdb", "director").len(), 2);
+}
+
+#[test]
+fn a_model_is_asked_once_per_show() {
+    archivist_core::home::isolate_for_tests();
+    let tmdb = tmdb_server();
+    let model = model_server(&[(
+        "DRK",
+        r#"{"tags": [{"type": "show", "value": "Dark", "confidence": 0.9},
+                     {"type": "season", "value": "Season 09", "confidence": 0.9}],
+            "fields": {"episode_title": "Wrong", "episode": 9}}"#,
+    )]);
+    let mut f = fixture(
+        "tv",
+        &[
+            ("DRK/Season 1/DRK.S01E01.mkv", b"one".to_vec()),
+            ("DRK/Season 1/DRK.S01E02.mkv", b"two".to_vec()),
+        ],
+    );
+    providers::set_key_in(f.secrets.as_ref(), &tmdb.origin, TMDB_KEY).unwrap();
+    with_model(&f, "tmdb", &tmdb.origin, &model);
+    let report = f.run();
+    assert!(report.failures.is_empty(), "{report:?}");
+    assert_eq!(model.requests().len(), 1);
+    // The episode numbers are the files' own; so is the show's name.
+    assert_eq!(
+        said(&f, "provider:tmdb", "episode_title"),
+        ["Lies", "Secrets"]
+    );
+    assert_eq!(said(&f, "provider:tmdb", "show"), ["DRK", "DRK"]);
+    assert!(said(&f, "provider:llm", "episode_title").is_empty());
+}
+
+#[test]
+fn a_model_is_not_asked_when_the_service_fails() {
+    archivist_core::home::isolate_for_tests();
+    let down = mock(vec![(500, "{}".into())]);
+    let model = model_server(&[]);
+    let mut f = fixture("movies", &[("Heat (1995).mkv", b"heat".to_vec())]);
+    providers::set_key_in(f.secrets.as_ref(), &down.origin, TMDB_KEY).unwrap();
+    with_model(&f, "tmdb", &down.origin, &model);
+    let report = f.run();
+    assert_eq!(report.failures.len(), 1, "{report:?}");
+    assert!(model.requests().is_empty());
+}
+
+#[test]
+fn a_model_names_the_series_metron_does_not_know() {
+    archivist_core::home::isolate_for_tests();
+    let metron = metron_server();
+    let model = model_server(&[(
+        "Btmn",
+        r#"{"tags": [{"type": "publisher", "value": "DC Comics", "confidence": 0.9},
+                     {"type": "series", "value": "Batman (2016)", "confidence": 0.9}],
+            "fields": {"issue": 77}}"#,
+    )]);
+    let mut f = comics_fixture(&[
+        "Btmn 001 (2016).cbz",
+        "Btmn 002 (2016).cbz",
+        "Batman 003 (2016).cbz",
+    ]);
+    providers::set_login_in(f.secrets.as_ref(), &metron.origin, "me", "pw").unwrap();
+    with_model(&f, "metron", &metron.origin, &model);
+    let report = f.run();
+    assert!(report.failures.is_empty(), "{report:?}");
+    assert_eq!(model.requests().len(), 1);
+    assert_eq!(said(&f, "provider:metron", "issue"), ["1", "2", "3"]);
+    assert!(said(&f, "provider:llm", "series").is_empty());
+}
+
+#[test]
+fn a_model_names_the_books_open_library_does_not_know() {
+    archivist_core::home::isolate_for_tests();
+    let library = serve(|req| {
+        let title = param(&req.target, "title").unwrap_or_default();
+        let docs = if path_of(&req.target) == "/search.json" && title.starts_with("Guards") {
+            serde_json::json!([{ "title": "Guards! Guards!", "author_name": ["Terry Pratchett"],
+                                 "first_publish_year": 1989 }])
+        } else {
+            serde_json::json!([])
+        };
+        (200, Vec::new(), json(serde_json::json!({ "docs": docs })))
+    });
+    let model = model_server(&[(
+        "tp08",
+        r#"{"tags": [{"type": "author", "value": "Terry Pratchett", "confidence": 0.9},
+                     {"type": "series", "value": "Discworld", "confidence": 0.9}],
+            "fields": {"title": "Guards! Guards!", "year": 1801}}"#,
+    )]);
+    let mut f = fixture("books", &[("tp08.epub", epub_with_isbn(""))]);
+    with_model(&f, "openlibrary", &library.origin, &model);
+    let report = f.run();
+    assert!(report.failures.is_empty(), "{report:?}");
+    assert_eq!(model.requests().len(), 1);
+    assert_eq!(said(&f, "provider:openlibrary", "year"), ["1989"]);
+    // Open Library's search names no series: the model's stays, its year doesn't.
+    assert_eq!(said(&f, "provider:llm", "series"), ["Discworld"]);
+    assert!(said(&f, "provider:llm", "year").is_empty());
+}
+
+#[test]
+fn a_model_is_asked_about_game_books_archivist_is_not_sure_about() {
+    archivist_core::home::isolate_for_tests();
+    let model = model_server(&[(
+        "scan0001",
+        r#"{"tags": [{"type": "system", "value": "Pathfinder", "confidence": 0.9}]}"#,
+    )]);
+    let mut f = fixture(
+        "ttrpg",
+        &[
+            ("scan0001.pdf", b"one".to_vec()),
+            ("filed.pdf", b"two".to_vec()),
+        ],
+    );
+    place(
+        &mut f,
+        "filed.pdf",
+        &["D&D", "5e", "Adventure", "Curse of Strahd"],
+    );
+    llm_provider(&f, &model.origin, "");
+    f.approve("llm");
+    f.library
+        .providers_run_with(
+            &f.env,
+            &ProviderScope::All,
+            &NoProgress,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+    let asked = model.requests();
+    assert_eq!(asked.len(), 1);
+    assert!(asked[0].body.contains("scan0001.pdf"));
+    assert_eq!(said(&f, "provider:llm", "system"), ["Pathfinder"]);
 }

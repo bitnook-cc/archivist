@@ -5,9 +5,17 @@
 //! ([`crate::video`]): title and year, or show, season and episode; an IMDb or TMDB
 //! number from the `.nfo` instead when there is one. No path or file name is sent.
 //!
-//! **Choosing.** Only results whose title (or original title) equals the query's count,
-//! and whose year is at most one off (release dates differ by country). Without a year
-//! the most popular one is taken, with less confidence.
+//! **Choosing.** Only results that are called what the query says count: by their title or
+//! original title, that title in another spelling ([`super::titles`]), or another title
+//! TMDB lists for them (`Wickie und die starken Männer`; asked about the first
+//! [`MAX_CHECKED`] results only when their own titles don't match). Their year is at most
+//! one off (release dates differ by country). A movie may have the name of its series in
+//! front (`James Bond GoldenEye`) when TMDB's collection says so. Without a year the most popular one is
+//! taken, with less confidence. A show found in one of the other ways keeps the name the
+//! library has for it, so its episodes stay together with its extras.
+//!
+//! When TMDB knows none of that, a model may say what the video is ([`SOURCE_HINT`]) and
+//! TMDB is asked once more, with that name; the episode's number stays the file's.
 //!
 //! The key is TMDB's "API key" (sent in the address, so it is redacted from every
 //! message) or its "API read access token" (sent as a header).
@@ -17,7 +25,8 @@ use super::{
     config::Parsed,
     http,
     limit::{RateLimiter, Window},
-    secrets, Tag, TagProvider, TagRequest, TagResponse, Wants,
+    secrets, signal, titles, Subject, Tag, TagProvider, TagRequest, TagResponse, Wants,
+    SOURCE_HINT,
 };
 use crate::{
     extract::{SOURCE_NFO, SOURCE_USER},
@@ -37,6 +46,12 @@ const IMAGES: &str = "https://image.tmdb.org/t/p/w500";
 /// Cast members kept (TMDB lists the leads first).
 const MAX_CAST: usize = 10;
 const MAX_STUDIOS: usize = 3;
+/// Results whose other titles are asked for.
+const MAX_CHECKED: usize = 5;
+/// Words a series name in front of a movie's title may have (`James Bond 007 …`).
+const MAX_SERIES_WORDS: usize = 4;
+/// Bump when more titles are found: a "don't know" from before is asked again.
+const MATCHING: u32 = 2;
 
 /// What is looked up for one video.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,12 +69,101 @@ enum Query {
     },
 }
 
+/// The show's other name, of the folder's and the file's, to search by when TMDB doesn't
+/// know `show` (`Kevin Can F_ck Himself/Kevin.Can.Fuck.Himself…`). A different name
+/// (`Warhammer 40K Angels of Death/Angels of Death - 01`) could be another show, so it
+/// only counts when the year has to be right too.
+fn other_name(req: &TagRequest, show: &str, year: Option<i64>) -> Option<String> {
+    if req
+        .signals
+        .iter()
+        .any(|s| s.source == SOURCE_USER && s.key == SHOW)
+    {
+        return None; // the user's word
+    }
+    let episode = video::episode(&req.path)?;
+    [episode.file_show, episode.folder_show]
+        .into_iter()
+        .flatten()
+        .map(|name| video::split_place(&name).0)
+        .find(|name| !titles::same(name, show) && (year.is_some() || titles::alike(name, show)))
+}
+
 fn digits(text: &str) -> bool {
     !text.is_empty() && text.len() <= 10 && text.chars().all(|c| c.is_ascii_digit())
 }
 
+/// The kind of video, unless it is one TMDB doesn't list (a trailer, a subtitle).
+fn listed(req: &TagRequest) -> Option<Shelf> {
+    if !video::is_video(&req.path) {
+        return None;
+    }
+    let shelf = Shelf::of(req.library.levels.iter().map(String::as_str))?;
+    let extra = match shelf {
+        Shelf::Movies => video::is_extra(&req.path),
+        Shelf::Shows => video::episode(&req.path).is_some_and(|e| e.number == Number::Extra),
+    };
+    (!extra).then_some(shelf)
+}
+
+/// Season and episode as a model says them (`Season 01`, `Specials`).
+fn hinted_number(req: &TagRequest) -> Option<Number> {
+    let season = signal(req, SOURCE_HINT, video::SEASON)?;
+    let season = if season.eq_ignore_ascii_case(video::SPECIALS) {
+        0
+    } else {
+        season.rsplit(' ').next()?.parse().ok()?
+    };
+    let first = signal(req, SOURCE_HINT, "episode")?.parse().ok()?;
+    Some(Number::Episode {
+        season,
+        first,
+        last: first,
+    })
+}
+
 impl Query {
+    /// What a model said the video is, else what its files say.
     fn of(req: &TagRequest) -> Option<Query> {
+        let shelf = listed(req)?;
+        let plain = Query::plain(req);
+        let hint = |key: &str| signal(req, SOURCE_HINT, key);
+        match shelf {
+            Shelf::Movies => {
+                let Some(name) = hint(MOVIE).or(hint("title")) else {
+                    return plain;
+                };
+                let (title, year) = video::split_place(name);
+                let own = match plain {
+                    Some(Query::Movie { year, .. }) => year,
+                    _ => None,
+                };
+                let said = hint("year").and_then(|y| y.get(..4)?.parse().ok());
+                Some(Query::Movie {
+                    title,
+                    year: year.or(said).or(own),
+                    tmdb: None,
+                    imdb: None,
+                })
+            }
+            Shelf::Shows => {
+                let Some(name) = hint(SHOW) else {
+                    return plain;
+                };
+                let (show, year) = video::split_place(name);
+                let number = match plain {
+                    Some(Query::Episode { number, .. }) => number,
+                    _ => match video::episode(&req.path) {
+                        Some(e) => e.number,
+                        None => hinted_number(req)?,
+                    },
+                };
+                Some(Query::Episode { show, year, number })
+            }
+        }
+    }
+
+    fn plain(req: &TagRequest) -> Option<Query> {
         let find = |source: &str, key: &str| {
             req.signals
                 .iter()
@@ -122,6 +226,12 @@ impl Query {
                         (show, year) = (name, folder_year);
                     }
                 }
+                // One the file name has: `Ghosts/Season 1/Ghosts.2019.S01E01.mkv`.
+                let file = e
+                    .file_show
+                    .as_deref()
+                    .filter(|f| video::same_show(f, &show));
+                year = year.or(file.and_then(|f| video::split_place(f).1));
                 Some(Query::Episode {
                     show,
                     year,
@@ -210,7 +320,11 @@ impl Tmdb {
     }
 
     fn get_once(&self, path: &str, query: &str) -> Result<Value> {
-        let key = format!("{path}?{query}");
+        self.once(format!("{path}?{query}"), || self.get(path, query))
+    }
+
+    /// What `ask` answers, asked once per run and `key`.
+    fn once(&self, key: String, ask: impl FnOnce() -> Result<Value>) -> Result<Value> {
         if let Some(found) = self
             .memo
             .lock()
@@ -219,7 +333,7 @@ impl Tmdb {
         {
             return Ok(found.clone());
         }
-        let value = self.get(path, query)?;
+        let value = ask()?;
         self.memo
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -234,50 +348,177 @@ impl Tmdb {
         tmdb: Option<&str>,
         imdb: Option<&str>,
     ) -> Result<TagResponse> {
+        let by_number = |id| Found {
+            id,
+            confidence: 0.95,
+            by: Match::Title,
+        };
         let found = if let Some(id) = tmdb {
-            Some((id.to_owned(), 0.95))
+            Some(by_number(id.to_owned()))
         } else if let Some(imdb) = imdb {
             let found = self.get(&format!("find/{imdb}"), "external_source=imdb_id")?;
-            text(&found["movie_results"][0]["id"]).map(|id| (id, 0.95))
+            text(&found["movie_results"][0]["id"]).map(by_number)
         } else {
             None
         };
         let found = match found {
             Some(found) => Some(found),
-            None => {
-                let query = format!("query={}&include_adult=false", http::encode(title));
-                // Unfiltered by year: TMDB's may be one off.
-                let list = self.get("search/movie", &query)?;
-                choose(
-                    &list,
-                    title,
-                    year,
-                    "title",
-                    "original_title",
-                    "release_date",
-                )
-            }
+            None => self.search(MOVIES, title, year)?,
         };
-        let Some((id, confidence)) = found else {
+        let Some(Found { id, confidence, by }) = found else {
             return Ok(TagResponse::default());
         };
         let movie = self.get(
             &format!("movie/{id}"),
             "append_to_response=credits,release_dates",
         )?;
-        Ok(movie_response(&movie, confidence))
+        // A title in the library's language stays what it is.
+        let own = (by == Match::OtherTitle).then_some(title);
+        Ok(movie_response(&movie, own, confidence))
     }
 
-    fn episode(&self, show: &str, year: Option<i64>, number: &Number) -> Result<TagResponse> {
-        let list = self.get_once(
-            "search/tv",
-            &format!("query={}&include_adult=false", http::encode(show)),
-        )?;
-        let Some((id, confidence)) =
-            choose(&list, show, year, "name", "original_name", "first_air_date")
-        else {
+    /// The movie or show called `title`: by the results' own titles, else by what else
+    /// TMDB says about them (other titles, the series a movie belongs to).
+    fn search(&self, kind: Catalogue, title: &str, year: Option<i64>) -> Result<Option<Found>> {
+        // Of two names, the search takes one at a time.
+        let first = titles::both_names(title).map(|(first, _)| first);
+        for term in std::iter::once(title).chain(first) {
+            // Unfiltered by year: TMDB's may be one off.
+            let list = self.results(kind, term)?;
+            if let Some(found) = by_title(&list, title, year, kind) {
+                return Ok(Some(found));
+            }
+            if let Some(found) = self.by_details(&list, title, year, kind, |_| true)? {
+                return Ok(Some(found));
+            }
+        }
+        if kind.path == MOVIES.path {
+            // `James Bond GoldenEye`: search without the words in front, one after the other.
+            let words: Vec<&str> = title.split_whitespace().collect();
+            for skip in 1..words.len().min(MAX_SERIES_WORDS + 1) {
+                let list = self.results(kind, &words[skip..].join(" "))?;
+                let likely = |r: &Value| {
+                    let name = r[kind.name].as_str().unwrap_or_default();
+                    titles::may_have_series(title, name)
+                };
+                if let Some(found) = self.by_details(&list, title, year, kind, likely)? {
+                    return Ok(Some(found));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// The first of the `likely` results that is `title` by its other titles or with the
+    /// name of its series.
+    fn by_details(
+        &self,
+        list: &Value,
+        title: &str,
+        year: Option<i64>,
+        kind: Catalogue,
+        likely: impl Fn(&Value) -> bool,
+    ) -> Result<Option<Found>> {
+        let candidates = list_of(&list["results"])
+            .iter()
+            .filter(|r| year.is_none_or(|y| years_off(r, y, kind).is_some()))
+            .filter(|r| likely(r));
+        for result in candidates.take(MAX_CHECKED) {
+            let Some(id) = text(&result["id"]) else {
+                continue;
+            };
+            let more = self.more_about(kind, &id)?;
+            let names: Vec<&str> = list_of(&more["titles"])
+                .iter()
+                .chain([&result[kind.name], &result[kind.original]])
+                .filter_map(Value::as_str)
+                .collect();
+            let series = more["series"].as_str();
+            let by = if is_called(title, &names) {
+                Match::OtherTitle
+            } else if series.is_some_and(|s| {
+                let own = result[kind.name].as_str();
+                own.is_some_and(|own| titles::with_series(title, own, s))
+            }) {
+                Match::Spelling
+            } else {
+                continue;
+            };
+            return Ok(Some(Found {
+                id,
+                confidence: if year.is_some() { 0.8 } else { 0.7 },
+                by,
+            }));
+        }
+        Ok(None)
+    }
+
+    fn results(&self, kind: Catalogue, term: &str) -> Result<Value> {
+        self.get_once(
+            &format!("search/{}", kind.path),
+            &format!("query={}&include_adult=false", http::encode(term)),
+        )
+    }
+
+    /// The other titles of a movie or show and a movie's series, asked for once per run.
+    fn more_about(&self, kind: Catalogue, id: &str) -> Result<Value> {
+        self.once(format!("more/{}/{id}", kind.path), || {
+            let details = self.get(
+                &format!("{}/{id}", kind.path),
+                "append_to_response=alternative_titles,translations",
+            )?;
+            Ok(serde_json::json!({
+                "titles": other_titles(&details),
+                "series": details["belongs_to_collection"]["name"],
+            }))
+        })
+    }
+
+    /// The show called `show`, else the one of that country (`The Office (UK)`).
+    fn show(&self, show: &str, year: Option<i64>) -> Result<Option<Found>> {
+        if let Some((bare, country)) = titles::with_country(show) {
+            let list = self.results(SHOWS, bare)?;
+            let found = choose(&list, year, SHOWS, |r| {
+                let there = list_of(&r["origin_country"])
+                    .iter()
+                    .any(|c| c.as_str() == Some(country));
+                let called = |k: &str| r[k].as_str().is_some_and(|n| titles::same(n, bare));
+                there && (called(SHOWS.name) || called(SHOWS.original))
+            });
+            if let Some((result, confidence)) = found {
+                if let Some(id) = text(&result["id"]) {
+                    return Ok(Some(Found {
+                        id,
+                        confidence,
+                        by: Match::OtherTitle,
+                    }));
+                }
+            }
+        }
+        self.search(SHOWS, show, year)
+    }
+
+    /// `other`: another name to search by when `show` isn't found. `own`: the library's
+    /// name for the show, when that is not `show`.
+    fn episode(
+        &self,
+        show: &str,
+        year: Option<i64>,
+        other: Option<&str>,
+        own: Option<&str>,
+        number: &Number,
+    ) -> Result<TagResponse> {
+        let mut found = self.show(show, year)?;
+        if let (None, Some(other)) = (&found, other) {
+            found = self.show(other, year)?.map(|f| Found {
+                by: Match::OtherTitle,
+                ..f
+            });
+        }
+        let Some(Found { id, confidence, by }) = found else {
             return Ok(TagResponse::default());
         };
+        let own = own.or((by != Match::Title).then_some(show));
         let details = self.get_once(
             &format!("tv/{id}"),
             "append_to_response=credits,content_ratings",
@@ -315,6 +556,7 @@ impl Tmdb {
             &details,
             &season,
             episode.as_ref(),
+            own,
             year,
             confidence,
         ))
@@ -338,30 +580,67 @@ fn year_of(value: &Value) -> Option<i64> {
     value.as_str()?.get(..4)?.parse().ok()
 }
 
-/// The search result that is `title` of `year`: `(id, confidence)`.
+/// What is searched for: movies or shows, and where TMDB keeps their names.
+#[derive(Clone, Copy)]
+struct Catalogue {
+    path: &'static str,
+    name: &'static str,
+    original: &'static str,
+    date: &'static str,
+}
+
+const MOVIES: Catalogue = Catalogue {
+    path: "movie",
+    name: "title",
+    original: "original_title",
+    date: "release_date",
+};
+const SHOWS: Catalogue = Catalogue {
+    path: "tv",
+    name: "name",
+    original: "original_name",
+    date: "first_air_date",
+};
+
+/// How a result was recognized.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Match {
+    /// By its title (or original title).
+    Title,
+    /// By its title in another spelling ([`titles::alike`]).
+    Spelling,
+    /// By another title TMDB lists for it.
+    OtherTitle,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct Found {
+    id: String,
+    confidence: f64,
+    by: Match,
+}
+
+/// Whether a result called `names` is the `wanted` one, in whatever spelling. One that
+/// gives two names (`The Returned (Les Revenants)`) needs both.
+fn is_called(wanted: &str, names: &[&str]) -> bool {
+    let known = |name: &str| names.iter().any(|n| titles::alike(n, name));
+    known(wanted) || titles::both_names(wanted).is_some_and(|(a, b)| known(a) && known(b))
+}
+
+/// The best of the results `is` accepts: the one closest to `year` (at most one off),
+/// without a year the most popular one: `(result, confidence)`.
 fn choose(
     list: &Value,
-    title: &str,
     year: Option<i64>,
-    name: &str,
-    original: &str,
-    date: &str,
-) -> Option<(String, f64)> {
-    let wanted = normalize_name(title);
-    let same: Vec<&Value> = list_of(&list["results"])
-        .iter()
-        .filter(|r| {
-            [name, original]
-                .iter()
-                .any(|k| r[*k].as_str().is_some_and(|t| normalize_name(t) == wanted))
-        })
-        .collect();
+    kind: Catalogue,
+    is: impl Fn(&Value) -> bool,
+) -> Option<(&Value, f64)> {
+    let same: Vec<&Value> = list_of(&list["results"]).iter().filter(|r| is(r)).collect();
     let popularity = |r: &Value| r["popularity"].as_f64().unwrap_or(0.0);
-    let best = match year {
+    match year {
         Some(year) => same
             .iter()
-            .filter_map(|r| Some(((year_of(&r[date])? - year).abs(), *r)))
-            .filter(|(off, _)| *off <= 1)
+            .filter_map(|r| Some((years_off(r, year, kind)?, *r)))
             .min_by(|(a, x), (b, y)| a.cmp(b).then(popularity(y).total_cmp(&popularity(x))))
             .map(|(off, r)| (r, if off == 0 { 0.9 } else { 0.8 })),
         None => same
@@ -369,9 +648,53 @@ fn choose(
             .copied()
             .max_by(|a, b| popularity(a).total_cmp(&popularity(b)))
             .map(|r| (r, if same.len() == 1 { 0.8 } else { 0.6 })),
+    }
+}
+
+/// How many years a result is off, at most one.
+fn years_off(result: &Value, year: i64, kind: Catalogue) -> Option<i64> {
+    Some((year_of(&result[kind.date])? - year).abs()).filter(|off| *off <= 1)
+}
+
+/// The search result that is `title` of `year` by the names the search gives.
+fn by_title(list: &Value, title: &str, year: Option<i64>, kind: Catalogue) -> Option<Found> {
+    let found = |by, is: &dyn Fn(&[&str]) -> bool, most: f64| {
+        let (result, confidence) = choose(list, year, kind, |r| {
+            let names: Vec<&str> = [kind.name, kind.original]
+                .iter()
+                .filter_map(|k| r[*k].as_str())
+                .collect();
+            is(&names)
+        })?;
+        Some(Found {
+            id: text(&result["id"])?,
+            confidence: confidence.min(most),
+            by,
+        })
     };
-    let (result, confidence) = best?;
-    Some((text(&result["id"])?, confidence))
+    found(
+        Match::Title,
+        &|names| names.iter().any(|n| titles::same(n, title)),
+        1.0,
+    )
+    .or_else(|| found(Match::Spelling, &|names| is_called(title, names), 0.8))
+}
+
+/// Every title TMDB lists for a movie or show, in any language.
+fn other_titles(details: &Value) -> Vec<Value> {
+    let other = &details["alternative_titles"];
+    let listed = list_of(&other["results"])
+        .iter()
+        .chain(list_of(&other["titles"]))
+        .map(|t| &t["title"]);
+    let translated = list_of(&details["translations"]["translations"])
+        .iter()
+        .flat_map(|t| [&t["data"]["title"], &t["data"]["name"]]);
+    listed
+        .chain(translated)
+        .filter(|t| t.as_str().is_some_and(|t| !t.trim().is_empty()))
+        .cloned()
+        .collect()
 }
 
 /// Collects tags and fields of an answer.
@@ -433,8 +756,9 @@ fn certificate<'a>(list: &'a Value, of: impl Fn(&'a Value) -> Option<String>) ->
         .or_else(|| list.iter().find_map(&of))
 }
 
-fn movie_response(movie: &Value, confidence: f64) -> TagResponse {
-    let Some(title) = text(&movie["title"]) else {
+/// `own`: the title the library has for it, to keep.
+fn movie_response(movie: &Value, own: Option<&str>, confidence: f64) -> TagResponse {
+    let Some(title) = own.map(str::to_owned).or_else(|| text(&movie["title"])) else {
         return TagResponse::default();
     };
     let year = year_of(&movie["release_date"]);
@@ -472,10 +796,11 @@ fn episode_response(
     show: &Value,
     season: &Value,
     episode: Option<&Value>,
+    own: Option<&str>,
     year: Option<i64>,
     confidence: f64,
 ) -> TagResponse {
-    let Some(name) = text(&show["name"]) else {
+    let Some(name) = own.map(str::to_owned).or_else(|| text(&show["name"])) else {
         return TagResponse::default();
     };
     let mut a = Answer {
@@ -523,6 +848,34 @@ impl TagProvider for Tmdb {
         Some(format!("{:?}", Query::of(req)))
     }
 
+    fn identifies(&self, levels: &[String]) -> bool {
+        Shelf::of(levels.iter().map(String::as_str)).is_some()
+    }
+
+    fn subject(&self, req: &TagRequest) -> Option<Subject> {
+        listed(req)?;
+        let name = |name: &str, year: Option<i64>| format!("{}\0{year:?}", normalize_name(name));
+        Some(match Query::plain(req) {
+            Some(Query::Movie { title, year, .. }) => Subject {
+                key: name(&title, year),
+                shared: &[MOVIE, "title", "year"],
+            },
+            Some(Query::Episode { show, year, .. }) => Subject {
+                key: name(&show, year),
+                shared: &[SHOW],
+            },
+            None => Subject::only(req),
+        })
+    }
+
+    fn unknown_key(&self, req: &TagRequest) -> String {
+        let other = match Query::of(req) {
+            Some(Query::Episode { show, year, .. }) => other_name(req, &show, year),
+            _ => None,
+        };
+        format!("m{MATCHING}:{}", other.unwrap_or_default())
+    }
+
     fn fetches_covers(&self) -> bool {
         true
     }
@@ -557,7 +910,19 @@ impl TagProvider for Tmdb {
                 tmdb,
                 imdb,
             }) => self.movie(&title, year, tmdb.as_deref(), imdb.as_deref())?,
-            Some(Query::Episode { show, year, number }) => self.episode(&show, year, &number)?,
+            Some(Query::Episode { show, year, number }) => {
+                let (other, own) = if signal(req, SOURCE_HINT, SHOW).is_some() {
+                    // The library's own name for the show stays.
+                    let own = match Query::plain(req) {
+                        Some(Query::Episode { show, .. }) => Some(show),
+                        _ => None,
+                    };
+                    (None, own)
+                } else {
+                    (other_name(req, &show, year), None)
+                };
+                self.episode(&show, year, other.as_deref(), own.as_deref(), &number)?
+            }
         };
         response
             .validated()
@@ -651,14 +1016,10 @@ mod tests {
             {"id": 3, "title": "Dune: Part Two", "release_date": "2024-02-27", "popularity": 99.0}
         ]});
         let pick = |year| {
-            choose(
-                &list,
-                "Dune",
-                year,
-                "title",
-                "original_title",
-                "release_date",
-            )
+            by_title(&list, "Dune", year, MOVIES).map(|f| {
+                assert_eq!(f.by, Match::Title);
+                (f.id, f.confidence)
+            })
         };
         assert_eq!(pick(Some(1984)), Some(("1".into(), 0.9)));
         assert_eq!(pick(Some(2020)), Some(("2".into(), 0.8)));

@@ -5,7 +5,7 @@ use archivist_app_lib::testing::{
     allow, confirm_lookups, confirm_prompts, heartbeat_now, hold_scans, hold_state,
     navigation_allowed, open_error, provider_env, reader_get, thumb_get, with_commands, OpenLog,
     RecentStore, CHANGED_EVENT, INDEX_EVENT, PLAN_EVENT, PROVIDERS_EVENT, SCAN_EVENT,
-    TAKEN_OVER_EVENT, THUMBS_PROGRESS, THUMBS_READY,
+    SUGGESTED_EVENT, TAKEN_OVER_EVENT, THUMBS_PROGRESS, THUMBS_READY,
 };
 use serde_json::{json, Value};
 use std::{
@@ -29,6 +29,7 @@ struct Harness {
     thumb_progress: mpsc::Receiver<Value>,
     provider_events: mpsc::Receiver<Value>,
     changed_events: mpsc::Receiver<Value>,
+    suggested_events: mpsc::Receiver<Value>,
 }
 
 /// Tests that hold scans (a process-wide switch) run one at a time.
@@ -74,6 +75,7 @@ impl Harness {
         let thumb_progress = listen(THUMBS_PROGRESS);
         let provider_events = listen(PROVIDERS_EVENT);
         let changed_events = listen(CHANGED_EVENT);
+        let suggested_events = listen(SUGGESTED_EVENT);
         let webview = WebviewWindowBuilder::new(&app, "main", Default::default())
             .build()
             .unwrap();
@@ -86,6 +88,7 @@ impl Harness {
             thumb_progress,
             provider_events,
             changed_events,
+            suggested_events,
         }
     }
 
@@ -138,6 +141,13 @@ impl Harness {
                 return seen;
             }
         }
+    }
+
+    /// The suggestions followed the last placement (in the background).
+    fn wait_suggested(&self) {
+        self.suggested_events
+            .recv_timeout(Duration::from_secs(30))
+            .expect("suggested event");
     }
 
     /// Plan events until the terminal one.
@@ -662,6 +672,7 @@ fn scan_analyze_review() {
         ),
         1
     );
+    h.wait_suggested();
     let tree = h.ok("ontology_tree", json!({}));
     let image = node(&tree, "Image").unwrap();
     assert_eq!(image["status"], "confirmed");
@@ -702,6 +713,7 @@ fn scan_analyze_review() {
         ),
         1
     );
+    h.wait_suggested();
     let item = h.ok("item_get", json!({ "uid": corrected["item"]["uid"] }));
     assert_eq!(item["path"][1]["name"], "Saga");
 
@@ -719,6 +731,7 @@ fn scan_analyze_review() {
         .unwrap();
     // Saga v07 and the corrected item were sure ones and are already placed.
     assert!(n as usize + 2 >= sure, "{n} of {sure}");
+    h.wait_suggested();
     // Accepted places are known now, so items like them may have become sure in turn
     // (suggestions are refreshed after every placement); accept those too.
     for _ in 0..4 {
@@ -726,6 +739,7 @@ fn scan_analyze_review() {
         if more == 0 {
             break;
         }
+        h.wait_suggested();
     }
     let left = h.ok("proposals_list", json!({}));
     assert!(left["items"]
@@ -799,6 +813,7 @@ fn scan_analyze_review() {
             "item_assign_path",
             json!({ "uid": uid, "names": ["Night Owl Press", "Lanterns"] }),
         );
+        h.wait_suggested();
         let item = h.ok("item_get", json!({ "uid": uid }));
         assert_eq!(item["status"], "accepted");
         assert_eq!(item["path"][0]["name"], "Night Owl Press", "{item}");
@@ -1693,7 +1708,7 @@ fn lookups_need_consent_and_run_in_the_background() {
     assert_eq!(ol["name"], "Open Library");
     assert_eq!(
         ol["summary"],
-        "Looks up books by their ISBN at https://openlibrary.org."
+        "Looks up books by their ISBN, or their title and author, at https://openlibrary.org."
     );
     let added = h.ok(
         "provider_add",
@@ -1713,6 +1728,12 @@ fn lookups_need_consent_and_run_in_the_background() {
         text.contains("[providers.fake]") && text.contains("timeout = 30"),
         "{text}"
     );
+
+    // Models are listed for a service by name, never for an address from the page.
+    for service in ["https://elsewhere.example/v1", "nobody"] {
+        let args = json!({ "service": service, "key": "sk-secret" });
+        assert!(h.call("provider_models", args).is_err());
+    }
 
     // Keys: only for the address the user was shown; never sent back.
     let wrong = h.call(
@@ -1955,12 +1976,13 @@ fn placing_an_item_gives_its_siblings_a_suggestion() {
     };
     assert!(names(&proposal("Black Cloak v02")).is_empty());
 
-    // A new place typed in the picker: the other volume follows right away.
+    // A new place typed in the picker: the other volume follows.
     let v01 = proposal("Black Cloak v01");
     h.ok(
         "item_assign_path",
         json!({ "uid": v01["item"]["uid"], "names": ["Image", "Black Cloak"] }),
     );
+    h.wait_suggested();
     let v02 = proposal("Black Cloak v02");
     assert_eq!(names(&v02), ["Image", "Black Cloak"]);
     assert!(v02["confidence"].as_f64().unwrap() >= 0.5, "{v02}");
@@ -1980,13 +2002,66 @@ fn placing_an_item_gives_its_siblings_a_suggestion() {
         ),
         1
     );
+    h.wait_suggested();
     assert_eq!(names(&proposal("Saga v02")), ["Image", "Saga"]);
 
     // "Undo" in the toast: the card comes back with a suggestion.
-    h.ok("item_unplace", json!({ "uid": saga1["item"]["uid"] }));
+    h.ok("items_unplace", json!({ "uids": [saga1["item"]["uid"]] }));
     assert_eq!(names(&proposal("Saga v01")), ["Image", "Saga"]);
     assert!(h
-        .call("item_unplace", json!({ "uid": saga1["item"]["uid"] }))
+        .call("items_unplace", json!({ "uids": [saga1["item"]["uid"]] }))
+        .is_err());
+}
+
+/// Placements in a row share one pass, and a preview asked for before it has its result.
+#[test]
+fn suggestions_follow_placements_in_the_background() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("lib");
+    fs::create_dir_all(&root).unwrap();
+    for name in ["Black Cloak", "Night Train", "Lanterns"] {
+        for v in 1..=2 {
+            let file = format!("{name} v0{v}.cbz");
+            fs::write(root.join(&file), &file).unwrap();
+        }
+    }
+    let h = Harness::new(&tmp.path().join("config"));
+    h.create(&root, "comics");
+    let suggested = |title: &str| {
+        h.ok("proposals_list", json!({}))["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["item"]["title"] == title)
+            .map(|p| p["suggestion"].as_array().unwrap().len())
+            .unwrap()
+    };
+    let place = |name: &str| {
+        let items = h.ok("proposals_list", json!({}))["items"].clone();
+        let first = format!("{name} v01");
+        let item = items
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["item"]["title"] == first.as_str());
+        h.ok(
+            "item_assign_path",
+            json!({ "uid": item.unwrap()["item"]["uid"], "names": ["Image", name] }),
+        );
+    };
+    place("Black Cloak");
+    place("Night Train");
+    h.wait_suggested();
+    assert_eq!(suggested("Black Cloak v02"), 2);
+    assert_eq!(suggested("Night Train v02"), 2);
+
+    place("Lanterns");
+    h.ok("plan_build", json!({}));
+    assert_eq!(suggested("Lanterns v02"), 2);
+    // One pass for the first two, none after the preview made up the last.
+    assert!(h
+        .suggested_events
+        .recv_timeout(Duration::from_secs(3))
         .is_err());
 }
 
@@ -3548,33 +3623,25 @@ fn walk(root: &std::path::Path) -> Vec<std::path::PathBuf> {
     out
 }
 
-/// A library made in the app is a searchable catalog: nothing waits for review until
-/// organizing is turned on in its settings, and turning it off drops the suggestions.
+/// A library made in the app leaves its files where they are, and identifies its items all
+/// the same; moving them is a setting.
 #[test]
-fn organizing_is_opt_in() {
+fn moving_files_is_opt_in() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("Comics");
     comics_fixture(&root);
     let h = Harness::new(&tmp.path().join("config"));
     let info = h.create_with(&root, "comics", false);
     assert_eq!(info["organize"], false);
-    let stats = h.ok("library_stats", json!({}));
-    assert!(stats["all"].as_u64().unwrap() > 0);
-    assert_eq!(stats["review"], 0, "nothing suggested: {stats}");
+    let review = h.ok("library_stats", json!({}))["review"].clone();
+    assert!(review.as_u64().unwrap() > 0);
 
     let mut settings = h.ok("settings_get", json!({}));
-    assert_eq!(settings["organize"], false);
-    settings["organize"] = json!(true);
+    assert_eq!(settings["filingMode"], "catalog-only");
+    settings["filingMode"] = json!("move");
     let info = h.ok("settings_save", json!({ "settings": settings }));
     assert_eq!(info["organize"], true);
-    assert!(
-        h.ok("library_stats", json!({}))["review"].as_u64().unwrap() > 0,
-        "suggestions right away, from what the scan already read"
-    );
-
-    settings["organize"] = json!(false);
-    h.ok("settings_save", json!({ "settings": settings }));
-    assert_eq!(h.ok("library_stats", json!({}))["review"], 0);
+    assert_eq!(h.ok("library_stats", json!({}))["review"], review);
 }
 
 /// "Remove from library" forgets missing files and deletes items left without one.
@@ -3659,7 +3726,7 @@ fn changed_files_are_noticed() {
             .is_err()
     };
     // Organize moves files itself: the catalog knows.
-    h.ok("proposal_accept_all", json!({}));
+    h.ok("proposal_accept_all", json!({ "minConfidence": 0.5 }));
     let plan = h.ok("plan_build", json!({}));
     h.ok("plan_apply", json!({ "planId": plan["id"], "exclude": [] }));
     assert!(more.join("Alien (1979)").is_dir());
@@ -3711,4 +3778,141 @@ fn missing_items_can_be_removed() {
         (stats["missing"].clone(), stats["all"].as_u64().unwrap()),
         (json!(0), all - 2)
     );
+}
+
+/// Posters a look-up downloads reach the page as they arrive (`thumbs://ready`), before
+/// the run is over.
+#[test]
+fn a_look_up_announces_posters_as_they_arrive() {
+    use archivist_core::providers::{set_key_in, Approvals, MemorySecrets};
+    use std::io::{BufRead, BufReader, Write};
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("Movies");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(root.join("Heat (1995).mkv"), b"heat").unwrap();
+
+    // TMDB, as far as one film needs it.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut lines = BufReader::new(stream.try_clone().unwrap()).lines();
+            let first = lines.next().unwrap().unwrap();
+            for line in lines {
+                if line.unwrap().is_empty() {
+                    break;
+                }
+            }
+            let (kind, body) = if first.contains("/images/heat.jpg") {
+                let mut png = std::io::Cursor::new(Vec::new());
+                image::DynamicImage::new_rgb8(40, 60)
+                    .write_to(&mut png, image::ImageFormat::Png)
+                    .unwrap();
+                ("image/png", png.into_inner())
+            } else if first.contains("/3/search/movie") {
+                let found = json!({ "results": [{ "id": 949, "title": "Heat", "release_date": "1995-12-15", "popularity": 60.0 }] });
+                ("application/json", found.to_string().into_bytes())
+            } else {
+                let film = json!({ "title": "Heat", "release_date": "1995-12-15", "poster_path": "/heat.jpg" });
+                ("application/json", film.to_string().into_bytes())
+            };
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(head.as_bytes());
+            let _ = stream.write_all(&body);
+        }
+    });
+
+    let h = Harness::new(&tmp.path().join("config"));
+    // Never this user's approval file or keychain.
+    let env = archivist_core::ProviderEnv::new(
+        Approvals::at(tmp.path().join("approvals.json")),
+        Arc::new(MemorySecrets::new()),
+    );
+    set_key_in(
+        env.secrets.as_ref(),
+        &origin,
+        "0123456789abcdef0123456789abcdef",
+    )
+    .unwrap();
+    provider_env(&h.app, env);
+    h.create(&root, "movies");
+    let path = root.join(".archivist").join("library.toml");
+    let text = fs::read_to_string(&path).unwrap();
+    let base = text.split("\n[providers]").next().unwrap();
+    fs::write(
+        &path,
+        format!("{base}\n[providers]\nenabled = [\"tmdb\"]\n\n[providers.tmdb]\nkind = \"tmdb\"\nendpoint = \"{origin}\"\n"),
+    )
+    .unwrap();
+    confirm_lookups(&h.app, true);
+    let list = h.ok("providers_list", json!({}));
+    let hash = lookup(&list, "tmdb")["configHash"].clone();
+    h.ok(
+        "provider_allow",
+        json!({ "id": "tmdb", "configHash": hash }),
+    );
+
+    h.ok("providers_run", json!({ "scope": { "kind": "all" } }));
+    let events = h.wait_providers();
+    let done = events.last().unwrap();
+    assert_eq!(done["phase"], "done", "{events:?}");
+    assert_eq!(done["result"]["covers"], 1, "{done}");
+    // Sent before the terminal event, so it is already here.
+    let ready: Vec<Value> = h
+        .thumb_events
+        .try_iter()
+        .flat_map(|e| e["items"].as_array().unwrap().clone())
+        .collect();
+    assert_eq!(ready.len(), 1, "{ready:?}");
+    let poster = std::path::PathBuf::from(ready[0]["thumb"].as_str().unwrap());
+    assert!(poster.is_file(), "{ready:?}");
+    assert!(ready[0]["thumbLarge"].is_string(), "{ready:?}");
+    // The same item and picture the list shows.
+    let page = h.ok(
+        "items_query",
+        json!({ "query": { "list": "all", "limit": 10 } }),
+    );
+    let item = &page["items"][0];
+    assert_eq!(
+        (&item["uid"], &item["thumb"]),
+        (&ready[0]["uid"], &ready[0]["thumb"]),
+        "{page}"
+    );
+}
+
+/// Cleaning up what Organize left behind: find, look, clean.
+#[test]
+fn leftover_folders() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("lib");
+    fs::create_dir_all(root.join("Nothing/here")).unwrap();
+    fs::write(root.join("Nothing/Thumbs.db"), b"thumbs").unwrap();
+    fs::create_dir_all(root.join("Mine")).unwrap();
+    fs::write(root.join("Mine/song.m4a"), b"song").unwrap();
+    let h = Harness::new(&tmp.path().join("config"));
+    h.create(&root, "movies");
+
+    let clean = json!({ "folders": ["Nothing", "Mine"], "files": ["Mine/song.m4a"] });
+    assert!(h.call("leftovers_clean", clean.clone()).is_err());
+    let found = h.ok("leftovers_find", json!({}));
+    assert_eq!(found["folders"].as_array().unwrap().len(), 1, "{found}");
+    assert_eq!(found["folders"][0]["path"], "Nothing");
+    assert_eq!(found["folders"][0]["kind"], "system");
+
+    // Only files that were found are shown.
+    let look = |path: &str| h.call("leftovers_preview", json!({ "path": path }));
+    assert_eq!(look("Nothing/Thumbs.db").unwrap()["text"], "thumbs");
+    assert!(look("Mine/song.m4a").is_err());
+
+    // And only they go, whatever is asked for.
+    let done = h.ok("leftovers_clean", clean);
+    assert_eq!((&done["folders"], &done["files"]), (&json!(1), &json!(0)));
+    assert!(!root.join("Nothing").exists());
+    assert!(root.join("Mine/song.m4a").is_file());
+    let found = h.ok("leftovers_find", json!({}));
+    assert_eq!(found["folders"], json!([]));
 }

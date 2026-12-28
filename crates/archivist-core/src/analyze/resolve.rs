@@ -11,7 +11,10 @@ use super::{
     evidence::{Cand, CandValue, Evidence},
     vocab::{Match, Status, Target, Vocab},
 };
-use crate::ontology::normalize::{normalize_text, similarity};
+use crate::{
+    ontology::normalize::{normalize_text, similarity},
+    video::{MOVIE, SEASON, SHOW},
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
@@ -44,6 +47,22 @@ pub(crate) const PROVIDER_CAP: f64 = 0.7;
 /// overall confidence stays below [`super::HIGH_CONFIDENCE`] for any realistic number
 /// of levels, even when every other level is certain.
 pub(crate) const PROVIDER_KNOWN_CAP: f64 = 0.72;
+/// Sources that know an item rather than guess from its name: what the file itself says, the
+/// user, and services that look titles up. AI models (`provider:<id>` of any other name),
+/// folders and file names are guesses however well they read.
+const KNOWING: &[&str] = &[
+    "user",
+    "comicinfo",
+    "opf",
+    "nfo",
+    "provider:tmdb",
+    "provider:metron",
+    "provider:comicvine",
+    "provider:openlibrary",
+];
+/// How sure a [`KNOWING`] source must be for a match to be accepted by itself: above what a
+/// service gets for a title an AI model gave it, or for one of several of the same name.
+const KNOWN_FOR_SURE: f64 = 0.8;
 /// Signal source prefix of tag providers (`provider:<id>`).
 pub(crate) const PROVIDER_PREFIX: &str = "provider:";
 
@@ -83,6 +102,9 @@ pub(crate) struct Outcome {
     /// series nobody placed yet): the suggestion is incomplete, never confident and
     /// never bulk-accepted.
     pub missing: Option<String>,
+    /// A [`KNOWING`] source surely names every level (the season of a show may come from
+    /// the name): with a high confidence too, the match needs no review.
+    pub known: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -161,6 +183,15 @@ impl Option_ {
         self.by_source
             .keys()
             .any(|s| !s.starts_with(PROVIDER_PREFIX) && self.direct.contains(s))
+    }
+
+    /// The surest [`KNOWING`] source that named this level itself.
+    fn known(&self) -> f64 {
+        self.by_source
+            .iter()
+            .filter(|(s, _)| KNOWING.contains(&s.as_str()) && self.direct.contains(*s))
+            .map(|(_, &c)| c)
+            .fold(0.0, f64::max)
     }
 
     /// The option names a confirmed or seeded node (or a seed template).
@@ -283,6 +314,8 @@ pub(crate) fn resolve(vocab: &mut Vocab, ev: &Evidence) -> Outcome {
     let mut independent = Vec::new();
     // Per path entry: the strongest kind of source that named it (`Option_::tier`).
     let mut tiers = Vec::new();
+    // The least sure any level but the season is, going by knowing sources only.
+    let mut known = 1.0_f64;
     let mut confs = Vec::new();
     let mut reasons = Vec::new();
     let mut missing = None;
@@ -436,6 +469,9 @@ pub(crate) fn resolve(vocab: &mut Vocab, ev: &Evidence) -> Outcome {
         confs.push(conf);
         independent.push(option.independent());
         tiers.push(option.tier());
+        if vocab.levels[level].type_id != SEASON {
+            known = known.min(option.known());
+        }
         path.push(node);
         parent = Some(node);
     }
@@ -451,11 +487,27 @@ pub(crate) fn resolve(vocab: &mut Vocab, ev: &Evidence) -> Outcome {
         confidence = confidence.min(INCOMPLETE_CAP);
     }
     let embedded = !tiers.is_empty() && tiers.iter().all(|&t| t >= EMBEDDED_TIER);
-    if !embedded && !ev.clear && !path.iter().any(|&n| vocab.is_known(n)) {
+    // "Season 01" is known from any other show: it says nothing about this one.
+    let known_place = path
+        .iter()
+        .any(|&n| vocab.is_known(n) && vocab.levels[vocab.nodes[n].level].type_id != SEASON);
+    // Any file can be named after a show or movie the library has: a source that knows has to
+    // say so too.
+    let video = vocab
+        .levels
+        .iter()
+        .any(|l| l.type_id == SHOW || l.type_id == MOVIE);
+    let vouched = if video {
+        known > 0.0 && (ev.clear || known_place)
+    } else {
+        known_place
+    };
+    if !embedded && !vouched {
         // A place made only of nodes analysis proposed is its own guess, however many
         // folders and file names agree: never bulk-acceptable (review C2). Only what
         // the files themselves say (ComicInfo, OPF) or the user said for every level
-        // can carry it, or a name in the form every video program uses.
+        // can carry it, or a service that knows the title of a name in the form every video
+        // program uses. The name alone never does, however clearly it reads.
         confidence = confidence.min(UNKNOWN_PATH_CAP);
     }
     let mut rejected = false;
@@ -508,6 +560,7 @@ pub(crate) fn resolve(vocab: &mut Vocab, ev: &Evidence) -> Outcome {
         reasons,
         fields,
         rejected,
+        known: missing.is_none() && known >= KNOWN_FOR_SURE,
         missing,
     }
 }

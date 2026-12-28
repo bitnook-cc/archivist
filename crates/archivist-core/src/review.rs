@@ -3,8 +3,8 @@
 //!
 //! Item statuses: `inbox` (nothing decided), `proposed` (has a suggestion),
 //! `accepted` (placed: its level values are set, not yet filed on disk), `filed` (set
-//! by M3). `items.assigned_by` records how an item was placed: `accept`, `user` or
-//! `assistant`. An item's place is its level values (design §4.3).
+//! by M3). `items.assigned_by` records how an item was placed: `accept`, `user`,
+//! `assistant` or [`AUTOMATIC`]. An item's place is its level values (design §4.3).
 
 use crate::{
     analyze::Reason,
@@ -18,6 +18,9 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::HashMap;
+
+/// `items.assigned_by` of an item analysis placed by itself, because the match was sure.
+pub const AUTOMATIC: &str = "auto";
 
 /// Options of [`Catalog::item_assign_with`] / [`crate::Library::item_assign_path_with`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -260,7 +263,8 @@ pub(crate) fn assign_user(
 
 /// Accept the suggestion of one item inside a transaction. `Ok(false)` if the item
 /// has no usable suggestion.
-fn accept_in(conn: &Connection, item: i64) -> Result<(bool, bool)> {
+/// `by`: `items.assigned_by`. Also: whether a proposed value was confirmed.
+pub(crate) fn accept_in(conn: &Connection, item: i64, by: &str) -> Result<(bool, bool)> {
     let fields: Option<String> = conn
         .prepare_cached("SELECT fields FROM suggestions WHERE item_id = ?1")?
         .query_row([item], |r| r.get(0))
@@ -275,8 +279,34 @@ fn accept_in(conn: &Connection, item: i64) -> Result<(bool, bool)> {
     if nodes.is_empty() {
         return Ok((false, false));
     }
-    let confirmed = place(conn, item, &nodes, &parse_object(&fields), "accept")?;
+    let confirmed = place(conn, item, &nodes, &parse_object(&fields), by)?;
     Ok((true, confirmed))
+}
+
+/// Remember as a user signal that item `id` does not belong at `path`, so analysis does not
+/// suggest it there again.
+fn remember_rejection(conn: &Connection, id: i64, path: &[PathNode]) -> Result<()> {
+    if path.is_empty() {
+        return Ok(());
+    }
+    let names: Vec<&str> = path.iter().map(|n| n.name.as_str()).collect();
+    let signal = Signal::new(SOURCE_USER, "rejected_path", &names.join("/"), 1.0);
+    let hashes = item_hashes(conn, id)?;
+    for &hash in &hashes {
+        conn.execute(
+            "DELETE FROM signals WHERE hash = ?1 AND source = 'user' AND key = 'rejected_path'",
+            [hash],
+        )?;
+        insert_signals(conn, hash, std::slice::from_ref(&signal))?;
+    }
+    if hashes.is_empty() {
+        conn.execute(
+            "DELETE FROM placeholder_signals WHERE item_id = ?1 AND key = 'rejected_path'",
+            [id],
+        )?;
+        insert_placeholder_signals(conn, id, std::slice::from_ref(&signal))?;
+    }
+    Ok(())
 }
 
 /// Join `sources` into `target`: their blobs move over (with `roles`, default
@@ -486,7 +516,7 @@ impl Catalog {
     pub fn suggestion_accept(&mut self, uid: &str) -> Result<()> {
         let tx = self.conn_mut().transaction()?;
         let id = item_id(&tx, uid)?;
-        let (accepted, confirmed) = accept_in(&tx, id)?;
+        let (accepted, confirmed) = accept_in(&tx, id, "accept")?;
         if !accepted {
             return Err(Error::Conflict(format!(
                 "item {uid} has no suggestion to accept"
@@ -521,7 +551,7 @@ impl Catalog {
         let mut count = 0;
         let mut any_confirmed = false;
         for id in ids {
-            let (accepted, confirmed) = accept_in(&tx, id)?;
+            let (accepted, confirmed) = accept_in(&tx, id, "accept")?;
             count += usize::from(accepted);
             any_confirmed |= confirmed;
         }
@@ -551,25 +581,7 @@ impl Catalog {
             )));
         }
         let path = ontology::suggestion_path(&tx, id)?;
-        if !path.is_empty() {
-            let names: Vec<String> = path.into_iter().map(|n| n.name).collect();
-            let signal = Signal::new(SOURCE_USER, "rejected_path", &names.join("/"), 1.0);
-            let hashes = item_hashes(&tx, id)?;
-            for &hash in &hashes {
-                tx.execute(
-                    "DELETE FROM signals WHERE hash = ?1 AND source = 'user' AND key = 'rejected_path'",
-                    [hash],
-                )?;
-                insert_signals(&tx, hash, std::slice::from_ref(&signal))?;
-            }
-            if hashes.is_empty() {
-                tx.execute(
-                    "DELETE FROM placeholder_signals WHERE item_id = ?1 AND key = 'rejected_path'",
-                    [id],
-                )?;
-                insert_placeholder_signals(&tx, id, std::slice::from_ref(&signal))?;
-            }
-        }
+        remember_rejection(&tx, id, &path)?;
         tx.execute("DELETE FROM suggestions WHERE item_id = ?1", [id])?;
         tx.execute(
             "UPDATE items SET status = 'inbox' WHERE id = ?1 AND status = 'proposed'",
@@ -610,20 +622,40 @@ impl Catalog {
         Ok(())
     }
 
+    /// Whether analysis placed the item by itself ([`AUTOMATIC`]) and it can still be taken
+    /// back ([`Catalog::item_unplace`]).
+    pub fn item_matched(&self, uid: &str) -> Result<bool> {
+        Ok(self
+            .conn()
+            .prepare_cached(
+                "SELECT status = 'accepted' AND assigned_by IS ?2 FROM items WHERE uid = ?1",
+            )?
+            .query_row(params![uid, AUTOMATIC], |r| r.get(0))
+            .optional()?
+            .unwrap_or(false))
+    }
+
     /// Take back a placement that was not organized yet (the "Undo" after placing an
     /// item in review): the item becomes undecided again (`inbox`, no place) and the
     /// `user` signals of the choice are dropped, so the next analysis or
     /// [`crate::Library::refresh_suggestions`] suggests a place for it again. Places
-    /// created for it stay. Only `accepted` items can be taken back.
+    /// created for it stay. Only `accepted` items can be taken back. A match analysis made
+    /// by itself ([`AUTOMATIC`]) was wrong then: it is remembered like a rejected suggestion.
     pub fn item_unplace(&mut self, uid: &str) -> Result<()> {
         let tx = self.conn_mut().transaction()?;
         let id = item_id(&tx, uid)?;
-        let status: String =
-            tx.query_row("SELECT status FROM items WHERE id = ?1", [id], |r| r.get(0))?;
+        let (status, automatic): (String, bool) = tx.query_row(
+            "SELECT status, assigned_by IS ?2 FROM items WHERE id = ?1",
+            params![id, AUTOMATIC],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
         if status != "accepted" {
             return Err(Error::Conflict(format!(
                 "item {uid} is not waiting to be organized"
             )));
+        }
+        if automatic {
+            remember_rejection(&tx, id, &ontology::item_path(&tx, id)?)?;
         }
         for hash in item_hashes(&tx, id)? {
             tx.execute(

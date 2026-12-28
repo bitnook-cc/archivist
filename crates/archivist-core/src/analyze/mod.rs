@@ -22,7 +22,7 @@ mod evidence;
 pub(crate) use evidence::is_junk_folder;
 mod group;
 mod resolve;
-mod video;
+pub(crate) mod video;
 mod vocab;
 
 pub use resolve::Reason;
@@ -102,6 +102,8 @@ pub struct AnalyzeReport {
     pub suggestions: usize,
     /// Suggestions with confidence ≥ [`HIGH_CONFIDENCE`].
     pub confident: usize,
+    /// Items placed by themselves, no longer suggestions ([`OrganizeConfig::automatic`]).
+    pub matched: usize,
     /// Proposed nodes added to the ontology.
     pub nodes_created: usize,
     /// Proposed nodes removed because nothing uses them any more.
@@ -205,6 +207,7 @@ pub fn refresh(
     schema: &Schema,
     seed: &BTreeMap<String, Vec<SeedNode>>,
     organize: &OrganizeConfig,
+    cancel: &AtomicBool,
 ) -> Result<AnalyzeReport> {
     resolve_rounds(
         catalog,
@@ -212,7 +215,7 @@ pub fn refresh(
         seed,
         organize,
         &crate::scan::NoProgress,
-        &AtomicBool::new(false),
+        cancel,
         AnalyzeReport::default(),
     )
 }
@@ -244,7 +247,7 @@ fn resolve_rounds(
     let max_node_before: i64 =
         tx.query_row("SELECT COALESCE(max(id), 0) FROM nodes", [], |r| r.get(0))?;
     let mut rounds = 0;
-    loop {
+    let known = loop {
         rounds += 1;
         let Some(round) = analyze_round(&tx, &levels, products, seed, organize, progress, cancel)?
         else {
@@ -256,14 +259,24 @@ fn resolve_rounds(
         report.suggestions = round.suggestions;
         report.confident = round.confident;
         if round.joined == 0 && round.created == 0 && round.pruned == 0 {
-            break;
+            break round.known;
         }
         if rounds >= MAX_ROUNDS {
             // Committed as it is, but said (review C2): analyzing again may change it.
             tracing::warn!(rounds, "analysis did not settle");
             report.unsettled = true;
-            break;
+            break round.known;
         }
+    };
+    let mut confirmed = false;
+    if organize.automatic {
+        for item in known {
+            let (accepted, new) = crate::review::accept_in(&tx, item, crate::review::AUTOMATIC)?;
+            report.matched += usize::from(accepted);
+            confirmed |= new;
+        }
+        report.suggestions -= report.matched;
+        report.confident -= report.matched;
     }
     report.nodes_created = tx.query_row(
         "SELECT count(*) FROM nodes WHERE id > ?1 AND status = 'proposed'",
@@ -279,7 +292,7 @@ fn resolve_rounds(
     }
     drop(still);
     report.nodes_pruned = pruned;
-    if report.nodes_created > 0 || report.nodes_pruned > 0 {
+    if report.nodes_created > 0 || report.nodes_pruned > 0 || confirmed {
         ontology::bump_rev(&tx)?;
     }
     tx.commit()?;
@@ -292,19 +305,31 @@ fn resolve_rounds(
 /// Most group → resolve → write rounds of one analysis.
 const MAX_ROUNDS: usize = 4;
 
+/// Group the files of a video library read so far, as [`analyze`] will: while a long scan
+/// runs, subtitles and pictures are not listed as items of their own.
+pub(crate) fn group_videos(tx: &Connection, shelf: Shelf) -> Result<()> {
+    for files in load_files(tx)?.values() {
+        for group in &video::plan(files, shelf, &AtomicBool::new(false)) {
+            apply_group(tx, files, group)?;
+        }
+    }
+    name_videos(tx, shelf, &AtomicBool::new(false))
+}
+
 /// What one round of [`analyze`] did.
 struct Round {
     joined: usize,
     items: usize,
     suggestions: usize,
     confident: usize,
+    /// Items whose match needs no review.
+    known: Vec<i64>,
     created: usize,
     pruned: usize,
 }
 
 /// One round: group files into items, build evidence, resolve, write proposed nodes
-/// and suggestions, prune unused proposed nodes. Without `suggest`, only the grouping,
-/// and every suggestion left from before is dropped. `None` when cancelled.
+/// and suggestions, prune unused proposed nodes. `None` when cancelled.
 fn analyze_round(
     tx: &Connection,
     levels: &[LevelSpec],
@@ -319,6 +344,7 @@ fn analyze_round(
         items: 0,
         suggestions: 0,
         confident: 0,
+        known: Vec::new(),
         created: 0,
         pruned: 0,
     };
@@ -344,7 +370,7 @@ fn analyze_round(
     let shelf = Shelf::of(levels.iter().map(|l| l.type_id.as_str()));
     for (prefix, files) in &folders {
         let groups = match shelf {
-            Some(shelf) => video::plan(files, shelf),
+            Some(shelf) => video::plan(files, shelf, cancel),
             None => group::plan(files, &dirs[prefix.as_str()], products, &classifier),
         };
         for (i, g) in groups.iter().enumerate() {
@@ -356,21 +382,11 @@ fn analyze_round(
     }
     crate::attach::prune(tx)?;
     if let Some(shelf) = shelf {
-        name_videos(tx, shelf)?;
+        name_videos(tx, shelf, cancel)?;
     }
     drop(vocab);
     if cancel.load(Ordering::Relaxed) {
         return Ok(None);
-    }
-    if !organize.enabled {
-        // Organizing is off: no places, and none left from when it was on.
-        tx.execute(
-            "UPDATE items SET status = 'inbox' WHERE status = 'kept'",
-            [],
-        )?;
-        drop_suggestions_except(tx, &HashSet::new())?;
-        round.pruned = prune_proposed(tx)?;
-        return Ok(Some(round));
     }
 
     // Evidence per item.
@@ -434,6 +450,9 @@ fn analyze_round(
             }
         })
         .collect();
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(None);
+    }
     // Strong evidence first, so its nodes exist when weaker items are matched.
     evidence.sort_by(|a, b| {
         b.strength
@@ -536,6 +555,9 @@ fn analyze_round(
         round.suggestions += 1;
         if outcome.confidence >= HIGH_CONFIDENCE && outcome.missing.is_none() && has_place {
             round.confident += 1;
+            if outcome.known {
+                round.known.push(outcome.item_id);
+            }
         }
     }
     round.items = outcomes.len();
@@ -676,7 +698,10 @@ fn load_files(conn: &Connection) -> Result<BTreeMap<String, Vec<group::FileRef>>
 /// named after its folder, unless its title is no longer the one a file name gave it.
 fn apply_group(conn: &Connection, files: &[group::FileRef], g: &group::Group) -> Result<usize> {
     if let Some(product) = g.part_of {
-        return apply_part(conn, files, g, product);
+        return apply_part(conn, files, g, Some(product));
+    }
+    if g.take_out {
+        return apply_part(conn, files, g, None);
     }
     let Some(&(main, _)) = g.members.first() else {
         return Ok(0);
@@ -753,12 +778,13 @@ fn apply_group(conn: &Connection, files: &[group::FileRef], g: &group::Group) ->
 /// own, linked to the product's item (`items.part_of`). A part an earlier analysis put
 /// into its undecided product's item is taken out again into a new item; its other
 /// files (the pictures of its folder) join that item. Decided items keep their files.
+/// Without a product: a movie or episode taken out of an item that holds another one.
 /// Returns how many files moved.
 fn apply_part(
     conn: &Connection,
     files: &[group::FileRef],
     g: &group::Group,
-    product: usize,
+    product: Option<usize>,
 ) -> Result<usize> {
     let Some(&(main_index, _)) = g.members.first() else {
         return Ok(0);
@@ -845,6 +871,9 @@ fn apply_part(
                  AND NOT EXISTS (SELECT 1 FROM blobs WHERE item_id = ?1 AND preferred = 1)",
                 [item],
             )?;
+            if product.is_none() {
+                reset_left(conn, item)?;
+            }
             crate::catalog::refresh_fts(conn, [item])?;
         }
     }
@@ -856,13 +885,40 @@ fn apply_part(
         name_after_folder(conn, target, dir)?;
     }
     // Linked to the product's item (whatever item that is now).
-    if let Some(product_item) = item_of(&files[product].hash)?.filter(|&p| p != target) {
+    let product_item = match product {
+        Some(product) => item_of(&files[product].hash)?,
+        None => None,
+    };
+    if let Some(product_item) = product_item.filter(|&p| p != target) {
         conn.execute(
             "UPDATE items SET part_of = ?2 WHERE id = ?1 AND part_of IS NOT ?2",
             params![target, product_item],
         )?;
     }
     Ok(moved)
+}
+
+/// The item another movie or episode was taken out of: its preferred file is its main
+/// file, and it is named after that again (its title came from the wrong grouping).
+fn reset_left(conn: &Connection, item: i64) -> Result<()> {
+    conn.execute(
+        "UPDATE blobs SET role = 'main' WHERE item_id = ?1 AND preferred = 1
+         AND NOT EXISTS (SELECT 1 FROM blobs WHERE item_id = ?1 AND role = 'main')",
+        [item],
+    )?;
+    let path: Option<String> = conn.query_row(
+        "SELECT min(l.path) FROM blobs b JOIN locations l ON l.hash = b.hash
+             WHERE b.item_id = ?1 AND b.preferred = 1 AND l.state = 'present'",
+        [item],
+        |r| r.get(0),
+    )?;
+    if let Some(path) = path {
+        conn.execute(
+            "UPDATE items SET title = ?2 WHERE id = ?1",
+            params![item, crate::scan::title_from_path(&path)],
+        )?;
+    }
+    Ok(())
 }
 
 /// Title the undecided item `item` after its folder `dir`, unless its title is not one
@@ -896,25 +952,35 @@ fn name_after_folder(conn: &Connection, item: i64, dir: &str) -> Result<()> {
 
 /// Title the undecided videos after the movie or episode their path (or `.nfo`) names,
 /// `Inception` instead of `Inception 2010 1080p BluRay x264-GRP`, also when organizing is
-/// off. A title that is not one of those a path gave is someone's choice and stays.
-fn name_videos(conn: &Connection, shelf: Shelf) -> Result<()> {
+/// off. Also over a title an earlier version read from the path. One someone chose (it is
+/// among the item's fields too: the user's, the assistant's, an accepted suggestion's)
+/// stays.
+/// Stops early when `cancel` is set (the caller rolls back).
+fn name_videos(conn: &Connection, shelf: Shelf, cancel: &AtomicBool) -> Result<()> {
     let mut rename = conn.prepare_cached("UPDATE items SET title = ?2 WHERE id = ?1")?;
-    let mut current = conn.prepare_cached("SELECT title FROM items WHERE id = ?1")?;
+    let mut current = conn.prepare_cached(
+        "SELECT title, json_valid(fields) AND json_extract(fields, '$.title') IS NOT NULL
+         FROM items WHERE id = ?1",
+    )?;
     let mut best = conn.prepare_cached(
         "SELECT s.value FROM signals s JOIN blobs b ON b.hash = s.hash
          WHERE b.item_id = ?1 AND s.key = ?2 AND (s.source = 'nfo' OR s.source LIKE 'provider:%')
          ORDER BY s.source = 'nfo' DESC, s.confidence DESC LIMIT 1",
     )?;
     let mut renamed = Vec::new();
-    for item in load_items(conn)? {
+    for (i, item) in load_items(conn)?.into_iter().enumerate() {
+        if i % 256 == 0 && cancel.load(Ordering::Relaxed) {
+            return Ok(());
+        }
         if !crate::video::is_video(&item.path) {
             continue;
         }
         let Some(from_path) = crate::video::title(shelf, &item.path) else {
             continue;
         };
-        let title: String = current.query_row([item.id], |r| r.get(0))?;
-        if title != from_path && title != crate::scan::title_from_path(&item.path) {
+        let (title, chosen): (String, bool) =
+            current.query_row([item.id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        if chosen && title != from_path && title != crate::scan::title_from_path(&item.path) {
             continue;
         }
         let mut known = |key: &str| -> Result<Option<String>> {

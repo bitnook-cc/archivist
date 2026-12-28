@@ -2,7 +2,7 @@ import { ChevronRight, Cloud, CloudDownload, FileQuestion, FileText, HelpCircle,
 import { useState } from "react";
 import { api, type CoverChoice, type Item, type ItemLink, type ReadingStatus } from "../../api";
 import { applyReading, canRead, loadedItems } from "../../state/reader";
-import { invalidateLibrary, useAssignPath, useItem } from "../../api/queries";
+import { invalidateLibrary, useAssignPath, useItem, useUnplace } from "../../api/queries";
 import { clueStrength, clueText, coverSeed, fieldLabel, formatBytes, hasReading, isVideo, itemLabel, plural, readingWords, sourceLabel, statusOf } from "../../lib/format";
 import { BUSY_HINT, mod, useBusy, useUI } from "../../state/store";
 import { Badge, Button, Cover, EmptyState, IconButton, Loading, Segmented, toast } from "../../ui";
@@ -64,6 +64,7 @@ function InspectorBody({ item }: { item: Item }) {
   const go = useUI((s) => s.go);
   const busy = useBusy();
   const assign = useAssignPath();
+  const unplace = useUnplace();
   const [picking, setPicking] = useState(false);
   const status = statusOf(item.status);
   const organize = useUI((s) => s.library?.organize ?? false);
@@ -79,7 +80,7 @@ function InspectorBody({ item }: { item: Item }) {
         <h2 className="insp__title" data-selectable>{label.title}</h2>
         {label.subtitle && <p className="insp__sub">{label.subtitle}</p>}
         <div className="insp__badges">
-          {/* Where it stands with organizing: nothing to say while that is off. */}
+          {/* Where it stands with organizing: nothing to say while files stay where they are. */}
           {organize && <Badge tone={status.tone}>{status.label}</Badge>}
           {item.duplicate && <Badge tone="warning">Duplicate</Badge>}
           {item.missing && <Badge tone="danger">File missing</Badge>}
@@ -90,12 +91,10 @@ function InspectorBody({ item }: { item: Item }) {
       {item.missing && <MissingNote item={item} />}
       {!item.missing && <OpenButton item={item} />}
 
-      {/* Off, organizing shows only where an item was already put; it offers nothing to change. */}
-      {(organize || item.path.length > 0) && (
       <section className="insp__section">
         <div className="insp__section-head">
-          <h3>{item.status === "proposed" && organize ? "Suggested place" : "Place in library"}</h3>
-          {organize && item.path.length > 0 && (
+          <h3>{item.status === "proposed" ? "Suggested place" : "Place in library"}</h3>
+          {item.path.length > 0 && (
             <button type="button" className="link insp__change" disabled={busy || assign.isPending} title={busy ? BUSY_HINT : undefined} onClick={() => setPicking(true)}>
               Change…
             </button>
@@ -130,12 +129,31 @@ function InspectorBody({ item }: { item: Item }) {
             </Button>
           </>
         )}
-        {(item.status === "inbox" || item.status === "proposed") && !item.onlineOnly && organize && (
-          <div className="insp__ask">
-            <AskLookupsButton scope={{ kind: "items", uids: [item.uid] }} count={1} single size="sm" />
-          </div>
+        {item.matched && (
+          <p className="insp__muted">
+            Matched automatically.{" "}
+            <button
+              type="button"
+              className="link"
+              disabled={busy || unplace.isPending}
+              title={busy ? BUSY_HINT : undefined}
+              onClick={() =>
+                unplace.mutate([item.uid], {
+                  onSuccess: () => toast({ tone: "success", title: "Taken back", description: "Archivist won’t match it there again. Choose its place yourself, or leave it unsorted." }),
+                  onError: (e) => toast({ tone: "error", title: "Couldn't undo that", description: String(e) }),
+                })
+              }
+            >
+              That’s wrong
+            </button>
+          </p>
         )}
       </section>
+      {/* Filed items too: they keep their place, and can get tags and a cover. */}
+      {!item.onlineOnly && !item.missing && (
+        <div className="insp__ask">
+          <AskLookupsButton scope={{ kind: "items", uids: [item.uid] }} count={1} single size="sm" />
+        </div>
       )}
       <HierarchyPicker
         open={picking}
@@ -147,7 +165,7 @@ function InspectorBody({ item }: { item: Item }) {
           assign.mutate(
             { uid: item.uid, names: pick.path },
             {
-              onSuccess: () => toast({ tone: "success", title: `Placed in ${pick.path.join(" › ")}`, description: item.status === "filed" ? "The files move when you organize again." : "Files move when you organize." }),
+              onSuccess: () => toast({ tone: "success", title: `Placed in ${pick.path.join(" › ")}`, description: !organize ? undefined : item.status === "filed" ? "The files move when you organize again." : "Files move when you organize." }),
               onError: (e) => toast({ tone: "error", title: "Couldn't save that", description: String(e) }),
             },
           );
@@ -165,7 +183,7 @@ function InspectorBody({ item }: { item: Item }) {
         <FreeUp item={item} />
       </section>
 
-      {organize && item.signals.length > 0 && <WhyHere item={item} />}
+      {item.signals.length > 0 && <WhyHere item={item} />}
     </div>
   );
 }

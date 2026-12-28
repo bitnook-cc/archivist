@@ -1,10 +1,20 @@
 import { describe, expect, it } from "vitest";
 import type { Lookup } from "../api";
-import { askLabel, listNames, nextStep, resultText, setupHint, skippedText, waitingForSetup, whoIsAsked } from "./lookups";
+import { askLabel, listNames, modelsNote, nextStep, resultText, setupHint, skippedText, waitingForSetup, whoIsAsked } from "./lookups";
 
 const r = { items: 34, answered: 21, touched: 21, failed: 3, reused: 0, asked: 34, covers: 0, askedLookups: [], notAllowed: [], missingCredential: [], failures: [] };
 
 describe("look-up copy", () => {
+  it("says what a model is asked about", () => {
+    const ai = { name: "Your AI model", kind: "llm" as const, local: true };
+    const dbs = [{ name: "Metron", kind: "metron" as const, local: false }, { name: "ComicVine", kind: "comicvine" as const, local: false }];
+    expect(modelsNote(dbs, "comics")).toBeNull();
+    expect(modelsNote([...dbs, ai], "comics")).toBe("Your AI model is only asked about what Metron and ComicVine don’t know.");
+    // Open Library doesn't know which game a book belongs to.
+    const books = { name: "Open Library", kind: "openlibrary" as const, local: false };
+    expect(modelsNote([books, { ...ai, local: false }], "ttrpg")).toBe("Your AI model is only asked about items Archivist isn’t sure about. That may be charged to your account.");
+  });
+
   it("names who is asked", () => {
     expect(whoIsAsked([{ name: "Open Library" }])).toBe("Open Library");
     expect(whoIsAsked([{ name: "Open Library" }, { name: "Your AI model" }])).toBe("Open Library and your AI model");

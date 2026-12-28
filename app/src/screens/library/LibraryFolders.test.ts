@@ -21,7 +21,7 @@ describe("folderTree", () => {
 });
 
 describe("folders left as they are", () => {
-  const settings = (organize: boolean, keptFolders: string[]) => ({ organize, keptFolders }) as LibrarySettings;
+  const settings = (keptFolders: string[]) => ({ keptFolders }) as LibrarySettings;
   const labels = (s?: LibrarySettings, folder = "Maps") =>
     folderEntries(folder, false, s).flatMap((e) => (typeof e === "object" && "label" in e ? [e.label] : []));
 
@@ -30,14 +30,13 @@ describe("folders left as they are", () => {
     expect(keptFolderOf("Mapsx", ["Maps"])).toBeUndefined();
   });
 
-  it("offers to leave a folder as it is, or to organize it again", () => {
-    expect(labels(settings(true, []))).toContain("Leave this folder as it is");
-    expect(labels(settings(true, ["Maps"]))).toContain("Organize this folder again");
-    expect(labels(settings(true, ["Maps"]), "Maps/Forest")).toContain("Left as it is (in Maps)");
+  it("offers to leave a folder as it is, or to sort it again", () => {
+    expect(labels(settings([]))).toContain("Leave this folder as it is");
+    expect(labels(settings(["Maps"]))).toContain("Sort this folder again");
+    expect(labels(settings(["Maps"]), "Maps/Forest")).toContain("Left as it is (in Maps)");
   });
 
-  it("offers nothing when the library isn't organized", () => {
-    expect(labels(settings(false, []))).not.toContain("Leave this folder as it is");
+  it("offers nothing before the settings are known", () => {
     expect(labels(undefined)).not.toContain("Leave this folder as it is");
   });
 });

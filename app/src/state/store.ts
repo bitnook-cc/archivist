@@ -31,7 +31,7 @@ export interface ActiveFilter {
   facetLabel: string;
 }
 
-export type Sheet = null | "create" | "organize" | "settings" | "preview";
+export type Sheet = null | "create" | "organize" | "leftovers" | "settings" | "preview";
 
 /** How lists are sorted; remembered per library (on this computer). */
 export interface Sort {

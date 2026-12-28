@@ -39,7 +39,7 @@ Status today: ✅ = implemented in `src-tauri/src/lib.rs`.
 | `presets` | – | `PresetInfo[]` `{ id, label, description }` | ✅ |
 | `folder_pick` | `{ title: string }` | `string \| null` — native folder dialog, shown by the core | ✅ |
 | `folder_guess` | `{ root: string }` (from `folder_pick`) | `FolderGuess` `{ kind: string \| null, mostly: "videos" \| "comics" \| "ebooks" \| "pdfs" \| "images" \| "audio" \| null, count, files }`: what the folder seems to hold, by its files’ names only (nothing is read or downloaded); `kind` is the preset that fits, `null` when unclear | ✅ |
-| `library_create` | `{ root: string, name: string, kind: string, organize?: boolean }` (`root` from `folder_pick`; `organize` default `false`: a searchable catalog, design §6) | `LibraryInfo` `{ root, name, kind, levels: string[], tagLevels: string[], template, organize: boolean, extensions: string[], warnings: LibraryWarning[], session: number }` (`extensions`: what the scan looks for, `[]` = every file) | ✅ |
+| `library_create` | `{ root: string, name: string, kind: string, organize?: boolean }` (`root` from `folder_pick`; `organize` default `false`: files stay where they are, design §6) | `LibraryInfo` `{ root, name, kind, levels: string[], tagLevels: string[], template, organize: boolean, extensions: string[], warnings: LibraryWarning[], session: number }` (`extensions`: what the scan looks for, `[]` = every file) | ✅ |
 | `library_open` | `{ root: string, force?: boolean }` (any folder inside the library; picked or on the recent list) | `OpenOutcome` | ✅ |
 | `library_restore_backup` | `{ root: string, id: string, force?: boolean }` (library not open) | `OpenOutcome` — restores that snapshot, then opens. `open-elsewhere` when another computer seems to have it open: the UI offers "Restore anyway" (`force: true`) | ✅ |
 | `library_new_catalog` | `{ root: string, force?: boolean }` | `OpenOutcome` — opens a library whose records are missing (`catalog-damaged` with `missing`) with new, empty ones ("Start new, empty records") | ✅ |
@@ -178,7 +178,7 @@ runs. Reads keep working. The UI disables those buttons with that text as a tool
 
 ```jsonc
 // ItemQuery (all optional)
-{ "list": "all" | "review" | "unsorted" | "duplicates" | "missing",
+{ "list": "all" | "review" | "unsorted" | "matched" | "duplicates" | "missing",
   "place": [3, 42],            // a tree row's path: items with every one of these values (design §4.3), or [tag id]
   "search": "saga 2012",       // FTS over title, path, places, tag names and aliases; terms are ANDed
   "tags": ["t:12", "t:40", "d:1990", "f:PDF", "s:read"],   // tag filters (FacetValue.key): values of one group ORed, groups ANDed
@@ -336,7 +336,7 @@ schema levels minus a last level that names the item itself (TTRPG `product` is 
 | `proposal_accept_all` | `{ minConfidence: number \| null }` (default 0.8 = "Sure") | `number` (items accepted; never an incomplete one, whose `missing` is set, at any threshold) | ✅ |
 | `proposal_reject` | `{ ids: number[] }` | `number` (items go back to `inbox`; the rejected path is remembered) | ✅ |
 | `item_assign_path` | `{ uid: string, names: string[], teach?: string[] }` | `number[]` (the place's values) — place any item under a path of names, creating missing values (confirmed) | ✅ |
-| `item_unplace` | `{ uid: string }` | `null` — take back a placement that waits for Organize (status `accepted`; the "Undo" after placing): the item is undecided again and gets a suggestion; places created for it stay | ✅ |
+| `items_unplace` | `{ uids: string[] }` | `null` — take back placements not organized yet (status `accepted`; the "Undo" after placing): the items are undecided again and get a suggestion (one matched automatically: not the same one again); places created for it stay | ✅ |
 | `items_forget_missing` | `{ uids?: string[] }` (omitted: every item with a missing file, "Remove all") | `ForgetReport` `{ items, files }` — "Remove from library": forget the missing files of these items and delete the items left without a file (reading progress, tags and suggestion go too); nothing on disk changes, a file that comes back is a new item. Refused while an organize was interrupted | ✅ |
 | `assistant_status` | – | `AssistantStatus` `{ allowed, progress: { items, done, queued }, command, args }` — Settings › Assistant: whether the assistant may read the files on this computer, how far it got, and the executable + arguments an MCP client starts (`mcp`: one server for every library; design §7.5) | ✅ |
 | `assistant_clients` | – | `McpClient[]` `{ id: "claude-desktop" \| "claude-code" \| "codex" \| "cursor" \| "vs-code", name, found, connection: "no" \| "yes" \| "outdated", then }` — the MCP apps, those found on this computer first, and whether each starts Archivist | ✅ |
@@ -344,6 +344,8 @@ schema levels minus a last level that names the item itself (TTRPG `product` is 
 | `assistant_allow` | `{ allow: boolean }` | `AssistantStatus` — let the assistant read the open library's files on this computer, or not | ✅ |
 | `assistant_reset` | – | `number` (tags removed) — forget every answer of the assistant: its tags go as the user's removals, every item is pending again | ✅ |
 | `menu_set_recent_documents` | `{ items: { uid, title }[] }` | `null` — fill File › Open Recent Document (first 10); choosing one emits `menu://open-document` with its uid | ✅ |
+
+Event `library://suggested` `{ session }`: the suggestions followed the last placements. Placing items (`proposal_accept`, `proposal_accept_all`, `item_assign_path`, `attachment_decide`) answers at once; suggesting again for the undecided items runs 1.5 s after the last one, in the background, and gives way to every other command.
 
 Event `assistant://imported` `{ session, applied, failed: string[] }`: the app applied answers the assistant queued (every 3 s while the library is open and idle); the lists and Details follow, failures are said once.
 | `attachment_decide` | `{ hash: string, keep: boolean }` (from `Proposals.attachments`) | `string` (uid of the item the file belongs to now) — `keep`: an `added` file stays in its item, an `offered` one is joined to it; otherwise the file becomes (or stays) an item of its own, grouped by hand so analysis leaves it alone | ✅ |
@@ -364,7 +366,7 @@ the item was grouped automatically, so analysis joined the file and review offer
 until the user adds it. Review shows them in an "Added files" tab; `attachment_decide` settles one.
 
 **Siblings follow.** After `proposal_accept`, `proposal_accept_all`, `item_assign_path` and
-`item_unplace` placed anything, the core suggests again for every undecided item from the stored
+`items_unplace` placed anything, the core suggests again for every undecided item from the stored
 signals (`Library::refresh_suggestions`, no file is read), so the next `proposals_list` already
 shows "Black Cloak v02" under the "Image › Black Cloak" the user just created for v01. The UI
 refreshes the review queue after every change anyway.
@@ -415,6 +417,9 @@ first, then by item count.
 | `journal_rollback` | `{ id: string }` | `FilingResult` — put back what an interrupted run did | ✅ |
 | `journal_adopt` | `{ id: string }` | `null` — take over an interrupted run another computer (or an older version) started. `journal_resume` / `journal_rollback` refuse such a run with "This organize was started on <host>. Finish it here?"; the UI asks exactly that and, on yes, adopts and tries again | ✅ |
 | `journal_strays` | – | `string[]` — copies of Organize records under another name (a sync service's conflict copies), ignored; History mentions them quietly. Empty while the library is busy | ✅ |
+| `leftovers_find` | – | `Leftovers` `{ folders, kept }` — folders Organize left behind that can go, and those that hold something else. Refused while the library is busy or an organize was interrupted | ✅ |
+| `leftovers_preview` | `{ path }` | `LeftoverPreview` — `text` (first 64 KB), `image` (a `data:` URL) or `none`, for a file of the last `leftovers_find`; never downloads | ✅ |
+| `leftovers_clean` | `{ folders: string[], files: string[] }` | `LeftoversReport` `{ folders, files, bytes, stopped, skipped }` — move folders of the last `leftovers_find`, and single files of its `kept` folders, to the Recycle Bin; what changed since, or would be deleted for good instead, stays (`skipped`). Event **`leftovers://progress`** `{ done, total }`; `plan_cancel` stops it | ✅ |
 
 ```jsonc
 // PlanPreview
@@ -474,8 +479,6 @@ template path (0 in catalog-only mode).
   "tagLevels": [],                        // levels that are tag groups, e.g. ["universe"]
   "template": "{publisher}/{series}/{series} v{volume:02}.{ext}",
   "fallback": "_Unsorted/{original_path}",
-  "organize": false,                      // suggest places and organize; turning it on or off
-                                          // suggests again (no file read) or drops suggestions
   "types": ["Core rules", "Adventure", "Map"], // the library's item types (closed list, design §4.2)
   "hiddenTypes": ["Map"],                 // left out of the lists unless shown
   "filingMode": "move" | "catalog-only",
@@ -522,8 +525,9 @@ with the count from `tag_source_counts`.
 | `provider_set_key` | `{ id: string, keyFor: string, key: string }` | `Lookups` — an API key (AI models, ComicVine) or a Metron API token, trimmed, saved in the system keychain for that whole address (`Lookup.keyFor`: origin and path, review P5); refused when `keyFor` is no longer the look-up's, for plain `http://` to another computer, for look-ups without a credential, and for a Metron token containing `:` | ✅ |
 | `provider_set_login` | `{ id: string, keyFor: string, user: string, password: string }` | `Lookups` — Metron's user name and password (one keychain secret for that address, sent only there as HTTP Basic auth); `user` is trimmed and may not be empty or contain `:`, an empty password is refused (a trailing line break from pasting is dropped, spaces are kept) | ✅ |
 | `provider_clear_key` | `{ id: string, keyFor: string }` | `Lookups` — removes the saved key, token or login | ✅ |
-| `open_service_page` | `{ page: "metron-signup" \| "comicvine-api" \| "tmdb-api" }` | `null` — opens https://metron.cloud/accounts/signup/, https://comicvine.gamespot.com/api/ or https://www.themoviedb.org/settings/api in the system browser (by name; the webview never passes a URL) | ✅ |
+| `open_service_page` | `{ page: "metron-signup" \| "comicvine-api" \| "tmdb-api" \| "openai-keys" \| "claude-keys" \| "gemini-keys" \| "openrouter-keys" }` | `null` — opens https://metron.cloud/accounts/signup/, https://comicvine.gamespot.com/api/ https://www.themoviedb.org/settings/api or an AI service's API key page in the system browser (by name; the webview never passes a URL) | ✅ |
 | `provider_add` | `{ draft: LookupDraft }` | `{ id: string, list: Lookups }` — written to `library.toml` (enabled, **not** allowed) | ✅ |
+| `provider_models` | `{ service: "openai" \| "claude" \| "gemini" \| "openrouter" \| "ollama" \| "lmstudio", key: string }` | `AiModel[]` (`{ id, name: string \| null }`) — the text models that service offers, for a key just typed or (empty) the one saved for its address. The service is named, never a URL, so the page can't make requests elsewhere; nothing is saved, and only the key is sent | ✅ |
 | `provider_remove` | `{ id: string }` | `Lookups` — removed from `library.toml`, permission withdrawn | ✅ |
 | `providers_set_auto` | `{ auto: boolean }` | `Lookups` — "Ask automatically after each scan": sets `[providers] auto` and this computer's consent together (review P8: a synced `library.toml` alone never turns it on; `Lookups.auto` is true only with both) | ✅ |
 | `providers_run` | `{ scope: { kind: "inbox" } \| { kind: "items", uids: string[] } \| { kind: "all" } }` | `null` (returns immediately; runs in the background) | ✅ |
@@ -570,7 +574,7 @@ Event **`providers://progress`**, payload `LookupProgress` (at most ~10/s, one t
 
 ```jsonc
 { "phase": "asking" | "covers" | "analyzing" | "done" | "cancelled" | "error",
-  "lookup": "Open Library" | null,      // while asking or getting covers
+  "lookup": "Open Library" | null,      // while asking or getting covers ("covers": every question is answered, the rest of the covers are still coming)
   "done": 12, "total": 34, "currentPath": "…" | null,
   "automatic": false,                   // started by itself after a scan ([providers] auto)
   "result": { "items": 34, "answered": 21 /* items a look-up had an answer for, cached ones included */,
@@ -885,9 +889,10 @@ After every finished scan + analysis (and on open when the first scan is held ba
 thread renders the missing covers with `Thumbs::generate_all`, off the library lock, a few files at
 a time. Closing or switching libraries cancels it (no events afterwards).
 
-**Online covers.** A look-up run with Open Library downloads a cover (by the edition's cover id) for
-books whose file has no readable cover of its own (`phase: "covers"` in `providers://progress`,
-`result.covers`); it is cached as `<hash>-online-256.jpg` / `-512.jpg`. `thumb` / `thumbLarge` are
+**Online covers.** A look-up run with Open Library or TMDB downloads a cover (by the edition's cover
+id, or the poster the answer names) for items whose file has no readable cover of its own
+(`result.covers`), while other items are still being asked about; each one is announced with
+`thumbs://ready` as it arrives; it is cached as `<hash>-online-256.jpg` / `-512.jpg`. `thumb` / `thumbLarge` are
 the cover the item shows: by default the file's own, else the online one. `item_get` adds
 `cover: { file, online, choice: "auto" | "file" | "online", shown: "file" | "online" | null } | null`
 (`null`: no file on this computer); Details offers "Use online cover" / "Use the file's cover"

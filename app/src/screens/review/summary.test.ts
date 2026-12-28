@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { ItemProposal } from "../../api/types";
-import { reviewSummary } from "./summary";
+import { groupProposals, reviewSummary } from "./summary";
 
 let nextId = 1;
 function proposal(over: Partial<ItemProposal>): ItemProposal {
@@ -54,5 +54,27 @@ describe("review summary", () => {
     expect(reviewSummary([...sure(1), cat]).title).toBe("Archivist sorted 2 items. 1 looks right; 1 needs a category.");
     expect(reviewSummary([...sure(1), ed]).title).toBe("Archivist sorted 2 items. 1 looks right; 1 needs an edition.");
     expect(reviewSummary([...sure(1), cat, ...noPublisher(2)]).title).toBe("Archivist sorted 4 items. 1 looks right; 3 need a place chosen.");
+  });
+});
+
+describe("review groups", () => {
+  const episode = (show: string, season: string) =>
+    proposal({
+      suggestion: [
+        { id: show.length, type: "show", name: show, isNew: false },
+        { id: 100 + Number(season), type: "season", name: `Season 0${season}`, isNew: false },
+      ],
+    });
+
+  it("put a show's episodes together whatever the season, the largest first", () => {
+    const alone = episode("Firefly", "1");
+    const { groups, single } = groupProposals([episode("Dark", "1"), alone, ...noPublisher(1), episode("The Wire", "1"), episode("The Wire", "2"), episode("The Wire", "3"), episode("Dark", "2")]);
+    expect(groups.map((g) => [g.name, g.items.length])).toEqual([["The Wire", 3], ["Dark", 2]]);
+    expect(single[0]).toBe(alone);
+    expect(single).toHaveLength(2);
+  });
+
+  it("are the whole place elsewhere", () => {
+    expect(groupProposals(sure(3)).groups[0].name).toBe("Image › Saga");
   });
 });

@@ -75,7 +75,7 @@ impl Drop for Pidl {
 }
 
 /// `path` as the shell takes it: backslashes only, no `\\?\` in front.
-fn shell_path(path: &Path) -> PathBuf {
+pub(crate) fn shell_path(path: &Path) -> PathBuf {
     let s = path.to_string_lossy().replace('/', "\\");
     if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {
         return format!(r"\\{unc}").into();

@@ -40,7 +40,7 @@ export function keptFolderOf(folder: string, kept: string[]): string | undefined
   return kept.find((k) => f === k.toLowerCase() || f.startsWith(`${k.toLowerCase()}/`));
 }
 
-/** Leave `folder` as it is, or organize it again (Settings › Folder structure). */
+/** Leave `folder` as it is, or sort it again (Settings › Folder structure). */
 export async function setFolderKept(folder: string, keep: boolean) {
   try {
     const s: LibrarySettings = await api.settingsGet();
@@ -50,7 +50,7 @@ export async function setFolderKept(folder: string, keep: boolean) {
     invalidateLibrary();
     toast({
       tone: "success",
-      title: keep ? `“${showPath(folder)}” is left as it is` : `“${showPath(folder)}” is organized again`,
+      title: keep ? `“${showPath(folder)}” is left as it is` : `“${showPath(folder)}” is sorted again`,
       description: keep ? "Its items get no suggested place and never move." : "Archivist suggests places for its items again.",
     });
   } catch (e) {
@@ -59,17 +59,17 @@ export async function setFolderKept(folder: string, keep: boolean) {
 }
 
 /** What a folder offers: tag everything in it, tag its subfolders, leave it as it is, open it.
- * `organize`: the library's settings when it is organized (no "leave as it is" otherwise). */
-export function folderEntries(folder: string, hasChildren: boolean, organize?: LibrarySettings): MenuEntry[] {
-  const kept = organize?.organize ? keptFolderOf(folder, organize.keptFolders ?? []) : undefined;
+ * `settings`: the library's, once known (no "leave as it is" before). */
+export function folderEntries(folder: string, hasChildren: boolean, settings?: LibrarySettings): MenuEntry[] {
+  const kept = settings ? keptFolderOf(folder, settings.keptFolders ?? []) : undefined;
   return [
     { label: "Tag everything in this folder…", icon: <Tags size={15} />, onSelect: () => askTagging({ kind: "folder", folder }) },
     { label: "Tag by subfolder…", icon: <FolderTree size={15} />, disabled: !hasChildren, onSelect: () => askTagging({ kind: "subfolders", folder }) },
-    ...(organize?.organize
+    ...(settings
       ? kept === undefined
         ? [{ label: "Leave this folder as it is", icon: <FolderLock size={15} />, onSelect: () => void setFolderKept(folder, true) }]
         : kept.toLowerCase() === folder.toLowerCase()
-          ? [{ label: "Organize this folder again", icon: <FolderLock size={15} />, onSelect: () => void setFolderKept(folder, false) }]
+          ? [{ label: "Sort this folder again", icon: <FolderLock size={15} />, onSelect: () => void setFolderKept(folder, false) }]
           : [{ label: `Left as it is (in ${showPath(kept)})`, icon: <FolderLock size={15} />, disabled: true, onSelect: () => {} }]
       : []),
     "separator",

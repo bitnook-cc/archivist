@@ -1,5 +1,5 @@
 import { useQueryClient } from "@tanstack/react-query";
-import { Check, ChevronsUpDown, Clock, Copy, FileQuestion, FolderOpen, FolderTree, FolderX, History, Inbox, Layers, Plus, Settings, Sparkles, Tv, Unplug } from "lucide-react";
+import { BadgeCheck, Check, ChevronsUpDown, Clock, Copy, FileQuestion, FolderOpen, FolderTree, FolderX, History, Inbox, Layers, Plus, Settings, Sparkles, Tv, Unplug } from "lucide-react";
 import { Fragment, useMemo } from "react";
 import { type OntologyNode, type Show } from "../../api";
 import { keys, useRecent, useShows, useStats, useTree } from "../../api/queries";
@@ -45,7 +45,7 @@ export function LibrarySidebar() {
   const stats = useStats();
   const tree = useTree();
   const video = isVideoLibrary(library.kind);
-  // The shows of a TV library, also while organizing is off. Folders by something else first
+  // The shows of a TV library, also while its files stay where they are. Folders by something else first
   // (Genre › Show) stay a tree of places.
   const byShow = library.kind === "tv" && (!library.organize || library.levels[0] === "show");
   const shows = useShows(byShow);
@@ -194,18 +194,17 @@ export function LibrarySidebar() {
         {!video && (
           <SidebarItem label="Recent" icon={<Clock size={16} />} active={isList("recent")} onClick={() => go({ kind: "list", list: "recent" })} />
         )}
-        {library.organize && (
-          <>
-            <SidebarItem
-              label="Needs review"
-              icon={<Sparkles size={16} />}
-              count={s?.review}
-              countTone="accent"
-              active={isList("review")}
-              onClick={() => go({ kind: "list", list: "review" })}
-            />
-            <SidebarItem label="Unsorted" icon={<Inbox size={16} />} count={s?.unsorted} active={isList("unsorted")} onClick={() => go({ kind: "list", list: "unsorted" })} />
-          </>
+        <SidebarItem
+          label="Needs review"
+          icon={<Sparkles size={16} />}
+          count={s?.review}
+          countTone={library.organize ? "accent" : undefined}
+          active={isList("review")}
+          onClick={() => go({ kind: "list", list: "review" })}
+        />
+        <SidebarItem label="Unsorted" icon={<Inbox size={16} />} count={s?.unsorted} active={isList("unsorted")} onClick={() => go({ kind: "list", list: "unsorted" })} />
+        {!!s?.matched && (
+          <SidebarItem label="Matched automatically" icon={<BadgeCheck size={16} />} count={s.matched} active={isList("matched")} onClick={() => go({ kind: "list", list: "matched" })} />
         )}
         {!!s?.duplicates && (
           <SidebarItem label="Duplicates" icon={<Copy size={16} />} count={s.duplicates} active={isList("duplicates")} onClick={() => go({ kind: "list", list: "duplicates" })} />
@@ -222,13 +221,12 @@ export function LibrarySidebar() {
           {roots.map((n) => renderNode(n, 0))}
         </SidebarSection>
       ) : (
-        library.organize &&
         // A folder per movie would only repeat the list of items: none are shown.
         tree.isSuccess &&
         hierTypes[hierTypes.length - 1]?.id !== "movie" && (
           <div className="sidebar-hint">
             <FolderX size={16} />
-            <p>Folders appear here once items are organized.</p>
+            <p>{pluralLevel(hierTypes[0]?.id ?? "Folder")} appear here once Archivist or you have sorted some items.</p>
           </div>
         )
       )}
@@ -238,14 +236,14 @@ export function LibrarySidebar() {
       <LibraryFolders key={library.root} />
       {!video && <BrowseBy />}
 
-      {/* A searchable catalog; organizing is there when wanted. */}
+      {/* The files stay where they are; moving them is there when wanted. */}
       {!library.organize && (
         <div className="sidebar-hint">
           <FolderTree size={16} />
           <p>
-            Archivist can suggest folders for your files and tidy them up.{" "}
+            Your files stay where they are.{" "}
             <button type="button" className="link" onClick={() => openSettings("general")}>
-              Organize this library…
+              Move them into folders…
             </button>
           </p>
         </div>

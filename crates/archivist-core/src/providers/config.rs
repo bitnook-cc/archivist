@@ -85,6 +85,9 @@ pub(crate) struct Def {
     pub model: Option<String>,
     /// LLM: system prompt replacing the built-in one (`{type}`, `{levels}` expand).
     pub prompt: Option<String>,
+    /// LLM: the request format, `openai` (chat completions) or `anthropic` (Claude's
+    /// Messages API). Default: `anthropic` for `api.anthropic.com`, else `openai`.
+    pub api: Option<String>,
     /// LLM: ask for `response_format: json_object` (default true).
     pub json_mode: Option<bool>,
     pub send: SendOptions,
@@ -310,6 +313,7 @@ pub(crate) fn parse(id: &str, table: Option<&toml::Table>) -> Result<Parsed, Str
             if def.model.as_deref().is_none_or(|m| m.trim().is_empty()) {
                 return Err("llm providers need a model".into());
             }
+            super::llm::Api::of(endpoint, def.api.as_deref()).map_err(|e| e.to_string())?;
         }
         Kind::OpenLibrary | Kind::Metron | Kind::ComicVine | Kind::Tmdb => {
             if let Some(endpoint) = &def.endpoint {
@@ -344,6 +348,10 @@ pub(crate) fn config_hash(
     if let Some(parsed) = parsed.filter(|p| p.kind == Kind::Command) {
         check_module_flags(root, &parsed.def)?;
         hash_code(root, &parsed.def, &mut hasher)?;
+    }
+    if parsed.is_some_and(|p| p.kind == Kind::OpenLibrary) {
+        // It once got nothing but the ISBN: more needs a new permission.
+        hasher.update(b"\0sends title and author");
     }
     Ok(format!("b3:{}", hasher.finalize().to_hex()))
 }

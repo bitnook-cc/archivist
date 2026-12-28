@@ -1,5 +1,5 @@
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { ArrowLeft, Check, CheckCheck, ChevronRight, Cloud, Inbox, ListChecks, PartyPopper, Pencil, SkipForward, Sparkles, TriangleAlert, Wand2 } from "lucide-react";
+import { ArrowLeft, Check, CheckCheck, ChevronDown, ChevronRight, Cloud, Inbox, ListChecks, PartyPopper, Pencil, SkipForward, Sparkles, TriangleAlert, Wand2 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactElement } from "react";
 import type { ItemProposal } from "../../api";
 import { keys, useAccept, useAcceptAll, useAssignPath, useProposals, useReject, useStats, useTree, useUnplace } from "../../api/queries";
@@ -15,7 +15,7 @@ import { HierarchyPicker, type Pick } from "./HierarchyPicker";
 import { useOptimisticHide } from "./optimistic";
 import { NewTags } from "./NewTags";
 import { LateFiles } from "./LateFiles";
-import { reviewSummary } from "./summary";
+import { groupProposals, reviewSummary, type ReviewGroup } from "./summary";
 import "./review.css";
 
 type Tab = "items" | "tags" | "files";
@@ -58,7 +58,10 @@ export function ReviewScreen() {
   const busy = useBusy();
   const scan = useUI((s) => s.scan);
   const [tab, setTab] = useState<Tab>("items");
-  const [mode, setMode] = useState<"cards" | "list">("cards");
+  // Episodes are checked show by show, everything else one by one until the user says otherwise.
+  const tv = useUI((s) => s.library?.kind === "tv");
+  const [chosenMode, setMode] = useState<"cards" | "list" | null>(null);
+  const mode = chosenMode ?? (tv ? "list" : "cards");
   const { hidden: handled, run, unhide } = useOptimisticHide();
   const [heroDismissed, setHeroDismissed] = useState(false);
   const [pickerFor, setPickerFor] = useState<ItemProposal | null>(null);
@@ -68,7 +71,8 @@ export function ReviewScreen() {
   const nodes = proposals.data?.nodes ?? [];
   const lateFiles = proposals.data?.attachments ?? [];
   // "Sure" is the core's verdict (complete and confident), never the score alone.
-  const summary = useMemo(() => reviewSummary(items), [items]);
+  const organize = useUI((s) => s.library?.organize ?? false);
+  const summary = useMemo(() => reviewSummary(items, organize), [items, organize]);
   const sure = summary.sure;
   const showHero = !heroDismissed && sure.length > 0 && mode === "cards";
 
@@ -111,12 +115,12 @@ export function ReviewScreen() {
       toast({
         tone: "success",
         title: `Placed in ${pick.path.join(" › ")}`,
-        description: "Files move when you organize.",
+        description: organize ? "Files move when you organize." : undefined,
         action: {
           label: "Undo",
           onClick: () =>
             unplace
-              .mutateAsync(p.item.uid)
+              .mutateAsync([p.item.uid])
               .then(() => {
                 unhide([p.id]);
                 setFollow({ id: p.id });
@@ -131,22 +135,31 @@ export function ReviewScreen() {
     if (busy) return toast({ title: BUSY_HINT });
     const ids = sure.map((p) => p.id);
     setHeroDismissed(true);
-    const uids = sure.map((p) => p.item.uid);
-    void run(ids, () => acceptAll.mutateAsync(HIGH_CONFIDENCE), failed).then((n) => {
-      if (n === undefined) return;
-      toast({
-        tone: "success",
-        title: `Accepted ${plural(n, "item")}`,
-        description: items.length > ids.length ? "The rest is next." : undefined,
-        // Nothing has moved yet: the placements can be taken back (F14).
-        action: {
-          label: "Undo",
-          onClick: () =>
-            Promise.all(uids.map((uid) => unplace.mutateAsync(uid)))
-              .then(() => unhide(ids))
-              .catch((e) => toast({ tone: "error", title: "Couldn't undo all of that", description: String(e) })),
-        },
-      });
+    void run(ids, () => acceptAll.mutateAsync(HIGH_CONFIDENCE), failed).then((n) => accepted(sure, n, items.length > ids.length ? "The rest is next." : undefined));
+  }
+
+  /** Everything suggested for one show or series. */
+  function doAcceptGroup(g: ReviewGroup) {
+    if (busy) return toast({ title: BUSY_HINT });
+    const ids = g.items.map((p) => p.id);
+    void run(ids, () => accept.mutateAsync({ ids }), failed).then((n) => accepted(g.items, n, `Placed in ${g.name}`));
+  }
+
+  function accepted(ps: ItemProposal[], n: number | undefined, description?: string) {
+    if (n === undefined) return;
+    toast({
+      tone: "success",
+      title: `Accepted ${plural(n, "item")}`,
+      description,
+      // Nothing has moved yet: the placements can be taken back (F14).
+      action: {
+        label: "Undo",
+        onClick: () =>
+          unplace
+            .mutateAsync(ps.map((p) => p.item.uid))
+            .then(() => unhide(ps.map((p) => p.id)))
+            .catch((e) => toast({ tone: "error", title: "Couldn't undo all of that", description: String(e) })),
+      },
     });
   }
 
@@ -235,7 +248,7 @@ export function ReviewScreen() {
             levels={levels}
           />
         ) : (
-          <ReviewList items={items} busy={busy} levels={levels} onAccept={(p) => doAccept([p])} onChange={setPickerFor} />
+          <ReviewList items={items} busy={busy} levels={levels} onAccept={(p) => doAccept([p])} onAcceptGroup={doAcceptGroup} onChange={setPickerFor} />
         )}
       </div>
       <HierarchyPicker
@@ -319,7 +332,8 @@ function AllCaughtUp({ newNames, onShowNames }: { newNames: number; onShowNames:
   const stats = useStats();
   const openSheet = useUI((s) => s.openSheet);
   const go = useUI((s) => s.go);
-  const n = (stats.data?.toOrganize ?? 0) + (stats.data?.accepted ?? 0);
+  const organize = useUI((s) => s.library?.organize ?? false);
+  const n = organize ? (stats.data?.toOrganize ?? 0) + (stats.data?.accepted ?? 0) : 0;
   const unsorted = stats.data?.unsorted ?? 0;
   return (
     <EmptyState
@@ -568,26 +582,81 @@ function CardFlow({
   );
 }
 
-function ReviewList({ items, busy, levels, onAccept, onChange }: { items: ItemProposal[]; busy: boolean; levels: string[]; onAccept: (p: ItemProposal) => void; onChange: (p: ItemProposal) => void }) {
+function ReviewList({
+  items,
+  busy,
+  levels,
+  onAccept,
+  onAcceptGroup,
+  onChange,
+}: {
+  items: ItemProposal[];
+  busy: boolean;
+  levels: string[];
+  onAccept: (p: ItemProposal) => void;
+  onAcceptGroup: (g: ReviewGroup) => void;
+  onChange: (p: ItemProposal) => void;
+}) {
   const ref = useRef<HTMLDivElement>(null);
-  const v = useVirtualizer({ count: items.length, getScrollElement: () => ref.current, estimateSize: () => 68, overscan: 8 });
+  const [open, setOpen] = useState<ReadonlySet<string>>(new Set());
+  // A row per group, its items below it while it is open; then what stands alone.
+  const rows = useMemo(() => {
+    const { groups, single } = groupProposals(items);
+    const out: { key: string; group?: ReviewGroup; item?: ItemProposal; inside?: boolean }[] = [];
+    for (const group of groups) {
+      out.push({ key: `g:${group.key}`, group });
+      if (open.has(group.key)) out.push(...group.items.map((item) => ({ key: String(item.id), item, inside: true })));
+    }
+    out.push(...single.map((item) => ({ key: String(item.id), item })));
+    return out;
+  }, [items, open]);
+  const v = useVirtualizer({ count: rows.length, getScrollElement: () => ref.current, estimateSize: () => 68, getItemKey: (i) => rows[i].key, overscan: 8 });
+  const toggle = (key: string) =>
+    setOpen((was) => {
+      const next = new Set(was);
+      if (!next.delete(key)) next.add(key);
+      return next;
+    });
   return (
     <div className="rlist" ref={ref}>
       <ul role="list" style={{ height: v.getTotalSize(), position: "relative", margin: 0, padding: 0 }}>
         {v.getVirtualItems().map((row) => {
-          const p = items[row.index];
+          const { group: g, item: p, inside } = rows[row.index];
+          const at = { transform: `translateY(${row.start}px)` };
+          if (g) {
+            const shown = open.has(g.key);
+            const first = g.items[0].item;
+            return (
+              <li key={row.key} className="rlist__row" style={at}>
+                <button type="button" className="rlist__group" aria-expanded={shown} onClick={() => toggle(g.key)}>
+                  {shown ? <ChevronDown size={14} aria-hidden /> : <ChevronRight size={14} aria-hidden />}
+                  <Cover title={g.name} seed={coverSeed(first)} cover={first} size="sm" />
+                  <span className="rlist__main">
+                    <Truncate className="rlist__name">{g.name}</Truncate>
+                    <span className="rlist__count">{plural(g.items.length, "item")}</span>
+                  </span>
+                </button>
+                <div className="rlist__actions">
+                  <BusyTip busy={busy}>
+                    <Button size="sm" variant="secondary" icon={<CheckCheck size={14} />} disabled={busy} aria-label={`Accept all ${g.items.length.toLocaleString()} in ${g.name}`} onClick={() => onAcceptGroup(g)}>
+                      Accept all {g.items.length.toLocaleString()}
+                    </Button>
+                  </BusyTip>
+                </div>
+              </li>
+            );
+          }
+          if (!p) return null;
+          const needs = missingAbove(p, levels);
           return (
-            <li key={p.id} className="rlist__row" style={{ transform: `translateY(${row.start}px)` }}>
+            <li key={row.key} className={["rlist__row", inside && "rlist__row--inside"].filter(Boolean).join(" ")} style={at}>
               <Cover title={p.item.title} seed={coverSeed(p.item)} cover={p.item} size="sm" />
               <div className="rlist__main">
                 <div className="rlist__title">
                   <Truncate>{p.item.title}</Truncate>
                   <ConfidenceBadge p={p} />
                 </div>
-                {(() => {
-                  const needs = missingAbove(p, levels);
-                  return needs ? <PartialBreadcrumb needs={needs} /> : <Breadcrumb path={p.suggestion} />;
-                })()}
+                {needs ? <PartialBreadcrumb needs={needs} /> : <Breadcrumb path={p.suggestion} />}
               </div>
               <div className="rlist__actions">
                 <BusyTip busy={busy}>

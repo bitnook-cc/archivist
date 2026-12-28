@@ -17,6 +17,7 @@ mod organize;
 mod reader;
 mod reader_log;
 mod recent;
+mod resort;
 mod review;
 mod search;
 mod settings;
@@ -29,7 +30,7 @@ mod watch;
 
 use archivist_core::{Library, PlanScope, Preset};
 use dto::{
-    BackupRef, BackupRestored, CloudPlan, CloudProgress, CloudScope, Facet, FacetCounts,
+    AiModel, BackupRef, BackupRestored, CloudPlan, CloudProgress, CloudScope, Facet, FacetCounts,
     FilingResult, HistoryEntry, Item, ItemPage, ItemQuery, ItemTag, LibraryDeleted, LibraryInfo,
     LibrarySettings, LookupAdded, LookupDraft, LookupProgress, Lookups, OntologyNode, OntologyTree,
     OpenOutcome, PlanPreview, PresetInfo, Proposals, ReaderBook, ReaderPosition, ReaderState,
@@ -160,9 +161,8 @@ fn library_create<R: Runtime>(
     state.ensure_replaceable()?;
     // Open the new library first; the old one stays open if this fails (S1).
     let mut created = Library::create(&root, name, &kind).map_err(open_error)?;
-    // Organizing is opt-in: without it the library is a searchable catalog of its files.
     if !organize.unwrap_or(false) {
-        settings::start_without_organizing(&mut created)?;
+        settings::start_without_moving(&mut created)?;
     }
     let new = OpenLibrary::new(created)?;
     let info = state.install(new);
@@ -677,7 +677,10 @@ fn open_folder<R: Runtime>(
             .folders()
             .map_err(items::db_err)?
             .iter()
-            .any(|f| f.path == path);
+            .any(|f| f.path == path)
+            || (open.leftovers.iter())
+                .flat_map(|l| l.folders.iter().chain(&l.kept))
+                .any(|f| f.path == path);
         if !known {
             return Err("That folder isn't part of this library.".into());
         }
@@ -1207,7 +1210,9 @@ fn proposals_list(state: State<'_, AppState>) -> CmdResult<Proposals> {
 /// user asked to always file under the chosen place ("Always file … under …", C6);
 /// without it a correction applies to these items only.
 #[tauri::command(async)]
-fn proposal_accept(
+fn proposal_accept<R: Runtime>(
+    app: AppHandle<R>,
+
     state: State<'_, AppState>,
     session: Option<u64>,
     ids: Vec<i64>,
@@ -1216,13 +1221,10 @@ fn proposal_accept(
 ) -> CmdResult<usize> {
     let teach = teach.unwrap_or_default();
     state.with_session(session, |open| {
-        open.write(|lib| {
+        open.place(&app, |lib| {
             let placed =
                 review::proposal_accept(lib.catalog_mut(), &ids, place.as_deref(), &teach)?;
-            if placed > 0 {
-                review::refresh_suggestions(lib)?;
-            }
-            Ok(placed)
+            Ok((placed, placed > 0))
         })
     })
 }
@@ -1230,7 +1232,9 @@ fn proposal_accept(
 /// Place an item under a path of names (outermost first), creating the places that
 /// do not exist yet. Returns the place's values.
 #[tauri::command(async)]
-fn item_assign_path(
+fn item_assign_path<R: Runtime>(
+    app: AppHandle<R>,
+
     state: State<'_, AppState>,
     session: Option<u64>,
     uid: String,
@@ -1239,7 +1243,9 @@ fn item_assign_path(
 ) -> CmdResult<Vec<i64>> {
     let teach = teach.unwrap_or_default();
     state.with_session(session, |open| {
-        open.write(|lib| review::item_assign_path(lib, &uid, &names, &teach))
+        open.place(&app, |lib| {
+            review::item_assign_path(lib, &uid, &names, &teach).map(|place| (place, true))
+        })
     })
 }
 
@@ -1247,12 +1253,16 @@ fn item_assign_path(
 /// an added file in its item or joins an offered one; otherwise the file becomes (or
 /// stays) an item of its own. Returns the uid of the item it belongs to afterwards.
 #[tauri::command(async)]
-fn attachment_decide(state: State<'_, AppState>, hash: String, keep: bool) -> CmdResult<String> {
+fn attachment_decide<R: Runtime>(
+    app: AppHandle<R>,
+    state: State<'_, AppState>,
+    hash: String,
+    keep: bool,
+) -> CmdResult<String> {
     state.with(|open| {
-        open.write(|lib| {
+        open.place(&app, |lib| {
             let uid = review::attachment_decide(lib.catalog_mut(), &hash, keep)?;
-            review::refresh_suggestions(lib)?;
-            Ok(uid)
+            Ok((uid, true))
         })
     })
 }
@@ -1277,12 +1287,17 @@ fn items_forget_missing(
     })
 }
 
-/// Take back a placement that waits for Organize (the toast's "Undo"); the item gets a
+/// Take back placements that were not organized yet (the toast's "Undo"); the items get a
 /// suggestion again.
 #[tauri::command(async)]
-fn item_unplace(state: State<'_, AppState>, session: Option<u64>, uid: String) -> CmdResult<()> {
+fn items_unplace(
+    state: State<'_, AppState>,
+    session: Option<u64>,
+    uids: Vec<String>,
+) -> CmdResult<()> {
+    let uids: Vec<&str> = uids.iter().map(String::as_str).collect();
     state.with_session(session, |open| {
-        open.write(|lib| lib.item_unplace(&uid).map_err(review::write_err))
+        open.write(|lib| lib.items_unplace(&uids).map_err(review::write_err))
     })
 }
 
@@ -1290,22 +1305,21 @@ fn item_unplace(state: State<'_, AppState>, session: Option<u64>, uid: String) -
 /// "sure" threshold; incomplete ones, missing a level, never). Returns how many were
 /// accepted.
 #[tauri::command(async)]
-fn proposal_accept_all(
+fn proposal_accept_all<R: Runtime>(
+    app: AppHandle<R>,
+
     state: State<'_, AppState>,
     session: Option<u64>,
     min_confidence: Option<f64>,
 ) -> CmdResult<usize> {
     let min = min_confidence.unwrap_or(archivist_core::HIGH_CONFIDENCE);
     state.with_session(session, |open| {
-        open.write(|lib| {
+        open.place(&app, |lib| {
             let accepted = lib
                 .catalog_mut()
                 .accept_all(min)
                 .map_err(review::write_err)?;
-            if accepted > 0 {
-                review::refresh_suggestions(lib)?;
-            }
-            Ok(accepted)
+            Ok((accepted, accepted > 0))
         })
     })
 }
@@ -1334,6 +1348,8 @@ fn plan_build(state: State<'_, AppState>, session: Option<u64>) -> CmdResult<Pla
         if !open.pending().is_empty() {
             return Err(organize::INTERRUPTED.into());
         }
+        // Suggesting again may match more items: the preview shows them.
+        open.settle()?;
         let plan =
             open.with_library(|lib| lib.plan(&PlanScope::All).map_err(organize::filing_err))?;
         let preview = organize::preview(&open.read(), &plan)?;
@@ -1482,6 +1498,78 @@ fn journal_adopt(state: State<'_, AppState>, session: Option<u64>, id: String) -
 #[tauri::command(async)]
 fn journal_strays(state: State<'_, AppState>) -> CmdResult<Vec<String>> {
     state.with(|open| Ok(open.journal_strays()))
+}
+
+// ---- Folders Organize left behind (design §8, "Leftovers") ------------------------
+
+/// Find the folders Organize left behind, and remember them for `leftovers_clean`.
+#[tauri::command(async)]
+fn leftovers_find(state: State<'_, AppState>, session: Option<u64>) -> CmdResult<dto::Leftovers> {
+    state.with_session(session, |open| {
+        let found = open.with_library(|lib| lib.leftovers().map_err(organize::leftovers_err))?;
+        let out = dto::Leftovers {
+            folders: found.folders.iter().map(Into::into).collect(),
+            kept: found.kept.iter().map(Into::into).collect(),
+        };
+        open.leftovers = Some(found);
+        Ok(out)
+    })
+}
+
+/// Move `folders` of the last `leftovers_find`, and single `files` of its kept folders, to
+/// the Recycle Bin. Runs like an Organize: outside the state mutex, with scans and other
+/// changes held off; `plan_cancel` stops it after the folder it is at.
+#[tauri::command(async)]
+fn leftovers_clean<R: Runtime>(
+    app: AppHandle<R>,
+    state: State<'_, AppState>,
+    session: Option<u64>,
+    folders: Vec<String>,
+    files: Vec<String>,
+) -> CmdResult<dto::LeftoversReport> {
+    let (run, seen) = state.with_session(session, |open| {
+        let seen = open.leftovers.clone().ok_or(organize::STALE)?;
+        Ok((open.begin_filing()?, seen))
+    })?;
+    let report: dto::LeftoversReport = run.run(|lib, cancel| {
+        let progress = |done, total| {
+            let _ = tauri::Emitter::emit(
+                &app,
+                "leftovers://progress",
+                dto::LeftoversProgress { done, total },
+            );
+        };
+        lib.leftovers_clean(&seen, &folders, &files, &progress, cancel)
+            .map(Into::into)
+            .map_err(organize::leftovers_err)
+    })?;
+    if report.files > 0 {
+        // The catalog may know them.
+        let _ = state.with_session(session, |open| open.start_scan_as(&app, false, true));
+    }
+    Ok(report)
+}
+
+/// Show a file of the last `leftovers_find`.
+#[tauri::command(async)]
+fn leftovers_preview(
+    state: State<'_, AppState>,
+    session: Option<u64>,
+    path: String,
+) -> CmdResult<archivist_core::leftovers::Preview> {
+    state.with_session(session, |open| {
+        let seen = open
+            .leftovers
+            .iter()
+            .flat_map(|l| l.folders.iter().chain(&l.kept));
+        let known = seen
+            .filter_map(|f| Some((f, path.strip_prefix(&f.path)?.strip_prefix('/')?)))
+            .any(|(folder, below)| folder.files.iter().any(|x| x.path == below));
+        if !known {
+            return Err(organize::STALE.into());
+        }
+        open.with_library(|lib| Ok(lib.leftovers_preview(&path)))
+    })
 }
 
 /// Put back what an interrupted run did.
@@ -1641,6 +1729,16 @@ fn provider_add<R: Runtime>(
     })
 }
 
+/// The models of an AI service, for the "Add an AI model" dialog.
+#[tauri::command(async)]
+fn provider_models<R: Runtime>(
+    app: AppHandle<R>,
+    service: String,
+    key: String,
+) -> CmdResult<Vec<AiModel>> {
+    lookups::models(&app, &service, &key)
+}
+
 /// Remove a look-up from `library.toml` (and its permission on this computer).
 #[tauri::command(async)]
 fn provider_remove<R: Runtime>(
@@ -1739,7 +1837,7 @@ fn with_commands<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
             proposal_accept_all,
             proposal_reject,
             item_assign_path,
-            item_unplace,
+            items_unplace,
             items_forget_missing,
             assistant::assistant_status,
             assistant::assistant_clients,
@@ -1777,6 +1875,9 @@ fn with_commands<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
             journal_rollback,
             journal_adopt,
             journal_strays,
+            leftovers_find,
+            leftovers_clean,
+            leftovers_preview,
             settings_get,
             settings_save,
             backups_list,
@@ -1810,6 +1911,7 @@ fn with_commands<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
             provider_set_login,
             open_service_page,
             provider_add,
+            provider_models,
             provider_remove,
             providers_set_auto,
             providers_run,
@@ -1897,6 +1999,7 @@ pub mod testing {
     pub use crate::lookups::PROGRESS_EVENT as PROVIDERS_EVENT;
     pub use crate::organize::PLAN_EVENT;
     pub use crate::recent::RecentStore;
+    pub use crate::resort::SUGGESTED_EVENT;
     pub use crate::state::{open_error, SCAN_EVENT, TAKEN_OVER_EVENT};
     pub use crate::thumbs::{PROGRESS_EVENT as THUMBS_PROGRESS, READY_EVENT as THUMBS_READY};
     pub use crate::watch::CHANGED_EVENT;

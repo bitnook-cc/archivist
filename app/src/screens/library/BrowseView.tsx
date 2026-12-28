@@ -11,7 +11,7 @@ import { ItemGrid } from "./ItemGrid";
 import { ItemTable } from "./ItemTable";
 import { ScanBanner } from "./ScanBanner";
 import { SelectionBar } from "./CloudActions";
-import { AskLookupsButton } from "./AskLookups";
+import { AskAllButton, AskLookupsButton } from "./AskLookups";
 import { LookupHint } from "./LookupBanner";
 import { AssistantHint } from "./AssistantHint";
 import { useItemList, useOnShows, useSearchScope } from "./useItemList";
@@ -29,6 +29,7 @@ const LIST_TITLES: Record<string, string> = {
   all: "All items",
   recent: "Recent",
   review: "Needs review",
+  matched: "Matched automatically",
   unsorted: "Unsorted",
   duplicates: "Duplicates",
   missing: "Missing files",
@@ -72,7 +73,7 @@ export const BrowseView = forwardRef<HTMLInputElement>(function BrowseView(_prop
   const scanNotice = useUI((s) => s.scanNotice);
   const lookup = useUI((s) => s.lookup);
   const lookupDone = useUI((s) => s.lookupDone);
-  // Off, the library is a searchable catalog: nothing asks to be reviewed or organized.
+  // Off, files stay where they are: reviewing is there, but nothing asks for it.
   const organize = useUI((s) => s.library?.organize ?? false);
   // Movies and episodes have no text to search; nor has a library of comics without PDFs.
   const searchable = stats.data?.searchable !== 0;
@@ -204,6 +205,8 @@ export const BrowseView = forwardRef<HTMLInputElement>(function BrowseView(_prop
             <AskLookupsButton scope={{ kind: "inbox" }} count={(stats.data?.unsorted ?? 0) + (stats.data?.review ?? 0)} />
           )
         )}
+        {/* The whole library, filed items too. Some of them: select them. */}
+        {!search && !inside && !filters.length && (view.kind === "shows" || (view.kind === "list" && view.list === "all")) && <AskAllButton count={stats.data?.all ?? 0} />}
         {view.kind === "folder" && <FolderTagMenu path={view.path} />}
         {/* Missing files: forget them all at once (each one is also in its right-click menu). */}
         {missingList && (
@@ -303,6 +306,8 @@ function ViewEmpty({ view, scanning, organize, review, kind, extensions }: { vie
             {review > 0 ? `${plural(review, "item")} ${review === 1 ? "is" : "are"} waiting for review.` : "Every item has a place."}
           </EmptyState>
         );
+      case "matched":
+        return <EmptyState icon={<CheckCircle2 size={26} />} title="Nothing matched yet">Items a look-up or the file itself names for sure get their place by themselves. You’ll find them here.</EmptyState>;
       case "recent":
         return <EmptyState icon={<Clock size={26} />} title="Nothing read yet">Books, comics and maps you open show up here, the latest first.</EmptyState>;
       case "duplicates":

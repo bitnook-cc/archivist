@@ -161,17 +161,30 @@ pub(crate) fn get(agent: &ureq::Agent, url: &str) -> Result<Reply> {
     get_with(agent, url, None)
 }
 
+/// `GET url` with these headers besides `Accept`.
+pub(crate) fn get_headers(
+    agent: &ureq::Agent,
+    url: &str,
+    headers: &[(&str, String)],
+) -> Result<Reply> {
+    let mut request = agent.get(url).header("Accept", "application/json");
+    for (name, value) in headers {
+        request = request.header(*name, value);
+    }
+    read(request.call().map_err(transport)?)
+}
+
 /// `GET url`, with an `Authorization` header when given.
 pub(crate) fn get_with(
     agent: &ureq::Agent,
     url: &str,
     authorization: Option<&str>,
 ) -> Result<Reply> {
-    let mut request = agent.get(url).header("Accept", "application/json");
-    if let Some(value) = authorization {
-        request = request.header("Authorization", value);
-    }
-    read(request.call().map_err(transport)?)
+    let headers: Vec<_> = authorization
+        .map(|value| ("Authorization", value.to_owned()))
+        .into_iter()
+        .collect();
+    get_headers(agent, url, &headers)
 }
 
 /// `text` percent-encoded for a URL query value (RFC 3986 unreserved characters kept).
@@ -191,14 +204,14 @@ pub(crate) fn post_json(
     agent: &ureq::Agent,
     url: &str,
     body: &str,
-    bearer: Option<&str>,
+    headers: &[(&str, String)],
 ) -> Result<Reply> {
     let mut request = agent
         .post(url)
         .header("Content-Type", "application/json")
         .header("Accept", "application/json");
-    if let Some(key) = bearer {
-        request = request.header("Authorization", format!("Bearer {key}"));
+    for (name, value) in headers {
+        request = request.header(*name, value);
     }
     read(request.send(body).map_err(transport)?)
 }

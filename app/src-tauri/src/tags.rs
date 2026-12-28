@@ -105,6 +105,7 @@ pub fn facet_counts(
     // say the same for counting.
     filter.list = match query.list.as_deref() {
         Some("duplicates") => ItemList::Duplicates,
+        Some("matched") => ItemList::Matched,
         Some("missing") => ItemList::Missing,
         _ => ItemList::All,
     };

@@ -1,4 +1,4 @@
-import { CirclePause, History, TriangleAlert, Undo2, Wand2 } from "lucide-react";
+import { Eraser, CirclePause, History, TriangleAlert, Undo2, Wand2 } from "lucide-react";
 import { useState } from "react";
 import type { FilingResult, HistoryEntry } from "../../api";
 import { useHistory, useJournalStrays, useResume, useRollback, useUndo, settle } from "../../api/queries";
@@ -48,6 +48,11 @@ export function HistoryScreen() {
         <div className="toolbar__title">
           <h1>History</h1>
         </div>
+        {history.data?.some((h) => !h.catalogOnly) && (
+          <Button variant="secondary" icon={<Eraser size={15} />} disabled={working || scanning} onClick={() => openSheet("leftovers")}>
+            Clean up folders…
+          </Button>
+        )}
       </Toolbar>
       <div className="history">
         {history.isLoading ? (

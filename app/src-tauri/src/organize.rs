@@ -79,6 +79,17 @@ pub fn filing_err(e: archivist_core::Error) -> String {
     }
 }
 
+/// [`filing_err`] for the folders Organize left behind.
+pub fn leftovers_err(e: archivist_core::Error) -> String {
+    use archivist_core::Error as E;
+    match e {
+        E::OrganizePending { .. } | E::InvalidJournal(_) | E::JournalForeign { .. } => {
+            filing_err(e)
+        }
+        other => format!("Archivist couldn't finish that ({other})."),
+    }
+}
+
 fn plural(n: usize, one: &str, many: &str) -> String {
     format!("{n} {}", if n == 1 { one } else { many })
 }

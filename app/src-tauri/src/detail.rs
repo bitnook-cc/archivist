@@ -36,6 +36,7 @@ pub fn main_file(d: &ItemDetail) -> Option<&str> {
 /// Add breadcrumb and clues to an inspector item.
 pub fn enrich(catalog: &Catalog, item: &mut Item, names: &clues::Names) -> Res<()> {
     let uid = item.summary.uid.clone();
+    item.matched = catalog.item_matched(&uid).map_err(db_err)?;
     if item.summary.status == "proposed" {
         if let Some(s) = catalog.suggestion_get(&uid).map_err(db_err)? {
             item.summary.path = s

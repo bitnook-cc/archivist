@@ -2,6 +2,7 @@ import { useEffect, useRef, useSyncExternalStore } from "react";
 import { useUI } from "../../state/store";
 import { SplitView } from "../../ui";
 import { HistoryScreen } from "../history/HistoryScreen";
+import { LeftoversSheet } from "../organize/LeftoversSheet";
 import { OrganizeSheet } from "../organize/OrganizeSheet";
 import { ReviewScreen } from "../review/ReviewScreen";
 import { SettingsSheet } from "../settings/SettingsSheet";
@@ -40,12 +41,6 @@ export function LibraryScreen() {
   const selectedUid = useUI((s) => s.selectedUid);
   const wide = useSyncExternalStore(subscribeWide, isWide);
   const searchRef = useRef<HTMLInputElement>(null);
-  const organize = useUI((s) => s.library?.organize ?? false);
-
-  // Review and Unsorted are organizing views: with organizing off they are not offered.
-  useEffect(() => {
-    if (!organize && view.kind === "list" && (view.list === "review" || view.list === "unsorted")) useUI.getState().go({ kind: "list", list: "all" });
-  }, [organize, view]);
 
   const onShows = useOnShows();
   const isBrowse = view.kind === "shows" || view.kind === "show" || view.kind === "node" || view.kind === "folder" || (view.kind === "list" && view.list !== "review");
@@ -94,6 +89,7 @@ export function LibraryScreen() {
         {view.kind === "history" ? <HistoryScreen /> : isBrowse ? <BrowseView ref={searchRef} /> : <ReviewScreen />}
       </SplitView>
       <OrganizeSheet />
+      <LeftoversSheet />
       <SettingsSheet />
       <QuickPreview />
       <PendingPrompt />

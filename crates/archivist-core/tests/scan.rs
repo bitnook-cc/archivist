@@ -607,6 +607,7 @@ fn unreadable_root_is_an_error_not_a_mass_deletion() {
         &NoProgress,
         &AtomicBool::new(false),
         false,
+        None,
     );
     assert!(result.is_err());
 }
